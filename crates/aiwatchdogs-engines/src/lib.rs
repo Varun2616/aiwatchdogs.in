@@ -68,7 +68,8 @@ pub use reading_verifier::{
     unit_to_inr_multiplier, verify_budget_extraction, verify_document_extraction,
 };
 pub use registry::{
-    get_engine_script_hash, is_supported_methodology, list_engines, run_engine, EngineInfo,
+    build_canonical_fingerprint_context, get_engine_script_hash, is_supported_methodology,
+    list_engines, run_engine, EngineInfo,
 };
 pub use reproduce_suite::{run_reproduce_suite, ReproduceReport};
 pub use swarm_verifier::{

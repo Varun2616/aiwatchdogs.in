@@ -32,6 +32,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  resolveMissionDataUrl,
 } from './shared';
 import {
   P9_METHOD_URL,
@@ -94,7 +95,13 @@ export function AuditingGovernmentExamsVisualiser({
 
   const hook = p9?.hook?.trim() || P9_DEFAULT_HOOK;
   const totalTasks = p9?.total_tasks ?? mission.total_tasks ?? 0;
-  const auditWindowLabel = p9?.audit_window?.label || 'Nov 2023 – Nov 2026 (3 years)';
+  const rawWindowLabel = safeStr(p9?.audit_window?.label).trim();
+  const auditWindowLabel =
+    rawWindowLabel && rawWindowLabel.toLowerCase() !== 'audit window'
+      ? rawWindowLabel
+      : p9?.audit_window?.start_date && p9?.audit_window?.end_date
+        ? `${p9.audit_window.start_date} – ${p9.audit_window.end_date}`
+        : 'Nov 2023 – Nov 2026 (3 years)';
   const uniqueExamsCovered = p9?.unique_exams_covered ?? 0;
   const uniqueAuthoritiesCovered =
     p9?.unique_authorities_covered ?? p9?.top_authorities?.length ?? 0;
@@ -111,7 +118,18 @@ export function AuditingGovernmentExamsVisualiser({
   const leadsSource = p9?.leads_source ?? (publishedLeads > 0 ? 'live' : 'corpus_fallback');
   const isCorpusFallback = leadsSource === 'corpus_fallback';
 
-  const topAuthorities = safeArr<VisualExamAuthority>(p9?.top_authorities);
+  const rawTopAuthorities = p9?.top_authorities;
+  const topAuthorities = useMemo(
+    () =>
+      [...safeArr<VisualExamAuthority>(rawTopAuthorities)].sort(
+        (a, b) =>
+          safeNum(b.not_flawless) - safeNum(a.not_flawless) ||
+          safeNum(b.tasks) - safeNum(a.tasks),
+      ),
+    [rawTopAuthorities],
+  );
+  const isAuthoritiesTruncated =
+    uniqueAuthoritiesCovered > topAuthorities.length && topAuthorities.length > 0;
   const authorityTypes = safeArr(p9?.by_authority_type)
     .filter((at): at is NonNullable<typeof at> => Boolean(at && typeof at === 'object'))
     .map((at) => ({ ...at, tasks: safeNum(at.tasks) }));
@@ -122,10 +140,14 @@ export function AuditingGovernmentExamsVisualiser({
   const allLeads = safeArr<VisualExamLead>(p9?.leads);
   const dryRun = p9?.dry_run_summary ?? null;
 
-  const documentsUrl =
-    safeInternalPath(p9?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p9?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p9?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p9?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
 
   const headline = useMemo(() => p9NormalizeHeadline(p9, totalTasks), [p9, totalTasks]);
   const disruptions = useMemo(
@@ -1224,7 +1246,12 @@ export function AuditingGovernmentExamsVisualiser({
           <h3>
             Conducting Authority &amp; Agency Leaderboard ({fmtCount(filteredAuthorities.length)}
             {filteredAuthorities.length !== topAuthorities.length
-              ? ` of ${fmtCount(topAuthorities.length)}`
+              ? ` of ${isAuthoritiesTruncated ? 'top ' : ''}${fmtCount(topAuthorities.length)}`
+              : isAuthoritiesTruncated
+                ? ` of ${fmtCount(uniqueAuthoritiesCovered)}`
+                : ''}
+            {isAuthoritiesTruncated && filteredAuthorities.length !== topAuthorities.length
+              ? ` · ${fmtCount(uniqueAuthoritiesCovered)} total`
               : ''}
             )
           </h3>
@@ -1409,6 +1436,9 @@ export function AuditingGovernmentExamsVisualiser({
             ) : (
               <div className="pv-empty-box">
                 No conducting authorities match the active filter combination.
+                {isAuthoritiesTruncated
+                  ? ` Only the top ${fmtCount(topAuthorities.length)} of ${fmtCount(uniqueAuthoritiesCovered)} conducting agencies are loaded in this summary; search the task table below for all agencies.`
+                  : ''}
               </div>
             )}
 

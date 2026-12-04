@@ -22,8 +22,8 @@ use serde_json::{json, Map, Value};
 use crate::gov_pages::observe_html_pages;
 use crate::reading_verifier::{verify_budget_extraction, verify_document_extraction};
 use crate::registry::{
-    get_engine_fingerprint, get_engine_script_hash, is_supported_methodology, run_engine,
-    DISPATCHABLE_METHODOLOGIES,
+    build_canonical_fingerprint_context, get_engine_fingerprint, get_engine_script_hash,
+    is_supported_methodology, run_engine, DISPATCHABLE_METHODOLOGIES,
 };
 use crate::{Context, EngineError, Record};
 
@@ -966,7 +966,13 @@ fn verify_pinned_reading_bundles(
                 }
             };
             let actual_sha = compute_sha256(&raw_bytes);
-            if !expected_sha.is_empty() && actual_sha != expected_sha {
+            if expected_sha.is_empty() {
+                errors.push(format!(
+                    "{slug}/{tid}: pinned page_texts_path ({rel_path:?}) is missing required page_texts_sha256"
+                ));
+                continue;
+            }
+            if actual_sha != expected_sha {
                 let ep: String = expected_sha.chars().take(12).collect();
                 let ap: String = actual_sha.chars().take(12).collect();
                 errors.push(format!(
@@ -1013,10 +1019,14 @@ fn verify_pinned_reading_bundles(
             let req_fields = rc.and_then(|r| r.get("required_fields")).cloned();
             let num_fields = rc.and_then(|r| r.get("numeric_fields")).cloned();
 
-            let mut adversarial_rejected = true;
-            if !expected_pdf_sha.is_empty()
-                && (expected_gt.is_some() || doc_type != "union_budget_sbe")
+            let mut adversarial_rejected = false;
+            if expected_pdf_sha.is_empty()
+                || (expected_gt.is_none() && doc_type == "union_budget_sbe")
             {
+                errors.push(format!(
+                    "{slug}/{tid}: pinned reading bundle lacks expected_sha256 or SBE expected_grand_total needed for adversarial verification"
+                ));
+            } else {
                 let first_page = page_texts.keys().next().copied().unwrap_or(1);
                 let mut fake_row = Map::new();
                 fake_row.insert("page".into(), json!(first_page));
@@ -1130,19 +1140,7 @@ fn verify_pinned_reading_bundles(
 }
 
 fn build_task_fingerprint_context(payload: &Map<String, Value>) -> Context {
-    let mut ctx: Context = payload
-        .get("context")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(d) = payload.get("as_of_date").and_then(Value::as_str) {
-        let trimmed = d.trim();
-        if !trimmed.is_empty() {
-            ctx.entry("as_of_date".to_string())
-                .or_insert_with(|| Value::String(trimmed.to_string()));
-        }
-    }
-    ctx
+    build_canonical_fingerprint_context(&Value::Object(payload.clone()))
 }
 
 /// Run the full deterministic reproduce verification suite across all 19 engines,
@@ -1515,15 +1513,20 @@ mod tests {
         .unwrap();
         let (rep1, sum1) = run_reproduce_suite_with_details(dir.path()).expect("suite 1");
 
-        // Verify per-task hash matches run_engine for that task's real payload.context
-        let task_ctx: Context =
-            serde_json::from_value(m1["tasks"][0]["payload"]["context"].clone()).unwrap();
+        // Verify per-task hash matches run_engine for that task's canonical payload context
+        // (including promoted top-level AUDIT_CONTEXT_FIELDS like fiscal_year/jurisdiction).
+        let task_ctx: Context = build_canonical_fingerprint_context(&m1["tasks"][0]["payload"]);
+        assert_eq!(
+            task_ctx.get("fiscal_year"),
+            m1["tasks"][0]["payload"].get("fiscal_year"),
+            "canonical fingerprint context must promote top-level AUDIT_CONTEXT_FIELDS"
+        );
         let empty_rec: Record = serde_json::from_value(json!({"page": 1, "raw_text": ""})).unwrap();
         let engine_res = run_engine("P1", &[empty_rec], &task_ctx).unwrap();
         assert_eq!(
             sum1[0]["engine_script_hash"].as_str(),
             Some(engine_res.script_hash.as_str()),
-            "projects_summary engine_script_hash must match run_engine script_hash for task context"
+            "projects_summary engine_script_hash must match run_engine script_hash for canonical task context"
         );
         let base_empty_hash = get_engine_script_hash("P1", &Context::new()).unwrap();
         assert_ne!(
@@ -1550,5 +1553,81 @@ mod tests {
         );
         assert_ne!(rep1.task_script_hashes_hash, rep2.task_script_hashes_hash);
         assert_ne!(rep1.release_hash, rep2.release_hash);
+    }
+
+    #[test]
+    fn ec10_reading_bundle_verifier_fails_closed_on_missing_page_hash_or_sha_or_sbe_gt() {
+        let valid_sha = "a".repeat(64);
+        let pt_bytes = serde_json::to_vec(&json!({
+            "pages": {"1": "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n"}
+        }))
+        .expect("pt json");
+        let pt_sha = compute_sha256(&pt_bytes);
+
+        // Missing page_texts_sha256 -> fail closed
+        let dir1 = tempfile::tempdir().expect("tempdir 1");
+        fs::write(dir1.path().join("pages.json"), &pt_bytes).unwrap();
+        let pf1 = ProjectFile {
+            path: dir1.path().join("test-r1.json"),
+            errors: Vec::new(),
+            data: json!({
+                "slug": "test-r1-missing-pt",
+                "title": "Test R1",
+                "tasks": [{
+                    "id": "r1-1",
+                    "methodology_code": "R1",
+                    "payload": {
+                        "expected_sha256": valid_sha,
+                        "context": {
+                            "reading": {
+                                "document_type": "union_budget_sbe",
+                                "expected_grand_total": {"be": 100.0},
+                                "page_texts_path": "pages.json"
+                            }
+                        }
+                    }
+                }]
+            }),
+        };
+        let err1 = verify_pinned_reading_bundles(dir1.path(), &[&pf1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err1.contains("missing required page_texts_sha256"),
+            "expected missing required page_texts_sha256 error, got: {err1}"
+        );
+
+        // SBE reading task missing expected_grand_total -> fail closed (adversarial probe cannot run)
+        let dir2 = tempfile::tempdir().expect("tempdir 2");
+        fs::write(dir2.path().join("pages.json"), &pt_bytes).unwrap();
+        let pf2 = ProjectFile {
+            path: dir2.path().join("test-r1-gt.json"),
+            errors: Vec::new(),
+            data: json!({
+                "slug": "test-r1-missing-gt",
+                "title": "Test R1",
+                "tasks": [{
+                    "id": "r1-2",
+                    "methodology_code": "R1",
+                    "payload": {
+                        "expected_sha256": valid_sha,
+                        "context": {
+                            "reading": {
+                                "document_type": "union_budget_sbe",
+                                "page_texts_sha256": pt_sha,
+                                "page_texts_path": "pages.json"
+                            }
+                        }
+                    }
+                }]
+            }),
+        };
+        let err2 = verify_pinned_reading_bundles(dir2.path(), &[&pf2])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err2.contains("adversarial verification"),
+            "expected fail-closed adversarial verification error, got: {err2}"
+        );
     }
 }

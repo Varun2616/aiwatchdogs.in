@@ -5,9 +5,12 @@ import type { MissionItem, ProjectVisualSummary, VisualParliamentMinistry } from
 import { formatAssuranceStatus, safeExternalUrl, safeInternalPath } from '../../utils';
 import {
   safeArr,
+  safeNum,
+  safeStr,
   fmtCount,
   calcPct,
   fmtPct,
+  resolveMissionDataUrl,
 } from './shared';
 import {
   P6_METHOD_URL,
@@ -42,7 +45,17 @@ export function ParliamentsToDoListVisualizer({
   const [showAllMinistries, setShowAllMinistries] = useState(false);
 
   const hook = p6?.hook?.trim() || P6_DEFAULT_HOOK;
-  const ministries = safeArr<VisualParliamentMinistry>(p6?.ministries);
+  const rawMinistries = p6?.ministries;
+  const ministries = useMemo(
+    () =>
+      [...safeArr<VisualParliamentMinistry>(rawMinistries)].sort(
+        (a, b) =>
+          safeNum(b.pending_count) - safeNum(a.pending_count) ||
+          safeNum(b.leads) - safeNum(a.leads) ||
+          safeNum(b.tasks) - safeNum(a.tasks),
+      ),
+    [rawMinistries],
+  );
   const topLeads = safeArr(p6?.top_leads);
   const anchor = p6?.anchor_case ?? null;
   const leads = p6?.leads ?? 0;
@@ -50,10 +63,16 @@ export function ParliamentsToDoListVisualizer({
   const inReview = p6?.peer_review ?? mission.peer_review_count ?? 0;
   const totalTasks = p6?.total_tasks ?? mission.total_tasks ?? 0;
   const ministriesCovered = p6?.ministries_covered ?? ministries.length;
-  const documentsUrl =
-    safeInternalPath(p6?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p6?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const isMinistriesTruncated =
+    ministriesCovered > ministries.length && ministries.length > 0;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p6?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p6?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
 
   const statusTotals = useMemo(
     () => p6NormalizeRecordedStatuses(p6?.by_recorded_status),
@@ -73,6 +92,8 @@ export function ParliamentsToDoListVisualizer({
   const anchorStatus = anchor ? formatAssuranceStatus(anchor.recorded_status) : null;
   const anchorPrimaryUrl = safeExternalUrl(anchor?.source_url);
   const anchorSecondaryUrl = safeExternalUrl(anchor?.secondary_url);
+  const anchorPromiseText = safeStr(anchor?.original_promise).trim();
+  const anchorFollowupText = safeStr(anchor?.followup_answer).trim();
 
   const statusDenominator = statusTotals.total || totalTasks;
   const pendingPct = calcPct(statusTotals.pending, statusDenominator);
@@ -226,7 +247,7 @@ export function ParliamentsToDoListVisualizer({
             <div className="pv-p6-anchor-col">
               <div className="pv-p6-anchor-label">01 · Original promise</div>
               <p className="pv-p6-anchor-text pv-p6-anchor-quote">
-                &ldquo;{anchor.original_promise}&rdquo;
+                {anchorPromiseText ? <>&ldquo;{anchorPromiseText}&rdquo;</> : '—'}
               </p>
             </div>
             <div className="pv-p6-anchor-col">
@@ -240,7 +261,7 @@ export function ParliamentsToDoListVisualizer({
             </div>
             <div className="pv-p6-anchor-col">
               <div className="pv-p6-anchor-label">03 · What the follow-up answered</div>
-              <p className="pv-p6-anchor-text">{anchor.followup_answer}</p>
+              <p className="pv-p6-anchor-text">{anchorFollowupText || '—'}</p>
             </div>
           </div>
 
@@ -290,7 +311,13 @@ export function ParliamentsToDoListVisualizer({
       <div className="pv-results-split">
         <div className="pv-chart-card">
           <div className="pv-chart-subhead">
-            <h3>Ministry by ministry ({fmtCount(ministries.length)})</h3>
+            <h3>
+              Ministry by ministry (
+              {isMinistriesTruncated
+                ? `top ${fmtCount(ministries.length)} of ${fmtCount(ministriesCovered)}`
+                : fmtCount(ministries.length)}
+              )
+            </h3>
             <div className="pv-mini-legend">
               <span>
                 <i className="pv-dot pv-p6-dot--pending" aria-hidden="true" /> Pending
@@ -326,6 +353,7 @@ export function ParliamentsToDoListVisualizer({
                     <button
                       key={f}
                       type="button"
+                      aria-pressed={ministryStatusFilter === f}
                       className={`btn btn-xs ${ministryStatusFilter === f ? 'btn-primary' : 'btn-ghost'}`}
                       onClick={() => setMinistryStatusFilter(f)}
                     >
@@ -470,6 +498,9 @@ export function ParliamentsToDoListVisualizer({
                   {ministryQuery.trim()
                     ? `No ministries match “${ministryQuery.trim()}”.`
                     : 'No ministries match the selected status filter.'}
+                  {isMinistriesTruncated
+                    ? ` Showing top ${fmtCount(ministries.length)} of ${fmtCount(ministriesCovered)} ministries in this summary; search the task table below for all ministries.`
+                    : ''}
                 </div>
               )}
 

@@ -3,7 +3,7 @@
   "project_code": "P9",
   "priority": 9,
   "title": "Auditing Government Exams: Did India's public exams run flawlessly or get disrupted?",
-  "summary": "Did India's government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them? Audits 999 SHA-256-pinned Union, State, and UT government examinations across all 36 States & UTs over the past 3 years (Nov 2023 – Nov 2026) — measuring cancellations after conduct, postponements, reschedulings, delays, pre-exam cancellations, technical glitches/partial re-exams, and verified flawless-conduct benchmarks.",
+  "summary": "Did India's government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them? Audits 886 SHA-256-pinned Union, State, and UT government examinations across all 36 States & UTs over the past 3 years (Nov 2023 – Nov 2026) — measuring cancellations after conduct, postponements, reschedulings, delays, pre-exam cancellations, technical glitches/partial re-exams, and verified flawless-conduct benchmarks.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogsIN",
@@ -21,8 +21,8 @@
     "RTI Act 2005 Sec 4(1)(b) & Sec 6(1) (Proactive Disclosure & Public Record Access)"
   ],
   "scope": [
-    "999 real, SHA-256-pinned Indian public examination conduct checks (Nov 2023 – Nov 2026) across Union of India (346 tasks) and all 36 States & UTs (586 State + 67 UT tasks)",
-    "Covers 715 unique examinations across 163 conducting authorities and 857 unique live-verified official documents",
+    "886 real, SHA-256-pinned Indian public examination conduct checks (Nov 2023 – Nov 2026) across Union of India (344 tasks) and all 36 States & UTs (494 State + 48 UT tasks)",
+    "Covers 602 unique examinations across 142 conducting authorities and 854 unique live-verified official documents",
     "Measures took-exam-then-cancelled, postponed, rescheduled, delayed, cancelled-before-conduct, and technical-glitch/partial-re-exam disruptions",
     "Includes 262 verified flawless-conduct benchmark examinations published as Cleared with equal standing"
   ],

@@ -435,6 +435,7 @@ export function getFindingTag(status?: string | null): SiteTag {
   const s = (status || '').trim().toLowerCase();
   switch (s) {
     case 'verified':
+    case 'editorially_verified':
       return FINDING_TAGS.verified;
     case 'peer_review':
     case 'raw_lead':
@@ -471,6 +472,34 @@ export function getFindingTag(status?: string | null): SiteTag {
       return ACTION_TAGS.official_reply;
     default:
       return FINDING_TAGS.in_review;
+  }
+}
+
+/**
+ * Resolve a Hub `editorial_status` value to its distinct badge tag, or `null` when
+ * the status is `'none'`, `'restored'` (no extra warning badge), or unrecognized.
+ */
+export function getEditorialStatusTag(editorialStatus?: string | null): SiteTag | null {
+  const s = (editorialStatus || '').trim().toLowerCase();
+  if (!s || s === 'none' || s === 'restored') return null;
+  switch (s) {
+    case 'corrected':
+      return FINDING_TAGS.corrected;
+    case 'under_review':
+    case 'under_editorial_review':
+    case 'editorial_review':
+    case 'disputed':
+      return FINDING_TAGS.disputed;
+    case 'retracted':
+    case 'retracted_false_positive':
+      return FINDING_TAGS.retracted;
+    case 'quarantined':
+    case 'withheld':
+      return FINDING_TAGS.withheld;
+    case 'editorially_verified':
+      return FINDING_TAGS.verified;
+    default:
+      return null;
   }
 }
 

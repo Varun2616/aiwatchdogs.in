@@ -246,6 +246,7 @@ pub fn read_zip_member_bounded<R: Read + Seek>(
     max_ratio: f64,
     mut budget: Option<&mut DecompressionBudget>,
 ) -> Result<(String, Vec<u8>), ConnectorError> {
+    let cd_start = archive.central_directory_start();
     let entry = archive
         .by_index(index)
         .map_err(|e| ConnectorError::Parse(format!("Failed to open ZIP entry #{index}: {e}")))?;
@@ -266,7 +267,16 @@ pub fn read_zip_member_bounded<R: Read + Seek>(
             "Archive member '{name}' declared size {declared_size} exceeds remaining limit {effective_remaining}."
         )));
     }
-    let compressed_denom = entry.compressed_size().max(1) as f64;
+    // Bound compressed_size by physical space before the central directory (and outer archive
+    // length when budgeted) so a spoofed central-directory compressed_size cannot defeat ratio checks.
+    let physical_upper = cd_start
+        .saturating_sub(entry.data_start().unwrap_or(0))
+        .max(1);
+    let mut bounded_compressed = entry.compressed_size().min(physical_upper).max(1);
+    if let Some(b) = budget.as_deref() {
+        bounded_compressed = bounded_compressed.min(b.outer_compressed_len.max(1) as u64);
+    }
+    let compressed_denom = bounded_compressed as f64;
 
     let mut limited = entry.take((effective_remaining as u64).saturating_add(1));
     let mut out = Vec::new();
@@ -418,7 +428,15 @@ pub fn read_tar_member_bounded(
             .to_string_lossy()
             .into_owned();
         validate_archive_member_path(&name)?;
-        let declared = entry.header().size().unwrap_or(0);
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() || entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(ConnectorError::UnsafeArchivePath(format!(
+                "Refused non-regular TAR member '{name}'."
+            )));
+        }
+        let declared = entry.header().size().map_err(|e| {
+            ConnectorError::Parse(format!("Invalid TAR header size for '{name}': {e}"))
+        })?;
         if declared > member_limit as u64 {
             return Err(ConnectorError::SizeLimitExceeded(format!(
                 "TAR member '{name}' size {declared} exceeds remaining limit {member_limit}."
@@ -611,5 +629,23 @@ mod tests {
             err_ratio,
             ConnectorError::CompressionRatioExceeded(_)
         ));
+    }
+
+    #[test]
+    fn tar_direct_member_read_rejects_symlinks_cp18() {
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_cksum();
+            tb.append_link(&mut hdr, "evil_link", "/etc/passwd")
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        let err = read_tar_member_bounded(&tar_buf, 0, 1024)
+            .expect_err("direct TAR member read must reject symlinks");
+        assert!(matches!(err, ConnectorError::UnsafeArchivePath(_)));
     }
 }

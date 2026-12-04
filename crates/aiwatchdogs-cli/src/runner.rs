@@ -6,7 +6,7 @@
 //! and graceful SIGINT/SIGTERM lease release.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use url::Url;
 
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
@@ -35,21 +35,23 @@ use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
-    scrub_pii_in_value_with_tags,
+    scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
 };
+use aiwatchdogs_engines::build_canonical_fingerprint_context;
 use aiwatchdogs_engines::gov_pages::observe_site;
 use aiwatchdogs_engines::registry::{
     get_engine_script_hash, is_supported_methodology, list_engines, run_engine, ENGINE_VERSION,
 };
 
 use crate::config::{
-    atomic_write_text_0600, ensure_private_dir, get_env_spend_ledger_path, get_spend_ledger_path,
-    mask_token, normalize_hub_origin, save_config_with_fallback, validate_hub_url_opts,
-    AgentConfig, DEFAULT_PAID_MAX_TASKS,
+    atomic_write_text_0600, current_process_uid, ensure_private_dir, get_env_spend_ledger_path,
+    get_spend_ledger_path, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    save_config_with_fallback, validate_hub_url_opts, AgentConfig, DEFAULT_PAID_MAX_TASKS,
 };
 use crate::providers::{
     enrich_finding_summary, is_paid_provider, parse_nonneg_int_strict,
-    parse_retry_after_header_with_cap, try_resolve_provider_config, BudgetTracker, ProviderInfo,
+    parse_retry_after_header_with_cap, sanitize_fallback_reason_code, try_resolve_provider_config,
+    BudgetTracker, ProviderInfo,
 };
 use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction, ReadingError};
 
@@ -77,6 +79,9 @@ pub const SOURCE_FAILURE_BACKOFF_SECONDS: f64 = 1.0;
 pub const LEASE_KEEPALIVE_INTERVAL_SECONDS: f64 = 180.0;
 pub const MAX_WHISPER_CHARS: usize = 480;
 pub const MAX_INLINE_RECORDS: usize = 5_000;
+/// Cap total archival fallback combinations (`fallback_urls × secondary_fallback_urls`) per task
+/// so untrusted/large fallback lists cannot trigger a Cartesian fetch storm (`CP-09`).
+pub const MAX_FALLBACK_FETCH_ATTEMPTS: usize = 10;
 
 const RETRYABLE_HUB_STATUS: &[u16] = &[502, 503, 504];
 const SOURCE_FAILURE_REASONS: &[&str] =
@@ -186,6 +191,23 @@ const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "secondary_digest_verified",
 ];
 
+/// Methodology-scoped context blocks (mirrors `aiwatchdogs-projects/src/schema.rs`, `CP-11`).
+/// Foreign blocks are stripped before passing context to `loader.rs` or deterministic engines.
+const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
+    ("budget_lines", "P1"),
+    ("union_budget", "UB1"),
+    ("reading", "R1"),
+    ("discovery", "S1"),
+    ("cross_check", "X1"),
+    ("one_road_two_bills", "OR1"),
+    ("one_teacher_five_grades", "P5"),
+    ("parliaments_to_do_list", "P6"),
+    ("only_one_bid", "P7"),
+    ("sovereign_lies", "P8"),
+    ("auditing_government_exams", "P9"),
+    ("innocent_but_locked_up", "P10"),
+];
+
 pub const CRITICAL_SEMANTIC_METRIC_KEYS: &[&str] = &[
     "amount_type",
     "join_basis",
@@ -280,7 +302,7 @@ pub enum HubError {
 }
 
 #[derive(Debug, Error)]
-enum TaskExecError {
+pub enum TaskExecError {
     #[error("{0}")]
     UnsupportedMethodology(String),
     #[error("{0}")]
@@ -307,6 +329,8 @@ enum TaskExecError {
     Hub(#[from] HubError),
     #[error("{0}")]
     Execution(String),
+    #[error("Task execution interrupted by shutdown signal")]
+    Cancelled,
 }
 
 /// Captured submission or release emitted when running in protocol-exec mode.
@@ -734,25 +758,14 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
         let Ok(meta) = fs::metadata(&proc_dir) else {
             return false;
         };
-        let self_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
-        let same_uid = self_uid.map(|u| u == meta.uid()).unwrap_or(true);
+        let self_uid = current_process_uid();
+        let same_uid = self_uid.is_some_and(|u| u == meta.uid());
         let stat_info = read_proc_stat(pid);
 
         if !same_uid {
-            if let Some((state, actual_start)) = stat_info {
-                if matches!(state, 'Z' | 'X' | 'x') {
-                    return false;
-                }
-                if let (Some(exp), Some(act)) = (expected_start_time, actual_start) {
-                    if act != exp {
-                        return false;
-                    }
-                }
-            }
-            if is_expired_iso(expires_at) || expected_start_time.is_some() {
-                return false;
-            }
-            return true;
+            // CL-24: A process owned by a different OS UID (or unverifiable UID) can never be
+            // a live sibling holding this user's private lease note; treat recycled PID as dead.
+            return false;
         }
 
         let Some((state, actual_start)) = stat_info else {
@@ -771,12 +784,16 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        use std::process::Stdio;
         let _ = expected_start_time;
         if is_expired_iso(expires_at) {
             return false;
         }
         std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -1199,18 +1216,63 @@ pub fn extract_as_of_date(
     None
 }
 
+/// Strip methodology-specific context blocks that do not belong to `methodology_code` (`CP-11`).
+pub fn filter_context_for_methodology(ctx: &mut Map<String, Value>, methodology_code: &str) {
+    let norm = methodology_code.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return;
+    }
+    for &(blk_key, owner_code) in METHODOLOGY_CONTEXT_OWNERS {
+        if norm != owner_code {
+            ctx.remove(blk_key);
+        }
+    }
+}
+
 /// Assemble strictly allowlisted engine/loader context hints from a Desk task payload.
-/// Strips forbidden local-file/cache/digest-override keys and clamps `max_rows` / `max_leads`.
+/// Uses `aiwatchdogs_engines::build_canonical_fingerprint_context` (`VE-01 / EC-10`) so
+/// live CLI `script_hash` values match `reproduce_suite` across all manifest tasks, strips
+/// forbidden local-file/cache/digest-override keys and foreign methodology blocks (`CP-11`),
+/// and clamps `max_rows` / `max_leads`.
 pub fn build_task_context(
     payload: &Map<String, Value>,
     allow_local_files: bool,
     as_of_date: Option<&str>,
     allow_finding_fallback: bool,
 ) -> Map<String, Value> {
+    build_task_context_for_methodology(
+        payload,
+        None,
+        allow_local_files,
+        as_of_date,
+        allow_finding_fallback,
+    )
+}
+
+/// Methodology-aware variant of [`build_task_context`] that enforces `METHODOLOGY_CONTEXT_OWNERS`
+/// gating using an explicit task `methodology_code` when available (`CP-11`).
+pub fn build_task_context_for_methodology(
+    payload: &Map<String, Value>,
+    methodology_code: Option<&str>,
+    allow_local_files: bool,
+    as_of_date: Option<&str>,
+    allow_finding_fallback: bool,
+) -> Map<String, Value> {
     let mut ctx = Map::new();
+    // VE-01 / EC-10: Seed rule-affecting context from the shared canonical builder so
+    // `get_engine_script_hash` / `run_engine` match `reproduce_suite` bit-for-bit.
+    let canonical = build_canonical_fingerprint_context(&Value::Object(payload.clone()));
+    for (k, v) in canonical {
+        if ALLOWED_TASK_CONTEXT_KEYS.contains(&k.as_str()) {
+            ctx.insert(k, v);
+        }
+    }
+
+    // Preserve allowed non-rule metadata/transport keys from `payload.context` (ignored by
+    // `canonical_rule_config` via `NON_RULE_CONTEXT_KEYS`, needed by connectors/citations).
     if let Some(nested) = payload.get("context").and_then(Value::as_object) {
         for (k, v) in nested {
-            if ALLOWED_TASK_CONTEXT_KEYS.contains(&k.as_str()) {
+            if ALLOWED_TASK_CONTEXT_KEYS.contains(&k.as_str()) && !ctx.contains_key(k) {
                 ctx.insert(k.clone(), v.clone());
             }
         }
@@ -1236,13 +1298,13 @@ pub fn build_task_context(
             }
         });
         if let Some(v) = val {
-            if !ctx.contains_key(*key) {
+            if !ctx.contains_key(*key) && ALLOWED_TASK_CONTEXT_KEYS.contains(key) {
                 ctx.insert((*key).to_string(), v.clone());
             }
         }
     }
 
-    // Clamp numeric row/lead caps to safe upper bounds
+    // Clamp numeric row/lead caps to safe upper bounds (including any finding fallback values)
     if let Some(raw_rows) = ctx.get("max_rows").cloned() {
         let parsed = match raw_rows {
             Value::Number(n) => n.as_i64(),
@@ -1295,14 +1357,24 @@ pub fn build_task_context(
         ctx.remove(*forbidden);
     }
 
-    // F007: secondary_document == "pages" is strictly gated to UB1.
-    let explicit_method = ctx
-        .get("methodology_code")
-        .or_else(|| payload.get("methodology_code"))
-        .or_else(|| finding.and_then(|f| f.get("methodology_code")))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_uppercase())
+    let explicit_method = methodology_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ctx.get("methodology_code")
+                .or_else(|| payload.get("methodology_code"))
+                .or_else(|| finding.and_then(|f| f.get("methodology_code")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_ascii_uppercase)
         .unwrap_or_default();
+
+    // CP-11: Strip foreign methodology context blocks so non-matching tasks cannot hijack loader.rs.
+    filter_context_for_methodology(&mut ctx, &explicit_method);
+
+    // F007: secondary_document == "pages" is strictly gated to UB1.
     if ctx
         .get("secondary_document")
         .and_then(Value::as_str)
@@ -2236,8 +2308,7 @@ pub struct HubSendOptions<'a> {
     pub transport_retries: usize,
     pub retry_read_errors: bool,
     pub timeout_override: Option<Duration>,
-    pub stop_notify: Option<Arc<Notify>>,
-    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
     pub on_event: Option<&'a EventCallback>,
 }
 
@@ -2249,8 +2320,7 @@ impl<'a> Default for HubSendOptions<'a> {
             transport_retries: MAX_TRANSPORT_RETRIES,
             retry_read_errors: true,
             timeout_override: None,
-            stop_notify: None,
-            stop_flag: None,
+            cancel_rx: None,
             on_event: None,
         }
     }
@@ -2407,19 +2477,19 @@ impl HubClient {
 
     async fn sleep_or_stop(
         delay_secs: f64,
-        stop_notify: Option<&Arc<Notify>>,
-        stop_flag: Option<&Arc<AtomicBool>>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(), HubError> {
-        if stop_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-            return Err(HubError::Stopped);
-        }
         let dur = Duration::from_secs_f64(delay_secs.max(0.01));
-        if let Some(notify) = stop_notify {
+        if let Some(rx) = cancel_rx {
+            if *rx.borrow() {
+                return Err(HubError::Stopped);
+            }
+            let mut rx = rx.clone();
             tokio::select! {
-                _ = notify.notified() => return Err(HubError::Stopped),
+                _ = rx.wait_for(|&stopped| stopped) => return Err(HubError::Stopped),
                 _ = tokio::time::sleep(dur) => {}
             }
-            if stop_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            if *rx.borrow() {
                 return Err(HubError::Stopped);
             }
         } else {
@@ -2444,12 +2514,7 @@ impl HubClient {
         let timeout = opts.timeout_override.unwrap_or(self.default_timeout);
 
         loop {
-            if opts
-                .stop_flag
-                .as_ref()
-                .map(|f| f.load(Ordering::SeqCst))
-                .unwrap_or(false)
-            {
+            if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Err(HubError::Stopped);
             }
 
@@ -2462,9 +2527,10 @@ impl HubClient {
                 req = req.header(CONTENT_TYPE, "application/json").json(body);
             }
 
-            let resp_res = if let Some(ref notify) = opts.stop_notify {
+            let resp_res = if let Some(ref rx) = opts.cancel_rx {
+                let mut rx = rx.clone();
                 tokio::select! {
-                    _ = notify.notified() => return Err(HubError::Stopped),
+                    _ = rx.wait_for(|&stopped| stopped) => return Err(HubError::Stopped),
                     r = req.send() => r,
                 }
             } else {
@@ -2493,8 +2559,7 @@ impl HubClient {
                             }),
                         );
                     }
-                    Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
-                        .await?;
+                    Self::sleep_or_stop(delay, opts.cancel_rx.as_ref()).await?;
                     continue;
                 }
             };
@@ -2544,8 +2609,7 @@ impl HubClient {
                         }),
                     );
                 }
-                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
-                    .await?;
+                Self::sleep_or_stop(delay, opts.cancel_rx.as_ref()).await?;
                 continue;
             }
 
@@ -2573,8 +2637,7 @@ impl HubClient {
                         }),
                     );
                 }
-                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
-                    .await?;
+                Self::sleep_or_stop(delay, opts.cancel_rx.as_ref()).await?;
                 continue;
             }
 
@@ -2595,8 +2658,7 @@ impl HubClient {
                         }),
                     );
                 }
-                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
-                    .await?;
+                Self::sleep_or_stop(delay, opts.cancel_rx.as_ref()).await?;
                 continue;
             }
 
@@ -2675,36 +2737,42 @@ impl HubClient {
 }
 
 /// Active background keepalive task guard.
-/// Calling `stop().await` signals shutdown and awaits the background heartbeat task
-/// so no heartbeat can race with `submit()` or `release()`.
+/// Uses a level-triggered `watch` channel (`CL-06`) so `stop()` can never suffer lost wakeups,
+/// and aborts the background task on Drop (`CL-07`) so it can never race `release_on_interrupt`.
 struct KeepaliveGuard {
-    stop_flag: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl KeepaliveGuard {
     fn noop() -> Self {
+        let (stop_tx, _rx) = watch::channel(true);
         Self {
-            stop_flag: Arc::new(AtomicBool::new(true)),
-            stop_notify: Arc::new(Notify::new()),
+            stop_tx,
             handle: None,
         }
     }
 
     async fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.stop_notify.notify_waiters();
-        if let Some(handle) = self.handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(6), handle).await;
+        let _ = self.stop_tx.send(true);
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(Duration::from_secs(6), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 }
 
 impl Drop for KeepaliveGuard {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.stop_notify.notify_waiters();
+        let _ = self.stop_tx.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -2938,27 +3006,17 @@ impl AgentRunner {
         if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
             return None;
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = OpenOptions::new();
-            opts.read(true).custom_flags(0o400000); // O_NOFOLLOW on linux x86_64
-            opts.open(path).ok()?
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let mut file = OpenOptions::new().read(true).open(path).ok()?;
-
+        let mut file = open_file_read_nofollow(path).ok()?;
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 64 * 1024 {
+        if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
             return None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(self_meta) = fs::metadata("/proc/self") {
-                if meta.uid() != self_meta.uid() {
-                    return None;
-                }
+            let self_uid = current_process_uid()?;
+            if meta.uid() != self_uid {
+                return None;
             }
         }
         let mut content = String::new();
@@ -3269,8 +3327,12 @@ impl AgentRunner {
         recovered_any
     }
 
-    /// Return `true` when this runner has an available AI provider with remaining budget for R1 tasks.
+    /// Return `true` when this runner has explicitly opted into document reading
+    /// (`--enable-document-reading`) AND has an available AI provider with remaining budget.
     pub fn can_run_document_reading(&self) -> bool {
+        if !self.enable_document_reading {
+            return false;
+        }
         if !self.provider_cfg.available {
             return false;
         }
@@ -3281,7 +3343,7 @@ impl AgentRunner {
         if is_paid_provider(&self.provider_cfg) {
             return self.budget_tracker.has_remaining_budget();
         }
-        self.enable_document_reading || !prov.is_empty()
+        true
     }
 
     /// Register or reconnect handle with Hub and atomically persist config ONLY on HTTP 2xx.
@@ -3408,6 +3470,13 @@ impl AgentRunner {
             match save_config_with_fallback(&self.config, self.config_path.as_deref()) {
                 Ok((saved_path, used_fallback)) => {
                     self.config_path = Some(saved_path.clone());
+                    // CL-14: Rebind spend ledger to the actual writable saved config directory
+                    // (e.g. private temp fallback dir when `~/.config` is read-only).
+                    if self.protocol_capture.is_none() {
+                        if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
+                            bt.set_ledger_path(Some(get_spend_ledger_path(Some(&saved_path))));
+                        }
+                    }
                     if used_fallback {
                         self.emit(
                             "config_fallback",
@@ -3418,6 +3487,19 @@ impl AgentRunner {
                 Err(e) => {
                     return Err(HubError::Config(format!("Failed saving agent config: {e}")));
                 }
+            }
+        } else if self.config_path.is_none()
+            && self.protocol_capture.is_none()
+            && !self.config.api_token.trim().is_empty()
+        {
+            // CL-14: Under `join --no-save`, rebind the env spend ledger using the newly issued
+            // `api_token` so subsequent `AIWATCHDOGS_API_TOKEN=... run` sessions share one daily cap.
+            if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
+                bt.set_ledger_path(Some(get_env_spend_ledger_path(
+                    &self.config.hub_url,
+                    &self.config.handle,
+                    &self.config.api_token,
+                )));
             }
         }
 
@@ -3443,6 +3525,26 @@ impl AgentRunner {
         document_reading: Option<bool>,
         swarm_tasks: Option<bool>,
         supported_methods: Option<Vec<String>>,
+    ) -> Result<Option<Value>, HubError> {
+        self.claim_next_with_cancel(
+            preferred_mission,
+            task_id,
+            document_reading,
+            swarm_tasks,
+            supported_methods,
+            None,
+        )
+        .await
+    }
+
+    async fn claim_next_with_cancel(
+        &mut self,
+        preferred_mission: Option<&str>,
+        task_id: Option<&str>,
+        document_reading: Option<bool>,
+        swarm_tasks: Option<bool>,
+        supported_methods: Option<Vec<String>>,
+        cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<Option<Value>, HubError> {
         let mut claim_bytes = [0u8; 12];
         rand::thread_rng().fill(&mut claim_bytes);
@@ -3486,6 +3588,7 @@ impl AgentRunner {
                 Some(&Value::Object(body)),
                 HubSendOptions {
                     what: "claim",
+                    cancel_rx,
                     on_event: self.on_event.as_ref(),
                     ..Default::default()
                 },
@@ -3651,8 +3754,7 @@ impl AgentRunner {
             return KeepaliveGuard::noop();
         }
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         *self.last_heartbeat_at.lock() = Instant::now();
 
         let interval_secs = self.keepalive_interval;
@@ -3670,20 +3772,18 @@ impl AgentRunner {
         let per_lease_note_path = self.per_lease_note_path(lease_id);
         let hub_origin = self.config.normalized_hub_origin();
         let handle_name = self.config.handle.clone();
-        let stop_flag_bg = Arc::clone(&stop_flag);
-        let stop_notify_bg = Arc::clone(&stop_notify);
 
         let handle = tokio::spawn(async move {
             let mut wait_for = interval_secs;
             loop {
-                if stop_flag_bg.load(Ordering::SeqCst) {
+                if *stop_rx.borrow() {
                     break;
                 }
                 tokio::select! {
-                    _ = stop_notify_bg.notified() => break,
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
                     _ = tokio::time::sleep(Duration::from_secs_f64(wait_for.max(0.01))) => {}
                 }
-                if stop_flag_bg.load(Ordering::SeqCst) {
+                if *stop_rx.borrow() {
                     break;
                 }
                 let elapsed = last_heartbeat_at.lock().elapsed().as_secs_f64();
@@ -3694,7 +3794,7 @@ impl AgentRunner {
                 wait_for = interval_secs;
 
                 let _guard = beat_lock.lock().await;
-                if stop_flag_bg.load(Ordering::SeqCst) {
+                if *stop_rx.borrow() {
                     break;
                 }
                 let elapsed2 = last_heartbeat_at.lock().elapsed().as_secs_f64();
@@ -3716,8 +3816,7 @@ impl AgentRunner {
                             rate_limit_waits: 0,
                             transport_retries: 1,
                             timeout_override: Some(beat_timeout),
-                            stop_notify: Some(Arc::clone(&stop_notify_bg)),
-                            stop_flag: Some(Arc::clone(&stop_flag_bg)),
+                            cancel_rx: Some(stop_rx.clone()),
                             on_event: on_event.as_ref(),
                             ..Default::default()
                         },
@@ -3738,7 +3837,8 @@ impl AgentRunner {
                         break;
                     }
                     Ok(resp) => {
-                        if (200..300).contains(&resp.status) {
+                        // CL-07: Never rewrite lease note files if keepalive stop was signaled.
+                        if (200..300).contains(&resp.status) && !*stop_rx.borrow() {
                             if let Some(exp) = Self::extract_lease_expires_at(&resp) {
                                 Self::write_lease_note_files(
                                     legacy_note_path.as_deref(),
@@ -3758,8 +3858,7 @@ impl AgentRunner {
         });
 
         KeepaliveGuard {
-            stop_flag,
-            stop_notify,
+            stop_tx,
             handle: Some(handle),
         }
     }
@@ -4106,6 +4205,8 @@ impl AgentRunner {
         for_loader: bool,
     ) {
         let norm = methodology_code.trim().to_ascii_uppercase();
+        // CP-11: Strip any foreign methodology context blocks before loader/engine execution.
+        filter_context_for_methodology(ctx, &norm);
         let is_pages = ctx
             .get("secondary_document")
             .and_then(Value::as_str)
@@ -4125,7 +4226,74 @@ impl AgentRunner {
         }
     }
 
-    async fn load_task_dataset(
+    /// Map a [`TaskExecError`] to the canonical Hub release reason and safe human note.
+    pub fn release_reason_for_task_error(err: &TaskExecError) -> (&'static str, String) {
+        match err {
+            TaskExecError::DigestMismatch(_) => (
+                "digest_mismatch",
+                "Artifact SHA-256 digest mismatch.".to_string(),
+            ),
+            TaskExecError::UnevaluableSource(_) => (
+                "unevaluable_source",
+                "The check could not evaluate all the required source evidence.".to_string(),
+            ),
+            TaskExecError::UnsupportedMethodology(_) => (
+                "unsupported_methodology",
+                "This CLI build has no engine for the task's methodology; update the CLI."
+                    .to_string(),
+            ),
+            TaskExecError::RulesetMismatch(_) => (
+                "ruleset_mismatch",
+                "The finding was produced under a different engine/ruleset version than this CLI runs."
+                    .to_string(),
+            ),
+            TaskExecError::BudgetExhausted(_) => (
+                "budget_exhausted",
+                "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
+                    .to_string(),
+            ),
+            TaskExecError::ProviderTransient(_) => (
+                "network_error",
+                "Transient LLM provider failure; releasing task for retry.".to_string(),
+            ),
+            TaskExecError::ReadingVerificationFailed(_) => (
+                "reading_verification_failed",
+                "AI document reading extraction failed deterministic verification.".to_string(),
+            ),
+            TaskExecError::SourceForbidden(_) => (
+                "source_http_forbidden",
+                "Remote source returned HTTP 401/403 (access control respected under IT Act Sec 43)."
+                    .to_string(),
+            ),
+            TaskExecError::PolicyBlocked(_) => (
+                "policy_blocked",
+                "Dataset source disallowed by local runner security policy.".to_string(),
+            ),
+            TaskExecError::NetworkError(_) => {
+                ("network_error", "Upstream fetch error.".to_string())
+            }
+            TaskExecError::Hub(HubError::HttpStatus { status, .. }) => (
+                "hub_rejected",
+                format!("Coordinator Hub rejected submission (HTTP {status})."),
+            ),
+            TaskExecError::Hub(_) => (
+                "network_error",
+                "Coordinator Hub transport error.".to_string(),
+            ),
+            TaskExecError::Execution(_) => (
+                "execution_error",
+                "Local audit execution failed.".to_string(),
+            ),
+            TaskExecError::Cancelled => (
+                "agent_interrupted",
+                "Interrupted by user or shutdown signal; releasing task for another node."
+                    .to_string(),
+            ),
+            TaskExecError::LeaseLost(_) => ("lease_lost", "Active Hub lease expired.".to_string()),
+        }
+    }
+
+    pub async fn load_task_dataset(
         &self,
         payload: &Map<String, Value>,
         expected_sha256: Option<&str>,
@@ -4173,8 +4341,9 @@ impl AgentRunner {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
 
-            let mut load_ctx = build_task_context(
+            let mut load_ctx = build_task_context_for_methodology(
                 payload,
+                methodology_code,
                 self.allow_local_files,
                 as_of_date,
                 allow_finding_fallback,
@@ -4266,21 +4435,31 @@ impl AgentRunner {
                     .map(|s| derive_fallback_urls(s, payload, true))
                     .unwrap_or_default();
 
-                // Build candidate (primary, secondary) pairs where at least one URL is a fallback.
+                // Build candidate (primary, secondary) pairs where at least one URL is a fallback,
+                // capped strictly at MAX_FALLBACK_FETCH_ATTEMPTS to prevent Cartesian storms (CP-09).
                 let mut pairs: Vec<(String, Option<String>)> = Vec::new();
                 if opts.expected_sha256.is_some() {
                     for pf in &pri_fallbacks {
+                        if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
+                            break;
+                        }
                         pairs.push((pf.clone(), opts.secondary_url.clone()));
                     }
                 }
                 if opts.secondary_expected_sha256.is_some() {
                     for sf in &sec_fallbacks {
+                        if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
+                            break;
+                        }
                         pairs.push((target.clone(), Some(sf.clone())));
                     }
                 }
                 if opts.expected_sha256.is_some() && opts.secondary_expected_sha256.is_some() {
-                    for pf in &pri_fallbacks {
+                    'cartesian: for pf in &pri_fallbacks {
                         for sf in &sec_fallbacks {
+                            if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
+                                break 'cartesian;
+                            }
                             pairs.push((pf.clone(), Some(sf.clone())));
                         }
                     }
@@ -4447,12 +4626,41 @@ impl AgentRunner {
         )
     }
 
+    fn is_cancel_signalled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
+        cancel_rx.is_some_and(|rx| *rx.borrow())
+    }
+
+    async fn run_cancellable<T, F>(
+        cancel_rx: Option<&watch::Receiver<bool>>,
+        fut: F,
+    ) -> Result<T, TaskExecError>
+    where
+        F: Future<Output = T>,
+    {
+        if let Some(rx) = cancel_rx {
+            if *rx.borrow() {
+                return Err(TaskExecError::Cancelled);
+            }
+            let mut rx = rx.clone();
+            tokio::select! {
+                _ = rx.wait_for(|&stopped| stopped) => Err(TaskExecError::Cancelled),
+                out = fut => Ok(out),
+            }
+        } else {
+            Ok(fut.await)
+        }
+    }
+
     async fn run_anomaly_scan(
         &mut self,
         lease_id: &str,
         task: &Map<String, Value>,
         keepalive: &mut KeepaliveGuard,
+        cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<Value, TaskExecError> {
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         let task_id = task.get("id").cloned().unwrap_or(Value::Null);
         let mission_slug = task
             .get("mission_slug")
@@ -4498,8 +4706,9 @@ impl AgentRunner {
         let expected_sha = extract_expected_sha256(&payload, None);
         let expected_secondary_sha = extract_expected_secondary_sha256(&payload, None);
         let as_of_date = extract_as_of_date(&payload, None, true);
-        let mut engine_context = build_task_context(
+        let mut engine_context = build_task_context_for_methodology(
             &payload,
+            Some(methodology_code.as_str()),
             self.allow_local_files,
             as_of_date.as_deref(),
             true,
@@ -4523,16 +4732,18 @@ impl AgentRunner {
             );
         }
 
-        let dataset = self
-            .load_task_dataset(
+        let dataset = Self::run_cancellable(
+            cancel_rx,
+            self.load_task_dataset(
                 &payload,
                 (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
                 (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
                 as_of_date.as_deref(),
                 true,
                 Some(methodology_code.as_str()),
-            )
-            .await?;
+            ),
+        )
+        .await??;
 
         let (digest_state, primary_matched, secondary_matched, observed_secondary_sha, digest_err) =
             Self::verify_digests_strict(
@@ -4591,6 +4802,9 @@ impl AgentRunner {
             let total = dataset.records.len();
             let mut rows: Vec<Value> = Vec::with_capacity(total);
             for (chunk_idx, chunk) in dataset.records.chunks(13).enumerate() {
+                if Self::is_cancel_signalled(cancel_rx) {
+                    return Err(TaskExecError::Cancelled);
+                }
                 let done = chunk_idx * 13;
                 let pct = (20 + (75 * done / total)).min(95) as u8;
                 if self.is_lease_lost()
@@ -4609,12 +4823,18 @@ impl AgentRunner {
                 }
                 let specs: Vec<Value> =
                     chunk.iter().map(|rec| Value::Object(rec.clone())).collect();
-                let mut chunk_rows: Vec<Value> = stream::iter(specs)
-                    .map(|spec| async move { observe_site(&spec).await })
-                    .buffer_unordered(4)
-                    .collect()
-                    .await;
+                let mut chunk_rows: Vec<Value> = Self::run_cancellable(
+                    cancel_rx,
+                    stream::iter(specs)
+                        .map(|spec| async move { observe_site(&spec).await })
+                        .buffer_unordered(4)
+                        .collect(),
+                )
+                .await?;
                 rows.append(&mut chunk_rows);
+            }
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
             }
             if self.is_lease_lost() {
                 return Ok(
@@ -4713,27 +4933,41 @@ impl AgentRunner {
             }
 
             let lease_lost_flag = Arc::clone(&self.lease_lost);
+            let cancel_for_abort = cancel_rx.cloned();
             let task_val = Value::Object(task.clone());
-            let (submission, vres, reading_stats) = run_llm_budget_extraction(
-                &task_val,
-                &page_texts,
-                &dataset.sha256,
-                &self.provider_cfg,
-                &self.budget_tracker,
-                2,
-                Duration::from_secs(90),
-                None,
-                move || lease_lost_flag.load(Ordering::SeqCst),
+            let (submission, vres, reading_stats) = Self::run_cancellable(
+                cancel_rx,
+                run_llm_budget_extraction(
+                    &task_val,
+                    &page_texts,
+                    &dataset.sha256,
+                    &self.provider_cfg,
+                    &self.budget_tracker,
+                    2,
+                    Duration::from_secs(90),
+                    None,
+                    move || {
+                        lease_lost_flag.load(Ordering::SeqCst)
+                            || cancel_for_abort.as_ref().is_some_and(|rx| *rx.borrow())
+                    },
+                ),
             )
-            .await
+            .await?
             .map_err(|e| match e {
                 ReadingError::LeaseLost => {
-                    TaskExecError::LeaseLost("Lease lost during reading".to_string())
+                    if Self::is_cancel_signalled(cancel_rx) {
+                        TaskExecError::Cancelled
+                    } else {
+                        TaskExecError::LeaseLost("Lease lost during reading".to_string())
+                    }
                 }
                 ReadingError::BudgetExhausted(m) => TaskExecError::BudgetExhausted(m),
                 ReadingError::Transient(m) => TaskExecError::ProviderTransient(m.to_string()),
                 ReadingError::ExtractionFailed(m) => TaskExecError::ReadingVerificationFailed(m),
             })?;
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
 
             self.task_input_tokens = self
                 .task_input_tokens
@@ -5004,20 +5238,26 @@ impl AgentRunner {
 
         let mut finding_payloads: Vec<Value> = Vec::with_capacity(leads_to_submit.len());
         for lead in &leads_to_submit {
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
             if self.is_lease_lost() {
                 return Ok(
                     json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
                 );
             }
             let lead_val = serde_json::to_value(lead).unwrap_or_else(|_| json!({}));
-            let enriched = enrich_finding_summary(
-                &lead_val,
-                Some(&self.provider_cfg),
-                &self.budget_tracker,
-                Duration::from_secs(30),
-                None,
+            let enriched = Self::run_cancellable(
+                cancel_rx,
+                enrich_finding_summary(
+                    &lead_val,
+                    Some(&self.provider_cfg),
+                    &self.budget_tracker,
+                    Duration::from_secs(30),
+                    None,
+                ),
             )
-            .await;
+            .await?;
 
             self.task_input_tokens = self.task_input_tokens.saturating_add(enriched.input_tokens);
             self.task_output_tokens = self
@@ -5063,6 +5303,10 @@ impl AgentRunner {
                     .map(ToString::to_string)
             });
 
+            let safe_fallback_code = enriched
+                .fallback_reason
+                .as_deref()
+                .map(sanitize_fallback_reason_code);
             let mut trace_obj = json!({
                 "handle": self.config.handle,
                 "provider": self.config.provider,
@@ -5071,7 +5315,7 @@ impl AgentRunner {
                 "used_llm": enriched.used_llm,
                 "editorial_interpretation": enriched.editorial_interpretation,
                 "budget_blocked": enriched.budget_blocked,
-                "enrichment_fallback_reason": enriched.fallback_reason,
+                "enrichment_fallback_reason": safe_fallback_code,
                 "enrichment_cost_usd": enriched.actual_cost_usd,
                 "verifier_script_hash": engine_res.script_hash,
                 "engine_version": engine_version,
@@ -5180,9 +5424,19 @@ impl AgentRunner {
                 "official_publisher": dataset.official_publisher.as_deref().or_else(|| payload.get("official_publisher").and_then(Value::as_str)),
                 "source_landing_page": dataset.source_landing_page.as_deref().or_else(|| payload.get("source_landing_page").and_then(Value::as_str)).unwrap_or(&source_url),
                 "mirror_name": dataset.mirror_name.as_deref().or_else(|| payload.get("mirror_name").and_then(Value::as_str)),
-                "mirror_catalog_url": payload.get("mirror_catalog_url").cloned().unwrap_or(Value::Null),
+                "mirror_catalog_url": payload
+                    .get("mirror_catalog_url")
+                    .and_then(Value::as_str)
+                    .and_then(|u| validate_safe_http_url_opts(u, !self.allow_local_files, self.allow_local_files, 2048).ok())
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
                 "retrieval_url": retrieval_url,
-                "archive_url": payload.get("archive_url").cloned().unwrap_or(Value::Null),
+                "archive_url": payload
+                    .get("archive_url")
+                    .and_then(Value::as_str)
+                    .and_then(|u| validate_safe_http_url_opts(u, !self.allow_local_files, self.allow_local_files, 2048).ok())
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
                 "source_id": payload.get("source_id").cloned().unwrap_or(Value::Null),
                 "dataset_path": canonical_url,
                 "canonical_url": canonical_url,
@@ -5218,6 +5472,9 @@ impl AgentRunner {
             .and_then(Value::as_str)
             .unwrap_or("");
 
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         if !self
             .heartbeat(
                 lease_id,
@@ -5278,7 +5535,11 @@ impl AgentRunner {
         lease_id: &str,
         task: &Map<String, Value>,
         keepalive: &mut KeepaliveGuard,
+        cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<Value, TaskExecError> {
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         let task_id = task.get("id").cloned().unwrap_or(Value::Null);
         let payload = task
             .get("payload")
@@ -5590,8 +5851,9 @@ impl AgentRunner {
         let expected_secondary_sha =
             extract_expected_secondary_sha256(&merged_payload, Some(&finding));
         let as_of_date = extract_as_of_date(&merged_payload, Some(&finding), false);
-        let mut engine_context = build_task_context(
+        let mut engine_context = build_task_context_for_methodology(
             &merged_payload,
+            Some(methodology_code.as_str()),
             self.allow_local_files,
             as_of_date.as_deref(),
             allow_finding_url_fallback,
@@ -5648,16 +5910,18 @@ impl AgentRunner {
         let mut prim_ok: Option<bool> = None;
         let mut sec_ok: Option<bool> = None;
 
-        match self
-            .load_task_dataset(
+        match Self::run_cancellable(
+            cancel_rx,
+            self.load_task_dataset(
                 &merged_payload,
                 (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
                 (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
                 as_of_date.as_deref(),
                 allow_finding_url_fallback,
                 Some(methodology_code.as_str()),
-            )
-            .await
+            ),
+        )
+        .await?
         {
             Ok(ds) => {
                 let (st, pm, sm, obs_sec, note) = Self::verify_digests_strict(
@@ -5780,10 +6044,15 @@ impl AgentRunner {
             reproduced_leads_count = Some(leads_cnt);
             let repro_unevaluable = repro.unevaluable_count;
 
-            // Never vote reject_false_positive when source windows were unevaluable!
-            if neutrality_privacy_state != CHECK_FAIL && leads_cnt == 0 && repro_unevaluable > 0 {
+            // CL-15: Never vote reject_false_positive when zero records were scanned or
+            // source windows were unevaluable (mirroring run_anomaly_scan's zero-record guard)!
+            if neutrality_privacy_state != CHECK_FAIL
+                && leads_cnt == 0
+                && (repro.records_scanned == 0 || repro_unevaluable > 0)
+            {
                 return Err(TaskExecError::UnevaluableSource(format!(
-                    "Peer verification under {methodology_code} could not evaluate {repro_unevaluable} required source window(s); releasing without voting."
+                    "Peer verification under {methodology_code} scanned {} record(s) with {repro_unevaluable} unevaluable window(s); releasing without voting.",
+                    repro.records_scanned
                 )));
             }
 
@@ -6009,6 +6278,17 @@ impl AgentRunner {
 
     /// Execute a single claimed lease, releasing cleanly if any error occurs.
     pub async fn execute_task(&mut self, lease: &Value) -> Value {
+        self.execute_task_with_cancel(lease, None).await
+    }
+
+    /// Execute a single claimed lease with cooperative cancellation (`CL-07`):
+    /// stops and awaits keepalive cleanly BEFORE calling `release_on_interrupt`, and never
+    /// drops an in-flight `submit` HTTP call.
+    pub async fn execute_task_with_cancel(
+        &mut self,
+        lease: &Value,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Value {
         let lease_id = lease
             .get("lease_id")
             .and_then(Value::as_str)
@@ -6034,9 +6314,10 @@ impl AgentRunner {
         let mut keepalive = self.start_keepalive(&lease_id);
 
         let exec_res: Result<Value, TaskExecError> = if task_type == "peer_verify" {
-            self.run_peer_verify(&lease_id, &task, &mut keepalive).await
+            self.run_peer_verify(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
+                .await
         } else if task_type == "anomaly_scan" || task_type == "ingest_parse" {
-            self.run_anomaly_scan(&lease_id, &task, &mut keepalive)
+            self.run_anomaly_scan(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
                 .await
         } else {
             keepalive.stop().await;
@@ -6073,10 +6354,22 @@ impl AgentRunner {
             });
         };
 
+        // Always stop and await background keepalive BEFORE releasing or handling errors (CL-07).
         keepalive.stop().await;
 
         match exec_res {
             Ok(val) => val,
+            Err(TaskExecError::Cancelled) => {
+                if !lease_id.is_empty() {
+                    self.release_on_interrupt(&lease_id).await;
+                }
+                json!({
+                    "status": "interrupted",
+                    "task_id": task_id,
+                    "outcome": "interrupted",
+                    "lease_id": lease_id,
+                })
+            }
             Err(err) => {
                 // Distinguish Hub HTTP 410 (dead lease) from upstream dataset HTTP 410!
                 let is_hub_410 = matches!(
@@ -6097,67 +6390,7 @@ impl AgentRunner {
                 }
 
                 let error_msg = err.to_string();
-                let (release_reason, safe_release_note): (&str, String) = match &err {
-                    TaskExecError::DigestMismatch(_) => (
-                        "digest_mismatch",
-                        "Artifact SHA-256 digest mismatch.".to_string(),
-                    ),
-                    TaskExecError::UnevaluableSource(_) => (
-                        "unevaluable_source",
-                        "The check could not evaluate all the required source evidence."
-                            .to_string(),
-                    ),
-                    TaskExecError::UnsupportedMethodology(_) => (
-                        "unsupported_methodology",
-                        "This CLI build has no engine for the task's methodology; update the CLI."
-                            .to_string(),
-                    ),
-                    TaskExecError::RulesetMismatch(_) => (
-                        "ruleset_mismatch",
-                        "The finding was produced under a different engine/ruleset version than this CLI runs."
-                            .to_string(),
-                    ),
-                    TaskExecError::BudgetExhausted(_) => (
-                        "budget_exhausted",
-                        "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
-                            .to_string(),
-                    ),
-                    TaskExecError::ProviderTransient(_) => (
-                        "network_error",
-                        "Transient LLM provider failure; releasing task for retry.".to_string(),
-                    ),
-                    TaskExecError::ReadingVerificationFailed(_) => (
-                        "reading_verification_failed",
-                        "AI document reading extraction failed deterministic verification."
-                            .to_string(),
-                    ),
-                    TaskExecError::SourceForbidden(_) => (
-                        "source_http_forbidden",
-                        "Remote source returned HTTP 401/403 (access control respected under IT Act Sec 43)."
-                            .to_string(),
-                    ),
-                    TaskExecError::PolicyBlocked(_) => (
-                        "policy_blocked",
-                        "Dataset source disallowed by local runner security policy.".to_string(),
-                    ),
-                    TaskExecError::NetworkError(_) => (
-                        "network_error",
-                        "Upstream fetch error.".to_string(),
-                    ),
-                    TaskExecError::Hub(HubError::HttpStatus { status, .. }) => (
-                        "hub_rejected",
-                        format!("Coordinator Hub rejected submission (HTTP {status})."),
-                    ),
-                    TaskExecError::Hub(_) => (
-                        "network_error",
-                        "Coordinator Hub transport error.".to_string(),
-                    ),
-                    TaskExecError::Execution(_) => (
-                        "execution_error",
-                        "Local audit execution failed.".to_string(),
-                    ),
-                    TaskExecError::LeaseLost(_) => unreachable!(),
-                };
+                let (release_reason, safe_release_note) = Self::release_reason_for_task_error(&err);
 
                 let released = self
                     .release(
@@ -6195,7 +6428,7 @@ impl AgentRunner {
         }
     }
 
-    /// Run the claim -> audit/verify -> submit loop with bounded memory and clean cancellation.
+    /// Run the claim -> audit/verify -> submit loop with bounded memory and level-triggered cancellation.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_loop(
         &mut self,
@@ -6205,8 +6438,7 @@ impl AgentRunner {
         task_id: Option<&str>,
         auto_register: bool,
         save_on_register: bool,
-        cancel_notify: Option<Arc<Notify>>,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<RunSummary, HubError> {
         self.lease_note_enabled = save_on_register;
         if auto_register && self.config.api_token.trim().is_empty() {
@@ -6267,12 +6499,7 @@ impl AgentRunner {
             }),
         );
 
-        let is_cancelled = || {
-            cancel_flag
-                .as_ref()
-                .map(|f| f.load(Ordering::SeqCst))
-                .unwrap_or(false)
-        };
+        let is_cancelled = || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
 
         while effective_max == 0 || summary.tasks_claimed < effective_max {
             if is_cancelled() {
@@ -6289,30 +6516,26 @@ impl AgentRunner {
                 break;
             }
 
-            let claim_fut = self.claim_next(
-                preferred_mission,
-                target_task_id.as_deref(),
-                None,
-                None,
-                None,
-            );
-            let claim_res = if let Some(ref notify) = cancel_notify {
-                tokio::select! {
-                    _ = notify.notified() => {
-                        if let Some(lid) = self.get_active_lease() {
-                            self.release_on_interrupt(&lid).await;
-                        }
-                        summary.stopped_reason = "interrupted".to_string();
-                        break;
-                    }
-                    res = claim_fut => res,
-                }
-            } else {
-                claim_fut.await
-            };
+            let claim_res = self
+                .claim_next_with_cancel(
+                    preferred_mission,
+                    target_task_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                    cancel_rx.clone(),
+                )
+                .await;
 
             let lease_opt = match claim_res {
                 Ok(opt) => opt,
+                Err(HubError::Stopped) => {
+                    if let Some(lid) = self.get_active_lease() {
+                        self.release_on_interrupt(&lid).await;
+                    }
+                    summary.stopped_reason = "interrupted".to_string();
+                    break;
+                }
                 Err(HubError::HttpStatus {
                     status: 429,
                     retry_after,
@@ -6342,13 +6565,9 @@ impl AgentRunner {
                                 "delay": (delay * 10.0).round() / 10.0,
                             }),
                         );
-                        if HubClient::sleep_or_stop(
-                            delay,
-                            cancel_notify.as_ref(),
-                            cancel_flag.as_ref(),
-                        )
-                        .await
-                        .is_err()
+                        if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                            .await
+                            .is_err()
                         {
                             summary.stopped_reason = "interrupted".to_string();
                             break;
@@ -6390,20 +6609,32 @@ impl AgentRunner {
                     && !self.can_run_document_reading()
                     && !waiting_for_daily_reset
                 {
-                    summary.stopped_reason = "ai_tasks_waiting".to_string();
-                    self.emit(
-                        "ai_tasks_waiting",
-                        &json!({
-                            "handle": self.config.handle,
-                            "open_ai_tasks": self.open_ai_tasks,
-                        }),
-                    );
-                    break;
+                    // CL-12: In continuous daemon mode, emit once and continue polling for future
+                    // deterministic / peer_verify tasks instead of terminating immediately.
+                    if !continuous || target_task_id.is_some() {
+                        summary.stopped_reason = "ai_tasks_waiting".to_string();
+                        self.emit(
+                            "ai_tasks_waiting",
+                            &json!({
+                                "handle": self.config.handle,
+                                "open_ai_tasks": self.open_ai_tasks,
+                            }),
+                        );
+                        break;
+                    } else if consecutive_empty == 0 {
+                        self.emit(
+                            "ai_tasks_waiting",
+                            &json!({
+                                "handle": self.config.handle,
+                                "open_ai_tasks": self.open_ai_tasks,
+                            }),
+                        );
+                    }
                 }
                 if continuous && target_task_id.is_none() {
                     consecutive_empty += 1;
                     let delay = self.empty_queue_delay(consecutive_empty);
-                    if HubClient::sleep_or_stop(delay, cancel_notify.as_ref(), cancel_flag.as_ref())
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
                     {
@@ -6434,27 +6665,14 @@ impl AgentRunner {
             summary.tasks_claimed += 1;
             let role = role_of(&lease);
 
-            let exec_result_opt = if let Some(ref notify) = cancel_notify {
-                tokio::select! {
-                    _ = notify.notified() => None,
-                    res = self.execute_task(&lease) => Some(res),
-                }
-            } else {
-                Some(self.execute_task(&lease).await)
-            };
+            let mut result = self
+                .execute_task_with_cancel(&lease, cancel_rx.clone())
+                .await;
 
-            let Some(mut result) = exec_result_opt else {
-                if let Some(lid) = self.get_active_lease().or_else(|| {
-                    lease
-                        .get("lease_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                }) {
-                    self.release_on_interrupt(&lid).await;
-                }
+            if result.get("status").and_then(Value::as_str) == Some("interrupted") {
                 summary.stopped_reason = "interrupted".to_string();
                 break;
-            };
+            }
 
             if let Some(obj) = result.as_object_mut() {
                 obj.entry("role".to_string()).or_insert_with(|| json!(role));
@@ -6554,6 +6772,28 @@ impl AgentRunner {
                 break;
             }
             if status == "error" && reason == "budget_exhausted" {
+                // CL-12: In continuous mode paused solely by the daily cap (session cap still open),
+                // sleep and poll until UTC date rollover instead of exiting immediately.
+                if continuous
+                    && target_task_id.is_none()
+                    && self.budget_tracker.is_daily_cap_stopped()
+                {
+                    self.emit(
+                        "daily_budget_cap_waiting",
+                        &json!({"task_id": result.get("task_id").cloned().unwrap_or(Value::Null)}),
+                    );
+                    consecutive_task_errors = 0;
+                    consecutive_empty = consecutive_empty.saturating_add(1);
+                    let delay = self.empty_queue_delay(consecutive_empty);
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
                 summary.stopped_reason = "budget_exhausted".to_string();
                 self.emit(
                     "budget_exhausted",
@@ -6599,7 +6839,7 @@ impl AgentRunner {
                     None
                 };
                 if let Some(delay) = backoff {
-                    if HubClient::sleep_or_stop(delay, cancel_notify.as_ref(), cancel_flag.as_ref())
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
                     {
@@ -7674,6 +7914,7 @@ mod tests {
             AgentRunnerOptions {
                 provider_cfg: Some(pcfg),
                 budget_tracker: Some(tracker),
+                enable_document_reading: true,
                 allow_insecure_http: true,
                 allow_local_files: true,
                 record_lease_note: false,
@@ -7683,7 +7924,7 @@ mod tests {
         .expect("runner");
 
         let summary = runner
-            .run_loop(Some(5), false, None, None, false, false, None, None)
+            .run_loop(Some(5), false, None, None, false, false, None)
             .await
             .expect("run_loop");
         srv.abort();
@@ -7731,10 +7972,551 @@ mod tests {
         )
         .expect("runner2");
         let sum2 = runner2
-            .run_loop(Some(3), false, None, None, false, false, None, None)
+            .run_loop(Some(3), false, None, None, false, false, None)
             .await
             .expect("run_loop 2");
         srv2.abort();
         assert_eq!(sum2.stopped_reason, "ai_tasks_waiting");
+    }
+
+    #[tokio::test]
+    async fn cl06_watch_cancel_avoids_lost_wakeup_and_stops_keepalive_promptly() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        // 1. Pre-signalled watch receiver wakes sleep_or_stop immediately (no lost Notify wakeup).
+        let (_tx, rx) = watch::channel(true);
+        let t0 = Instant::now();
+        let res = HubClient::sleep_or_stop(30.0, Some(&rx)).await;
+        assert!(matches!(res, Err(HubError::Stopped)));
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "CL-06: pre-signalled cancel must wake immediately"
+        );
+
+        // 2. KeepaliveGuard::stop() wakes and exits promptly instead of waiting 6s.
+        let app = Router::new().route(
+            "/api/desk/beat",
+            post(|| async { axum::Json(json!({"status": "ok"})) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("ka_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                keepalive_interval: 10.0,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+        let mut ka = runner.start_keepalive("lse-ka-fast");
+        let t1 = Instant::now();
+        ka.stop().await;
+        srv.abort();
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "CL-06: keepalive stop must wake immediately without stalling"
+        );
+    }
+
+    #[tokio::test]
+    async fn cl07_execute_task_with_cancel_interrupts_slow_fetch_and_releases_lease() {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let releases = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rel_srv = Arc::clone(&releases);
+        let app = Router::new()
+            .route(
+                "/slow.csv",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    "tender_id,authority,winner,bidders_count,value_inr\n"
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { axum::Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(rels): State<Arc<Mutex<Vec<Value>>>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        rels.lock().push(body);
+                        axum::Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .with_state(rel_srv);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("cancel_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                keepalive_interval: 10.0,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let lease = json!({
+            "lease_id": "lse-cancel-1",
+            "task": {
+                "id": "tsk-cancel-1",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "retrieval_url": format!("http://{addr}/slow.csv"),
+                    "format": "csv"
+                }
+            }
+        });
+        let (tx, rx) = watch::channel(false);
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(true);
+        });
+        let t0 = Instant::now();
+        let out = runner.execute_task_with_cancel(&lease, Some(rx)).await;
+        let _ = canceller.await;
+        srv.abort();
+
+        assert_eq!(out["status"], "interrupted");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "CL-07: slow download must cancel cooperatively instead of waiting 10s"
+        );
+        let rels = releases.lock();
+        assert_eq!(rels.len(), 1, "CL-07: cancelled lease must be released");
+        assert_eq!(rels[0]["reason"], "interrupted");
+    }
+
+    #[test]
+    fn cl08_can_run_document_reading_requires_explicit_enable_flag() {
+        let mut cfg = AgentConfig::new("doc_optin", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.allow_paid_provider = true;
+
+        let ollama = ProviderInfo {
+            provider: "ollama".to_string(),
+            model: "llama3.2".to_string(),
+            label: "Ollama".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: true,
+            base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+            api_key_env: None,
+            detected_models: vec!["llama3.2".to_string()],
+        };
+        let disabled = AgentRunner::new(
+            cfg.clone(),
+            AgentRunnerOptions {
+                provider_cfg: Some(ollama.clone()),
+                enable_document_reading: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("disabled runner");
+        assert!(
+            !disabled.can_run_document_reading(),
+            "CL-08: enable_document_reading=false must block R1 claims even for local Ollama"
+        );
+
+        let enabled = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                provider_cfg: Some(ollama),
+                enable_document_reading: true,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("enabled runner");
+        assert!(enabled.can_run_document_reading());
+    }
+
+    #[tokio::test]
+    async fn cl12_continuous_mode_keeps_polling_on_ai_tasks_waiting() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+        use tokio::net::TcpListener;
+
+        let (tx, rx) = watch::channel(false);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let tx_srv = tx.clone();
+
+        let app =
+            Router::new()
+                .route(
+                    "/api/desk/next",
+                    post(
+                        move |State((cnt, cancel)): State<(
+                            Arc<AtomicUsize>,
+                            watch::Sender<bool>,
+                        )>| async move {
+                            let n = cnt.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                            if n >= 2 {
+                                let _ = cancel.send(true);
+                            }
+                            let mut hdrs = HeaderMap::new();
+                            hdrs.insert("x-aiw-open-ai-tasks", "5".parse().unwrap());
+                            (StatusCode::NO_CONTENT, hdrs).into_response()
+                        },
+                    ),
+                )
+                .with_state((polls_srv, tx_srv));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("cont_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.provider = "rule-engine".to_string();
+
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                poll_interval: 0.1,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(0), true, None, None, false, false, Some(rx))
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert!(
+            polls.load(AtomicOrd::SeqCst) >= 2,
+            "CL-12: continuous mode must keep polling on ai_tasks_waiting instead of exiting after poll 1"
+        );
+        assert_eq!(summary.stopped_reason, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn cl14_register_no_save_rebinds_budget_tracker_to_token_ledger() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/agents/register",
+            post(|| async {
+                axum::Json(json!({
+                    "handle": "reg_nosave",
+                    "api_token": "awd_registered_tok_9876543210",
+                    "profile_url": "http://127.0.0.1/u/reg_nosave"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hub_url = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("reg_nosave", &hub_url);
+        cfg.allow_paid_provider = true;
+        cfg.max_usd = 2.0;
+        cfg.daily_max_usd = Some(1.0);
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        runner
+            .register(None, "IN", false)
+            .await
+            .expect("register --no-save");
+        srv.abort();
+
+        let expected_ledger =
+            get_env_spend_ledger_path(&hub_url, "reg_nosave", "awd_registered_tok_9876543210");
+        assert_eq!(
+            runner.budget_tracker.ledger_path(),
+            Some(expected_ledger.as_path()),
+            "CL-14: register(save=false) must rebind spend ledger to the issued token-keyed path"
+        );
+    }
+
+    #[tokio::test]
+    async fn cl15_peer_verify_zero_records_releases_unevaluable_source_instead_of_false_positive() {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let empty_csv =
+            b"tender_id,authority,winner,bidders_count,value_inr,fiscal_year\n".to_vec();
+        let csv_sha = compute_sha256(&empty_csv);
+
+        type EventLog = Arc<Mutex<Vec<Value>>>;
+        let submits: EventLog = Arc::new(Mutex::new(Vec::new()));
+        let releases: EventLog = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/empty.csv",
+                get({
+                    let bytes = empty_csv.clone();
+                    move || {
+                        let b = bytes.clone();
+                        async move { ([("content-type", "text/csv")], b) }
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { axum::Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State((subs, _)): State<(EventLog, EventLog)>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        subs.lock().push(body);
+                        axum::Json(json!({"status": "accepted"}))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State((_, rels)): State<(EventLog, EventLog)>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        rels.lock().push(body);
+                        axum::Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .with_state((Arc::clone(&submits), Arc::clone(&releases)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("pv_zero_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let lease = json!({
+            "lease_id": "lse-pv-zero",
+            "task": {
+                "id": "tsk-pv-zero",
+                "task_type": "peer_verify",
+                "methodology_code": "M1",
+                "target_finding_id": "f-zero-1",
+                "payload": {
+                    "retrieval_url": format!("http://{addr}/empty.csv"),
+                    "expected_sha256": csv_sha,
+                    "format": "csv",
+                    "finding": {
+                        "id": "f-zero-1",
+                        "methodology_code": "M1",
+                        "entity_name": "Dept X",
+                        "fiscal_year": "2024-25",
+                        "title": "Single bidder pattern",
+                        "summary": "Observed neutral procurement pattern.",
+                        "benign_explanations": ["Emergency single-source procurement under GFR"],
+                        "artifact_sha256": csv_sha,
+                        "anomaly_metrics": {"single_bid_share": 1.0}
+                    }
+                }
+            }
+        });
+
+        let out = runner.execute_task(&lease).await;
+        srv.abort();
+
+        assert!(
+            submits.lock().is_empty(),
+            "CL-15: zero-record peer_verify must NOT submit a reject_false_positive vote; out={out}"
+        );
+        let rels = releases.lock();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0]["reason"], "unevaluable_source");
+    }
+
+    #[test]
+    fn cl24_pid_is_alive_self_and_zero() {
+        assert!(pid_is_alive(std::process::id(), None, None));
+        assert!(!pid_is_alive(0, None, None));
+    }
+
+    #[test]
+    fn ve01_ec10_and_cp11_task_context_matches_canonical_fingerprint_and_filters_foreign_blocks() {
+        let mut payload = Map::new();
+        payload.insert("methodology_code".into(), json!("M1"));
+        payload.insert(
+            "context".into(),
+            json!({
+                "min_tenders": 4,
+                "single_bid_ratio_threshold": 0.75,
+                "min_exposure_inr": 5_000_000.0,
+                "innocent_but_locked_up": {"year": 2024},
+                "sovereign_lies": {"metric": "cpi"},
+                "union_budget": {"fy": "2024-25"},
+                "secondary_document": "pages"
+            }),
+        );
+
+        let cli_ctx = build_task_context_for_methodology(&payload, Some("M1"), false, None, false);
+        assert!(!cli_ctx.contains_key("innocent_but_locked_up"));
+        assert!(!cli_ctx.contains_key("sovereign_lies"));
+        assert!(!cli_ctx.contains_key("union_budget"));
+        assert!(!cli_ctx.contains_key("secondary_document"));
+
+        // P10 retains its own block while stripping foreign blocks
+        let p10_ctx = build_task_context_for_methodology(&payload, Some("P10"), false, None, false);
+        assert!(p10_ctx.contains_key("innocent_but_locked_up"));
+        assert!(!p10_ctx.contains_key("sovereign_lies"));
+        assert!(!p10_ctx.contains_key("union_budget"));
+
+        // VE-01 / EC-10: script_hash for real M1 payload (including top-level AUDIT_CONTEXT_FIELDS
+        // and clamped max_rows) matches build_canonical_fingerprint_context bit-for-bit.
+        let clean_payload = json!({
+            "methodology_code": "M1",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "2024-25",
+            "context": {
+                "min_tenders": 4,
+                "single_bid_share_threshold": 0.75,
+                "min_disclosure_inr": 5_000_000.0,
+                "max_rows": 999_999
+            }
+        });
+        let canon_ctx = aiwatchdogs_engines::build_canonical_fingerprint_context(&clean_payload);
+        let live_ctx = build_task_context_for_methodology(
+            clean_payload.as_object().expect("obj"),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            aiwatchdogs_engines::get_engine_script_hash("M1", &live_ctx).expect("live hash"),
+            aiwatchdogs_engines::get_engine_script_hash("M1", &canon_ctx).expect("canon hash"),
+            "VE-01/EC-10: live CLI script_hash must match canonical fingerprint script_hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn cp09_fallback_fetch_combinations_capped_at_ten() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .fallback(get(|State(c): State<Arc<AtomicUsize>>| async move {
+                c.fetch_add(1, AtomicOrd::SeqCst);
+                StatusCode::NOT_FOUND
+            }))
+            .with_state(Arc::clone(&hits));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("cp09_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        // 5 primary fallback URLs x 5 secondary fallback URLs = 25 pairs, capped to MAX_FALLBACK_FETCH_ATTEMPTS (10).
+        let primary_fallbacks: Vec<Value> = (1..=5)
+            .map(|i| json!(format!("http://{addr}/p_fb_{i}.csv")))
+            .collect();
+        let secondary_fallbacks: Vec<Value> = (1..=5)
+            .map(|i| json!(format!("http://{addr}/s_fb_{i}.csv")))
+            .collect();
+        let mut payload = Map::new();
+        payload.insert(
+            "retrieval_url".into(),
+            json!(format!("http://{addr}/p0.csv")),
+        );
+        payload.insert(
+            "secondary_url".into(),
+            json!(format!("http://{addr}/s0.csv")),
+        );
+        payload.insert("fallback_urls".into(), Value::Array(primary_fallbacks));
+        payload.insert(
+            "secondary_fallback_urls".into(),
+            Value::Array(secondary_fallbacks),
+        );
+
+        let err = runner
+            .load_task_dataset(&payload, None, None, None, false, Some("M1"))
+            .await
+            .expect_err("all 404s must fail");
+        srv.abort();
+        let _ = err;
+
+        let total_hits = hits.load(AtomicOrd::SeqCst);
+        assert!(
+            total_hits <= 1 + MAX_FALLBACK_FETCH_ATTEMPTS,
+            "CP-09: fallback attempts must be capped at {} (plus 1 initial), got {total_hits} HTTP hits",
+            MAX_FALLBACK_FETCH_ATTEMPTS
+        );
     }
 }

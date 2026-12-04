@@ -110,8 +110,8 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const [treasury, setTreasury] = useState<TreasuryResponse | null>(null);
   const [sponsors, setSponsors] = useState<SponsorsResponse | null>(null);
   const [ledgerPage, setLedgerPage] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [sponsorsLoading, setSponsorsLoading] = useState(true);
+  const [ledgerLoading, setLedgerLoading] = useState(true);
   const [treasuryError, setTreasuryError] = useState<string | null>(null);
   const [sponsorsError, setSponsorsError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
@@ -129,10 +129,12 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
   const ledgerSeqRef = useRef(0);
+  const sponsorsSeqRef = useRef(0);
 
   const loadTreasuryPage = useCallback(async (pageIdx: number, signal?: AbortSignal) => {
     const seq = ++ledgerSeqRef.current;
     setLedgerLoading(true);
+    setTreasuryError(null);
     try {
       const res = await api.getTreasury(
         { limit: LEDGER_PAGE_SIZE, offset: pageIdx * LEDGER_PAGE_SIZE },
@@ -151,43 +153,37 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
     }
   }, []);
 
+  // Load public sponsors independently of ledger pagination so turning ledger pages
+  // never blanks KPIs or sponsors or refetches /api/sponsors.
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
-    setTreasuryError(null);
+    const seq = ++sponsorsSeqRef.current;
+    setSponsorsLoading(true);
     setSponsorsError(null);
-    Promise.allSettled([
-      api.getTreasury({ limit: LEDGER_PAGE_SIZE, offset: ledgerPage * LEDGER_PAGE_SIZE }, { signal: controller.signal }),
-      api.getSponsors({ signal: controller.signal }),
-    ])
-      .then(([treasuryRes, sponsorsRes]) => {
-        if (controller.signal.aborted) return;
-        if (treasuryRes.status === 'fulfilled') {
-          setTreasury(treasuryRes.value);
-          setTreasuryError(null);
-        } else {
-          setTreasuryError(
-            treasuryRes.reason instanceof Error
-              ? treasuryRes.reason.message
-              : 'Unable to load open treasury ledger',
-          );
-        }
-        if (sponsorsRes.status === 'fulfilled') {
-          setSponsors(sponsorsRes.value);
-          setSponsorsError(null);
-        } else {
-          setSponsorsError(
-            sponsorsRes.reason instanceof Error
-              ? sponsorsRes.reason.message
-              : 'Unable to load public sponsors',
-          );
-        }
+    api.getSponsors({ signal: controller.signal })
+      .then((res) => {
+        if (seq !== sponsorsSeqRef.current || controller.signal.aborted) return;
+        setSponsors(res);
+        setSponsorsError(null);
+      })
+      .catch((err) => {
+        if (seq !== sponsorsSeqRef.current || controller.signal.aborted) return;
+        setSponsorsError(err instanceof Error ? err.message : 'Unable to load public sponsors');
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (seq === sponsorsSeqRef.current && !controller.signal.aborted) {
+          setSponsorsLoading(false);
+        }
       });
     return () => controller.abort();
-  }, [ledgerPage, retryTick]);
+  }, [retryTick]);
+
+  // Load the requested treasury ledger page through the sequence-guarded helper.
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadTreasuryPage(ledgerPage, controller.signal);
+    return () => controller.abort();
+  }, [ledgerPage, retryTick, loadTreasuryPage]);
 
   const handlePledgeSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -230,12 +226,8 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
       setComputeDesc('');
       setWebsiteUrl('');
       setNote('');
-      void loadTreasuryPage(0);
       setLedgerPage(0);
-      void api.getSponsors().then((s) => {
-        setSponsors(s);
-        setSponsorsError(null);
-      }).catch(() => {});
+      setRetryTick((n) => n + 1);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Unable to submit sponsor pledge');
     } finally {
@@ -246,6 +238,8 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const summary = treasury?.summary;
   const hasSummaryFigures = Boolean(summary || sponsors);
   const hasTreasuryCashSummary = Boolean(summary);
+  const summaryInitialLoading = !hasSummaryFigures && (ledgerLoading || sponsorsLoading);
+  const cashInitialLoading = !hasTreasuryCashSummary && ledgerLoading;
   const committedInr =
     summary?.committed_compute_inr ??
     sponsors?.committed_compute_inr ??
@@ -373,7 +367,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
               {showCommittedInr ? 'Committed Compute (INR)' : 'Committed Compute (USD)'}
             </div>
             <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
-              {loading
+              {summaryInitialLoading
                 ? '…'
                 : !hasSummaryFigures
                   ? '—'
@@ -391,7 +385,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
               {showFulfilledInr ? 'Fulfilled Compute (INR)' : 'Fulfilled Compute (USD)'}
             </div>
             <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: 'var(--ep-verified-fg)' }}>
-              {loading
+              {summaryInitialLoading
                 ? '…'
                 : !hasSummaryFigures
                   ? '—'
@@ -407,20 +401,20 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
           <div className="card card-pad-sm">
             <div className="kicker" style={{ fontSize: 10.5 }}>Cash Received / Pledged</div>
             <div className="font-mono tabular" style={{ fontSize: 19, fontWeight: 700, marginTop: 4 }}>
-              {loading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(receivedCashInr)}
+              {summaryInitialLoading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(receivedCashInr)}
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
-              Pledged: {loading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(pledgedInr)} · In-kind:{' '}
-              {loading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(inKindInrTotal)}
+              Pledged: {summaryInitialLoading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(pledgedInr)} · In-kind:{' '}
+              {summaryInitialLoading ? '…' : !hasSummaryFigures ? '—' : formatInrExact(inKindInrTotal)}
             </div>
           </div>
           <div className="card card-pad-sm">
             <div className="kicker" style={{ fontSize: 10.5 }}>Net Cash Balance</div>
             <div className="font-mono tabular" style={{ fontSize: 19, fontWeight: 700, marginTop: 4 }}>
-              {loading ? '…' : !hasTreasuryCashSummary ? '—' : formatInrExact(netCashInr)}
+              {cashInitialLoading ? '…' : !hasTreasuryCashSummary ? '—' : formatInrExact(netCashInr)}
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
-              Outflows recorded: {loading ? '…' : !hasTreasuryCashSummary ? '—' : formatInrExact(totalOutflowInr)}
+              Outflows recorded: {cashInitialLoading ? '…' : !hasTreasuryCashSummary ? '—' : formatInrExact(totalOutflowInr)}
             </div>
           </div>
         </div>
@@ -440,7 +434,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             )}
           </div>
 
-          {loading ? (
+          {sponsorsLoading && !sponsors ? (
             <div className="state-banner">Loading sponsor records…</div>
           ) : sponsorsError && !sponsors ? (
             <div className="state-banner" role="alert">
@@ -488,7 +482,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             </span>
           </div>
 
-          {loading || ledgerLoading ? (
+          {ledgerLoading ? (
             <div className="state-banner">Loading ledger entries…</div>
           ) : treasuryError && !treasury ? (
             <div className="state-banner" role="alert">

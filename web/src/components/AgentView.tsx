@@ -291,8 +291,8 @@ export function AgentViewPanel() {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const text = await res.text();
         if (
-          ct.includes('text/html') &&
-          text.trimStart().toLowerCase().startsWith('<!doctype html')
+          ct.includes('text/html') ||
+          /^\s*(?:<!doctype\s+html|<html\b)/i.test(text)
         ) {
           throw new Error(
             `Markdown endpoint ${currentMarkdownPath} is unavailable on this static dev server.`,
@@ -317,7 +317,12 @@ export function AgentViewPanel() {
   }, [currentMarkdownPath]);
 
   return (
-    <div className="av-raw-shell" aria-label={`Raw Markdown view of ${currentMarkdownPath}`}>
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="av-raw-shell"
+      aria-label={`Raw Markdown view of ${currentMarkdownPath}`}
+    >
       <button
         type="button"
         className="av-raw-exit"
@@ -329,6 +334,6 @@ export function AgentViewPanel() {
       <pre className="av-raw-md">
         {loading ? `Loading ${currentMarkdownPath}…` : error ? `Error: ${error}` : markdown}
       </pre>
-    </div>
+    </main>
   );
 }

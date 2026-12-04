@@ -15,10 +15,9 @@ on:
         default: ""
 
 permissions:
-  actions: read
   contents: read
   pull-requests: read
-  statuses: read
+  statuses: write
 
 concurrency:
   group: announce-live-${{ github.event.sha || inputs.sha || github.sha }}
@@ -63,7 +62,9 @@ jobs:
             exit 1
           fi
           # Confirm via the Statuses API that the LATEST Vercel status from vercel[bot] is success
-          # (sorted by created_at and id, never accepting a stale earlier success after a failed redeploy).
+          # (sorted by created_at and id, never accepting a stale earlier success after a failed redeploy)
+          # and deduplicate per-commit using the `discord/announced` status on ${SHA} (never workflow
+          # `head_sha`, which points to the default branch tip on `on: status`, and never early `exit 0`).
           statuses_json=$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100")
           vercel_ok=$(jq -r \
             '([.[] | select(.context == "Vercel" and .creator.login == "vercel[bot]")] | sort_by(.created_at, .id) | last) as $latest | ($latest != null and ($latest | .context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]"))' \
@@ -73,9 +74,8 @@ jobs:
             exit 0
           fi
           # Automatic status events announce commits at the tip of main AND rapid-merge commits
-          # already on main within a short behind-window (behind_by <= 10), deduplicating against
-          # prior completed workflow runs with conclusion == "success" for the same head_sha so a
-          # failed Discord webhook delivery never blocks retry on a subsequent Vercel redeploy.
+          # already on main within a short behind-window (behind_by <= 10), deduplicating strictly
+          # by commit ${SHA} via a `discord/announced` status written ONLY after Discord HTTP 2xx.
           # Manual workflow_dispatch allows backfilling any commit already on main (identical or behind).
           compare_json=$(gh api "repos/${REPO}/compare/main...${SHA}")
           rel=$(jq -r '.status' <<<"${compare_json}")
@@ -88,12 +88,11 @@ jobs:
               fi
               echo "Commit ${SHA} is behind main by ${behind_by} commit(s) (rapid merge); proceeding."
             fi
-            runs_json=$(gh api "repos/${REPO}/actions/workflows/announce-live-prs.yml/runs?head_sha=${SHA}&status=completed")
-            already_announced=$(jq -r --arg current_run_id "${GITHUB_RUN_ID:-0}" \
-              '[.workflow_runs[]? | select((.id | tostring) != $current_run_id and .conclusion == "success")] | length > 0' \
-              <<<"${runs_json}")
+            already_announced=$(jq -r \
+              '[.[] | select(.context == "discord/announced" and .state == "success")] | length > 0' \
+              <<<"${statuses_json}")
             if [ "${already_announced}" = "true" ]; then
-              echo "Commit ${SHA} already has a prior completed successful announcement run; skipping duplicate announcement."
+              echo "Commit ${SHA} already has a successful discord/announced status; skipping duplicate announcement."
               exit 0
             fi
           else
@@ -120,4 +119,10 @@ jobs:
           content=$(printf '🚀 **Live on aiwatchdogs.in:** #%s %s\nby %s · %s' "${number}" "${title}" "${author}" "${url}")
           jq -n --arg c "${content:0:1900}" '{content: $c, allowed_mentions: {parse: []}}' \
             | curl -fsS -H "Content-Type: application/json" -d @- "${WEBHOOK}" >/dev/null
+          # Record per-commit dedup marker ONLY after Discord accepted the webhook (GITHUB_TOKEN
+          # status writes do not re-trigger `on: status`, and job `if:` restricts to vercel[bot]).
+          gh api -X POST "repos/${REPO}/statuses/${SHA}" \
+            -f state="success" \
+            -f context="discord/announced" \
+            -f description="Announced PR #${number} on Discord" >/dev/null
           echo "Announced #${number}."

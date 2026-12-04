@@ -178,10 +178,17 @@ impl GapTracker {
     }
 
     fn expire(&mut self, now: Instant, suppressed: &HashSet<i64>) {
-        self.intervals
-            .retain(|iv| now.saturating_duration_since(iv.ts) <= self.gap_ttl);
-        for &sid in suppressed {
-            self.remove_id(sid);
+        if !self.intervals.is_empty() {
+            self.intervals
+                .retain(|iv| now.saturating_duration_since(iv.ts) <= self.gap_ttl);
+            if !self.intervals.is_empty() && !suppressed.is_empty() {
+                for &sid in suppressed {
+                    self.remove_id(sid);
+                    if self.intervals.is_empty() {
+                        break;
+                    }
+                }
+            }
         }
         self.recompute_contiguous();
     }
@@ -189,7 +196,8 @@ impl GapTracker {
     fn observe(&mut self, ev_id: i64, now: Instant, suppressed: &HashSet<i64>) {
         self.expire(now, suppressed);
         if ev_id > self.high_water {
-            if ev_id > self.high_water + 1 {
+            let added_gap = ev_id > self.high_water + 1;
+            if added_gap {
                 self.intervals.push(GapInterval {
                     lo: self.high_water + 1,
                     hi: ev_id - 1,
@@ -201,10 +209,15 @@ impl GapTracker {
                 }
             }
             self.high_water = ev_id;
-            for &sid in suppressed {
-                self.remove_id(sid);
+            if added_gap && !self.intervals.is_empty() && !suppressed.is_empty() {
+                for &sid in suppressed {
+                    self.remove_id(sid);
+                    if self.intervals.is_empty() {
+                        break;
+                    }
+                }
             }
-        } else {
+        } else if !self.intervals.is_empty() {
             self.remove_id(ev_id);
         }
         self.recompute_contiguous();
@@ -230,6 +243,7 @@ struct BrokerState {
 pub struct SSEBroker {
     db: Database,
     tx: broadcast::Sender<Value>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     state: Arc<Mutex<BrokerState>>,
     max_subscribers: usize,
     reserved_auth_slots: usize,
@@ -309,6 +323,7 @@ impl SSEBroker {
 
     pub fn with_limits(db: Database, max_subscribers: usize, max_per_client: usize) -> Self {
         let (tx, _rx) = broadcast::channel(512);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let eff_max = max_subscribers.max(1);
         let eff_per = max_per_client.max(1);
         let reserved_auth_slots = if eff_max >= 5 {
@@ -321,6 +336,7 @@ impl SSEBroker {
         Self {
             db,
             tx,
+            shutdown_tx,
             state: Arc::new(Mutex::new(BrokerState {
                 client_counts: HashMap::new(),
                 reserved_slots: 0,
@@ -340,6 +356,16 @@ impl SSEBroker {
             gap_ttl: Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
             db_poll_interval: Duration::from_secs_f64(DEFAULT_DB_POLL_SECONDS),
         }
+    }
+
+    /// Signal all active SSE streams to emit a final `reconnect` frame and exit promptly so
+    /// graceful server shutdown does not stall waiting for 300s stream deadlines (HC-15).
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     /// Override the DB tailing poll interval (primarily for fast deterministic testing).
@@ -393,8 +419,14 @@ impl SSEBroker {
                 let cutoff = win_start - 300;
                 st.connect_windows.retain(|_, (ws, _, _)| *ws >= cutoff);
                 if st.connect_windows.len() >= MAX_CONNECT_TRACKER_KEYS {
-                    if let Some(first) = st.connect_windows.keys().next().cloned() {
-                        st.connect_windows.remove(&first);
+                    // HC-17: Evict the oldest / least-active window instead of arbitrary `keys().next()`.
+                    if let Some(evict_key) = st
+                        .connect_windows
+                        .iter()
+                        .min_by_key(|(_, (ws, count, strikes))| (*ws, *strikes, *count))
+                        .map(|(k, _)| k.clone())
+                    {
+                        st.connect_windows.remove(&evict_key);
                     }
                 }
             }
@@ -772,11 +804,37 @@ impl SSEBroker {
                 delivered_set: HashSet<i64>,
                 delivered_order: VecDeque<i64>,
                 replay_suppressed: HashSet<i64>,
+                replay_suppressed_order: VecDeque<i64>,
                 sent: usize,
                 last_keepalive: Instant,
             }
 
             impl SubscriberCursor {
+                fn record_suppressed(&mut self, cid: i64) {
+                    if cid <= self.tracker.contiguous_id || !self.replay_suppressed.insert(cid) {
+                        return;
+                    }
+                    self.replay_suppressed_order.push_back(cid);
+                    while self.replay_suppressed_order.len() > MAX_SEEN_IDS {
+                        if let Some(old) = self.replay_suppressed_order.pop_front() {
+                            self.replay_suppressed.remove(&old);
+                        }
+                    }
+                }
+
+                fn prune_suppressed_below_contiguous(&mut self) {
+                    let floor = self.tracker.contiguous_id;
+                    while self
+                        .replay_suppressed_order
+                        .front()
+                        .is_some_and(|&id| id <= floor)
+                    {
+                        if let Some(old) = self.replay_suppressed_order.pop_front() {
+                            self.replay_suppressed.remove(&old);
+                        }
+                    }
+                }
+
                 async fn catch_up_from_db(
                     &mut self,
                     broker: &SSEBroker,
@@ -787,6 +845,9 @@ impl SSEBroker {
                     let mut cursor = self.tracker.contiguous_id.max(self.initial_floor);
                     let batch_size = 200usize;
                     for _ in 0..max_pages {
+                        if out_tx.is_closed() || broker.is_shutting_down() {
+                            return false;
+                        }
                         let page_res = {
                             let r = broker.db.read().await;
                             SSEBroker::fetch_events_page_on_read(&r, cursor, batch_size, None, true)
@@ -801,7 +862,7 @@ impl SSEBroker {
                             .collect();
                         for cid in committed_ids {
                             if !visible_ids.contains(&cid) {
-                                self.replay_suppressed.insert(cid);
+                                self.record_suppressed(cid);
                             }
                         }
                         if last_raw_id > cursor {
@@ -824,6 +885,7 @@ impl SSEBroker {
                             }
                             self.tracker
                                 .observe(ev_id, Instant::now(), &self.replay_suppressed);
+                            self.prune_suppressed_below_contiguous();
                             let ev_type = sanitize_event_type(
                                 ev.get("type").and_then(Value::as_str).unwrap_or("whisper"),
                             );
@@ -865,9 +927,14 @@ impl SSEBroker {
                 delivered_set: HashSet::new(),
                 delivered_order: VecDeque::new(),
                 replay_suppressed: HashSet::new(),
+                replay_suppressed_order: VecDeque::new(),
                 sent: 0,
                 last_keepalive: Instant::now(),
             };
+            let mut shutdown_rx = broker.shutdown_tx.subscribe();
+            if *shutdown_rx.borrow() || out_tx.is_closed() {
+                return;
+            }
 
             let init_payload = json!({
                 "type": "connected",
@@ -931,7 +998,47 @@ impl SSEBroker {
                     wait = wait.min(dl.saturating_duration_since(now));
                 }
 
-                match tokio::time::timeout(wait.max(Duration::from_millis(20)), rx.recv()).await {
+                if out_tx.is_closed() {
+                    return;
+                }
+                if *shutdown_rx.borrow() {
+                    let rec = json!({
+                        "type": "reconnect",
+                        "reason": "server_shutdown",
+                        "last_event_id": sub.tracker.contiguous_id,
+                        "timestamp": utc_now_iso(),
+                    });
+                    let _ = out_tx
+                        .send(Ok(Event::default()
+                            .event("reconnect")
+                            .data(rec.to_string())))
+                        .await;
+                    return;
+                }
+
+                // HC-06 & HC-15: Wake immediately on client disconnect (`out_tx.closed()`) or
+                // broker shutdown so SseSlotGuard is dropped without waiting for keepalive/300s!
+                let wait_res = tokio::select! {
+                    biased;
+                    _ = out_tx.closed() => return,
+                    _ = shutdown_rx.changed() => {
+                        let rec = json!({
+                            "type": "reconnect",
+                            "reason": "server_shutdown",
+                            "last_event_id": sub.tracker.contiguous_id,
+                            "timestamp": utc_now_iso(),
+                        });
+                        let _ = out_tx
+                            .send(Ok(Event::default()
+                                .event("reconnect")
+                                .data(rec.to_string())))
+                            .await;
+                        return;
+                    }
+                    res = tokio::time::timeout(wait.max(Duration::from_millis(20)), rx.recv()) => res,
+                };
+
+                match wait_res {
                     Ok(Ok(event)) => {
                         let ev_id_opt = event.get("id").and_then(Value::as_i64);
                         let mut frame = Event::default();
@@ -951,6 +1058,7 @@ impl SSEBroker {
                             }
                             sub.tracker
                                 .observe(ev_id, Instant::now(), &sub.replay_suppressed);
+                            sub.prune_suppressed_below_contiguous();
                             frame = frame.id(sub.tracker.contiguous_id.to_string());
                         }
                         let ev_type = sanitize_event_type(
@@ -1237,5 +1345,52 @@ mod tests {
             .err()
             .expect("second rejection");
         assert!(err2.retry_after_secs > err1.retry_after_secs);
+    }
+
+    #[tokio::test]
+    async fn hc06_hc15_disconnect_releases_slot_immediately_and_shutdown_closes_stream() {
+        use tokio_stream::StreamExt;
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db, 4, 1);
+
+        // 1. HC-06: Dropping a stream with keepalive=60s must release SseSlotGuard immediately!
+        let slot = broker.acquire_client_slot("198.51.100.77").expect("slot");
+        let mut stream = Box::pin(broker.subscribe(slot, 60.0, None, Some(300.0), None));
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("connected");
+        assert_eq!(broker.reserved_slot_count(), 1);
+        drop(stream);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while broker.reserved_slot_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            broker.reserved_slot_count(),
+            0,
+            "HC-06: dropped SSE stream must release its SseSlotGuard immediately, not after 60s keepalive"
+        );
+
+        // 2. HC-15: broker.shutdown() must close an active 300s stream immediately with a reconnect frame.
+        let slot2 = broker.acquire_client_slot("198.51.100.78").expect("slot2");
+        let mut stream2 = Box::pin(broker.subscribe(slot2, 60.0, None, Some(300.0), None));
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream2.next())
+            .await
+            .expect("connected2");
+        broker.shutdown();
+        let rec = tokio::time::timeout(Duration::from_secs(1), stream2.next())
+            .await
+            .expect("shutdown reconnect frame")
+            .expect("event")
+            .expect("ok");
+        assert!(format!("{rec:?}").contains("server_shutdown"));
+        let end = tokio::time::timeout(Duration::from_secs(1), stream2.next())
+            .await
+            .expect("stream close");
+        assert!(
+            end.is_none(),
+            "stream must end right after server_shutdown reconnect"
+        );
     }
 }

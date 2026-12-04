@@ -7,14 +7,14 @@ pub mod schema;
 
 pub use catalog::{
     canonical_project_code, default_projects_dir, export_csc_manifest,
-    export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers, load_projects,
-    project_codes_by_slug, project_paths, slug_aliases, try_files_fingerprint, try_load_projects,
-    try_project_paths, CatalogLoadResult, InvalidProjectFile, ProjectFile, ProjectHeader,
-    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG, GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG,
-    INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG, ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
-    ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG, ONLY_ONE_BID_PROJECT_SLUG,
-    PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG, POLICE_FINANCES_PROJECT_SLUG, SOVEREIGN_LIES_PROJECT_SLUG,
-    TRUST_ANCHOR_REPO_URL, UNION_BUDGET_PROJECT_SLUG,
+    export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers,
+    list_project_headers, load_projects, project_codes_by_slug, project_paths, slug_aliases,
+    try_files_fingerprint, try_load_projects, try_project_paths, CatalogLoadResult,
+    InvalidProjectFile, ProjectFile, ProjectHeader, AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+    GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG, INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
+    ONE_ROAD_TWO_BILLS_PROJECT_SLUG, ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
+    ONLY_ONE_BID_PROJECT_SLUG, PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG, POLICE_FINANCES_PROJECT_SLUG,
+    SOVEREIGN_LIES_PROJECT_SLUG, TRUST_ANCHOR_REPO_URL, UNION_BUDGET_PROJECT_SLUG,
 };
 pub use crowdsourcecompute::models::ProjectManifest;
 pub use redos::{is_unsafe_regex, MAX_PATTERN_LEN};
@@ -1087,5 +1087,267 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_github_immutability_and_fallback_url_bypasses_cp03_cp09() {
+        // CP-03: backslash smuggling, codeload/objects/release-assets, archive/releases/tarball/zipball
+        let bad_gh_urls = [
+            format!("https://raw.githubusercontent.com/org/repo\\{COMMIT_40}/data.csv"),
+            "https://github.com/org/repo/archive/refs/heads/main.zip".to_string(),
+            "https://github.com/org/repo/releases/download/v1.0/data.csv".to_string(),
+            format!("https://github.com/org/repo/tarball/{COMMIT_40}"),
+            format!("https://github.com/org/repo/zipball/{COMMIT_40}"),
+            format!("https://codeload.github.com/org/repo/zip/{COMMIT_40}"),
+            "https://objects.githubusercontent.com/github-production-release-asset/123".to_string(),
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+                .to_string(),
+        ];
+        for u in &bad_gh_urls {
+            assert!(
+                validate_github_immutability(u).is_some(),
+                "Expected GitHub immutability rejection for {u}"
+            );
+        }
+
+        // CP-09: archive_url, mirror_catalog_url, fallback_urls count & immutability
+        let mut p_http_arch = make_valid_project("cp09-arch", "M6", "active");
+        p_http_arch["tasks"][0]["payload"]["archive_url"] = json!("http://example.org/a.zip");
+        assert!(!validate_project(&p_http_arch, None).is_empty());
+
+        let mut p_mut_mirror = make_valid_project("cp09-mirror", "M6", "active");
+        p_mut_mirror["tasks"][0]["payload"]["mirror_catalog_url"] =
+            json!("https://raw.githubusercontent.com/org/repo/main/mirror.json");
+        assert!(!validate_project(&p_mut_mirror, None).is_empty());
+
+        let mut p_many_fb = make_valid_project("cp09-fb", "M6", "active");
+        p_many_fb["tasks"][0]["payload"]["fallback_urls"] = json!([
+            "https://example.org/1.csv",
+            "https://example.org/2.csv",
+            "https://example.org/3.csv",
+            "https://example.org/4.csv",
+            "https://example.org/5.csv",
+            "https://example.org/6.csv"
+        ]);
+        assert!(!validate_project(&p_many_fb, None).is_empty());
+
+        let mut p_ctx_fb = make_valid_project("cp09-ctxfb", "M6", "active");
+        p_ctx_fb["tasks"][0]["payload"]["context"] = json!({
+            "fallback_urls": ["https://raw.githubusercontent.com/org/repo/main/f.csv"]
+        });
+        assert!(!validate_project(&p_ctx_fb, None).is_empty());
+    }
+
+    #[test]
+    fn enforces_depth_caps_url_keys_neutrality_and_foreign_context_cp10_cp11() {
+        // CP-10: context depth > 24 fails closed
+        let mut deep_ctx = json!("clean value");
+        for _ in 0..27 {
+            deep_ctx = json!({"nested": deep_ctx});
+        }
+        let mut p_deep = make_valid_project("cp10-deep", "M6", "active");
+        p_deep["tasks"][0]["payload"]["context"] = deep_ctx;
+        assert!(!validate_project(&p_deep, None).is_empty());
+
+        // CP-10: non-URL accusatory prose smuggled into URL-like context key
+        let mut p_url_smuggle = make_valid_project("cp10-urlsmuggle", "M6", "active");
+        p_url_smuggle["tasks"][0]["payload"]["context"] = json!({
+            "source_url": "This official is guilty of corruption and fraud"
+        });
+        assert!(!validate_project(&p_url_smuggle, None).is_empty());
+
+        // CP-10: non-UB1 estimates.name PII must NOT inherit UB1 budget-line exemption
+        let mut p_non_ub1_pii = make_valid_project("cp10-ub1-exempt", "M6", "active");
+        p_non_ub1_pii["tasks"][0]["payload"]["context"] = json!({
+            "estimates": {"name": "citizen@example.org"}
+        });
+        assert!(!validate_project(&p_non_ub1_pii, None).is_empty());
+
+        // CP-10: accusatory prose in jurisdiction, statutory_anchors, artifact_title, official_publisher
+        let mut p_juris = make_valid_project("cp10-juris", "M6", "active");
+        p_juris["jurisdiction"] = json!("Corrupt state officials guilty of bribery");
+        assert!(!validate_project(&p_juris, None).is_empty());
+
+        let mut p_anchor = make_valid_project("cp10-anchor", "M6", "active");
+        p_anchor["statutory_anchors"] = json!(["Guilty of fraud under section 420"]);
+        assert!(!validate_project(&p_anchor, None).is_empty());
+
+        let mut p_title = make_valid_project("cp10-title", "M6", "active");
+        p_title["tasks"][0]["payload"]["artifact_title"] =
+            json!("Proof that contractor committed criminal embezzlement");
+        assert!(!validate_project(&p_title, None).is_empty());
+
+        // CP-11a: foreign methodology context block rejected on M6 project
+        let mut p_foreign = make_valid_project("cp11-foreign", "M6", "active");
+        p_foreign["tasks"][0]["payload"]["context"] = json!({
+            "innocent_but_locked_up": {"archive_member": "evil.csv"}
+        });
+        assert!(!validate_project(&p_foreign, None).is_empty());
+
+        // CP-11a: internal loader keys allow_secondary_pages / methodology rejected
+        let mut p_internal = make_valid_project("cp11-internal", "M6", "active");
+        p_internal["tasks"][0]["payload"]["context"] = json!({
+            "allow_secondary_pages": true
+        });
+        assert!(!validate_project(&p_internal, None).is_empty());
+
+        // CP-11a: NUL byte & Windows drive letter rejected in archive_member
+        let mut p_nul = make_valid_project("cp11-nul", "M6", "active");
+        p_nul["tasks"][0]["payload"]["archive_member"] = json!("data\0.csv");
+        assert!(!validate_project(&p_nul, None).is_empty());
+
+        let mut p_drive = make_valid_project("cp11-drive", "M6", "active");
+        p_drive["tasks"][0]["payload"]["archive_member"] = json!("C:budget.csv");
+        assert!(!validate_project(&p_drive, None).is_empty());
+
+        // CO-04 parity: scan_terms_fast must not short-circuit on thief/thieves, slash/apostrophe
+        // splits, spaced/underscore single-letter runs, or CR-split obfuscations.
+        let bns_evasion_vectors = [
+            "Public record calls contractor a thief",
+            "Public record alleges f/r/a/u/d in tender",
+            "Public record alleges f'r'a'u'd in tender",
+            "Public record alleges s c a m in tender",
+            "Public record alleges s_c a_m in tender",
+            "foo-bar s c a m in tender",
+            "Public record alleges f\rr\ra\ru\rd in tender",
+        ];
+        for vec_text in bns_evasion_vectors {
+            let mut p_bns = make_valid_project("co04-parity", "M6", "active");
+            p_bns["summary"] = json!(vec_text);
+            let errs = validate_project(&p_bns, None);
+            assert!(
+                !errs.is_empty(),
+                "validate_project must reject BNS evasion vector: {vec_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_catalog_symlinks_headers_csc_sanitization_and_stages_cp16_cp17_ve05_ve08() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+
+        let active = make_valid_project("alpha-active", "M6", "active");
+        let paused = make_valid_project("beta-paused", "M6", "paused");
+        let archived = make_valid_project("gamma-archived", "M6", "archived");
+        let mut mismatch = make_valid_project("real-slug", "M6", "active");
+        mismatch["slug"] = json!("wrong-slug");
+
+        fs::write(
+            pdir.join("alpha-active.json"),
+            serde_json::to_vec_pretty(&active).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("beta-paused.json"),
+            serde_json::to_vec_pretty(&paused).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("gamma-archived.json"),
+            serde_json::to_vec_pretty(&archived).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("real-slug.json"),
+            serde_json::to_vec_pretty(&mismatch).unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            pdir.join("alpha-active.json"),
+            pdir.join("symlink-alias.json"),
+        )
+        .unwrap();
+
+        // CP-16: symlinks skipped by try_project_paths
+        let paths = try_project_paths(pdir).expect("paths");
+        assert!(!paths
+            .iter()
+            .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("symlink-alias.json")));
+
+        // VE-08(1) + CP-16: list_project_headers returns active + paused (not archived, not mismatched, not symlink);
+        // list_active_project_headers returns active only.
+        let all_headers = list_project_headers(pdir);
+        let all_slugs: Vec<&str> = all_headers.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(all_slugs, vec!["alpha-active", "beta-paused"]);
+
+        let active_headers = list_active_project_headers(pdir);
+        let active_slugs: Vec<&str> = active_headers.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(active_slugs, vec!["alpha-active"]);
+
+        // CP-17 + VE-05: CSC export strips unsafe URLs from payload & context, extracts context.secondary_url,
+        // and does not emit invalid stage: Some("M6") in mixed S1 project.
+        let mut mixed = make_valid_project("mixed-stage", "S1", "active");
+        mixed["tasks"] = json!([
+            {
+                "id": "mixed-stage-s1",
+                "title": "Discovery pass",
+                "instructions": "Verify source table.",
+                "dataset_key": "mixed-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 50000,
+                "estimate_basis": "Single pass",
+                "methodology_code": "S1",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/a.csv"),
+                    "expected_sha256": SHA_A,
+                    "fallback_urls": ["http://127.0.0.1/secret", "https://data.gov.in/ok.csv"],
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/",
+                    "context": {
+                        "secondary_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/b.csv"),
+                        "secondary_expected_sha256": SHA_B,
+                        "archive_url": "http://169.254.169.254/latest/meta-data/"
+                    }
+                }
+            },
+            {
+                "id": "mixed-stage-m6",
+                "title": "Non-staged task in S1 project",
+                "instructions": "Verify secondary dataset.",
+                "dataset_key": "mixed-ds2",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 50000,
+                "estimate_basis": "Single pass",
+                "methodology_code": "M6",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/c.csv"),
+                    "expected_sha256": SHA_A,
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }
+        ]);
+        let pf = ProjectFile {
+            path: pdir.join("mixed-stage.json"),
+            data: mixed,
+            errors: Vec::new(),
+        };
+        let manifest =
+            export_csc_manifest(&pf, "https://aiwatchdogs.in", 50).expect("export mixed manifest");
+        assert_eq!(manifest.units.len(), 2);
+
+        let u0 = &manifest.units[0];
+        assert_eq!(u0.stage.as_deref(), Some("S1"));
+        assert!(
+            u0.inputs
+                .iter()
+                .any(|i| i.url.as_deref().is_some_and(|u| u.ends_with("/b.csv"))),
+            "context.secondary_url must be extracted into inputs"
+        );
+        let u0_fbs = u0.payload["fallback_urls"].as_array().unwrap();
+        assert_eq!(u0_fbs, &vec![json!("https://data.gov.in/ok.csv")]);
+        assert!(
+            u0.payload["context"].get("archive_url").is_none(),
+            "unsafe private URL in payload.context must be stripped"
+        );
+
+        let u1 = &manifest.units[1];
+        assert_eq!(
+            u1.stage, None,
+            "M6 task must not emit invalid stage: Some(\"M6\")"
+        );
     }
 }

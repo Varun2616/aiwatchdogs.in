@@ -91,6 +91,31 @@ function classifyFramework(framework?: string | null): Exclude<FrameworkFilter, 
   return 'statutory';
 }
 
+const W1_ACRONYMS = new Set([
+  'hsts', 'tls', 'https', 'http', 'rti', 'pio', 'faa', 'gigw', 'wcag', 'pdf',
+  'html', 'css', 'csp', 'rss', 'alt', 'aria', 'nic', 'gov', 'url', 'dns',
+  'ssl', 'faq', 'stqc', 'ola', 'sec', 'id',
+]);
+
+function humanizeW1CheckKey(key: string): string {
+  const fromDefault = DEFAULT_W1_CHECKPOINTS.find((c) => c.key === key);
+  if (fromDefault) return fromDefault.label;
+  return key
+    .split(/[_\s]+/)
+    .filter(Boolean)
+    .map((tok, idx) => {
+      const lower = tok.toLowerCase();
+      if (W1_ACRONYMS.has(lower)) return lower.toUpperCase();
+      return idx === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
+    })
+    .join(' ');
+}
+
+type W1CellSelection = {
+  key: string;
+  segment: 'observed' | 'not_observed' | 'unassessable' | 'not_applicable' | 'row';
+};
+
 export function WebsiteAuditVisualizer({
   mission,
   visualSummary,
@@ -98,11 +123,58 @@ export function WebsiteAuditVisualizer({
   mission: MissionItem;
   visualSummary?: ProjectVisualSummary;
 }) {
-  const [hoveredCell, setHoveredCell] = useState<{
-    key: string;
-    segment: 'observed' | 'not_observed' | 'unassessable' | 'not_applicable' | 'row';
-  } | null>(null);
-  const [hoveredReason, setHoveredReason] = useState<string | null>(null);
+  const [cellState, setCellState] = useState<{
+    pinned: W1CellSelection | null;
+    hovered: W1CellSelection | null;
+  }>({ pinned: null, hovered: null });
+  const pinnedCell = cellState.pinned;
+  const activeCell = cellState.pinned ?? cellState.hovered;
+
+  const [reasonState, setReasonState] = useState<{
+    pinned: string | null;
+    hovered: string | null;
+  }>({ pinned: null, hovered: null });
+  const pinnedReason = reasonState.pinned;
+  const activeReason = reasonState.pinned ?? reasonState.hovered;
+
+  const setHoveredCell = (cell: W1CellSelection | null) => {
+    setCellState((prev) =>
+      prev.hovered?.key === cell?.key && prev.hovered?.segment === cell?.segment
+        ? prev
+        : { ...prev, hovered: cell },
+    );
+  };
+
+  const clearCellSelection = () => {
+    setCellState((prev) =>
+      prev.pinned === null && prev.hovered === null ? prev : { pinned: null, hovered: null },
+    );
+  };
+
+  const togglePinnedCell = (cell: W1CellSelection) => {
+    setCellState((prev) => {
+      const same = prev.pinned?.key === cell.key && prev.pinned?.segment === cell.segment;
+      return same ? { pinned: null, hovered: null } : { ...prev, pinned: cell };
+    });
+  };
+
+  const setHoveredReason = (key: string | null) => {
+    setReasonState((prev) => (prev.hovered === key ? prev : { ...prev, hovered: key }));
+  };
+
+  const clearReasonSelection = () => {
+    setReasonState((prev) =>
+      prev.pinned === null && prev.hovered === null ? prev : { pinned: null, hovered: null },
+    );
+  };
+
+  const togglePinnedReason = (key: string) => {
+    setReasonState((prev) =>
+      prev.pinned === key
+        ? { pinned: null, hovered: null }
+        : { ...prev, pinned: key },
+    );
+  };
   const [frameworkFilter, setFrameworkFilter] = useState<FrameworkFilter>('all');
   const [selectedSectionId, setSelectedSectionId] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
@@ -124,7 +196,10 @@ export function WebsiteAuditVisualizer({
     () => safeArr<VisualWebsiteMatrixItem>(web?.matrix),
     [web?.matrix],
   );
-  const matrixEndpoint = safeInternalPath(web?.matrix_endpoint);
+  const explicitMatrixEndpoint = safeInternalPath(web?.matrix_endpoint);
+  const matrixEndpoint =
+    explicitMatrixEndpoint ||
+    (mission.slug ? `/api/missions/${encodeURIComponent(mission.slug)}/matrix` : null);
 
   useEffect(() => {
     if (inlineMatrixItems.length > 0 || !matrixEndpoint) return;
@@ -171,24 +246,124 @@ export function WebsiteAuditVisualizer({
   const hasObservations = batchesDone > 0 && hostsTotal > 0;
 
   const matrixSummary = web?.matrix_summary ?? activeFetchedMatrix?.matrix_summary;
-  const sections = useMemo(() => {
+  const rawSections = useMemo(() => {
     const inlineSecs = safeArr<VisualWebsiteSection>(web?.sections);
-    return inlineSecs.length > 0 ? inlineSecs : safeArr<VisualWebsiteSection>(activeFetchedMatrix?.sections);
+    return inlineSecs.length > 0
+      ? inlineSecs
+      : safeArr<VisualWebsiteSection>(activeFetchedMatrix?.sections);
   }, [web?.sections, activeFetchedMatrix?.sections]);
-  const matrixItems = useMemo(
-    () => (inlineMatrixItems.length > 0 ? inlineMatrixItems : safeArr<VisualWebsiteMatrixItem>(activeFetchedMatrix?.matrix)),
+  const rawMatrixItems = useMemo(
+    () =>
+      inlineMatrixItems.length > 0
+        ? inlineMatrixItems
+        : safeArr<VisualWebsiteMatrixItem>(activeFetchedMatrix?.matrix),
     [inlineMatrixItems, activeFetchedMatrix?.matrix],
   );
-  const hasRichMatrix = Boolean(matrixSummary && matrixItems.length > 0);
+  const hasRichMatrix = Boolean(matrixSummary && rawMatrixItems.length > 0);
 
   const foundTag = WEBSITE_OUTCOME_TAGS.found;
   const missingTag = WEBSITE_OUTCOME_TAGS.missing;
   const unreachableTag = WEBSITE_OUTCOME_TAGS.unreachable;
 
+  const hintByKey = useMemo(
+    () => Object.fromEntries(DEFAULT_W1_CHECKPOINTS.map((c) => [c.key, c.hint])),
+    [],
+  );
+
+  // Build reverse metadata lookups from the conformity matrix & sections so Panel B's
+  // framework/section filters, checkpoint IDs, and labels still work even when legacy
+  // hub payloads omit check-level metadata (WV-06).
+  const checkMetaFromMatrix = useMemo(() => {
+    const map: Record<
+      string,
+      { section?: string; framework?: string; checkpointIds: string[]; description?: string }
+    > = {};
+    for (const sec of rawSections) {
+      for (const k of safeArr<string>(sec.w1_check_keys)) {
+        if (!map[k]) {
+          map[k] = { section: sec.id, framework: sec.framework, checkpointIds: [] };
+        } else {
+          if (!map[k].section) map[k].section = sec.id;
+          if (!map[k].framework && sec.framework) map[k].framework = sec.framework;
+        }
+      }
+    }
+    for (const item of rawMatrixItems) {
+      for (const k of safeArr<string>(item.w1_check_keys)) {
+        if (!map[k]) {
+          map[k] = {
+            section: item.section_id,
+            framework: item.framework,
+            checkpointIds: item.id ? [item.id] : [],
+            description: item.title,
+          };
+        } else {
+          if (!map[k].section && item.section_id) map[k].section = item.section_id;
+          if (!map[k].framework && item.framework) map[k].framework = item.framework;
+          if (item.id && !map[k].checkpointIds.includes(item.id)) {
+            map[k].checkpointIds.push(item.id);
+          }
+          if (!map[k].description && item.title) map[k].description = item.title;
+        }
+      }
+    }
+    return map;
+  }, [rawSections, rawMatrixItems]);
+
   const checkpoints = useMemo<VisualWebsiteCheckpoint[]>(() => {
     const rawCps = safeArr<VisualWebsiteCheckpoint>(web?.checkpoints);
     if (rawCps.length > 0) {
-      return rawCps;
+      return rawCps.map((cp) => {
+        const meta = checkMetaFromMatrix[cp.key];
+        const rawLabel = safeStr(cp.label).trim();
+        const isRawKeyLabel =
+          !rawLabel || rawLabel.toLowerCase() === cp.key.replace(/_/g, ' ').toLowerCase();
+        return {
+          ...cp,
+          label: isRawKeyLabel ? humanizeW1CheckKey(cp.key) : rawLabel,
+          section: cp.section || meta?.section,
+          framework: cp.framework || meta?.framework,
+          checkpoint_ids:
+            cp.checkpoint_ids && cp.checkpoint_ids.length > 0
+              ? cp.checkpoint_ids
+              : meta && meta.checkpointIds.length > 0
+                ? meta.checkpointIds
+                : undefined,
+          description: cp.description || hintByKey[cp.key] || meta?.description,
+        };
+      });
+    }
+    const matrixKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const sec of rawSections) {
+      for (const k of safeArr<string>(sec.w1_check_keys)) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          matrixKeys.push(k);
+        }
+      }
+    }
+    if (matrixKeys.length > 0) {
+      return matrixKeys.map((key) => {
+        const meta = checkMetaFromMatrix[key];
+        return {
+          key,
+          label: humanizeW1CheckKey(key),
+          section: meta?.section,
+          framework: meta?.framework,
+          checkpoint_ids:
+            meta && meta.checkpointIds.length > 0 ? meta.checkpointIds : undefined,
+          description: hintByKey[key] || meta?.description,
+          observed: 0,
+          not_observed: 0,
+          unassessable: 0,
+          not_applicable: 0,
+          observed_pct: 0,
+          not_observed_pct: 0,
+          unassessable_pct: 0,
+          not_applicable_pct: 0,
+        };
+      });
     }
     return DEFAULT_W1_CHECKPOINTS.map((c) => ({
       key: c.key,
@@ -203,7 +378,74 @@ export function WebsiteAuditVisualizer({
       unassessable_pct: 0,
       not_applicable_pct: 0,
     }));
-  }, [web?.checkpoints]);
+  }, [web?.checkpoints, rawSections, checkMetaFromMatrix, hintByKey]);
+
+  // Live per-check applicable compliance % (excluding not_applicable) used to join onto
+  // Panel A sections and Panel C automated rows whenever the static matrix returns null (WV-06, WV-07).
+  const liveObsByKey = useMemo(() => {
+    const out: Record<string, { obsPct: number; applicableCount: number }> = {};
+    if (!hasObservations) return out;
+    for (const cp of checkpoints) {
+      const obsCount = safeNum(cp.observed);
+      const notObsCount = safeNum(cp.not_observed);
+      const unassCount = safeNum(cp.unassessable);
+      const naCount = safeNum(cp.not_applicable);
+      const applicableTotal = obsCount + notObsCount + unassCount;
+      const rowTotal = applicableTotal + naCount;
+      if (applicableTotal > 0) {
+        out[cp.key] = {
+          obsPct: calcPct(obsCount, applicableTotal),
+          applicableCount: applicableTotal,
+        };
+      } else if (rowTotal === 0 && cp.observed_pct != null && Number.isFinite(Number(cp.observed_pct))) {
+        out[cp.key] = {
+          obsPct: safeNum(cp.observed_pct),
+          applicableCount: 0,
+        };
+      }
+    }
+    return out;
+  }, [checkpoints, hasObservations]);
+
+  const sections = useMemo<VisualWebsiteSection[]>(() => {
+    return rawSections.map((sec) => {
+      if (sec.avg_observed_pct != null && Number.isFinite(Number(sec.avg_observed_pct))) {
+        return sec;
+      }
+      const keys = safeArr<string>(sec.w1_check_keys);
+      const vals = keys
+        .map((k) => liveObsByKey[k]?.obsPct)
+        .filter((v): v is number => v != null && Number.isFinite(v));
+      if (vals.length === 0) return sec;
+      const avg = vals.reduce((sum, v) => sum + v, 0) / vals.length;
+      return { ...sec, avg_observed_pct: Math.round(avg * 100) / 100 };
+    });
+  }, [rawSections, liveObsByKey]);
+
+  const matrixItems = useMemo<VisualWebsiteMatrixItem[]>(() => {
+    return rawMatrixItems.map((item) => {
+      if (item.observed_pct != null && Number.isFinite(Number(item.observed_pct))) {
+        return item;
+      }
+      const keys = safeArr<string>(item.w1_check_keys);
+      const entries = keys
+        .map((k) => liveObsByKey[k])
+        .filter((e): e is { obsPct: number; applicableCount: number } => Boolean(e));
+      if (entries.length === 0) return item;
+      const avg = entries.reduce((sum, e) => sum + e.obsPct, 0) / entries.length;
+      const maxApplicable = Math.max(...entries.map((e) => e.applicableCount));
+      return {
+        ...item,
+        observed_pct: Math.round(avg * 100) / 100,
+        applicable_hosts_assessed:
+          item.applicable_hosts_assessed != null
+            ? item.applicable_hosts_assessed
+            : maxApplicable > 0
+              ? maxApplicable
+              : item.applicable_hosts_assessed,
+      };
+    });
+  }, [rawMatrixItems, liveObsByKey]);
 
   const sectionById = useMemo(
     () => Object.fromEntries(sections.map((s) => [s.id, s])),
@@ -291,18 +533,20 @@ export function WebsiteAuditVisualizer({
       .sort((a, b) => b[1] - a[1]);
   }, [web?.reasons]);
 
-  const hintByKey = useMemo(
-    () => Object.fromEntries(DEFAULT_W1_CHECKPOINTS.map((c) => [c.key, c.hint])),
-    [],
-  );
-
   const hasAnyNotApplicable = useMemo(
     () => checkpoints.some((cp) => (cp.not_applicable ?? 0) > 0),
     [checkpoints],
   );
 
   const handleSelectSection = (secId: string) => {
-    setSelectedSectionId((prev) => (prev === secId ? 'all' : secId));
+    const nextSec = selectedSectionId === secId ? 'all' : secId;
+    setSelectedSectionId(nextSec);
+    if (nextSec !== 'all' && frameworkFilter !== 'all') {
+      const sec = sectionById[nextSec];
+      if (sec && classifyFramework(sec.framework) !== frameworkFilter) {
+        setFrameworkFilter('all');
+      }
+    }
     setShowAllMatrix(false);
   };
 
@@ -553,6 +797,7 @@ export function WebsiteAuditVisualizer({
           <div className="pv-w1-filters" role="group" aria-label="Filter automated checks by section">
             <button
               type="button"
+              aria-pressed={selectedSectionId === 'all' && frameworkFilter === 'all'}
               className={`btn btn-xs ${selectedSectionId === 'all' && frameworkFilter === 'all' ? 'btn-primary' : 'btn-ghost'}`}
               onClick={() => {
                 setSelectedSectionId('all');
@@ -565,6 +810,7 @@ export function WebsiteAuditVisualizer({
               <button
                 key={sec.id}
                 type="button"
+                aria-pressed={selectedSectionId === sec.id}
                 className={`btn btn-xs ${selectedSectionId === sec.id ? 'btn-primary' : 'btn-ghost'}`}
                 onClick={() => handleSelectSection(sec.id)}
               >
@@ -586,16 +832,38 @@ export function WebsiteAuditVisualizer({
         {visibleCheckpoints.length > 0 ? (
           <div className="pv-gigw-chart" onMouseLeave={() => setHoveredCell(null)}>
             {visibleCheckpoints.map((cp) => {
-              const isRowHovered = hoveredCell?.key === cp.key;
+              const isRowHovered = activeCell?.key === cp.key;
               const obsCount = safeNum(cp.observed);
               const notObsCount = safeNum(cp.not_observed);
               const unassCount = safeNum(cp.unassessable);
               const naCount = safeNum(cp.not_applicable);
-              const rowTotal = obsCount + notObsCount + unassCount + naCount;
-              const obsPct = rowTotal > 0 ? calcPct(obsCount, rowTotal) : safeNum(cp.observed_pct);
-              const notObsPct = rowTotal > 0 ? calcPct(notObsCount, rowTotal) : safeNum(cp.not_observed_pct);
-              const unassPct = rowTotal > 0 ? calcPct(unassCount, rowTotal) : safeNum(cp.unassessable_pct);
-              const naPct = rowTotal > 0 ? calcPct(naCount, rowTotal) : safeNum(cp.not_applicable_pct);
+              const applicableTotal = obsCount + notObsCount + unassCount;
+              const rowTotal = applicableTotal + naCount;
+              // Stacked bar segment widths share the total-host denominator so segments sum to 100%.
+              const barObsPct = rowTotal > 0 ? calcPct(obsCount, rowTotal) : safeNum(cp.observed_pct);
+              const barNotObsPct =
+                rowTotal > 0 ? calcPct(notObsCount, rowTotal) : safeNum(cp.not_observed_pct);
+              const barUnassPct =
+                rowTotal > 0 ? calcPct(unassCount, rowTotal) : safeNum(cp.unassessable_pct);
+              const barNaPct =
+                rowTotal > 0 ? calcPct(naCount, rowTotal) : safeNum(cp.not_applicable_pct);
+              // Headline compliance % excludes exempt/not_applicable hosts (WV-07).
+              const hasApplicable = applicableTotal > 0;
+              const applicableObsPct = hasApplicable
+                ? calcPct(obsCount, applicableTotal)
+                : rowTotal === 0
+                  ? safeNum(cp.observed_pct)
+                  : null;
+              const applicableNotObsPct = hasApplicable
+                ? calcPct(notObsCount, applicableTotal)
+                : rowTotal === 0
+                  ? safeNum(cp.not_observed_pct)
+                  : 0;
+              const applicableUnassPct = hasApplicable
+                ? calcPct(unassCount, applicableTotal)
+                : rowTotal === 0
+                  ? safeNum(cp.unassessable_pct)
+                  : 0;
               const cpHint =
                 cp.description || hintByKey[cp.key] || 'Checked on landing page and linked public pages';
               const cpIds = cp.checkpoint_ids && cp.checkpoint_ids.length > 0 ? cp.checkpoint_ids : null;
@@ -616,24 +884,26 @@ export function WebsiteAuditVisualizer({
                       </div>
                       {hasObservations && rowTotal > 0 ? (
                         <div className="pv-tooltip-row tabular">
-                          <span className={hoveredCell?.segment === 'observed' ? 'is-emph' : ''}>
-                            {foundTag.label}: {obsCount.toLocaleString('en-IN')} ({fmtPct(obsPct)})
+                          <span className={activeCell?.segment === 'observed' ? 'is-emph' : ''}>
+                            {foundTag.label}: {obsCount.toLocaleString('en-IN')} (
+                            {applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}
+                            {naCount > 0 && hasApplicable ? ' of applicable' : ''})
                           </span>
                           <span>·</span>
-                          <span className={hoveredCell?.segment === 'not_observed' ? 'is-emph' : ''}>
+                          <span className={activeCell?.segment === 'not_observed' ? 'is-emph' : ''}>
                             {missingTag.label}: {notObsCount.toLocaleString('en-IN')} (
-                            {fmtPct(notObsPct)})
+                            {fmtPct(applicableNotObsPct)})
                           </span>
                           <span>·</span>
-                          <span className={hoveredCell?.segment === 'unassessable' ? 'is-emph' : ''}>
+                          <span className={activeCell?.segment === 'unassessable' ? 'is-emph' : ''}>
                             {unreachableTag.label}: {unassCount.toLocaleString('en-IN')} (
-                            {fmtPct(unassPct)})
+                            {fmtPct(applicableUnassPct)})
                           </span>
                           {naCount > 0 ? (
                             <>
                               <span>·</span>
-                              <span className={hoveredCell?.segment === 'not_applicable' ? 'is-emph' : ''}>
-                                Exempt/N/A: {naCount.toLocaleString('en-IN')} ({fmtPct(naPct)})
+                              <span className={activeCell?.segment === 'not_applicable' ? 'is-emph' : ''}>
+                                Exempt/N/A: {naCount.toLocaleString('en-IN')} ({fmtPct(barNaPct)} of all)
                               </span>
                             </>
                           ) : null}
@@ -655,94 +925,100 @@ export function WebsiteAuditVisualizer({
                     <div
                       className="pv-gigw-track"
                       role="group"
-                      aria-label={`${cp.label}: ${fmtPct(obsPct)} ${foundTag.label}, ${fmtPct(notObsPct)} ${missingTag.label}, ${fmtPct(unassPct)} ${unreachableTag.label}${naCount > 0 ? `, ${fmtPct(naPct)} exempt or N/A` : ''}`}
+                      aria-label={`${cp.label}: ${applicableObsPct != null ? `${fmtPct(applicableObsPct)} ${foundTag.label}` : 'all exempt or N/A'}, ${fmtPct(applicableNotObsPct)} ${missingTag.label}, ${fmtPct(applicableUnassPct)} ${unreachableTag.label}${naCount > 0 ? `, ${fmtPct(barNaPct)} exempt or N/A of all hosts` : ''}`}
                     >
                       {obsCount > 0 ? (
                         <button
                           type="button"
-                          className={`pv-gigw-seg pv-gigw-seg--obs${hoveredCell?.key === cp.key && hoveredCell.segment === 'observed' ? ' is-active' : ''}`}
-                          style={{ width: `${obsPct}%` }}
+                          aria-pressed={pinnedCell?.key === cp.key && pinnedCell.segment === 'observed'}
+                          className={`pv-gigw-seg pv-gigw-seg--obs${activeCell?.key === cp.key && activeCell.segment === 'observed' ? ' is-active' : ''}`}
+                          style={{ width: `${barObsPct}%` }}
                           onPointerEnter={(e) => {
                             if (e.pointerType === 'mouse') {
                               setHoveredCell({ key: cp.key, segment: 'observed' });
                             }
                           }}
-                          onClick={() =>
-                            setHoveredCell((prev) =>
-                              prev?.key === cp.key && prev.segment === 'observed'
-                                ? null
-                                : { key: cp.key, segment: 'observed' },
-                            )
-                          }
+                          onClick={() => togglePinnedCell({ key: cp.key, segment: 'observed' })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              clearCellSelection();
+                            }
+                          }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${foundTag.label}: ${obsCount} hosts (${fmtPct(obsPct)})`}
+                          aria-label={`${cp.label} ${foundTag.label}: ${obsCount} hosts (${applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}${naCount > 0 ? ' of applicable' : ''})`}
                         />
                       ) : null}
                       {notObsCount > 0 ? (
                         <button
                           type="button"
-                          className={`pv-gigw-seg pv-gigw-seg--notobs${hoveredCell?.key === cp.key && hoveredCell.segment === 'not_observed' ? ' is-active' : ''}`}
-                          style={{ width: `${notObsPct}%` }}
+                          aria-pressed={
+                            pinnedCell?.key === cp.key && pinnedCell.segment === 'not_observed'
+                          }
+                          className={`pv-gigw-seg pv-gigw-seg--notobs${activeCell?.key === cp.key && activeCell.segment === 'not_observed' ? ' is-active' : ''}`}
+                          style={{ width: `${barNotObsPct}%` }}
                           onPointerEnter={(e) => {
                             if (e.pointerType === 'mouse') {
                               setHoveredCell({ key: cp.key, segment: 'not_observed' });
                             }
                           }}
-                          onClick={() =>
-                            setHoveredCell((prev) =>
-                              prev?.key === cp.key && prev.segment === 'not_observed'
-                                ? null
-                                : { key: cp.key, segment: 'not_observed' },
-                            )
-                          }
+                          onClick={() => togglePinnedCell({ key: cp.key, segment: 'not_observed' })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              clearCellSelection();
+                            }
+                          }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'not_observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${missingTag.label}: ${notObsCount} hosts (${fmtPct(notObsPct)})`}
+                          aria-label={`${cp.label} ${missingTag.label}: ${notObsCount} hosts (${fmtPct(applicableNotObsPct)}${naCount > 0 ? ' of applicable' : ''})`}
                         />
                       ) : null}
                       {unassCount > 0 ? (
                         <button
                           type="button"
-                          className={`pv-gigw-seg pv-gigw-seg--unass${hoveredCell?.key === cp.key && hoveredCell.segment === 'unassessable' ? ' is-active' : ''}`}
-                          style={{ width: `${unassPct}%` }}
+                          aria-pressed={
+                            pinnedCell?.key === cp.key && pinnedCell.segment === 'unassessable'
+                          }
+                          className={`pv-gigw-seg pv-gigw-seg--unass${activeCell?.key === cp.key && activeCell.segment === 'unassessable' ? ' is-active' : ''}`}
+                          style={{ width: `${barUnassPct}%` }}
                           onPointerEnter={(e) => {
                             if (e.pointerType === 'mouse') {
                               setHoveredCell({ key: cp.key, segment: 'unassessable' });
                             }
                           }}
-                          onClick={() =>
-                            setHoveredCell((prev) =>
-                              prev?.key === cp.key && prev.segment === 'unassessable'
-                                ? null
-                                : { key: cp.key, segment: 'unassessable' },
-                            )
-                          }
+                          onClick={() => togglePinnedCell({ key: cp.key, segment: 'unassessable' })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              clearCellSelection();
+                            }
+                          }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'unassessable' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${unreachableTag.label}: ${unassCount} hosts (${fmtPct(unassPct)})`}
+                          aria-label={`${cp.label} ${unreachableTag.label}: ${unassCount} hosts (${fmtPct(applicableUnassPct)}${naCount > 0 ? ' of applicable' : ''})`}
                         />
                       ) : null}
                       {naCount > 0 ? (
                         <button
                           type="button"
-                          className={`pv-gigw-seg pv-gigw-seg--na${hoveredCell?.key === cp.key && hoveredCell.segment === 'not_applicable' ? ' is-active' : ''}`}
-                          style={{ width: `${naPct}%` }}
+                          aria-pressed={
+                            pinnedCell?.key === cp.key && pinnedCell.segment === 'not_applicable'
+                          }
+                          className={`pv-gigw-seg pv-gigw-seg--na${activeCell?.key === cp.key && activeCell.segment === 'not_applicable' ? ' is-active' : ''}`}
+                          style={{ width: `${barNaPct}%` }}
                           onPointerEnter={(e) => {
                             if (e.pointerType === 'mouse') {
                               setHoveredCell({ key: cp.key, segment: 'not_applicable' });
                             }
                           }}
-                          onClick={() =>
-                            setHoveredCell((prev) =>
-                              prev?.key === cp.key && prev.segment === 'not_applicable'
-                                ? null
-                                : { key: cp.key, segment: 'not_applicable' },
-                            )
-                          }
+                          onClick={() => togglePinnedCell({ key: cp.key, segment: 'not_applicable' })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              clearCellSelection();
+                            }
+                          }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'not_applicable' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} exempt or not applicable: ${naCount} hosts (${fmtPct(naPct)})`}
+                          aria-label={`${cp.label} exempt or not applicable: ${naCount} hosts (${fmtPct(barNaPct)} of all)`}
                         />
                       ) : null}
                     </div>
@@ -759,9 +1035,16 @@ export function WebsiteAuditVisualizer({
                     </div>
                   )}
 
-                  <div className="pv-gigw-val tabular">
-                    <strong>{fmtPct(obsPct)}</strong>
-                    <span>{foundTag.label}</span>
+                  <div
+                    className="pv-gigw-val tabular"
+                    title={
+                      naCount > 0 && hasApplicable && applicableObsPct != null
+                        ? `${fmtPct(applicableObsPct)} of ${applicableTotal.toLocaleString('en-IN')} applicable hosts (${naCount.toLocaleString('en-IN')} exempt/N/A excluded)`
+                        : undefined
+                    }
+                  >
+                    <strong>{applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}</strong>
+                    <span>{applicableObsPct != null ? foundTag.label : 'Exempt/N/A'}</span>
                   </div>
                 </div>
               );
@@ -797,30 +1080,43 @@ export function WebsiteAuditVisualizer({
             <div className="pv-reason-pills" onMouseLeave={() => setHoveredReason(null)}>
               {reasonEntries.map(([key, count]) => {
                 const shareOfHosts = calcPct(count, Math.max(1, hostsTotal));
-                const shareOfUnass = calcPct(count, Math.max(1, hostsUnassessable));
+                const isObservedSubpageReason =
+                  key === 'contact_unavailable' || key === 'rti_unavailable';
+                const showUnassShare = !isObservedSubpageReason && hostsUnassessable > 0;
+                const shareOfUnass = showUnassShare
+                  ? calcPct(count, hostsUnassessable)
+                  : null;
                 return (
-                  <span
+                  <button
                     key={key}
-                    className="pv-reason-pill tabular"
-                    tabIndex={0}
-                    role="note"
+                    type="button"
+                    aria-pressed={pinnedReason === key}
+                    className={`pv-reason-pill tabular${activeReason === key ? ' is-active' : ''}`}
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setHoveredReason(key);
                     }}
-                    onClick={() => setHoveredReason((prev) => (prev === key ? null : key))}
+                    onClick={() => togglePinnedReason(key)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        clearReasonSelection();
+                      }
+                    }}
                     onFocus={() => setHoveredReason(key)}
                     onBlur={() => setHoveredReason(null)}
                   >
-                    {hoveredReason === key ? (
+                    {activeReason === key ? (
                       <span className="pv-tooltip pv-tooltip--pill" role="tooltip">
                         {formatReasonLabel(key)}: {count.toLocaleString('en-IN')} hosts (
-                        {fmtPct(shareOfHosts)} of total · {fmtPct(shareOfUnass)} of{' '}
-                        {unreachableTag.label.toLowerCase()})
+                        {fmtPct(shareOfHosts)} of total
+                        {shareOfUnass != null
+                          ? ` · ${fmtPct(shareOfUnass)} of ${unreachableTag.label.toLowerCase()}`
+                          : ''}
+                        )
                       </span>
                     ) : null}
                     <span>{formatReasonLabel(key)}</span>
                     <strong>{count.toLocaleString('en-IN')}</strong>
-                  </span>
+                  </button>
                 );
               })}
             </div>
@@ -868,9 +1164,9 @@ export function WebsiteAuditVisualizer({
                 automated checks, and legal caveats.
               </p>
             </div>
-            {safeInternalPath(web?.matrix_endpoint) ? (
+            {matrixEndpoint ? (
               <a
-                href={safeInternalPath(web?.matrix_endpoint)!}
+                href={matrixEndpoint}
                 className="inline-link pv-matrix-json-link"
               >
                 Raw matrix JSON
@@ -922,7 +1218,14 @@ export function WebsiteAuditVisualizer({
                 aria-label="Filter by conformity section"
                 value={selectedSectionId}
                 onChange={(e) => {
-                  setSelectedSectionId(e.target.value);
+                  const nextSec = e.target.value;
+                  setSelectedSectionId(nextSec);
+                  if (nextSec !== 'all' && frameworkFilter !== 'all') {
+                    const sec = sectionById[nextSec];
+                    if (sec && classifyFramework(sec.framework) !== frameworkFilter) {
+                      setFrameworkFilter('all');
+                    }
+                  }
                   setShowAllMatrix(false);
                 }}
               >

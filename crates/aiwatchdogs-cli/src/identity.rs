@@ -10,8 +10,9 @@ use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use aiwatchdogs_core::constants::{
     is_generic_agent_handle as core_is_generic_agent_handle, is_reserved_handle, is_valid_handle,
@@ -23,6 +24,8 @@ use unicode_normalization::UnicodeNormalization;
 
 const MAX_HANDLE_LEN: usize = 32;
 const MAX_CONFIG_BYTES: u64 = 131_072;
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 65_536;
 
 static NON_SLUG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9-]+").expect("valid NON_SLUG_RE"));
@@ -209,18 +212,85 @@ pub fn parse_gh_auth_status_user(output: &str) -> Option<String> {
     accounts.into_iter().next().map(|(u, _)| u)
 }
 
-fn read_gh_cli_auth_user() -> Option<String> {
-    let output = Command::new("gh")
-        .args(["auth", "status", "--hostname", "github.com"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+/// Execute a short-lived local subprocess with an explicit wall-clock deadline and bounded
+/// stdout/stderr collection, killing the child if it exceeds `timeout`.
+pub(crate) fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_reader = stdout_pipe.map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut r)
+                .take(MAX_SUBPROCESS_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes only briefly if needed; dropping pipe closes our end.
+            buf
+        })
+    });
+    let stderr_reader = stderr_pipe.map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut r)
+                .take(MAX_SUBPROCESS_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some((status, stdout, stderr))
+}
+
+fn read_gh_cli_auth_user() -> Option<String> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "status", "--hostname", "github.com"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1");
+    let (_status, stdout_bytes, stderr_bytes) =
+        run_command_with_timeout(cmd, SUBPROCESS_TIMEOUT, true)?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let combined = format!("{stdout}\n{stderr}");
     parse_gh_auth_status_user(&combined)
 }
@@ -348,21 +418,16 @@ fn read_git_config_files(key: &str) -> String {
 }
 
 fn run_git_config_cmd(args: &[&str]) -> String {
-    let Ok(output) = Command::new("git")
-        .arg("config")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let mut cmd = Command::new("git");
+    cmd.arg("config").args(args).env("GIT_TERMINAL_PROMPT", "0");
+    let Some((status, stdout_bytes, _)) = run_command_with_timeout(cmd, SUBPROCESS_TIMEOUT, false)
     else {
         return String::new();
     };
-    if !output.status.success() {
+    if !status.success() {
         return String::new();
     }
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    String::from_utf8_lossy(&stdout_bytes).trim().to_string()
 }
 
 fn read_git_config(key: &str) -> String {
@@ -377,15 +442,7 @@ fn read_git_config(key: &str) -> String {
     read_git_config_files(key)
 }
 
-/// Detect the contributor's public GitHub username using ONLY non-secret local signals.
-///
-/// Priority order:
-/// 1. Explicit non-secret env vars (`AIWATCHDOGS_GITHUB_USER`, `GITHUB_USER`, `GITHUB_USERNAME`, `GH_USER`, `GITHUB_ACTOR`)
-/// 2. `git config github.user`
-/// 3. `gh auth status --hostname github.com`
-/// 4. `git config user.email` matching `users.noreply.github.com`
-/// 5. `git config user.name` (slugified, excluding agent/sandbox placeholders)
-pub fn detect_github_handle() -> Option<(String, String)> {
+fn detect_github_handle_blocking() -> Option<(String, String)> {
     for var_name in GITHUB_ENV_VARS {
         if let Ok(raw_env) = env::var(var_name) {
             let trimmed = raw_env.trim();
@@ -427,6 +484,35 @@ pub fn detect_github_handle() -> Option<(String, String)> {
     }
 
     None
+}
+
+/// Detect the contributor's public GitHub username using ONLY non-secret local signals.
+///
+/// Priority order:
+/// 1. Explicit non-secret env vars (`AIWATCHDOGS_GITHUB_USER`, `GITHUB_USER`, `GITHUB_USERNAME`, `GH_USER`, `GITHUB_ACTOR`)
+/// 2. `git config github.user`
+/// 3. `gh auth status --hostname github.com`
+/// 4. `git config user.email` matching `users.noreply.github.com`
+/// 5. `git config user.name` (slugified, excluding agent/sandbox placeholders)
+///
+/// Uses `tokio::task::block_in_place` when called synchronously on a multi-threaded Tokio worker
+/// so bounded subprocess waits never starve async tasks.
+pub fn detect_github_handle() -> Option<(String, String)> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(detect_github_handle_blocking);
+        }
+    }
+    detect_github_handle_blocking()
+}
+
+/// Async version of [`detect_github_handle`] that offloads bounded `git`/`gh` subprocess
+/// execution onto Tokio's blocking pool.
+pub async fn detect_github_handle_async() -> Option<(String, String)> {
+    tokio::task::spawn_blocking(detect_github_handle_blocking)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn random_hex_bytes(n_bytes: usize) -> String {
@@ -534,6 +620,50 @@ mod tests {
         assert_eq!(
             extract_github_noreply_user(&parse_git_config_value(gitcfg, "user.email")).as_deref(),
             Some("civic-user")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cl17_run_command_with_timeout_kills_hanging_child_and_captures_short_output() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf hello-id"]);
+        let (st, out, _err) =
+            run_command_with_timeout(ok_cmd, Duration::from_secs(2), true).expect("short cmd");
+        assert!(st.success());
+        assert_eq!(String::from_utf8_lossy(&out), "hello-id");
+
+        let start = Instant::now();
+        let mut hang_cmd = Command::new("sleep");
+        hang_cmd.arg("5");
+        let res = run_command_with_timeout(hang_cmd, Duration::from_millis(120), true);
+        let elapsed = start.elapsed();
+        assert!(
+            res.is_none(),
+            "CL-17: hanging subprocess must return None on timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "CL-17: child should be killed promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn cl17_detect_github_handle_async_offloads_cleanly() {
+        let _guard =
+            crate::test_env::EnvGuard::set(&[("AIWATCHDOGS_GITHUB_USER", Some("civic-async-u"))]);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let detected = rt.block_on(detect_github_handle_async());
+        assert_eq!(
+            detected,
+            Some((
+                "civic-async-u".to_string(),
+                "env AIWATCHDOGS_GITHUB_USER".to_string()
+            ))
         );
     }
 }

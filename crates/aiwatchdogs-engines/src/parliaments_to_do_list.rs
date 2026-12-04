@@ -10,7 +10,9 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{scrub_pii, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
+};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -99,6 +101,8 @@ static ALPHA_4_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{4,}").expect("valid static regex"));
 static SUBJ_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9]{4,}").expect("valid static regex"));
+static ANSWER_HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)ANSWER").expect("valid static regex"));
 
 const DEPT_WITHOUT_MINISTRY_PREFIX: &[&str] = &["atomic energy", "space"];
 
@@ -135,7 +139,7 @@ fn neutral_text(text: &str) -> String {
         }
     }
     out.push_str(&src[last..]);
-    out
+    sanitize_external_neutrality_text(&out)
 }
 
 fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
@@ -215,8 +219,21 @@ fn normalize_recorded_status(raw_status: &str) -> String {
     if text.is_empty() {
         return "unknown".to_string();
     }
-    if text == "PENDING" || text == "P" || text.contains("PENDING") {
-        return "pending".to_string();
+    // Check partly-implemented and dropped BEFORE substring "PENDING" so statuses like
+    // "PARTLY IMPLEMENTED (PENDING)" or "DROPPED (PENDING CONFIRMATION)" are classified accurately.
+    if matches!(
+        text.as_str(),
+        "PARTLY IMPLEMENTED" | "PIMP" | "PARTIALLY IMPLEMENTED" | "PARTLY FULFILLED" | "PARTIAL"
+    ) || (text.contains("PART")
+        && (text.contains("IMPL") || text.contains("FULF"))
+        && !text.contains("NOT PART"))
+    {
+        return "partly_implemented".to_string();
+    }
+    if matches!(text.as_str(), "DROPPED" | "DROP" | "DRP")
+        || (text.contains("DROP") && !text.contains("NOT DROP"))
+    {
+        return "dropped".to_string();
     }
     if matches!(
         text.as_str(),
@@ -224,18 +241,15 @@ fn normalize_recorded_status(raw_status: &str) -> String {
     ) {
         return "fully_implemented".to_string();
     }
-    if matches!(
-        text.as_str(),
-        "PARTLY IMPLEMENTED" | "PIMP" | "PARTIALLY IMPLEMENTED" | "PARTLY FULFILLED" | "PARTIAL"
-    ) || (text.contains("PART") && (text.contains("IMPL") || text.contains("FULF")))
+    if text == "PENDING"
+        || text == "P"
+        || (text.contains("PENDING") && !text.contains("NOT PENDING"))
     {
-        return "partly_implemented".to_string();
-    }
-    if matches!(text.as_str(), "DROPPED" | "DROP" | "DRP") || text.contains("DROP") {
-        return "dropped".to_string();
+        return "pending".to_string();
     }
     let fallback = NON_ALNUM_SPACE_RE
         .replace_all(&text.to_lowercase(), "_")
+        .replace(' ', "_")
         .trim_matches('_')
         .to_string();
     if fallback.is_empty() {
@@ -445,12 +459,10 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         if compact.is_empty() {
             continue;
         }
-        let upper = compact.to_uppercase();
-        if let Some(ans_byte_idx) = upper.find("ANSWER") {
+        if let Some(m) = ANSWER_HEADING_RE.find(&compact) {
             if best_text.is_empty() {
                 best_page = page_num;
-                let char_start = upper[..ans_byte_idx].chars().count();
-                best_text = compact.chars().skip(char_start).take(380).collect();
+                best_text = compact[m.start()..].chars().take(380).collect();
             }
         } else if best_text.is_empty() && !subj_tokens.is_empty() {
             let low = compact.to_lowercase();
@@ -710,7 +722,25 @@ fn safe_http_url(val: Option<&Value>) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    validate_safe_http_url_opts(&s, false, false, 2048).ok()
+    validate_safe_http_url_opts(&s, true, false, 2048).ok()
+}
+
+fn non_empty_sha_lower(val: Option<&Value>) -> Option<String> {
+    let s = val_to_str(val).trim().to_lowercase();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn is_placeholder_extension_text(s: &str) -> bool {
+    let low = s.trim().to_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "null" | "none" | "na" | "n/a" | "nil" | "-" | "--" | "—" | "–" | "not applicable"
+        )
 }
 
 fn extract_int_opt(val: Option<&Value>) -> i64 {
@@ -779,8 +809,17 @@ fn select_matching_assurance_rows<'a>(
     let mut fallback_matches: Vec<&'a Record> = Vec::new();
 
     for row in primary_rows {
-        let is_rs_row = row.contains_key("oassuNo") && !row.contains_key("assuNo");
-        let is_ls_row = row.contains_key("assuNo") && !row.contains_key("oassuNo");
+        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
+        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
+        let row_ls_num = extract_int_opt(row.get("loksabha"));
+        let row_house_raw = val_to_str(row.get("house").or_else(|| row.get("house_code")))
+            .trim()
+            .to_uppercase();
+        let is_rs_row =
+            (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA");
+        let is_ls_row = (has_assu && !has_oassu)
+            || matches!(row_house_raw.as_str(), "LS" | "LOK SABHA")
+            || (!has_oassu && row_ls_num > 0);
 
         if house_code == "RS" || (house_code.is_empty() && is_rs_row) {
             if is_ls_row {
@@ -844,7 +883,8 @@ fn select_matching_assurance_rows<'a>(
         }
     }
 
-    let matched = if !exact_matches.is_empty() {
+    let used_fallback = exact_matches.is_empty();
+    let matched = if !used_fallback {
         exact_matches
     } else {
         fallback_matches
@@ -886,6 +926,20 @@ fn select_matching_assurance_rows<'a>(
         })
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Fail closed if fallback matching produced a tied top score across rows with conflicting statuses.
+    if used_fallback && ranked.len() > 1 {
+        let top_neg_score = ranked[0].0;
+        let top_status = normalize_recorded_status(&val_to_str(ranked[0].2.get("status")));
+        let has_conflicting_tie = ranked[1..].iter().any(|&(ns, _, rec)| {
+            (ns - top_neg_score).abs() < 1e-9 && {
+                let st = normalize_recorded_status(&val_to_str(rec.get("status")));
+                st != "unknown" && top_status != "unknown" && st != top_status
+            }
+        });
+        if has_conflicting_tie {
+            return (None, Vec::new());
+        }
+    }
     let best = ranked[0].2;
     (Some(best), matched)
 }
@@ -941,7 +995,8 @@ fn evaluate_assurance(
     }
 
     if recorded_status == "dropped" {
-        let severity = if days_elapsed.is_some_and(|de| de > HIGH_PENDING_DAYS) {
+        let closed_elapsed = fulfillment_days.or(days_elapsed);
+        let severity = if closed_elapsed.is_some_and(|de| de > HIGH_PENDING_DAYS) {
             Severity::Medium
         } else {
             Severity::Low
@@ -1030,27 +1085,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .or_else(|| safe_http_url(ctx.get("source_landing_page")))
         .unwrap_or_else(|| "https://sansad.in".to_string());
 
-    let expected_sha = {
-        let s = val_to_str(ctx.get("expected_sha256")).trim().to_lowercase();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    };
-    let expected_sec_sha = {
-        let s = val_to_str(
-            ctx.get("secondary_expected_sha256")
-                .or_else(|| ctx.get("secondary_sha256")),
-        )
-        .trim()
-        .to_lowercase();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    };
+    let expected_sha = non_empty_sha_lower(ctx.get("expected_sha256"));
+    let observed_sha = non_empty_sha_lower(ctx.get("observed_sha256"));
+    let expected_sec_sha = non_empty_sha_lower(ctx.get("secondary_expected_sha256"));
+    let ctx_sec_sha = non_empty_sha_lower(ctx.get("secondary_sha256"));
+    let observed_sec_sha = non_empty_sha_lower(ctx.get("secondary_observed_sha256"));
     let official_publisher = {
         let s = val_to_str(ctx.get("official_publisher")).trim().to_string();
         if s.is_empty() {
@@ -1092,6 +1131,29 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "P6 unevaluable: artifact SHA-256 verification failed.".to_string(),
         );
     }
+    if let (Some(exp), Some(obs)) = (expected_sha.as_deref(), observed_sha.as_deref()) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("primary_sha256_mismatch"),
+                "P6 unevaluable: primary artifact observed SHA-256 does not match expected_sha256."
+                    .to_string(),
+            );
+        }
+    }
+    if let (Some(exp), Some(obs)) = (
+        expected_sec_sha.as_deref(),
+        observed_sec_sha.as_deref().or(ctx_sec_sha.as_deref()),
+    ) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("secondary_sha256_mismatch"),
+                "P6 unevaluable: secondary artifact observed SHA-256 does not match secondary_expected_sha256."
+                    .to_string(),
+            );
+        }
+    }
 
     let spec_ref = val_to_str(spec.get("assurance_ref")).trim().to_string();
     if records.is_empty() || spec_opt.is_none() || spec_ref.is_empty() {
@@ -1104,6 +1166,30 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let (primary_rows, secondary_pages, sec_sha_from_recs) = split_primary_and_secondary(records);
+    let pri_sha_from_recs = primary_rows
+        .iter()
+        .find_map(|r| non_empty_sha_lower(r.get("observed_sha256").or_else(|| r.get("sha256"))));
+    if let (Some(exp), Some(obs)) = (expected_sha.as_deref(), pri_sha_from_recs.as_deref()) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("primary_sha256_mismatch"),
+                "P6 unevaluable: primary record SHA-256 does not match expected_sha256."
+                    .to_string(),
+            );
+        }
+    }
+    if let (Some(exp), Some(obs)) = (expected_sec_sha.as_deref(), sec_sha_from_recs.as_deref()) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("secondary_sha256_mismatch"),
+                "P6 unevaluable: secondary record SHA-256 does not match secondary_expected_sha256."
+                    .to_string(),
+            );
+        }
+    }
+    let resolved_pri_sha = observed_sha.or(expected_sha).or(pri_sha_from_recs);
     let (row_opt, all_matched) = select_matching_assurance_rows(&primary_rows, spec);
     let Some(row) = row_opt else {
         return make_uneval(
@@ -1117,9 +1203,15 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let house_code = {
         let s = val_to_str(spec.get("house_code")).trim().to_uppercase();
+        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
+        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
+        let row_house_raw = val_to_str(row.get("house").or_else(|| row.get("house_code")))
+            .trim()
+            .to_uppercase();
         if !s.is_empty() {
             s
-        } else if row.contains_key("oassuNo") && !row.contains_key("assuNo") {
+        } else if (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA")
+        {
             "RS".to_string()
         } else {
             "LS".to_string()
@@ -1327,7 +1419,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &val_to_str(row.get("extUpto").or_else(|| row.get("egranted"))),
             Some(32),
         );
-        if s.is_empty() {
+        if is_placeholder_extension_text(&s) {
             None
         } else {
             Some(s)
@@ -1406,25 +1498,22 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .or(ir_extracted_date)
             .or_else(|| parse_remarks_date(remarks_clean.as_deref(), promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
-        if secondary_role == Some("implementation_report_pdf")
-            && ir_text_status == "readable_ir_pdf"
-            && !ir_excerpt.is_empty()
-        {
-            (
-                "readable_ir_pdf",
-                format!(
-                    "Partly implemented; Implementation Report PDF ({secondary_pdf_pages} page(s)) reports: {ir_excerpt}"
-                ),
-            )
-        } else if secondary_role == Some("implementation_report_pdf")
-            && ir_text_status == "scanned_ir_pdf_no_text_layer"
-        {
-            (
-                "scanned_ir_pdf_no_text_layer",
-                format!(
-                    "Recorded as {raw_status}; linked Implementation Report PDF ({secondary_pdf_pages} page(s)) is a scanned image without a machine-readable text layer ({secondary_pdf_chars} chars extracted), and full fulfillment remains pending."
-                ),
-            )
+        if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
+            if ir_text_status == "readable_ir_pdf" && !ir_excerpt.is_empty() {
+                (
+                    "readable_ir_pdf",
+                    format!(
+                        "Partly implemented; Implementation Report PDF ({secondary_pdf_pages} page(s)) reports: {ir_excerpt}"
+                    ),
+                )
+            } else {
+                (
+                    "scanned_ir_pdf_no_text_layer",
+                    format!(
+                        "Recorded as {raw_status}; linked Implementation Report PDF ({secondary_pdf_pages} page(s)) is a scanned image without a machine-readable text layer ({secondary_pdf_chars} chars extracted), and full fulfillment remains pending."
+                    ),
+                )
+            }
         } else if let Some(ref imp) = imp_record_no {
             let date_clause = match (followup_date, fulfillment_days) {
                 (Some(fd), Some(fday)) => format!(
@@ -1438,6 +1527,25 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 "statement_ref_only",
                 format!(
                     "Partly implemented under Implementation Statement {imp}{date_clause}; full fulfillment remains pending and Digital Sansad does not attach a full-text follow-up transcript to this record."
+                ),
+            )
+        } else if ir_url.is_some()
+            || (secondary_role == Some("implementation_report_pdf") && secondary_pages.is_empty())
+        {
+            let link_desc = ir_url
+                .as_deref()
+                .or_else(|| (!secondary_url.is_empty()).then_some(secondary_url.as_str()))
+                .map(|u| format!(" ({u})"))
+                .unwrap_or_default();
+            let st_lbl = if raw_status.is_empty() {
+                "PIMP"
+            } else {
+                raw_status.as_str()
+            };
+            (
+                "ir_url_unloaded",
+                format!(
+                    "Recorded as {st_lbl} with official Implementation Report link{link_desc}; the PDF was not attached to this run for full-text extraction."
                 ),
             )
         } else {
@@ -1536,7 +1644,14 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     "Recorded as {st_lbl} under Implementation Statement {imp}{date_clause}; Digital Sansad lists the statement citation without attaching an inline answer transcript."
                 ),
             )
-        } else if let Some(ref iu) = ir_url {
+        } else if ir_url.is_some()
+            || (secondary_role == Some("implementation_report_pdf") && secondary_pages.is_empty())
+        {
+            let link_desc = ir_url
+                .as_deref()
+                .or_else(|| (!secondary_url.is_empty()).then_some(secondary_url.as_str()))
+                .map(|u| format!(" ({u})"))
+                .unwrap_or_default();
             let st_lbl = if raw_status.is_empty() {
                 "FIMP"
             } else {
@@ -1545,7 +1660,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             (
                 "ir_url_unloaded",
                 format!(
-                    "Recorded as {st_lbl} with official Implementation Report link ({iu}); the PDF was not attached to this run for full-text extraction."
+                    "Recorded as {st_lbl} with official Implementation Report link{link_desc}; the PDF was not attached to this run for full-text extraction."
                 ),
             )
         } else {
@@ -1619,16 +1734,28 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
     }
 
-    // Do NOT falsely clear when Implementation Report PDF is unloaded or status is unrecognized!
-    if !flagged
-        && (matches!(followup_text_status, "ir_url_unloaded" | "unknown_status")
-            || (recorded_status == "fully_implemented"
-                && secondary_role == Some("implementation_report_pdf")
-                && secondary_pdf_pages == 0))
+    // Fail closed when a configured Implementation Report PDF was not loaded (for both
+    // fully_implemented and partly_implemented) so unloaded PDFs never emit false accusations
+    // or contradictory 0-page IR citations.
+    if secondary_role == Some("implementation_report_pdf")
+        && secondary_pdf_pages == 0
+        && matches!(
+            recorded_status.as_str(),
+            "fully_implemented" | "partly_implemented"
+        )
     {
-        let reason = if followup_text_status == "ir_url_unloaded"
-            || secondary_role == Some("implementation_report_pdf")
-        {
+        return make_uneval(
+            meta,
+            Some("ir_pdf_unloaded"),
+            format!(
+                "P6 unevaluable ({assurance_ref}): Implementation Report PDF was configured for verification but 0 pages were loaded."
+            ),
+        );
+    }
+
+    // Do NOT falsely clear when Implementation Report PDF is unloaded or status is unrecognized!
+    if !flagged && matches!(followup_text_status, "ir_url_unloaded" | "unknown_status") {
+        let reason = if followup_text_status == "ir_url_unloaded" {
             "ir_pdf_unloaded"
         } else {
             "unknown_status"
@@ -1642,7 +1769,10 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
     }
 
-    let resolved_sec_sha = expected_sec_sha.or(sec_sha_from_recs);
+    let resolved_sec_sha = observed_sec_sha
+        .or(expected_sec_sha)
+        .or(ctx_sec_sha)
+        .or(sec_sha_from_recs);
     let source_locator = format!(
         "{house} {assurance_ref} ({})",
         if promise_date_iso.is_empty() {
@@ -1744,10 +1874,16 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         Some(1500),
     );
 
-    let primary_url = if retrieval_url.is_empty() {
-        portal_url.clone()
-    } else {
+    let has_retrieval_url = !retrieval_url.is_empty();
+    let primary_url = if has_retrieval_url {
         retrieval_url.clone()
+    } else {
+        portal_url.clone()
+    };
+    let primary_citation_sha = if has_retrieval_url {
+        resolved_pri_sha.clone()
+    } else {
+        None
     };
 
     let mut citations: Vec<Citation> = Vec::new();
@@ -1772,7 +1908,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         citations.push(Citation {
             source_url: Some(primary_url.clone()),
-            source_sha256: expected_sha.clone(),
+            source_sha256: primary_citation_sha.clone(),
             role: Some("original_promise".to_string()),
             excerpt: Some(original_promise.clone()),
             extra,
@@ -1874,7 +2010,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         citations.push(Citation {
             source_url: Some(primary_url.clone()),
-            source_sha256: expected_sha.clone(),
+            source_sha256: primary_citation_sha.clone(),
             role: Some("recorded_status".to_string()),
             excerpt: Some(clean_parliament_text(&status_parts.join(" | "), Some(400))),
             extra,
@@ -1884,8 +2020,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     // Citation 3: Follow-Up / Implementation Statement
     {
-        let is_ir_pdf =
-            secondary_role == Some("implementation_report_pdf") && !secondary_url.is_empty();
+        let is_ir_pdf = secondary_role == Some("implementation_report_pdf")
+            && !secondary_url.is_empty()
+            && secondary_pdf_pages > 0;
         let doc_title = if is_ir_pdf {
             format!("Rajya Sabha Implementation Report PDF ({assurance_ref})")
         } else if let Some(ref imp) = imp_record_no {
@@ -1917,19 +2054,15 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             source_url: Some(if is_ir_pdf {
                 secondary_url.clone()
             } else {
-                primary_url
+                primary_url.clone()
             }),
             source_sha256: if is_ir_pdf {
                 resolved_sec_sha
             } else {
-                expected_sha
+                primary_citation_sha.clone()
             },
             role: Some("follow_up_answer".to_string()),
-            page: if is_ir_pdf && secondary_pdf_pages > 0 {
-                Some(1)
-            } else {
-                None
-            },
+            page: if is_ir_pdf { Some(1) } else { None },
             excerpt: Some(followup_answer_clean.clone()),
             extra,
             ..Default::default()
@@ -2003,6 +2136,8 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         severity,
         anomaly_metrics: metrics,
         rule_triggered: rule_triggered.to_string(),
+        source_url: Some(primary_url),
+        artifact_sha256: primary_citation_sha,
         source_locator: Some(source_locator),
         citations,
         benign_explanations: BENIGN_EXPLANATIONS
@@ -2221,6 +2356,314 @@ mod tests {
         assert_eq!(
             out_f066.engine_meta.get("reason"),
             Some(&json!("followup_date_after_as_of_date"))
+        );
+    }
+
+    #[test]
+    fn ei05_fails_closed_on_observed_vs_expected_sha256_mismatch() {
+        let rows = vec![rec(json!({
+            "assuNo": "LS-SHA-1",
+            "status": "PENDING",
+            "date": "2024-01-01"
+        }))];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx.insert("expected_sha256".into(), json!("a".repeat(64)));
+        ctx.insert("observed_sha256".into(), json!("b".repeat(64)));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({"assurance_ref": "LS-SHA-1", "house_code": "LS", "ministry": "Health"}),
+        );
+        let out = run_p6(&rows, &ctx).expect("p6 primary sha mismatch");
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
+
+        let rows_sec = vec![
+            rec(json!({"assuNo": "LS-SHA-2", "status": "PENDING", "date": "2024-01-01"})),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "secondary_sha256": "c".repeat(64),
+                "raw_text": "ANSWER: Details will be laid."
+            })),
+        ];
+        let mut ctx_sec = Context::new();
+        ctx_sec.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_sec.insert("secondary_expected_sha256".into(), json!("d".repeat(64)));
+        ctx_sec.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "LS-SHA-2",
+                "house_code": "LS",
+                "ministry": "Health",
+                "secondary_role": "question_pdf"
+            }),
+        );
+        let out_sec = run_p6(&rows_sec, &ctx_sec).expect("p6 sec sha mismatch");
+        assert!(out_sec.leads.is_empty());
+        assert_eq!(out_sec.unevaluable_count, 1);
+        assert_eq!(
+            out_sec.engine_meta.get("reason"),
+            Some(&json!("secondary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn ei12_unloaded_ir_pdf_never_fabricates_missing_followup_reference() {
+        // Case 1: fully_implemented with secondary_role=implementation_report_pdf and 0 pages
+        // (and no row.irUrl) must fail closed as ir_pdf_unloaded, NOT flag missing_followup_reference.
+        let fimp_rows = vec![rec(json!({
+            "oassuNo": "RS-EI12-1",
+            "status": "FIMP",
+            "date": "2024-02-01"
+        }))];
+        let mut ctx1 = Context::new();
+        ctx1.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx1.insert(
+            "secondary_url".into(),
+            json!("https://sansad.in/getFile/ir-unloaded.pdf"),
+        );
+        ctx1.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-EI12-1",
+                "house_code": "RS",
+                "ministry": "Finance",
+                "secondary_role": "implementation_report_pdf"
+            }),
+        );
+        let out1 = run_p6(&fimp_rows, &ctx1).expect("p6 fimp unloaded ir");
+        assert!(out1.leads.is_empty());
+        assert_eq!(out1.unevaluable_count, 1);
+        assert_eq!(
+            out1.engine_meta.get("reason"),
+            Some(&json!("ir_pdf_unloaded"))
+        );
+
+        // Case 2: partly_implemented with secondary_role=implementation_report_pdf and 0 pages
+        // must fail closed as ir_pdf_unloaded instead of citing a 0p PDF.
+        let pimp_rows = vec![rec(json!({
+            "oassuNo": "RS-EI12-2",
+            "status": "PARTLY IMPLEMENTED",
+            "date": "2024-02-01",
+            "irUrl": "https://sansad.in/getFile/ir-pimp.pdf"
+        }))];
+        let mut ctx2 = Context::new();
+        ctx2.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx2.insert(
+            "secondary_url".into(),
+            json!("https://sansad.in/getFile/ir-pimp.pdf"),
+        );
+        ctx2.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-EI12-2",
+                "house_code": "RS",
+                "ministry": "Finance",
+                "secondary_role": "implementation_report_pdf"
+            }),
+        );
+        let out2 = run_p6(&pimp_rows, &ctx2).expect("p6 pimp unloaded ir");
+        assert!(out2.leads.is_empty());
+        assert_eq!(out2.unevaluable_count, 1);
+        assert_eq!(
+            out2.engine_meta.get("reason"),
+            Some(&json!("ir_pdf_unloaded"))
+        );
+
+        // Case 3: partly_implemented with row.irUrl (no secondary_role configured) reports
+        // followup_text_status="ir_url_unloaded" rather than "missing_followup_reference".
+        let mut ctx3 = Context::new();
+        ctx3.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx3.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-EI12-2",
+                "house_code": "RS",
+                "ministry": "Finance"
+            }),
+        );
+        let out3 = run_p6(&pimp_rows, &ctx3).expect("p6 pimp irUrl only");
+        assert_eq!(out3.leads.len(), 1);
+        assert_eq!(
+            out3.leads[0].anomaly_metrics.get("followup_text_status"),
+            Some(&json!("ir_url_unloaded"))
+        );
+    }
+
+    #[test]
+    fn ei15_strict_https_and_sha_url_binding_on_lead_and_citations() {
+        assert!(safe_http_url(Some(&json!("http://sansad.in/ir.pdf"))).is_none());
+        let rows = vec![rec(json!({
+            "assuNo": "LS-EI15",
+            "status": "PENDING",
+            "date": "2024-01-01",
+            "textOfAssurance": "Detailed study will be placed on the table."
+        }))];
+        // When retrieval_url is omitted/unsafe and only portal_url is used, source_sha256 / artifact_sha256 must be None!
+        let mut ctx_no_ret = Context::new();
+        ctx_no_ret.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_no_ret.insert("retrieval_url".into(), json!("http://sansad.in/insecure"));
+        ctx_no_ret.insert("expected_sha256".into(), json!("e".repeat(64)));
+        ctx_no_ret.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "LS-EI15",
+                "house_code": "LS",
+                "ministry": "Railways",
+                "portal_url": "https://sansad.in/ls/business/government-assurances"
+            }),
+        );
+        let out_no_ret = run_p6(&rows, &ctx_no_ret).expect("p6 no https retrieval");
+        assert_eq!(out_no_ret.leads.len(), 1);
+        assert_eq!(
+            out_no_ret.leads[0].source_url.as_deref(),
+            Some("https://sansad.in/ls/business/government-assurances")
+        );
+        assert_eq!(out_no_ret.leads[0].artifact_sha256, None);
+        assert!(out_no_ret.leads[0]
+            .citations
+            .iter()
+            .all(|c| c.source_sha256.is_none()));
+
+        // When retrieval_url is valid HTTPS, AuditLead.source_url and artifact_sha256 are bound together.
+        let mut ctx_ret = ctx_no_ret;
+        ctx_ret.insert(
+            "retrieval_url".into(),
+            json!("https://sansad.in/api_ls/govtAssurance/assurances?qNo=1"),
+        );
+        let out_ret = run_p6(&rows, &ctx_ret).expect("p6 https retrieval");
+        assert_eq!(out_ret.leads.len(), 1);
+        assert_eq!(
+            out_ret.leads[0].source_url.as_deref(),
+            Some("https://sansad.in/api_ls/govtAssurance/assurances?qNo=1")
+        );
+        assert_eq!(out_ret.leads[0].artifact_sha256, Some("e".repeat(64)));
+    }
+
+    #[test]
+    fn ei17_handles_normalized_null_keys_without_cross_house_leakage() {
+        // Unified-schema table where both oassuNo and assuNo keys exist with null on the unused column.
+        let rows = vec![
+            rec(json!({
+                "assuNo": "LS-10",
+                "oassuNo": null,
+                "loksabha": 18,
+                "session": "264",
+                "qno": "55",
+                "qtype": "SQ",
+                "status": "PENDING",
+                "date": "2024-02-01"
+            })),
+            rec(json!({
+                "assuNo": null,
+                "oassuNo": "2640055",
+                "loksabha": null,
+                "session": "264",
+                "qno": "55",
+                "qtype": "SQ",
+                "status": "PENDING",
+                "date": "2024-02-02",
+                "textOfAssurance": "Rajya Sabha assurance text."
+            })),
+        ];
+        // Auto-detect house_code (empty) must still find the normalized RS row!
+        let mut ctx_rs = Context::new();
+        ctx_rs.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_rs.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-2640055",
+                "ministry": "Health"
+            }),
+        );
+        let out_rs = run_p6(&rows, &ctx_rs).expect("p6 normalized rs");
+        assert_eq!(out_rs.leads.len(), 1);
+        assert_eq!(
+            out_rs.leads[0].anomaly_metrics.get("house_code"),
+            Some(&json!("RS"))
+        );
+
+        // Explicit RS fallback query must NOT match a Lok Sabha row that has oassuNo: null.
+        let ls_only = vec![rec(json!({
+            "assuNo": null,
+            "oassuNo": null,
+            "loksabha": 18,
+            "session": "264",
+            "qno": "55",
+            "qtype": "SQ",
+            "status": "PENDING",
+            "date": "2024-02-01"
+        }))];
+        let mut ctx_cross = Context::new();
+        ctx_cross.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_cross.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-MISSING",
+                "house_code": "RS",
+                "session": "264",
+                "question_no": "55",
+                "question_type": "SQ",
+                "ministry": "Health"
+            }),
+        );
+        let out_cross = run_p6(&ls_only, &ctx_cross).expect("p6 no cross-house");
+        assert!(out_cross.leads.is_empty());
+        assert_eq!(out_cross.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn ei18_status_precedence_dropped_severity_and_placeholder_extension_upto() {
+        assert_eq!(
+            normalize_recorded_status("PARTLY IMPLEMENTED (PENDING)"),
+            "partly_implemented"
+        );
+        assert_eq!(
+            normalize_recorded_status("DROPPED (PENDING CONFIRMATION)"),
+            "dropped"
+        );
+        assert_eq!(normalize_recorded_status("NOT PENDING"), "not_pending");
+
+        // Dropped 5 days after promise must remain Severity::Low even 2 years later!
+        let rows = vec![rec(json!({
+            "assuNo": "LS-DROP-1",
+            "status": "DROPPED",
+            "date": "2023-01-01",
+            "remarks": "Dropped on 06/01/2023 by Committee.",
+            "extUpto": "N/A"
+        }))];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-06-01"));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({"assurance_ref": "LS-DROP-1", "house_code": "LS", "ministry": "Finance"}),
+        );
+        let out = run_p6(&rows, &ctx).expect("p6 dropped");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].severity, Severity::Low);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("extension_upto"),
+            Some(&Value::Null)
+        );
+        assert!(!out.leads[0].summary.contains("up to N/A"));
+    }
+
+    #[test]
+    fn ei25_question_pdf_excerpt_handles_ligatures_before_answer() {
+        let pages = vec![rec(json!({
+            "page": 1,
+            "raw_text": "Ofﬁcial notiﬁcation from Ofﬁce of Finance ANSWER: Detailed statement is laid on the Table."
+        }))];
+        let (pg, excerpt, _) = extract_question_pdf_excerpt(&pages, "Finance");
+        assert_eq!(pg, 1);
+        assert!(
+            excerpt.starts_with("ANSWER: Detailed statement"),
+            "ligatures before ANSWER must not shift byte/char slice: got {excerpt:?}"
         );
     }
 }

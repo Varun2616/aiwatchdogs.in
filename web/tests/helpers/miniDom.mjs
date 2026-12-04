@@ -20,8 +20,12 @@ function parseSimpleSelector(selector) {
       const inner = rest.slice(5, i);
       parts.push({ type: 'not', inner: parseSimpleSelector(inner) });
       rest = rest.slice(i + 1);
+    } else if (rest.startsWith(':first-of-type')) {
+      parts.push({ type: 'first-of-type' });
+      rest = rest.slice(':first-of-type'.length);
     } else if (rest.startsWith('[')) {
       const end = rest.indexOf(']');
+      if (end === -1) break;
       const body = rest.slice(1, end);
       const eq = body.indexOf('=');
       if (eq === -1) {
@@ -75,36 +79,101 @@ function matchesSimple(el, parts) {
       if (p.op === '$=' && !actual.endsWith(p.val)) return false;
     }
     if (p.type === 'not' && matchesSimple(el, p.inner)) return false;
+    if (p.type === 'first-of-type') {
+      const parent = el.parentElement;
+      if (parent) {
+        for (const sib of parent.childNodes) {
+          if (sib.nodeType === 1 && sib.tagName === el.tagName) {
+            if (sib !== el) return false;
+            break;
+          }
+        }
+      }
+    }
   }
   return true;
+}
+
+function tokenizeSelectorGroup(group) {
+  const tokens = [];
+  let buf = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let quote = null;
+  for (let i = 0; i < group.length; i++) {
+    const ch = group[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+      buf += ch;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      buf += ch;
+    } else if (ch === '(') {
+      parenDepth += 1;
+      buf += ch;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      buf += ch;
+    } else if (bracketDepth === 0 && parenDepth === 0 && ch === '>') {
+      if (buf.trim()) tokens.push(buf.trim());
+      tokens.push('>');
+      buf = '';
+    } else if (bracketDepth === 0 && parenDepth === 0 && /\s/.test(ch)) {
+      if (buf.trim()) {
+        tokens.push(buf.trim());
+        buf = '';
+      }
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.trim()) tokens.push(buf.trim());
+  return tokens;
 }
 
 function matchesSelector(el, selector) {
   const groups = selector.split(',').map((s) => s.trim()).filter(Boolean);
   for (const group of groups) {
-    const tokens = group.split(/\s+/).filter(Boolean);
-    if (tokens.length === 1) {
-      if (matchesSimple(el, parseSimpleSelector(tokens[0]))) return true;
-    } else {
-      // Descendant combinator: last token must match el, earlier tokens match ancestors
-      let cur = el;
-      let matched = matchesSimple(cur, parseSimpleSelector(tokens[tokens.length - 1]));
-      for (let i = tokens.length - 2; matched && i >= 0; i--) {
-        const part = parseSimpleSelector(tokens[i]);
-        let anc = cur.parentElement;
-        let found = false;
-        while (anc) {
-          if (matchesSimple(anc, part)) {
-            cur = anc;
-            found = true;
-            break;
-          }
-          anc = anc.parentElement;
-        }
-        matched = found;
-      }
-      if (matched) return true;
+    // Tokenize into compound selectors and combinators ('>' child or ' ' descendant),
+    // preserving whitespace inside quoted attribute selectors like [aria-label="a b"].
+    const rawTokens = tokenizeSelectorGroup(group);
+    if (rawTokens.length === 1) {
+      if (matchesSimple(el, parseSimpleSelector(rawTokens[0]))) return true;
+      continue;
     }
+    const steps = [];
+    let combinator = null;
+    for (const tok of rawTokens) {
+      if (tok === '>') {
+        combinator = '>';
+      } else {
+        steps.push({ parts: parseSimpleSelector(tok), combinator });
+        combinator = ' ';
+      }
+    }
+    const matchFrom = (node, idx) => {
+      if (!node || !matchesSimple(node, steps[idx].parts)) return false;
+      if (idx === 0) return true;
+      const comb = steps[idx].combinator;
+      if (comb === '>') {
+        return matchFrom(node.parentElement, idx - 1);
+      }
+      let anc = node.parentElement;
+      while (anc) {
+        if (matchFrom(anc, idx - 1)) return true;
+        anc = anc.parentElement;
+      }
+      return false;
+    };
+    if (matchFrom(el, steps.length - 1)) return true;
   }
   return false;
 }
@@ -602,10 +671,12 @@ export class MiniElement extends MiniNode {
     this.setAttribute('role', v);
   }
   get offsetParent() {
-    // Hidden/inert elements (or descendants of hidden/inert elements) are not visible for focus.
+    // Per CSSOM View spec, `position: fixed`, `display: none`, `[hidden]`, and disconnected
+    // nodes return `null`. `[inert]` and `visibility: hidden` elements still have an offsetParent.
+    if (this.style.position === 'fixed') return null;
     let cur = this;
     while (cur && cur.nodeType === 1) {
-      if (cur.hidden || cur.inert || cur.style.display === 'none') return null;
+      if (cur.hidden || cur.style.display === 'none') return null;
       cur = cur.parentElement;
     }
     return this.isConnected ? (this.ownerDocument?.body ?? this.parentElement) : null;
@@ -662,6 +733,17 @@ export class MiniElement extends MiniNode {
   }
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] ?? null;
+  }
+  matches(selector) {
+    return matchesSelector(this, selector);
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
   }
   getElementById(id) {
     const target = String(id);
@@ -799,11 +881,22 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
       addEventListener: (_t, fn) => mediaListeners.add(fn),
       removeEventListener: (_t, fn) => mediaListeners.delete(fn),
     }),
-    getComputedStyle: (el) => ({
-      display: el.hidden ? 'none' : el.style?.display || 'block',
-      visibility: el.style?.visibility || 'visible',
-      position: el.style?.position || 'static',
-    }),
+    getComputedStyle: (el) => {
+      let visibility = 'visible';
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (cur.style?.visibility) {
+          visibility = cur.style.visibility;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      return {
+        display: el.hidden ? 'none' : el.style?.display || 'block',
+        visibility,
+        position: el.style?.position || 'static',
+      };
+    },
     requestAnimationFrame: (cb) => {
       const id = rafId++;
       rafQueue.set(id, cb);

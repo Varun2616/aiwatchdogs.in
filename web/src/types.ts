@@ -1643,6 +1643,8 @@ export interface FindingCorrection {
   summary: string;
   source_discrepancy?: string;
   source_evidence_url?: string;
+  secondary_evidence_url?: string;
+  evidence_urls?: string[];
   rti_notice?: string;
 }
 

@@ -307,44 +307,47 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   // without clobbering in-progress search typing when unrelated params like ?finding= change.
   useEffect(() => {
     const prevQs = prevUrlSearchRef.current;
-    prevUrlSearchRef.current = urlSearch;
 
     const sp = new URLSearchParams(urlSearch);
     const rawDate = sp.get('date');
+    let effectiveSearch = urlSearch;
     if (rawDate !== null && !isValidCalendarDate(rawDate)) {
       sp.delete('date');
       const nextQs = sp.toString();
-      navigate(`${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`, { replace: true });
+      effectiveSearch = nextQs ? `?${nextQs}` : '';
+      prevUrlSearchRef.current = effectiveSearch;
+      navigate(`${pathname}${effectiveSearch}${hash || ''}`, { replace: true });
       setDay('');
-      return;
-    }
-    const urlDay = rawDate && isValidCalendarDate(rawDate) ? rawDate : '';
-    if (prevQs === null || urlDay !== parseValidDateParam(prevQs)) {
-      setDay((prev) => (prev === urlDay ? prev : urlDay));
-      if (urlDay) setCalendarOpen(true);
+    } else {
+      prevUrlSearchRef.current = urlSearch;
+      const urlDay = rawDate && isValidCalendarDate(rawDate) ? rawDate : '';
+      if (prevQs === null || urlDay !== parseValidDateParam(prevQs)) {
+        setDay((prev) => (prev === urlDay ? prev : urlDay));
+        if (urlDay) setCalendarOpen(true);
+      }
     }
 
-    const urlStatus = parseStatusParam(urlSearch);
+    const urlStatus = parseStatusParam(effectiveSearch);
     if (prevQs === null || urlStatus !== parseStatusParam(prevQs)) {
       setStatus((prev) => (prev === urlStatus ? prev : urlStatus));
     }
 
-    const urlMission = parseMissionParam(urlSearch);
+    const urlMission = parseMissionParam(effectiveSearch);
     if (prevQs === null || urlMission !== parseMissionParam(prevQs)) {
       setTopic((prev) => (prev === urlMission ? prev : urlMission));
     }
 
-    const urlSort = parseSortParam(urlSearch);
+    const urlSort = parseSortParam(effectiveSearch);
     if (prevQs === null || urlSort !== parseSortParam(prevQs)) {
       setSort((prev) => (prev === urlSort ? prev : urlSort));
     }
 
-    const urlQuery = parseSearchParam(urlSearch);
+    const urlQuery = parseSearchParam(effectiveSearch);
     if (prevQs !== null && urlQuery !== parseSearchParam(prevQs)) {
       setSearch((prev) => (prev.trim() === urlQuery.trim() ? prev : urlQuery));
     }
 
-    const urlPage = parsePageParam(urlSearch);
+    const urlPage = parsePageParam(effectiveSearch);
     if (prevQs === null || urlPage !== parsePageParam(prevQs)) {
       setPage((prev) => (prev === urlPage ? prev : urlPage));
     }

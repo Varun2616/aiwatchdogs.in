@@ -28,6 +28,7 @@ import {
   calcPct,
   fmtPct,
   plainFiscalYear,
+  resolveMissionDataUrl,
 } from './shared';
 import {
   P7_METHOD_URL,
@@ -75,8 +76,12 @@ export function OnlyOneBidVisualiser({
   const portalsCovered = p7?.portals_covered ?? 0;
   const authorities = safeArr<VisualOnlyOneBidAuthority>(p7?.top_authorities);
   const authoritiesCovered = p7?.authorities_covered ?? authorities.length;
+  const isAuthoritiesTruncated =
+    authoritiesCovered > authorities.length && authorities.length > 0;
   const repeatWinners = safeArr<VisualOnlyOneBidRepeatWinner>(p7?.top_repeat_winners);
   const distinctRepeatWinners = p7?.distinct_repeat_winners ?? repeatWinners.length;
+  const isWinnersTruncated =
+    distinctRepeatWinners > repeatWinners.length && repeatWinners.length > 0;
   const years = safeArr(p7?.years);
   const jurisdictions = safeArr(p7?.jurisdictions);
   const topLeads = safeArr(p7?.top_leads);
@@ -87,10 +92,14 @@ export function OnlyOneBidVisualiser({
   const inReview = p7?.peer_review ?? mission.peer_review_count ?? 0;
   const clearedTasks = p7?.cleared_tasks ?? mission.cleared_tasks_count ?? 0;
   const flaggedTotalCr = p7?.flagged_total_inr_cr ?? 0;
-  const documentsUrl =
-    safeInternalPath(p7?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p7?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p7?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p7?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
 
   const cohorts = useMemo(() => p7NormalizeCohorts(p7?.by_cohort), [p7?.by_cohort]);
   const signals = useMemo(() => p7NormalizeSignals(p7?.by_signal), [p7?.by_signal]);
@@ -648,6 +657,7 @@ export function OnlyOneBidVisualiser({
               <span className="pv-p7-jur-label">Jurisdictions:</span>
               <button
                 type="button"
+                aria-pressed={selectedJurisdiction === 'all'}
                 className={`btn btn-xs ${selectedJurisdiction === 'all' ? 'btn-primary' : 'btn-ghost'}`}
                 onClick={() => setSelectedJurisdiction('all')}
               >
@@ -659,6 +669,7 @@ export function OnlyOneBidVisualiser({
                   <button
                     key={j.jurisdiction}
                     type="button"
+                    aria-pressed={active}
                     className={`btn btn-xs ${active ? 'btn-primary' : 'btn-ghost'}`}
                     onClick={() =>
                       setSelectedJurisdiction((prev) =>
@@ -720,7 +731,13 @@ export function OnlyOneBidVisualiser({
       {/* Searchable Procuring Authorities Table */}
       <div className="pv-chart-card pv-p7-section-card">
         <div className="pv-chart-subhead">
-          <h3>Procuring authorities ({fmtCount(authorities.length)})</h3>
+          <h3>
+            Procuring authorities (
+            {isAuthoritiesTruncated
+              ? `top ${fmtCount(authorities.length)} of ${fmtCount(authoritiesCovered)}`
+              : fmtCount(authorities.length)}
+            )
+          </h3>
           <span className="pv-chart-note">
             Click any authority to filter its exact tender tasks below
           </span>
@@ -891,6 +908,9 @@ export function OnlyOneBidVisualiser({
             ) : (
               <div className="pv-empty-box">
                 No procuring authorities match the current search or cohort filter.
+                {isAuthoritiesTruncated
+                  ? ` Only the top ${fmtCount(authorities.length)} of ${fmtCount(authoritiesCovered)} authorities are loaded in this summary; search the task table below for all jurisdictions.`
+                  : ''}
               </div>
             )}
 
@@ -921,7 +941,13 @@ export function OnlyOneBidVisualiser({
       {/* Top Repeat-Winner Concentration Clusters (Strictly Neutral Wording) */}
       <div className="pv-chart-card pv-p7-section-card">
         <div className="pv-chart-subhead">
-          <h3>Repeat-Winner Concentration Clusters ({fmtCount(repeatWinners.length)})</h3>
+          <h3>
+            Repeat-Winner Concentration Clusters (
+            {isWinnersTruncated
+              ? `top ${fmtCount(repeatWinners.length)} of ${fmtCount(distinctRepeatWinners)}`
+              : fmtCount(repeatWinners.length)}
+            )
+          </h3>
           <span className="pv-chart-note">
             Cohort totals shown for context — separate from individual tender exposure
           </span>
@@ -1070,6 +1096,9 @@ export function OnlyOneBidVisualiser({
                 ) : (
                   'No repeat-winner clusters match the selected jurisdiction filter.'
                 )}
+                {isWinnersTruncated
+                  ? ` Showing top ${fmtCount(repeatWinners.length)} of ${fmtCount(distinctRepeatWinners)} clusters in this summary.`
+                  : ''}
               </div>
             )}
 

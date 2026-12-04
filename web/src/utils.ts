@@ -400,6 +400,10 @@ export function pillarTint(pillar?: string): PillarTint {
 
 export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: string }> = {
   P1: { name: 'Police Budget-Head Variance', rule: 'MH 2055 / 4055, Actuals vs BE vs RE from official budget documents (cited page and line)' },
+  W1: {
+    name: 'Public Website Conformity Audit (.gov.in)',
+    rule: 'Audits official .gov.in and .nic.in portals in deterministic batches against GIGW 3.0 Annexure II, RTI Act 2005 Section 4(1)(b) proactive disclosure obligations, and statutory web standards, recording observed, missing, unassessable, and not-applicable checkpoints.',
+  },
   UB1: {
     name: 'Union Budget lines: budget estimate vs revised estimate vs actual',
     rule: 'Reads a numbered line of the Notes on Demands for Grants from two checksummed Union Budget PDFs and reports the part of its budget estimate that was not spent, when that is 10% or more and at least Rs 1 crore.',

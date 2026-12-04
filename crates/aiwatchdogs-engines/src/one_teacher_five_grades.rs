@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -31,8 +32,54 @@ static HEADER_OR_FOOTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid HEADER_OR_FOOTER_RE")
 });
+static COLUMN_SUBHEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:primary|upper\s+primary|secondary|higher\s+secondary|pre[\s-]?primary|elementary|management|managements|government|govt\.?|aided|unaided|private|schools?|teachers?|enrolments?|enrolment|students?|pupils?|ratio|ptr|average|avg\.?|total|zero|single|classes|class|category|others?|state/?ut|states/?uts|all\s+management|foundational|preparatory|middle)\b",
+    )
+    .expect("valid COLUMN_SUBHEADER_RE")
+});
 static INDIA_ROW_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^India\s+\d").expect("valid INDIA_ROW_RE"));
+
+const KNOWN_STATE_UT_KEYS: &[&str] = &[
+    "india",
+    "andaman-nicobar-islands",
+    "andhra-pradesh",
+    "arunachal-pradesh",
+    "assam",
+    "bihar",
+    "chandigarh",
+    "chhattisgarh",
+    "dadra-nagar-haveli-daman-diu",
+    "delhi",
+    "goa",
+    "gujarat",
+    "haryana",
+    "himachal-pradesh",
+    "jammu-kashmir",
+    "jharkhand",
+    "karnataka",
+    "kerala",
+    "ladakh",
+    "lakshadweep",
+    "madhya-pradesh",
+    "maharashtra",
+    "manipur",
+    "meghalaya",
+    "mizoram",
+    "nagaland",
+    "odisha",
+    "puducherry",
+    "punjab",
+    "rajasthan",
+    "sikkim",
+    "tamil-nadu",
+    "telangana",
+    "tripura",
+    "uttar-pradesh",
+    "uttarakhand",
+    "west-bengal",
+];
 static ROW_RE_10: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(India|[A-Z][A-Za-z&.,'()/\-\s]+?)\s+((?:\d+\s+){9}\d+)$").expect("valid")
 });
@@ -188,6 +235,94 @@ impl UdiseStateMetrics {
             round2(100.0 * (self.single_teacher_schools as f64) / (self.gov_total_schools as f64))
         }
     }
+
+    pub fn validate_metric_bounds(&self) -> Result<(), &'static str> {
+        if self.total_schools <= 0 {
+            return Err("non_positive_total_schools");
+        }
+        let nonneg_counts = [
+            self.total_enrolments,
+            self.total_teachers,
+            self.overall_ptr,
+            self.avg_teachers_per_school,
+            self.avg_enrolments_per_school,
+            self.zero_enrolment_schools,
+            self.teachers_in_zero_enrolment_schools,
+            self.single_teacher_schools,
+            self.single_teacher_enrolments,
+            self.gov_total_schools,
+            self.gov_primary_1_5_schools,
+            self.gov_upper_primary_1_8_schools,
+            self.gov_total_teachers,
+            self.gov_primary_1_5_teachers,
+            self.gov_upper_primary_1_8_teachers,
+            self.gov_total_enrolments,
+            self.gov_primary_enrolments,
+        ];
+        if nonneg_counts.iter().any(|&v| v < 0) {
+            return Err("negative_udise_count");
+        }
+        if self.single_teacher_schools > self.total_schools {
+            return Err("single_teacher_schools_exceed_total_schools");
+        }
+        if self.zero_enrolment_schools > self.total_schools {
+            return Err("zero_enrolment_schools_exceed_total_schools");
+        }
+        if self.single_teacher_schools == 0 && self.single_teacher_enrolments > 0 {
+            return Err("single_teacher_enrolments_without_schools");
+        }
+        if self.single_teacher_enrolments > self.total_enrolments {
+            return Err("single_teacher_enrolments_exceed_total_enrolments");
+        }
+        if self.gov_total_schools > self.total_schools {
+            return Err("gov_total_schools_exceed_total_schools");
+        }
+        if self.gov_primary_1_5_schools > self.gov_total_schools {
+            return Err("gov_primary_schools_exceed_gov_total_schools");
+        }
+        if self.gov_total_teachers > self.total_teachers {
+            return Err("gov_total_teachers_exceed_total_teachers");
+        }
+        if self.gov_primary_1_5_teachers > self.gov_total_teachers {
+            return Err("gov_primary_teachers_exceed_gov_total_teachers");
+        }
+        if self.gov_total_enrolments > self.total_enrolments {
+            return Err("gov_total_enrolments_exceed_total_enrolments");
+        }
+        if self.gov_primary_enrolments > self.gov_total_enrolments {
+            return Err("gov_primary_enrolments_exceed_gov_total_enrolments");
+        }
+        let share = self.single_teacher_share_pct_raw();
+        let gov_share = self.gov_school_share_pct();
+        let ptr = self.students_per_single_teacher_raw();
+        if !share.is_finite()
+            || !(0.0..=100.0).contains(&share)
+            || !gov_share.is_finite()
+            || !(0.0..=100.0).contains(&gov_share)
+            || !ptr.is_finite()
+            || ptr < 0.0
+        {
+            return Err("ratio_out_of_bounds");
+        }
+        if let Some(avg) = self.gov_primary_teachers_per_school_raw() {
+            if !avg.is_finite() || avg < 0.0 {
+                return Err("gov_primary_avg_out_of_bounds");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn leading_name_before_int_cols(line: &str, min_cols: usize) -> String {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    if toks.len() <= min_cols {
+        return String::new();
+    }
+    toks[..toks.len() - min_cols].join(" ")
+}
+
+fn is_known_state_or_ut_key(key: &str) -> bool {
+    KNOWN_STATE_UT_KEYS.contains(&key)
 }
 
 fn has_trailing_int_cols(line: &str, min_cols: usize) -> bool {
@@ -211,17 +346,16 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
         .map(collapse_ws)
         .filter(|ln| !ln.is_empty())
         .collect();
+    let is_skippable_header =
+        |ln: &str| HEADER_OR_FOOTER_RE.is_match(ln) || COLUMN_SUBHEADER_RE.is_match(ln);
     let mut merged = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
         let cur = &lines[i];
-        if !HEADER_OR_FOOTER_RE.is_match(cur) && !has_ascii_digit(cur) {
+        if !is_skippable_header(cur) && !has_ascii_digit(cur) {
             let mut j = i + 1;
             let max_j = lines.len().min(i + 5);
-            while j < max_j
-                && !HEADER_OR_FOOTER_RE.is_match(&lines[j])
-                && !has_ascii_digit(&lines[j])
-            {
+            while j < max_j && !is_skippable_header(&lines[j]) && !has_ascii_digit(&lines[j]) {
                 j += 1;
             }
             if j < max_j
@@ -229,9 +363,18 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
                 && !INDIA_ROW_RE.is_match(&lines[j])
                 && has_trailing_int_cols(&lines[j], min_cols)
             {
-                merged.push(lines[i..=j].join(" "));
-                i = j + 1;
-                continue;
+                let standalone_name = leading_name_before_int_cols(&lines[j], min_cols);
+                let candidate = lines[i..=j].join(" ");
+                let merged_name = leading_name_before_int_cols(&candidate, min_cols);
+                let standalone_known = !standalone_name.is_empty()
+                    && is_known_state_or_ut_key(&canonical_state_key(&standalone_name));
+                let merged_known = !merged_name.is_empty()
+                    && is_known_state_or_ut_key(&canonical_state_key(&merged_name));
+                if !(standalone_known && !merged_known) {
+                    merged.push(candidate);
+                    i = j + 1;
+                    continue;
+                }
             }
         }
         merged.push(cur.clone());
@@ -291,12 +434,17 @@ pub fn extract_udise_table_rows(
     out
 }
 
-fn find_table_page<'a>(
-    pages: &'a BTreeMap<i64, String>,
+type UdiseTableRows = HashMap<String, (String, Vec<i64>)>;
+
+fn find_table_page_and_rows(
+    pages: &BTreeMap<i64, String>,
     preferred_page: i64,
     table_prefix: &str,
     required_phrase: Option<&str>,
-) -> Option<(i64, &'a str)> {
+    expected_cols: usize,
+    key: &str,
+    fallback_key: &str,
+) -> Option<(i64, UdiseTableRows)> {
     let prefix_low = table_prefix.to_lowercase();
     let req_low = required_phrase.map(str::to_lowercase);
     let matches_page = |txt: &str| -> bool {
@@ -307,17 +455,53 @@ fn find_table_page<'a>(
                 .is_none_or(|phrase| norm.contains(phrase))
     };
 
+    // Prefer the hinted page only when it matches the table heading AND yields parsed table rows
+    // containing the requested state/UT (skipping TOC / narrative pages with matching headings).
+    let mut fallback_nonempty: Option<(i64, UdiseTableRows)> = None;
     if let Some(pref_txt) = pages.get(&preferred_page) {
         if matches_page(pref_txt) {
-            return Some((preferred_page, pref_txt.as_str()));
+            let rows = extract_udise_table_rows(pref_txt, expected_cols);
+            if rows.contains_key(key) || rows.contains_key(fallback_key) {
+                return Some((preferred_page, rows));
+            }
+            if !rows.is_empty() {
+                fallback_nonempty = Some((preferred_page, rows));
+            }
         }
     }
     for (&pg, txt) in pages {
-        if matches_page(txt) {
-            return Some((pg, txt.as_str()));
+        if pg == preferred_page || !matches_page(txt) {
+            continue;
+        }
+        let rows = extract_udise_table_rows(txt, expected_cols);
+        if rows.is_empty() {
+            continue;
+        }
+        if rows.contains_key(key) || rows.contains_key(fallback_key) {
+            return Some((pg, rows));
+        }
+        if fallback_nonempty.is_none() {
+            fallback_nonempty = Some((pg, rows));
         }
     }
-    None
+    fallback_nonempty
+}
+
+fn safe_https_url(val: Option<&Value>) -> Option<String> {
+    let s = val.and_then(Value::as_str)?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    validate_safe_http_url_opts(s, true, false, 2048).ok()
+}
+
+fn non_empty_sha_lower(val: Option<&Value>) -> Option<String> {
+    let s = val.and_then(Value::as_str)?.trim().to_lowercase();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn pages_map(records: &[Record]) -> BTreeMap<i64, String> {
@@ -374,35 +558,42 @@ pub fn extract_state_metrics_from_pages(
         .unwrap_or_else(|| canonical_state_key(state_name));
     let fallback_key = canonical_state_key(state_name);
 
-    let (p22, t22) = find_table_page(
+    let (p22, rows22) = find_table_page_and_rows(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_2_2")), 32),
         "Table 2.2",
         Some("Single Teacher"),
+        10,
+        &key,
+        &fallback_key,
     )?;
-    let (p33, t33) = find_table_page(
+    let (p33, rows33) = find_table_page_and_rows(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_3_3")), 42),
         "Table 3.3",
         Some("Government"),
+        11,
+        &key,
+        &fallback_key,
     )?;
-    let (p43, t43) = find_table_page(
+    let (p43, rows43) = find_table_page_and_rows(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_4_3")), 54),
         "Table 4.3",
         Some("Government"),
+        11,
+        &key,
+        &fallback_key,
     )?;
-    let (p52, t52) = find_table_page(
+    let (p52, rows52) = find_table_page_and_rows(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_5_2")), 86),
         "Table 5.2",
         Some("Government"),
+        7,
+        &key,
+        &fallback_key,
     )?;
-
-    let rows22 = extract_udise_table_rows(t22, 10);
-    let rows33 = extract_udise_table_rows(t33, 11);
-    let rows43 = extract_udise_table_rows(t43, 11);
-    let rows52 = extract_udise_table_rows(t52, 7);
 
     let (printed_name, v22) = rows22.get(&key).or_else(|| rows22.get(&fallback_key))?;
     let (_, v33) = rows33.get(&key).or_else(|| rows33.get(&fallback_key))?;
@@ -539,43 +730,33 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .map(ToString::to_string)
         .unwrap_or_else(|| canonical_state_key(&state_name));
     let is_ut = spec.get("is_ut").and_then(Value::as_bool).unwrap_or(false);
-    let doc_title = spec
-        .get("source_document_title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("UDISE+ {academic_year} Booklet (Existing Structure)"));
+    let doc_title = sanitize_external_neutrality_text(
+        spec.get("source_document_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&format!(
+                "UDISE+ {academic_year} Booklet (Existing Structure)"
+            )),
+    );
     let table_pages = spec.get("table_pages").and_then(Value::as_object);
-    let retrieval_url = ctx
-        .get("retrieval_url")
-        .or_else(|| ctx.get("dataset_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let landing_url = ctx
-        .get("source_landing_page")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| retrieval_url.clone());
-    let expected_sha = ctx
-        .get("expected_sha256")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let official_publisher = ctx
-        .get("official_publisher")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(
-            "Department of School Education & Literacy, Ministry of Education, Government of India",
-        )
-        .to_string();
+    let retrieval_url = safe_https_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")))
+        .unwrap_or_default();
+    let landing_url =
+        safe_https_url(ctx.get("source_landing_page")).unwrap_or_else(|| retrieval_url.clone());
+    let expected_sha = non_empty_sha_lower(ctx.get("expected_sha256"));
+    let observed_sha = non_empty_sha_lower(ctx.get("observed_sha256"));
+    let expected_sec_sha = non_empty_sha_lower(ctx.get("secondary_expected_sha256"));
+    let observed_sec_sha = non_empty_sha_lower(ctx.get("secondary_observed_sha256"));
+    let official_publisher = sanitize_external_neutrality_text(
+        ctx.get("official_publisher")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(
+                "Department of School Education & Literacy, Ministry of Education, Government of India",
+            ),
+    );
 
     let mut meta = Map::new();
     if let Some(aod) = ctx.get("as_of_date") {
@@ -587,17 +768,14 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     );
     meta.insert("unevaluable_count".into(), json!(0));
 
-    let pages = pages_map(records);
-    if pages.is_empty() || academic_year.is_empty() || state_name.is_empty() {
+    let make_uneval = |mut meta: Map<String, Value>, reason: Option<&str>, summary: String| {
         meta.insert("unevaluable_count".into(), json!(1));
-        meta.insert(
-            "summary".into(),
-            Value::String(
-                "P5 read 0 UDISE+ rows: missing PDF pages, academic year, or state specification."
-                    .into(),
-            ),
-        );
-        return Ok(EngineOutput {
+        meta.insert("summary".into(), Value::String(summary));
+        if let Some(r) = reason {
+            meta.insert("verdict".into(), json!("unevaluable"));
+            meta.insert("reason".into(), json!(r));
+        }
+        Ok(EngineOutput {
             leads: Vec::new(),
             cleared_count: 0,
             unevaluable_count: 1,
@@ -605,7 +783,54 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             omitted_leads: 0,
             amount_type: "school_staffing_and_enrolment".into(),
             engine_meta: meta,
-        });
+        })
+    };
+
+    if ctx.get("digest_verified") == Some(&Value::Bool(false))
+        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
+    {
+        return make_uneval(
+            meta,
+            Some("digest_verification_failed"),
+            "P5 unevaluable: UDISE+ artifact SHA-256 verification failed.".into(),
+        );
+    }
+    let rec_sha = records
+        .iter()
+        .find_map(|r| non_empty_sha_lower(r.get("observed_sha256").or_else(|| r.get("sha256"))));
+    if let (Some(exp), Some(obs)) = (
+        expected_sha.as_deref(),
+        observed_sha.as_deref().or(rec_sha.as_deref()),
+    ) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("primary_sha256_mismatch"),
+                "P5 unevaluable: observed UDISE+ artifact SHA-256 does not match expected_sha256."
+                    .into(),
+            );
+        }
+    }
+    if let (Some(exp), Some(obs)) = (expected_sec_sha.as_deref(), observed_sec_sha.as_deref()) {
+        if exp != obs {
+            return make_uneval(
+                meta,
+                Some("secondary_sha256_mismatch"),
+                "P5 unevaluable: observed secondary SHA-256 does not match secondary_expected_sha256."
+                    .into(),
+            );
+        }
+    }
+    let resolved_sha = observed_sha.or(expected_sha).or(rec_sha);
+
+    let pages = pages_map(records);
+    if pages.is_empty() || academic_year.is_empty() || state_name.is_empty() {
+        return make_uneval(
+            meta,
+            None,
+            "P5 read 0 UDISE+ rows: missing PDF pages, academic year, or state specification."
+                .into(),
+        );
     }
 
     let Some(m) = extract_state_metrics_from_pages(
@@ -615,23 +840,25 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         table_pages,
         Some(&state_key),
     ) else {
-        meta.insert("unevaluable_count".into(), json!(1));
-        meta.insert(
-            "summary".into(),
-            Value::String(format!(
+        return make_uneval(
+            meta,
+            None,
+            format!(
                 "P5 could not parse Tables 2.2, 3.3, 4.3, and 5.2 for {state_name} in UDISE+ {academic_year}."
-            )),
+            ),
         );
-        return Ok(EngineOutput {
-            leads: Vec::new(),
-            cleared_count: 0,
-            unevaluable_count: 1,
-            monetary_audited_inr: 0.0,
-            omitted_leads: 0,
-            amount_type: "school_staffing_and_enrolment".into(),
-            engine_meta: meta,
-        });
     };
+
+    if let Err(bounds_err) = m.validate_metric_bounds() {
+        meta.insert("bounds_error".into(), json!(bounds_err));
+        return make_uneval(
+            meta,
+            Some("invalid_udise_metric_bounds"),
+            format!(
+                "P5 unevaluable for {state_name} ({academic_year}): extracted UDISE+ counts failed numeric bounds validation ({bounds_err})."
+            ),
+        );
+    }
 
     let (flagged, triggered, signal_category, rule_triggered, severity) =
         evaluate_state_metrics(&m);
@@ -745,10 +972,18 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let lead_summary: String = summary_full.chars().take(1500).collect();
 
     let mut citations = Vec::new();
-    if !retrieval_url.is_empty() {
+    let has_retrieval_url = !retrieval_url.is_empty();
+    let artifact_sha_for_retrieval = if has_retrieval_url {
+        resolved_sha.clone()
+    } else {
+        None
+    };
+    if has_retrieval_url {
         let mut extra = Map::new();
         extra.insert("document".into(), Value::String(doc_title));
-        extra.insert("landing_url".into(), Value::String(landing_url));
+        if !landing_url.is_empty() {
+            extra.insert("landing_url".into(), Value::String(landing_url.clone()));
+        }
         extra.insert(
             "official_publisher".into(),
             Value::String(official_publisher),
@@ -778,7 +1013,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         citations.push(Citation {
             source_url: Some(retrieval_url.clone()),
-            source_sha256: (!expected_sha.is_empty()).then(|| expected_sha.clone()),
+            source_sha256: artifact_sha_for_retrieval.clone(),
             locator: Some(source_locator.clone()),
             excerpt: Some(excerpt),
             page: u32::try_from(m.table_2_2_page).ok(),
@@ -891,8 +1126,12 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         suggested_authority: format!(
             "Department of School Education, {state_name}; Department of School Education & Literacy (MoE)"
         ),
-        source_url: (!retrieval_url.is_empty()).then_some(retrieval_url),
-        artifact_sha256: (!expected_sha.is_empty()).then_some(expected_sha),
+        source_url: if has_retrieval_url {
+            Some(retrieval_url)
+        } else {
+            (!landing_url.is_empty()).then_some(landing_url)
+        },
+        artifact_sha256: artifact_sha_for_retrieval,
         source_locator: Some(source_locator),
         amount_type: Some("school_staffing_and_enrolment".into()),
         ..Default::default()
@@ -1115,5 +1354,195 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         assert!(flagged2);
         assert_eq!(cat2, "severe_concentration_and_overcrowding");
         assert_eq!(rule2, "P5-CONCENTRATION-OVERCROWDING");
+    }
+
+    #[test]
+    fn ei05_fails_closed_on_digest_failure_or_observed_sha_mismatch() {
+        let recs: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 32,
+                "raw_text": "32\nTable 2.2: Single Teacher\nJharkhand 44378 7505425 209586 36 5 169 125 43 9827 440346\n"
+            },
+            {
+                "page": 42,
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 35788 21261 11426 17 1484 74 223 407 479 350 67\n"
+            },
+            {
+                "page": 54,
+                "raw_text": "54\nTable 4.3: Government\nJharkhand 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 86,
+                "raw_text": "86\nTable 5.2: Government\nJharkhand 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("recs");
+
+        let ctx_bad_flag: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://dashboard.udiseplus.gov.in/report.pdf",
+            "expected_sha256": "a".repeat(64),
+            "digest_verified": false,
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26",
+                "state_name": "Jharkhand"
+            }
+        }))
+        .expect("ctx");
+        let out1 = run_p5(&recs, &ctx_bad_flag).expect("p5 bad digest flag");
+        assert!(out1.leads.is_empty());
+        assert_eq!(out1.unevaluable_count, 1);
+        assert_eq!(
+            out1.engine_meta.get("reason"),
+            Some(&json!("digest_verification_failed"))
+        );
+
+        let ctx_mismatch: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://dashboard.udiseplus.gov.in/report.pdf",
+            "expected_sha256": "a".repeat(64),
+            "observed_sha256": "b".repeat(64),
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26",
+                "state_name": "Jharkhand"
+            }
+        }))
+        .expect("ctx mismatch");
+        let out2 = run_p5(&recs, &ctx_mismatch).expect("p5 sha mismatch");
+        assert!(out2.leads.is_empty());
+        assert_eq!(out2.unevaluable_count, 1);
+        assert_eq!(
+            out2.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn ei15_rejects_unsafe_urls_and_never_binds_sha_to_landing_page() {
+        let recs: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 32,
+                "raw_text": "32\nTable 2.2: Single Teacher\nJharkhand 44378 7505425 209586 36 5 169 125 43 9827 440346\n"
+            },
+            {
+                "page": 42,
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 35788 21261 11426 17 1484 74 223 407 479 350 67\n"
+            },
+            {
+                "page": 54,
+                "raw_text": "54\nTable 4.3: Government\nJharkhand 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 86,
+                "raw_text": "86\nTable 5.2: Government\nJharkhand 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("recs");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "javascript:alert(1)",
+            "source_landing_page": "https://dashboard.udiseplus.gov.in/",
+            "expected_sha256": "c".repeat(64),
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26",
+                "state_name": "Jharkhand"
+            }
+        }))
+        .expect("ctx");
+        let out = run_p5(&recs, &ctx).expect("p5 unsafe url");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].source_url.as_deref(),
+            Some("https://dashboard.udiseplus.gov.in/")
+        );
+        assert_eq!(
+            out.leads[0].artifact_sha256, None,
+            "SHA-256 must never bind to unhashed landing_url when retrieval_url was rejected"
+        );
+        assert!(out.leads[0].citations.is_empty());
+    }
+
+    #[test]
+    fn ei21_skips_toc_pages_guards_subheaders_and_enforces_numeric_bounds() {
+        // Page 2 is a Table of Contents repeating Table 2.2..5.2 headings without data rows;
+        // actual tables are shifted to pages 31/41/53/85 and include unmatched column sub-headers!
+        let recs: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 2,
+                "raw_text": "List of Tables\nTable 2.2: Single Teacher Schools ..... 31\nTable 3.3: Government Schools ..... 41\nTable 4.3: Government Teachers ..... 53\nTable 5.2: Government Enrolment ..... 85\n"
+            },
+            {
+                "page": 31,
+                "raw_text": "31\nTable 2.2: Single Teacher\nAll Management\nHigher Secondary\nAndhra Pradesh 44378 7505425 209586 36 5 169 125 43 9827 440346\n"
+            },
+            {
+                "page": 41,
+                "raw_text": "41\nTable 3.3: Government\nPrimary Only\nAndhra Pradesh 35788 21261 11426 17 1484 74 223 407 479 350 67\n"
+            },
+            {
+                "page": 53,
+                "raw_text": "53\nTable 4.3: Government\nHigher Secondary\nAndhra Pradesh 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 85,
+                "raw_text": "85\nTable 5.2: Government\nPre-Primary\nAndhra Pradesh 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("recs");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://dashboard.udiseplus.gov.in/report2024.pdf",
+            "expected_sha256": "d".repeat(64),
+            "one_teacher_five_grades": {
+                "academic_year": "2023-24",
+                "state_name": "Andhra Pradesh"
+            }
+        }))
+        .expect("ctx");
+        let out = run_p5(&recs, &ctx).expect("p5 shifted pages with TOC + subheaders");
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("table_2_2_page"),
+            Some(&json!(31))
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("table_5_2_page"),
+            Some(&json!(85))
+        );
+
+        // Corrupted / shifted columns where single_teacher_schools > total_schools (>100% share)
+        // must fail closed as unevaluable (invalid_udise_metric_bounds).
+        let bad_bounds_recs: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 32,
+                "raw_text": "32\nTable 2.2: Single Teacher\nJharkhand 1000 7505425 209586 36 5 169 125 43 9827 440346\n"
+            },
+            {
+                "page": 42,
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 800 500 200 17 14 7 2 4 4 3 1\n"
+            },
+            {
+                "page": 54,
+                "raw_text": "54\nTable 4.3: Government\nJharkhand 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 86,
+                "raw_text": "86\nTable 5.2: Government\nJharkhand 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("bad bounds recs");
+        let ctx_bad: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://dashboard.udiseplus.gov.in/report2026.pdf",
+            "expected_sha256": "e".repeat(64),
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26",
+                "state_name": "Jharkhand"
+            }
+        }))
+        .expect("ctx bad");
+        let out_bad = run_p5(&bad_bounds_recs, &ctx_bad).expect("p5 bad bounds");
+        assert!(out_bad.leads.is_empty());
+        assert_eq!(out_bad.unevaluable_count, 1);
+        assert_eq!(
+            out_bad.engine_meta.get("reason"),
+            Some(&json!("invalid_udise_metric_bounds"))
+        );
     }
 }

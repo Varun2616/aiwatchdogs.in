@@ -935,7 +935,8 @@ fn contains_word_ci(haystack: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        pos = start + 1;
+        let step = h[start..].chars().next().map_or(1, char::len_utf8);
+        pos = start + step;
     }
     false
 }
@@ -959,7 +960,8 @@ fn contains_word_cs(haystack: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        pos = start + 1;
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        pos = start + step;
     }
     false
 }
@@ -1968,6 +1970,19 @@ pub fn render(finding: &Value) -> (String, String) {
                 days,
                 templated,
             ));
+            if !scan_forbidden_terms(&headline).is_empty() || caution_re().is_match(&headline) {
+                headline = cap_first(&verb_headline(
+                    "",
+                    &generic_core,
+                    false,
+                    &dtype,
+                    days,
+                    templated,
+                ));
+            }
+            if !scan_forbidden_terms(&headline).is_empty() || caution_re().is_match(&headline) {
+                headline = "Public examination schedule notice".to_string();
+            }
         }
     }
     if headline.is_empty() {

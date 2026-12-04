@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::validate_safe_http_url_opts;
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
 use aiwatchdogs_projects::redos::is_unsafe_regex;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
 use crate::{Context, EngineError, EngineOutput, Record};
@@ -22,12 +22,6 @@ static NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[-\u{2212}]?\d[\d,]*(?:\.\d+)?$").expect("valid NUM_TOKEN_RE"));
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\s+bureau\b").expect("valid ACB_RE"));
-static FORBIDDEN_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
-    )
-    .expect("valid FORBIDDEN_TERM_RE")
-});
 
 const NIL_TOKENS: &[&str] = &["..", "...", "–", "-", "—", "…"];
 
@@ -71,26 +65,7 @@ fn benign_for(kind: &str) -> Vec<String> {
 
 fn neutralize_text(text: &str) -> String {
     let cleaned = ACB_RE.replace_all(text, "Vigilance / ACB");
-    let src = cleaned.as_ref();
-    let mut out = String::with_capacity(src.len());
-    let mut last = 0usize;
-    for m in FORBIDDEN_TERM_RE.find_iter(src) {
-        let prev_alpha = src[..m.start()]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let next_alpha = src[m.end()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !prev_alpha && !next_alpha {
-            out.push_str(&src[last..m.start()]);
-            out.push_str("compliance-review");
-            last = m.end();
-        }
-    }
-    out.push_str(&src[last..]);
-    out
+    sanitize_external_neutrality_text(cleaned.as_ref())
 }
 
 pub fn parse_number(token: &str) -> Option<f64> {
@@ -133,7 +108,10 @@ fn find_line(
     if pattern.trim().is_empty() || is_unsafe_regex(pattern) {
         return None;
     }
-    let rx = Regex::new(pattern).ok()?;
+    let rx = RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .ok()?;
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         if rx.is_match(line) {
@@ -557,6 +535,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             let a_name = comp.get("a").and_then(Value::as_str).unwrap_or("");
             let b_name = comp.get("b").and_then(Value::as_str).unwrap_or("");
             let (Some(&a_val), Some(&b_val)) = (values.get(a_name), values.get(b_name)) else {
+                unevaluable += 1;
                 continue;
             };
             if b_val <= 0.0 {
@@ -577,7 +556,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
             // Strict `>` threshold comparison: matches rule_triggered `>{threshold:.0}%`
             if pct.abs() <= threshold {
-                cleared += 1;
+                let will_flag_equal = flag_equal
+                    && matches!((a_name, b_name), ("re", "be") | ("be", "re"))
+                    && (a_val - b_val).abs() == 0.0;
+                if !will_flag_equal {
+                    cleared += 1;
+                }
                 continue;
             }
 
@@ -1121,5 +1105,63 @@ mod tests {
             .plain_brief
             .as_deref()
             .is_some_and(|b| b.contains("static-reference") && b.contains("PDF not parsed")));
+    }
+
+    #[test]
+    fn ec17_ec18_cp04_p1_missing_comp_flag_equal_not_cleared_regex_limit_and_neutrality() {
+        // EC-18: neutralize_text handles Anti-Corruption Bureau + siphoning
+        let nt = neutralize_text("Anti-Corruption Bureau siphoning check");
+        assert!(nt.contains("Vigilance / ACB"));
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&nt).is_empty());
+
+        // EC-17: missing comparison key increments unevaluable; re==be with flag_equal=true is NOT also cleared!
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "MH 2055 Delhi Police 100.00 100.00"
+        }))
+        .expect("rec");
+        let ctx: Context = serde_json::from_value(json!({
+            "jurisdiction": "NCT of Delhi",
+            "flag_re_equals_be": true,
+            "budget_lines": [{
+                "key": "dp",
+                "entity": "Delhi Police",
+                "label": "MH 2055",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": r"MH 2055 Delhi Police", "values": {"be": 1, "re": 2}}]
+            }],
+            "comparisons": [
+                {"a": "re", "b": "be", "threshold_pct": 10.0},
+                {"a": "actual", "b": "be", "threshold_pct": 10.0}
+            ]
+        }))
+        .expect("ctx");
+        let out = run_p1(std::slice::from_ref(&rec), &ctx).expect("run_p1 ec17");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].rule_triggered, "P1-RE-EQUALS-BE");
+        assert_eq!(
+            out.cleared_count, 0,
+            "equal RE==BE flagged by P1-RE-EQUALS-BE must not also increment cleared_count"
+        );
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "missing 'actual' comparison key must increment unevaluable_count"
+        );
+
+        // CP-04: oversized compiled regex pattern bounded by size_limit(256 KiB)
+        let huge_pat = "a{1,1000}".repeat(20);
+        let ctx_big: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "big",
+                "entity": "Delhi Police",
+                "label": "MH 2055",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": huge_pat, "values": {"be": 1}}]
+            }]
+        }))
+        .expect("ctx_big");
+        let out_big = run_p1(&[rec], &ctx_big).expect("run_p1 cp04");
+        assert!(out_big.leads.is_empty());
+        assert_eq!(out_big.unevaluable_count, 1);
     }
 }

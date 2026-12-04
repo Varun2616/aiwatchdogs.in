@@ -17,6 +17,7 @@ use crate::VerificationOutcome;
 
 pub const DEFAULT_ABS_TOLERANCE: f64 = 0.05;
 pub const DEFAULT_REL_TOLERANCE: f64 = 0.001;
+pub(crate) const MAX_EXTRACTION_ROWS: usize = 5000;
 
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("valid WS_RE"));
 static PUNCT_NORM_RE: LazyLock<Regex> =
@@ -287,7 +288,7 @@ fn extract_table_header_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
     found
 }
 
-fn extract_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
+pub(crate) fn extract_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
     let mut found = extract_table_header_scale_multipliers_in_text(text);
 
     // Unambiguous full scale words
@@ -747,11 +748,24 @@ pub fn verify_budget_extraction(
     // 1. Privacy & neutrality lint
     let (_, pii_hits) = scrub_pii_in_value_with_tags(&clean_sub);
     let mut forbidden_hits: BTreeSet<String> = BTreeSet::new();
+    for top_field in ["summary", "title", "notes"] {
+        if let Some(s) = sub_obj.get(top_field).and_then(Value::as_str) {
+            for h in scan_forbidden_terms(s) {
+                forbidden_hits.insert(h);
+            }
+        }
+    }
     if let Some(rows_arr) = sub_obj.get("rows").and_then(Value::as_array) {
         for r in rows_arr {
-            if let Some(lbl) = r.get("label").and_then(Value::as_str) {
-                for h in scan_forbidden_terms(lbl) {
-                    forbidden_hits.insert(h);
+            if let Some(robj) = r.as_object() {
+                for (k, v) in robj {
+                    if k != "verbatim_quote" {
+                        if let Some(s) = v.as_str() {
+                            for h in scan_forbidden_terms(s) {
+                                forbidden_hits.insert(h);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -839,6 +853,23 @@ pub fn verify_budget_extraction(
             clean_sub,
         );
     };
+    if rows.len() > MAX_EXTRACTION_ROWS {
+        errors.push(format!(
+            "Submission exceeds maximum {MAX_EXTRACTION_ROWS} rows per document (got {}).",
+            rows.len()
+        ));
+        return build_outcome(
+            false,
+            "rejected",
+            checks,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            errors,
+            warnings,
+            None,
+            clean_sub,
+        );
+    }
     if opts.min_rows > 1 && rows.len() < opts.min_rows {
         errors.push(format!(
             "Expected at least {} extracted leaf rows for this multi-line statement, got {}.",
@@ -1211,6 +1242,11 @@ pub fn verify_budget_extraction(
                             errors.push(format!(
                                 "rows[{idx}] verbatim_quote spans multiple distinct data rows on page {row_page} (cross-line figure mixing is not allowed)."
                             ));
+                        } else if matching_lines.is_empty() && span_lines.is_empty() {
+                            grounded_failed += 1;
+                            errors.push(format!(
+                                "rows[{idx}] verbatim_quote spans more than 4 lines on page {row_page} (cross-line figure mixing is not allowed)."
+                            ));
                         } else {
                             if !row_nonzero_vals.is_empty() {
                                 grounded_checked += 1;
@@ -1227,36 +1263,53 @@ pub fn verify_budget_extraction(
                                     .iter()
                                     .any(|(_, val)| num_present_in_set(*val, &quote_nums, 0.005));
 
-                                let line_nums: Vec<f64> = if !matching_lines.is_empty() {
-                                    let mut nums = Vec::new();
+                                let missing_in_line: Vec<String> = if !matching_lines.is_empty() {
+                                    let mut best_missing: Option<Vec<String>> = None;
                                     for &li in &matching_line_indices {
-                                        nums.extend(extract_numeric_tokens(&cand_lines[li].0));
+                                        let mut single_line_nums =
+                                            extract_numeric_tokens(&cand_lines[li].0);
                                         let mut nxt = li + 1;
                                         while nxt < cand_lines.len()
                                             && is_pure_numeric_continuation_line(&cand_lines[nxt].0)
                                         {
-                                            nums.extend(extract_numeric_tokens(&cand_lines[nxt].0));
+                                            single_line_nums
+                                                .extend(extract_numeric_tokens(&cand_lines[nxt].0));
                                             nxt += 1;
                                         }
-                                    }
-                                    nums
-                                } else if !span_lines.is_empty() {
-                                    let mut nums = Vec::new();
-                                    for raw_ln in &span_lines {
-                                        if !SUMMARY_QUOTE_RE.is_match(raw_ln) {
-                                            nums.extend(extract_numeric_tokens(raw_ln));
+                                        let miss: Vec<String> = row_nonzero_vals
+                                            .iter()
+                                            .filter(|(_, val)| {
+                                                !num_present_in_set(*val, &single_line_nums, 0.005)
+                                            })
+                                            .map(|(col, val)| format!("{col}={val:.2}"))
+                                            .collect();
+                                        if miss.is_empty() {
+                                            best_missing = Some(Vec::new());
+                                            break;
+                                        }
+                                        if best_missing
+                                            .as_ref()
+                                            .is_none_or(|prev| miss.len() < prev.len())
+                                        {
+                                            best_missing = Some(miss);
                                         }
                                     }
-                                    nums
+                                    best_missing.unwrap_or_default()
                                 } else {
-                                    quote_nums.clone()
+                                    let mut span_nums = Vec::new();
+                                    for raw_ln in &span_lines {
+                                        if !SUMMARY_QUOTE_RE.is_match(raw_ln) {
+                                            span_nums.extend(extract_numeric_tokens(raw_ln));
+                                        }
+                                    }
+                                    row_nonzero_vals
+                                        .iter()
+                                        .filter(|(_, val)| {
+                                            !num_present_in_set(*val, &span_nums, 0.005)
+                                        })
+                                        .map(|(col, val)| format!("{col}={val:.2}"))
+                                        .collect()
                                 };
-
-                                let missing_in_line: Vec<String> = row_nonzero_vals
-                                    .iter()
-                                    .filter(|(_, val)| !num_present_in_set(*val, &line_nums, 0.005))
-                                    .map(|(col, val)| format!("{col}={val:.2}"))
-                                    .collect();
 
                                 if !missing_on_page.is_empty() {
                                     grounded_failed += 1;
@@ -1365,7 +1418,13 @@ pub fn verify_budget_extraction(
         );
     }
 
-    if quote_failed > 0 {
+    if opts.require_text_verification && unverified_scan_rows > 0 {
+        errors.push(format!(
+            "Server-side text verification is required, but {unverified_scan_rows} row(s) reference page(s) without an extractable text layer."
+        ));
+    }
+
+    if quote_failed > 0 || (opts.require_text_verification && unverified_scan_rows > 0) {
         checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
     } else if unverified_scan_rows > 0 {
         checks.insert("verbatim_quotes".into(), Value::String("unrecorded".into()));
@@ -1381,7 +1440,7 @@ pub fn verify_budget_extraction(
         );
     }
 
-    if grounded_failed > 0 {
+    if grounded_failed > 0 || (opts.require_text_verification && unverified_scan_rows > 0) {
         checks.insert("row_figures_grounded".into(), Value::String("fail".into()));
     } else if unverified_scan_rows > 0 {
         checks.insert(
@@ -1461,7 +1520,7 @@ pub fn verify_document_extraction(
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction(&clean_sub, page_texts, context);
-        if !res.accepted || opts.required_fields.is_empty() {
+        if !res.accepted || (opts.required_fields.is_empty() && opts.numeric_fields.is_empty()) {
             return res;
         }
         let mut extra_errors = Vec::new();
@@ -1478,6 +1537,13 @@ pub fn verify_document_extraction(
                     };
                     if missing {
                         extra_errors.push(format!("rows[{idx}] missing required field '{req}'."));
+                    }
+                }
+                for nf in &opts.numeric_fields {
+                    if row.get(nf).and_then(to_float).is_none() {
+                        extra_errors.push(format!(
+                            "rows[{idx}]['{nf}'] must be a valid finite number."
+                        ));
                     }
                 }
             }
@@ -1766,10 +1832,14 @@ pub fn verify_document_extraction(
     // 4. Validate extracted rows
     let min_rows_eff = opts.min_rows.max(1);
     let rows_slice: &[Value] = match sub_obj.get("rows").and_then(Value::as_array) {
-        Some(arr) if arr.len() >= min_rows_eff && arr.len() <= 5000 => arr.as_slice(),
-        Some(arr) if arr.len() > 5000 => {
+        Some(arr) if arr.len() >= min_rows_eff && arr.len() <= MAX_EXTRACTION_ROWS => {
+            arr.as_slice()
+        }
+        Some(arr) if arr.len() > MAX_EXTRACTION_ROWS => {
             checks.insert("schema_fields".into(), Value::String("fail".into()));
-            errors.push("Submission exceeds maximum 5,000 rows per document.".into());
+            errors.push(format!(
+                "Submission exceeds maximum {MAX_EXTRACTION_ROWS} rows per document."
+            ));
             &[]
         }
         _ => {
@@ -1792,7 +1862,7 @@ pub fn verify_document_extraction(
     let mut unverified_scan_rows = 0usize;
     let mut horizontal_checked = 0usize;
     let mut horizontal_failed = false;
-    let mut seen_row_unit_mults: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_col_unit_mults: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let default_page = page_num.unwrap_or(0);
 
     for (idx, row_val) in rows_slice.iter().enumerate() {
@@ -1933,30 +2003,48 @@ pub fn verify_document_extraction(
                 }
                 Some(u_mult) => {
                     let mut unit_scale_grounded = true;
-                    if u_mult > 1.0 && has_text_layer && text_backed_pages.contains(&r_page) {
+                    if u_mult > 1.0 && has_text_layer {
                         let mult_bits = u_mult.to_bits();
-                        let p_scales = page_scale_mults.get(&r_page);
-                        if let Some(ps) = p_scales.filter(|s| !s.is_empty()) {
-                            unit_scale_grounded = ps.contains(&mult_bits);
-                        } else {
-                            let prev_ok = r_page
-                                .checked_sub(1)
-                                .and_then(|prev| page_header_scale_mults.get(&prev))
-                                .is_some_and(|s| s.contains(&mult_bits));
-                            let doc_ok = doc_header_scales.len() == 1
-                                && doc_header_scales.contains(&mult_bits);
-                            unit_scale_grounded = prev_ok || doc_ok;
-                        }
-                        if !unit_scale_grounded {
+                        if text_backed_pages.contains(&r_page) {
+                            let p_scales = page_scale_mults.get(&r_page);
+                            if let Some(ps) = p_scales.filter(|s| !s.is_empty()) {
+                                unit_scale_grounded = ps.contains(&mult_bits);
+                            } else {
+                                let prev_ok = r_page
+                                    .checked_sub(1)
+                                    .and_then(|prev| page_header_scale_mults.get(&prev))
+                                    .is_some_and(|s| s.contains(&mult_bits));
+                                let doc_ok = doc_header_scales.len() == 1
+                                    && doc_header_scales.contains(&mult_bits);
+                                unit_scale_grounded = prev_ok || doc_ok;
+                            }
+                            if !unit_scale_grounded {
+                                grounded_failed += 1;
+                                errors.push(format!(
+                                    "rows[{idx}].unit ({raw_unit_str:?}) scale is not grounded in page {r_page} text."
+                                ));
+                            }
+                        } else if !doc_header_scales.is_empty()
+                            && !doc_header_scales.contains(&mult_bits)
+                        {
+                            unit_scale_grounded = false;
                             grounded_failed += 1;
                             errors.push(format!(
-                                "rows[{idx}].unit ({raw_unit_str:?}) scale is not grounded in page {r_page} text."
+                                "rows[{idx}].unit ({raw_unit_str:?}) scale conflicts with document header scale(s) on unverified page {r_page}."
                             ));
                         }
                     }
 
+                    for col_k in row_nums.keys() {
+                        if col_k != "amount_inr" {
+                            seen_col_unit_mults
+                                .entry(col_k.clone())
+                                .or_default()
+                                .insert(u_mult.to_bits());
+                        }
+                    }
+
                     if let Some(&amt_printed) = row_nums.get("amount_printed") {
-                        seen_row_unit_mults.insert(u_mult.to_bits());
                         let expected_inr = round2(amt_printed * u_mult);
                         if let Some(&amt_inr) = row_nums.get("amount_inr") {
                             if !within_tol(amt_inr, expected_inr, opts.abs_tolerance.max(1.0), 1e-4)
@@ -2095,7 +2183,15 @@ pub fn verify_document_extraction(
                                 "rows[{idx}].{fname} ('{preview}') is not grounded in page {r_page} text."
                             ));
                         } else if in_quote_ratio < 0.6 && fname != "unit" {
-                            row_str_unquoted = true;
+                            if opts.required_fields.iter().any(|rf| rf == fname) {
+                                grounded_failed += 1;
+                                let preview: String = fval.chars().take(60).collect();
+                                errors.push(format!(
+                                    "rows[{idx}].{fname} ('{preview}') is not grounded in verbatim_quote on page {r_page}."
+                                ));
+                            } else {
+                                row_str_unquoted = true;
+                            }
                         }
                     }
                     if row_str_unquoted {
@@ -2116,9 +2212,11 @@ pub fn verify_document_extraction(
         );
     }
 
-    // Never sum mixed-unit raw amount_printed
-    if seen_row_unit_mults.len() > 1 {
-        column_sums.remove("amount_printed");
+    // Never sum mixed-unit raw columns (amount_inr is already unit-normalized)
+    for (col_k, mults) in &seen_col_unit_mults {
+        if mults.len() > 1 {
+            column_sums.remove(col_k);
+        }
     }
 
     for v in column_sums.values_mut() {
@@ -2166,7 +2264,13 @@ pub fn verify_document_extraction(
         );
     }
 
-    if quote_failed > 0 {
+    if opts.require_text_verification && unverified_scan_rows > 0 {
+        errors.push(format!(
+            "Server-side text verification is required, but {unverified_scan_rows} row(s) lack text-layer grounding."
+        ));
+    }
+
+    if quote_failed > 0 || (opts.require_text_verification && unverified_scan_rows > 0) {
         checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
     } else if unverified_scan_rows > 0 {
         checks.insert("verbatim_quotes".into(), Value::String("unrecorded".into()));
@@ -2177,7 +2281,7 @@ pub fn verify_document_extraction(
         checks.insert("verbatim_quotes".into(), Value::String("pass".into()));
     }
 
-    if grounded_failed > 0 {
+    if grounded_failed > 0 || (opts.require_text_verification && unverified_scan_rows > 0) {
         checks.insert("row_figures_grounded".into(), Value::String("fail".into()));
     } else if unverified_scan_rows > 0 {
         checks.insert(
@@ -2527,5 +2631,231 @@ mod tests {
             "wrapped generalized extraction must pass: {:?}",
             res_gen.errors
         );
+    }
+
+    #[test]
+    fn ec03_require_text_verification_and_required_fields_quote_grounding() {
+        // Mixed-scan PDF: page 1 has text layer, page 2 is sparse/image-only
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n".into(),
+        );
+        pages.insert(2, "   ".into());
+
+        let sbe_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 2,
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{
+                "page": 2,
+                "label": "Fabricated Scheme",
+                "be": 100.0,
+                "verbatim_quote": "Fabricated Scheme 100.00"
+            }]
+        });
+        let sbe_ctx = json!({
+            "expected_sha256": SHA_A,
+            "require_text_verification": true
+        });
+        let sbe_res = verify_budget_extraction(&sbe_sub, &pages, &sbe_ctx);
+        assert!(
+            !sbe_res.accepted,
+            "SBE require_text_verification must reject unverified page 2 rows"
+        );
+        assert_eq!(sbe_res.checks["verbatim_quotes"], json!("fail"));
+        assert_eq!(sbe_res.checks["row_figures_grounded"], json!("fail"));
+
+        // Generalized: required_fields entity_name on page 1 but NOT in verbatim_quote -> rejected!
+        let mut gen_pages = BTreeMap::new();
+        gen_pages.insert(
+            1,
+            "Other Agency Notice\nScheme Alpha allocated 50.00 crore in FY2024-25.\n".into(),
+        );
+        let gen_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "entity_name": "Other Agency Notice",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "verbatim_quote": "Scheme Alpha allocated 50.00 crore in FY2024-25."
+            }]
+        });
+        let gen_ctx = json!({
+            "document_type": "audit_report",
+            "expected_sha256": SHA_A,
+            "required_fields": ["entity_name"]
+        });
+        let gen_res = verify_document_extraction(&gen_sub, &gen_pages, &gen_ctx);
+        assert!(
+            !gen_res.accepted,
+            "required_field not grounded in verbatim_quote must be rejected"
+        );
+        assert_eq!(gen_res.checks["row_figures_grounded"], json!("fail"));
+    }
+
+    #[test]
+    fn ec05_sbe_rejects_five_line_quote_and_ambiguous_multi_line_figure_mixing() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Header Line A\n1. Road Works 100.00\n2. Bridge Works 200.00\n3. Canal Works 300.00\n4. Dam Works 400.00\n5. Tunnel Works 500.00\n"
+                .into(),
+        );
+        let five_line_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{
+                "page": 1,
+                "label": "Road Works",
+                "be": 100.0,
+                "verbatim_quote": "1. Road Works 100.00 2. Bridge Works 200.00 3. Canal Works 300.00 4. Dam Works 400.00 5. Tunnel Works 500.00"
+            }]
+        });
+        let res5 =
+            verify_budget_extraction(&five_line_sub, &pages, &json!({"expected_sha256": SHA_A}));
+        assert!(!res5.accepted, "quote spanning >4 lines must fail closed");
+
+        // Two distinct lines with same prefix "1. Works": mixing 100.00 from line 1 and 200.00 from line 2 must fail!
+        let mut dup_pages = BTreeMap::new();
+        dup_pages.insert(
+            1,
+            "Budget 2024-25\n1. Works Alpha 100.00 100.00\n1. Works Alpha 200.00 200.00\n".into(),
+        );
+        let ambig_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "printed_grand_total": {"be": 100.0, "re": 200.0},
+            "rows": [{
+                "page": 1,
+                "label": "Works Alpha",
+                "be": 100.0,
+                "re": 200.0,
+                "verbatim_quote": "1. Works Alpha 100.00"
+            }]
+        });
+        let res_ambig =
+            verify_budget_extraction(&ambig_sub, &dup_pages, &json!({"expected_sha256": SHA_A}));
+        assert!(
+            !res_ambig.accepted,
+            "mixing figures across two identically-prefixed lines must fail"
+        );
+    }
+
+    #[test]
+    fn ec09_ec21_row_cap_sbe_neutrality_numeric_fields_sparse_scale_and_mixed_col_sums() {
+        // EC-09: >5000 rows rejected immediately in verify_budget_extraction
+        let huge_rows: Vec<Value> = (0..=MAX_EXTRACTION_ROWS)
+            .map(|i| json!({"page": 1, "label": format!("Row {i}"), "be": 1.0, "verbatim_quote": format!("Row {i} 1.0")}))
+            .collect();
+        let huge_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": huge_rows
+        });
+        let res_huge = verify_budget_extraction(
+            &huge_sub,
+            &BTreeMap::new(),
+            &json!({"expected_sha256": SHA_A}),
+        );
+        assert!(!res_huge.accepted);
+        assert!(res_huge
+            .errors
+            .iter()
+            .any(|e| e.contains("exceeds maximum")));
+
+        // EC-21a: SBE neutrality checks top-level summary and extra row string fields
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n".into(),
+        );
+        let bad_neut = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget 2024-25"],
+            "summary": "Funds were siphoned away",
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{"page": 1, "label": "Road Works", "be": 100.0, "notes": "clean", "verbatim_quote": "1. Road Works 100.00"}]
+        });
+        let res_neut =
+            verify_budget_extraction(&bad_neut, &pages, &json!({"expected_sha256": SHA_A}));
+        assert!(!res_neut.accepted);
+        assert_eq!(res_neut.checks["neutrality_privacy"], json!("fail"));
+
+        // EC-21b: SBE dispatch enforces numeric_fields
+        let bad_num_sbe = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget 2024-25"],
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{"page": 1, "label": "Road Works", "be": 100.0, "extra_num": "abc", "verbatim_quote": "1. Road Works 100.00"}]
+        });
+        let res_nf = verify_document_extraction(
+            &bad_num_sbe,
+            &pages,
+            &json!({"document_type": "union_budget_sbe", "expected_sha256": SHA_A, "numeric_fields": ["extra_num"]}),
+        );
+        assert!(!res_nf.accepted);
+        assert_eq!(res_nf.checks["schema_fields"], json!("fail"));
+
+        // EC-21c: Sparse page unit scale conflict with doc_header_scales
+        let mut mix_pages = BTreeMap::new();
+        mix_pages.insert(1, "Table 1 (Rs. in Crores)\nScheme A 10.00\n".into());
+        mix_pages.insert(2, "".into());
+        let sparse_scale_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 2,
+            "rows": [{
+                "page": 2,
+                "label": "Scheme B",
+                "amount_printed": 10.0,
+                "amount_inr": 1_000_000.0,
+                "unit": "lakh",
+                "verbatim_quote": "Scheme B 10.00"
+            }]
+        });
+        let res_sp = verify_document_extraction(
+            &sparse_scale_sub,
+            &mix_pages,
+            &json!({"document_type": "audit_report", "expected_sha256": SHA_A}),
+        );
+        assert!(!res_sp.accepted);
+        assert!(res_sp
+            .errors
+            .iter()
+            .any(|e| e.contains("conflicts with document header scale")));
+
+        // EC-21d: Mixed-unit rows omit mixed custom numeric column from column_sums while keeping amount_inr
+        let mut two_unit_pages = BTreeMap::new();
+        two_unit_pages.insert(1, "Scheme A 10.00 crore\nScheme B 20.00 lakh\n".into());
+        let two_unit_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [
+                {"page": 1, "label": "Scheme A", "sanctioned": 10.0, "amount_printed": 10.0, "unit": "crore", "verbatim_quote": "Scheme A 10.00 crore"},
+                {"page": 1, "label": "Scheme B", "sanctioned": 20.0, "amount_printed": 20.0, "unit": "lakh", "verbatim_quote": "Scheme B 20.00 lakh"}
+            ]
+        });
+        let res_tu = verify_document_extraction(
+            &two_unit_sub,
+            &two_unit_pages,
+            &json!({"document_type": "audit_report", "expected_sha256": SHA_A}),
+        );
+        assert!(res_tu.accepted, "errors: {:?}", res_tu.errors);
+        let sums = res_tu.meta["column_sums"].as_object().expect("sums");
+        assert!(
+            !sums.contains_key("sanctioned"),
+            "mixed-unit column must be omitted"
+        );
+        assert!(
+            !sums.contains_key("amount_printed"),
+            "mixed-unit amount_printed must be omitted"
+        );
+        assert_eq!(sums.get("amount_inr"), Some(&json!(102_000_000.0)));
     }
 }

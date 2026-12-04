@@ -58,6 +58,19 @@ const STATE_MARKERS: &[(&str, &str)] = &[
     ("puducherry", "UT:Puducherry"),
     ("chandigarh", "UT:Chandigarh"),
     ("ladakh", "UT:Ladakh"),
+    ("nct of delhi", "UT:Delhi"),
+    ("new delhi", "UT:Delhi"),
+    ("delhi", "UT:Delhi"),
+    ("andaman and nicobar", "UT:Andaman and Nicobar Islands"),
+    (
+        "dadra and nagar haveli",
+        "UT:Dadra and Nagar Haveli and Daman and Diu",
+    ),
+    (
+        "daman and diu",
+        "UT:Dadra and Nagar Haveli and Daman and Diu",
+    ),
+    ("lakshadweep", "UT:Lakshadweep"),
 ];
 
 /// Return `true` when `value` parses as an `http://` or `https://` URL with a non-empty host.
@@ -98,14 +111,24 @@ pub fn to_float_opt_strict(value: Option<&Value>) -> Option<f64> {
             }
         }
         Value::String(s) => {
-            let cleaned = s
-                .trim()
-                .replace([',', '₹', ' '], "")
-                .replace("INR", "")
-                .replace("inr", "");
+            let mut cleaned = s.trim().replace([',', '₹', ' '], "");
             let upper = cleaned.to_ascii_uppercase();
+            if upper.starts_with("INR") || upper.starts_with("RS.") {
+                cleaned = cleaned[3..].to_string();
+            } else if upper.starts_with("RS") {
+                cleaned = cleaned[2..].to_string();
+            }
+            let upper_after = cleaned.to_ascii_uppercase();
+            if upper_after.ends_with("INR") {
+                let keep = cleaned.len().saturating_sub(3);
+                cleaned.truncate(keep);
+            }
+            let upper_check = cleaned.to_ascii_uppercase();
             if cleaned.is_empty()
-                || matches!(upper.as_str(), "--" | "-" | "NA" | "N/A" | "NULL" | "NONE")
+                || matches!(
+                    upper_check.as_str(),
+                    "--" | "-" | "NA" | "N/A" | "NULL" | "NONE"
+                )
             {
                 return None;
             }
@@ -136,7 +159,9 @@ pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
                 return None;
             }
             let rounded = f.round();
-            if rounded < (i64::MIN as f64) || rounded > (i64::MAX as f64) {
+            // Note: `i64::MAX as f64` rounds up to `2^63` (not representable as i64),
+            // so strict `<` is required to prevent silent saturation to `i64::MAX`.
+            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
                 return None;
             }
             Some(rounded as i64)
@@ -156,7 +181,7 @@ pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
                 return None;
             }
             let rounded = f.round();
-            if rounded < (i64::MIN as f64) || rounded > (i64::MAX as f64) {
+            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
                 return None;
             }
             Some(rounded as i64)
@@ -379,19 +404,21 @@ fn is_indian_currency_provenance(
                 .to_ascii_lowercase()
                 .trim_end_matches('.')
                 .to_string();
+            let is_indian_tld = host == "in" || host.ends_with(".in");
             if host == "gov.in"
                 || host.ends_with(".gov.in")
                 || host == "nic.in"
                 || host.ends_with(".nic.in")
-                || host.contains("eprocure")
-                || host.contains("etenders")
                 || host == "gem.gov.in"
                 || host.ends_with(".gem.gov.in")
                 || host == "open-contracting.in"
                 || host.ends_with(".open-contracting.in")
-                || host.contains("hptenders")
-                || host.contains("assamtenders")
-                || host.contains("tendersodisha")
+                || (is_indian_tld
+                    && (host.contains("eprocure")
+                        || host.contains("etenders")
+                        || host.contains("hptenders")
+                        || host.contains("assamtenders")
+                        || host.contains("tendersodisha")))
             {
                 return true;
             }
@@ -780,7 +807,7 @@ pub fn flatten_ocds_release(
         bid_window_days = to_int_opt(period.get("durationInDays")).filter(|&d| d >= 0);
     }
 
-    let mut bid_count = to_int_opt(tender.get("numberOfTenderers"));
+    let mut bid_count = to_int_opt(tender.get("numberOfTenderers")).filter(|&n| n >= 0);
     if (bid_count.is_none() || bid_count == Some(0)) && !bids_details.is_empty() {
         bid_count = Some(bids_details.len() as i64);
     }
@@ -895,7 +922,7 @@ pub fn flatten_ocds_release(
         .get("numberOfQualifiedTenderers")
         .filter(|v| !v.is_null())
         .or_else(|| tender.get("qualifiedTenderers"));
-    let mut qualified_bid_count = to_int_opt(raw_explicit_qual);
+    let mut qualified_bid_count = to_int_opt(raw_explicit_qual).filter(|&n| n >= 0);
 
     if qualified_bid_count.is_none() && !bids_details.is_empty() {
         let accounts_for_all = match bid_count {
@@ -1165,6 +1192,7 @@ pub fn normalize_ocds_flat_row(
     } else {
         source_ref
     };
+    let inferred_jurisdiction = infer_ocds_jurisdiction(currency_prov_ref, None);
     let assume_flag = row.get("assume_currency_inr") == Some(&Value::Bool(true));
     let assume_inr = is_indian_currency_provenance(
         currency_prov_ref,
@@ -1373,7 +1401,7 @@ pub fn normalize_ocds_flat_row(
             to_int_opt(row.get("tender/tenderPeriod/durationInDays")).filter(|&d| d >= 0);
     }
 
-    let bid_count = to_int_opt(row.get("tender/numberOfTenderers"));
+    let bid_count = to_int_opt(row.get("tender/numberOfTenderers")).filter(|&n| n >= 0);
 
     let cls_desc = first_non_empty([
         val_to_str(row.get("tenderclassification/description")).as_str(),
@@ -1382,7 +1410,8 @@ pub fn normalize_ocds_flat_row(
     let item_category = if cls_desc.is_empty() || cls_desc.chars().count() > 80 {
         let trunc: String = cls_desc.chars().take(80).collect();
         first_non_empty([
-            val_to_str(row.get("tender/items/id")).as_str(),
+            val_to_str(row.get("tender/items/0/classification/description")).as_str(),
+            val_to_str(row.get("tender/items/0/description")).as_str(),
             val_to_str(row.get("tender/mainProcurementCategory")).as_str(),
             trunc.as_str(),
             "Public Procurement",
@@ -1573,11 +1602,7 @@ pub fn normalize_ocds_flat_row(
         set_if_empty(&mut out, "vendor_id", vendor_id);
     }
     set_if_empty(&mut out, "item_category", item_category);
-    set_if_empty(
-        &mut out,
-        "jurisdiction",
-        infer_ocds_jurisdiction(source_ref, None),
-    );
+    set_if_empty(&mut out, "jurisdiction", inferred_jurisdiction);
     let explicit_fy = val_to_str(row.get("fiscal_year"));
     let fy_fallback = first_non_empty([
         award_date.as_str(),
@@ -2080,5 +2105,60 @@ mod tests {
         assert_eq!(flat.get("procurement_method"), Some(&json!("")));
         assert_eq!(flat.get("has_award"), Some(&json!(true)));
         assert_eq!(flat.get("source_url"), None);
+    }
+
+    #[test]
+    fn foreign_etenders_not_inr_row_jurisdiction_negative_bids_and_int_bounds_cp21() {
+        // Foreign portals containing `etenders`/`eprocure` must NOT be assumed INR
+        for foreign in [
+            "https://www.etenders.gov.ie/tenders.json",
+            "https://etenders.gov.za/data/ocds.csv",
+            "https://eprocure.gov.bd/releases.json",
+        ] {
+            assert!(
+                !is_indian_currency_provenance(foreign, None, None, false),
+                "Foreign portal must not trigger Indian INR provenance: {foreign}"
+            );
+        }
+        assert!(is_indian_currency_provenance(
+            "https://etenders.gov.in/tenders.json",
+            None,
+            None,
+            false
+        ));
+
+        // Flat row uses row-level source_url for jurisdiction, rejects negative bids,
+        // and uses tender/items/0/classification/description instead of tender/items/id
+        let flat_in = as_map(json!({
+            "ocid": "ocds-cp21-1",
+            "source_url": "https://karnataka.gov.in/tenders/row1",
+            "tender/numberOfTenderers": -5,
+            "tender/items/id": "99999",
+            "tender/items/0/classification/description": "Medical Equipment"
+        }));
+        let flat = normalize_ocds_flat_row(&flat_in, "/tmp/aggregator.csv", 1);
+        assert_eq!(flat.get("jurisdiction"), Some(&json!("State:Karnataka")));
+        assert_eq!(flat.get("bid_count"), Some(&Value::Null));
+        assert_eq!(flat.get("item_category"), Some(&json!("Medical Equipment")));
+
+        // Nested release rejects negative numberOfTenderers
+        let rel = as_map(json!({
+            "ocid": "ocds-cp21-rel",
+            "tender": {"id": "T1", "numberOfTenderers": -3}
+        }));
+        let out = flatten_ocds_release(&rel, &Map::new(), 1);
+        assert_eq!(out.get("bid_count"), Some(&Value::Null));
+
+        // Numeric helpers: case-insensitive currency prefix & 2^63 float boundary
+        assert_eq!(
+            to_float_opt_strict(Some(&json!("Inr 1,250.50"))),
+            Some(1250.5)
+        );
+        assert_eq!(to_float_opt_strict(Some(&json!("Rs. 500"))), Some(500.0));
+        assert_eq!(to_int_opt(Some(&json!(9223372036854775808.0_f64))), None);
+        assert_eq!(
+            infer_ocds_jurisdiction("https://delhi.gov.in/budget.csv", None),
+            "UT:Delhi"
+        );
     }
 }

@@ -51,10 +51,41 @@ impl DeskService {
         voter_id: &str,
         vote: i64,
     ) -> Result<Value, HubError> {
+        self.record_finding_vote_with_ip(finding_id, voter_id, None, vote)
+            .await
+    }
+
+    /// Record a public vote on a finding. When `client_ip` is supplied (HTTP handler path, HC-09),
+    /// deduplicates votes by hashed client IP so one network client cannot stuff multiple votes
+    /// on the same finding simply by rotating client-generated `voter_id` strings.
+    pub async fn record_finding_vote_with_ip(
+        &self,
+        finding_id: &str,
+        voter_id: &str,
+        client_ip: Option<&str>,
+        vote: i64,
+    ) -> Result<Value, HubError> {
         if !matches!(vote, -1..=1) {
             return Err(HubError::unprocessable("vote must be -1, 0, or 1."));
         }
-        let voter_key = finding_voter_key(finding_id, voter_id).map_err(|e| {
+        let effective_voter = match client_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ip) => {
+                let ip_hash = compute_client_ip_hash(ip).map_err(|e| {
+                    if is_strict_production_env() {
+                        HubError::service_unavailable(format!("Vote IP salt misconfigured: {e}"))
+                    } else {
+                        HubError::internal(format!("Voter IP hash error: {e}"))
+                    }
+                })?;
+                if !ip_hash.is_empty() {
+                    format!("ip:{ip_hash}")
+                } else {
+                    voter_id.to_string()
+                }
+            }
+            None => voter_id.to_string(),
+        };
+        let voter_key = finding_voter_key(finding_id, &effective_voter).map_err(|e| {
             if is_strict_production_env() {
                 HubError::service_unavailable(format!("Vote salt misconfigured: {e}"))
             } else {
@@ -70,7 +101,7 @@ impl DeskService {
         let exists = tx
             .query_opt(
                 &format!(
-                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0{lock_clause}"
+                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'{lock_clause}"
                 ),
                 &[DbValue::from(finding_id)],
             )
@@ -142,16 +173,21 @@ impl DeskService {
 
     pub async fn list_sponsors(&self) -> Result<Value, HubError> {
         let read = self.db.read().await;
+        // HD-11: Use TRIM(COALESCE(reconciled_receipt_ref, '')) != '' consistently, do NOT
+        // overstate unfulfilled in_kind_value_inr as fulfilled on dual cash+compute pledges
+        // when only the cash receipt was reconciled, and order verified/reconciled sponsors
+        // ahead of unverified public pledges before LIMIT 200.
         let agg = read
             .query_opt(
                 "SELECT \
                  COALESCE(SUM(CASE WHEN pledge_status = 'pledged' THEN amount_inr ELSE 0.0 END), 0.0) AS total_pledged, \
-                 COALESCE(SUM(CASE WHEN pledge_status = 'received' AND reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash, \
-                 COALESCE(SUM(CASE WHEN (pledge_status = 'in_kind_fulfilled' OR (reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != '')) \
+                 COALESCE(SUM(CASE WHEN pledge_status = 'received' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash, \
+                 COALESCE(SUM(CASE WHEN (pledge_status = 'in_kind_fulfilled' \
+                                         OR (COALESCE(amount_inr, 0.0) <= 0.0 AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '')) \
                                     AND (COALESCE(in_kind_value_inr, 0.0) > 0 OR pledge_status LIKE 'in_kind%') \
                               THEN CASE WHEN COALESCE(in_kind_value_inr, 0.0) > 0 THEN in_kind_value_inr ELSE amount_inr END ELSE 0.0 END), 0.0) AS in_kind_compute, \
-                 COALESCE(SUM(CASE WHEN pledge_status != 'in_kind_fulfilled' \
-                                    AND (reconciled_receipt_ref IS NULL OR reconciled_receipt_ref = '') \
+                 COALESCE(SUM(CASE WHEN NOT (pledge_status = 'in_kind_fulfilled' \
+                                             OR (COALESCE(amount_inr, 0.0) <= 0.0 AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '')) \
                                     AND (COALESCE(in_kind_value_inr, 0.0) > 0 OR pledge_status LIKE 'in_kind%') \
                               THEN CASE WHEN COALESCE(in_kind_value_inr, 0.0) > 0 THEN in_kind_value_inr ELSE amount_inr END ELSE 0.0 END), 0.0) AS unreviewed_in_kind \
                  FROM sponsors",
@@ -160,7 +196,13 @@ impl DeskService {
             .await?;
         let rows = read
             .query_all(
-                "SELECT * FROM sponsors ORDER BY featured DESC, amount_inr DESC, created_at DESC LIMIT 200",
+                "SELECT * FROM sponsors \
+                 ORDER BY featured DESC, \
+                          CASE WHEN TRIM(COALESCE(reconciled_receipt_ref, '')) != '' \
+                                 OR pledge_status IN ('received', 'in_kind_fulfilled') \
+                               THEN 1 ELSE 0 END DESC, \
+                          amount_inr DESC, created_at DESC \
+                 LIMIT 200",
                 &[],
             )
             .await?;
@@ -451,17 +493,20 @@ impl DeskService {
         let eff_limit = limit.clamp(1, 2000) as i64;
         let eff_offset = offset.min(1_000_000) as i64;
         let read = self.db.read().await;
+        // HD-11 + VW-07(3): Trim receipt refs consistently, exclude unsettled/cancelled outflows
+        // from settled balance, and align headline `in_kind_compute_inr` with `list_sponsors`
+        // (fulfilled-only, while exposing `committed_compute_inr` and `total_in_kind_compute_inr` separately).
         let agg = read
             .query_opt(
                 "SELECT \
                  COUNT(*) AS entry_count, \
                  COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'pledged' AND entry_type != 'compute_grant' THEN amount_inr ELSE 0.0 END), 0.0) AS pledged_inr, \
-                 COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'received' AND reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR (reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != '')) THEN amount_inr ELSE 0.0 END), 0.0) AS fulfilled_compute_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR (reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != '')) THEN 1 ELSE 0 END), 0) AS fulfilled_compute_entries, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND (reconciled_receipt_ref IS NULL OR reconciled_receipt_ref = '') THEN amount_inr ELSE 0.0 END), 0.0) AS committed_compute_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND (reconciled_receipt_ref IS NULL OR reconciled_receipt_ref = '') THEN 1 ELSE 0 END), 0) AS committed_compute_entries, \
-                 COALESCE(SUM(CASE WHEN direction = 'outflow' THEN amount_inr ELSE 0.0 END), 0.0) AS total_outflow_inr \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'received' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr, \
+                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') THEN amount_inr ELSE 0.0 END), 0.0) AS fulfilled_compute_inr, \
+                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') THEN 1 ELSE 0 END), 0) AS fulfilled_compute_entries, \
+                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' THEN amount_inr ELSE 0.0 END), 0.0) AS committed_compute_inr, \
+                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' THEN 1 ELSE 0 END), 0) AS committed_compute_entries, \
+                 COALESCE(SUM(CASE WHEN direction = 'outflow' AND COALESCE(settlement_status, '') NOT IN ('pledged', 'pending', 'cancelled', 'void', 'rejected') THEN amount_inr ELSE 0.0 END), 0.0) AS total_outflow_inr \
                  FROM treasury_ledger",
                 &[],
             )
@@ -488,7 +533,8 @@ impl DeskService {
                 .map(|r| r.get_f64("committed_compute_inr"))
                 .unwrap_or(0.0),
         );
-        let in_kind_compute_inr = round2(fulfilled_compute_inr + committed_compute_inr);
+        let total_in_kind_compute_inr = round2(fulfilled_compute_inr + committed_compute_inr);
+        let in_kind_compute_inr = fulfilled_compute_inr;
         let fulfilled_entries = agg
             .as_ref()
             .map(|r| r.get_i64("fulfilled_compute_entries"))
@@ -521,6 +567,7 @@ impl DeskService {
                 "total_pledged_inr": pledged_inr,
                 "received_cash_inr": received_cash_inr,
                 "in_kind_compute_inr": in_kind_compute_inr,
+                "total_in_kind_compute_inr": total_in_kind_compute_inr,
                 "in_kind_compute_entries": in_kind_entries,
                 "fulfilled_compute_inr": fulfilled_compute_inr,
                 "committed_compute_inr": committed_compute_inr,

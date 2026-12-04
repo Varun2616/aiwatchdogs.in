@@ -466,9 +466,9 @@ fn tidy_opts(raw: &str, keep_parens: bool) -> String {
         text = paren_sp_re().replace_all(&text, "").into_owned();
     }
 
-    // (?:Rs\.?|INR)\s?(?=[\d~]) -> ₹
+    // \b(?:Rs\.?|INR)\s?(?=[\d~]) -> ₹ (word boundary prevents FIRs 120 -> FI₹120)
     static RS_INR_RE: OnceLock<Regex> = OnceLock::new();
-    let rs_re = RS_INR_RE.get_or_init(|| Regex::new(r"(?:Rs\.?|INR)\s?([\d~])").expect("valid"));
+    let rs_re = RS_INR_RE.get_or_init(|| Regex::new(r"\b(?:Rs\.?|INR)\s?([\d~])").expect("valid"));
     text = rs_re.replace_all(&text, "₹$1").into_owned();
 
     static TILDE_RS_RE: OnceLock<Regex> = OnceLock::new();

@@ -17,11 +17,15 @@ jobs:
   rust-tests:
     name: Rust 1.100.1 Format, Clippy, Workspace Tests & Validation
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Install poppler-utils (pdftotext parity with production Dockerfiles)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
 
       - name: Install Rust 1.100.1 toolchain (clippy + rustfmt)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
@@ -53,6 +57,7 @@ jobs:
   postgres-integration:
     name: PostgreSQL 16 Migrations, Lifecycle & Quorum (Rust Hub)
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     services:
       postgres:
         # Intentionally tracks latest PostgreSQL 16 Alpine patch releases for CI migration/concurrency testing (major version pinned to 16).
@@ -388,6 +393,7 @@ jobs:
   web-build:
     name: Web Dashboard Typecheck, Build & Tests with Coverage (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -405,11 +411,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install frontend dependencies, typecheck, build, and test with coverage
-        run: npm ci && npx tsc --noEmit && npm run build && node --test --experimental-test-coverage tests/*.test.mjs
+        run: npm ci && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build && node --test --experimental-test-coverage tests/*.test.mjs
 
   workflow-validation:
     name: Workflow YAML, Actionlint & Announce Script Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -448,6 +455,7 @@ jobs:
   security-audit:
     name: Dependency Security Audit (cargo-audit & npm audit)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       checks: write
@@ -518,11 +526,17 @@ jobs:
   container-smoke:
     name: Native Rust Docker Build & Hardened Container Smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Validate Docker Compose configuration (default & --profile tls)
+        run: |
+          docker compose config -q
+          docker compose --profile tls config -q
 
       - name: Verify Dockerfiles pin base images by digest, ship zero Python, run non-root, and have no missing datasets/ copy
         shell: bash

@@ -82,8 +82,10 @@ impl DeskService {
         let editorial_str = row.get_str("editorial_status");
         let confirm_cnt = row.get_i64("confirm_count").max(0);
         let req_q = row.get_i64("required_quorum").max(3);
+        let has_stale_pv = row.get_bool("has_stale_pv");
         let quorum_stale =
-            (status_str == "corrected" || editorial_str == "corrected") && confirm_cnt < req_q;
+            (status_str == "corrected" || editorial_str == "corrected" || has_stale_pv)
+                && confirm_cnt < req_q;
         let mut out = json!({
             "id": fid,
             "mission_id": row.get_str("mission_id"),
@@ -590,11 +592,14 @@ impl DeskService {
             .map(|a| a.len() as i64)
             .unwrap_or(0);
 
+        // WV-03: Keep status_counts.waiting primary-task-only (do NOT set to pv_open, which would
+        // double-count peer_verify tasks against the primary task denominator in ProjectProgressWidget).
         let status_counts = json!({
             "completed": done,
             "claimed": claimed,
             "queued": queued,
-            "waiting": pv_open,
+            "waiting": 0,
+            "peer_verify_open": pv_open,
             "planned": planned,
             "total": total,
             "pct_complete": mission.get("pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
@@ -630,19 +635,31 @@ impl DeskService {
                         &[DbValue::from(mid)],
                     )
                     .await?;
-                if !f_rows.is_empty() || done > 0 {
+                let p1_tasks = read
+                    .query_all(
+                        &format!(
+                            "SELECT t.id, t.title, t.status, t.payload_json FROM tasks t \
+                             WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status != 'retired' \
+                             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                        ),
+                        &[DbValue::from(mid)],
+                    )
+                    .await?;
+                if !f_rows.is_empty() || !p1_tasks.is_empty() || done > 0 {
                     let mut verified_count = 0i64;
                     let mut peer_review_count = 0i64;
                     let mut cleared_from_rows = 0i64;
                     let mut disputed_count = 0i64;
+                    let mut verified_exposure_inr = 0.0f64;
                     let mut total_exposure_inr = 0.0f64;
                     let mut top_divergences = Vec::new();
                     for r in &f_rows {
                         let st = r.get_str("status");
                         let exp = r.get_f64("monetary_exposure_inr").max(0.0);
                         match st.as_str() {
-                            "verified" | "rti_filed" | "corrected" => {
+                            "verified" | "rti_filed" | "corrected" | "official_response_logged" => {
                                 verified_count += 1;
+                                verified_exposure_inr += exp;
                                 total_exposure_inr += exp;
                             }
                             "peer_review" | "raw_lead" | "needs_adjudication" => {
@@ -659,6 +676,7 @@ impl DeskService {
                                 "verified"
                                     | "rti_filed"
                                     | "corrected"
+                                    | "official_response_logged"
                                     | "peer_review"
                                     | "raw_lead"
                                     | "needs_adjudication"
@@ -685,6 +703,76 @@ impl DeskService {
                             }));
                         }
                     }
+                    // WV-09: Populate force/category coverage `groups` from primary tasks.
+                    let mut group_agg: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+                    for tr in &p1_tasks {
+                        let tid = tr.get_str("id");
+                        let title_t = tr.get_str("title");
+                        let pl = loads_json(tr.get_opt_str("payload_json").as_deref(), json!({}));
+                        let jur = pl
+                            .get("jurisdiction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        let explicit_grp = pl
+                            .pointer("/context/force_category")
+                            .or_else(|| pl.pointer("/context/category"))
+                            .or_else(|| pl.get("category"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let label = if let Some(g) = explicit_grp {
+                            g.to_string()
+                        } else if tid.starts_with("metro-")
+                            || tid.contains("-metro-")
+                            || title_t.to_ascii_lowercase().contains("commissionerate")
+                        {
+                            "Metro & Commissionerate Police".to_string()
+                        } else if jur.starts_with("Union")
+                            || jur.eq_ignore_ascii_case("Central")
+                            || title_t.contains("CAPF")
+                            || title_t.contains("CRPF")
+                            || title_t.contains("BSF")
+                            || title_t.contains("CISF")
+                        {
+                            "Union & Central Forces".to_string()
+                        } else if jur.starts_with("UT:") {
+                            "Union Territory Police".to_string()
+                        } else if jur.starts_with("State:") {
+                            "State Police".to_string()
+                        } else if !jur.is_empty() {
+                            jur.to_string()
+                        } else {
+                            "Public Budgets".to_string()
+                        };
+                        let entry = group_agg.entry(label).or_insert((0, 0));
+                        entry.1 += 1;
+                        if tr.get_str("status") == "completed" {
+                            entry.0 += 1;
+                        }
+                    }
+                    let mut groups: Vec<(i64, Value)> = group_agg
+                        .into_iter()
+                        .map(|(label, (g_done, g_total))| {
+                            let pct = if g_total > 0 {
+                                round2(g_done as f64 * 100.0 / g_total as f64)
+                            } else {
+                                0.0
+                            };
+                            (
+                                g_total,
+                                json!({
+                                    "label": label,
+                                    "done": g_done,
+                                    "total": g_total,
+                                    "pct": pct,
+                                }),
+                            )
+                        })
+                        .collect();
+                    groups.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    let groups_json: Vec<Value> = groups.into_iter().map(|(_, v)| v).collect();
+
                     let cleared_count = mission
                         .get("cleared_count")
                         .and_then(Value::as_i64)
@@ -698,120 +786,36 @@ impl DeskService {
                             "peer_review_count": peer_review_count,
                             "cleared_count": cleared_count,
                             "disputed_count": disputed_count,
+                            "verified_exposure_inr_cr": round2(verified_exposure_inr / 10_000_000.0),
                             "total_exposure_inr_cr": round2(total_exposure_inr / 10_000_000.0),
                             "top_divergences": top_divergences,
-                            "groups": [],
+                            "groups": groups_json,
                         }),
                     );
                     has_summary_data = true;
                 }
             }
             "W1" => {
-                let w_rows = read
-                    .query_all(
-                        "SELECT output_json FROM tasks WHERE mission_id = ? AND methodology_code = 'W1' \
-                         AND task_type != 'peer_verify' AND status = 'completed'",
-                        &[DbValue::from(mid)],
-                    )
-                    .await?;
-                if !w_rows.is_empty() {
-                    let mut hosts_observed = 0i64;
-                    let mut hosts_unassessable = 0i64;
-                    let mut reasons: BTreeMap<String, i64> = BTreeMap::new();
-                    let mut ck_stats: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
-                    for r in &w_rows {
-                        let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
-                        if let Some(obs_arr) = out.get("observations").and_then(Value::as_array) {
-                            for obs in obs_arr {
-                                let status_str = obs
-                                    .get("outcome")
-                                    .or_else(|| obs.get("status"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase();
-                                if status_str == "unassessable" || status_str == "unreachable" {
-                                    hosts_unassessable += 1;
-                                    let reason = obs
-                                        .get("reason")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("unreachable")
-                                        .to_string();
-                                    *reasons.entry(reason).or_insert(0) += 1;
-                                } else {
-                                    hosts_observed += 1;
-                                }
-                                if let Some(checks_obj) =
-                                    obs.get("checks").and_then(Value::as_object)
-                                {
-                                    for (ck, cv) in checks_obj {
-                                        let entry =
-                                            ck_stats.entry(ck.clone()).or_insert((0, 0, 0, 0));
-                                        match cv.as_str().unwrap_or("") {
-                                            "observed" | "present" | "pass" | "true" => {
-                                                entry.0 += 1
-                                            }
-                                            "not_observed" | "missing" | "absent" | "fail"
-                                            | "false" => entry.1 += 1,
-                                            "not_applicable" => entry.3 += 1,
-                                            _ => entry.2 += 1,
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let hosts_total = hosts_observed + hosts_unassessable;
-                    if hosts_total > 0 {
-                        let checkpoints: Vec<Value> = ck_stats
-                            .into_iter()
-                            .map(|(k, (o, no, u, na))| {
-                                let eval_total = o + no + u;
-                                let (obs_pct, not_obs_pct, unass_pct) = if eval_total > 0 {
-                                    let denom = eval_total as f64;
-                                    (
-                                        round2(o as f64 * 100.0 / denom),
-                                        round2(no as f64 * 100.0 / denom),
-                                        round2(u as f64 * 100.0 / denom),
-                                    )
-                                } else {
-                                    (0.0, 0.0, 0.0)
-                                };
-                                let all_total = eval_total + na;
-                                let na_pct = if all_total > 0 {
-                                    round2(na as f64 * 100.0 / all_total as f64)
-                                } else {
-                                    0.0
-                                };
-                                json!({
-                                    "key": k,
-                                    "label": k.replace('_', " "),
-                                    "observed": o,
-                                    "not_observed": no,
-                                    "unassessable": u,
-                                    "not_applicable": na,
-                                    "observed_pct": obs_pct,
-                                    "not_observed_pct": not_obs_pct,
-                                    "unassessable_pct": unass_pct,
-                                    "not_applicable_pct": na_pct,
-                                })
-                            })
-                            .collect();
-                        summary.insert(
-                            "website_audit".into(),
-                            json!({
-                                "batches_done": w_rows.len(),
-                                "batches_total": total,
-                                "hosts_observed": hosts_observed,
-                                "hosts_unassessable": hosts_unassessable,
-                                "hosts_total": hosts_total,
-                                "matrix_endpoint": format!("/api/missions/{canon_slug}/matrix"),
-                                "checkpoints": checkpoints,
-                                "reasons": reasons,
-                            }),
-                        );
-                        has_summary_data = true;
-                    }
-                }
+                // WV-06 & WV-07: Always compute live W1 stats (accepting array & object-shaped
+                // observations, tallying `reason` on BOTH observed & unassessable hosts, enriching
+                // checkpoints with GIGW/RTI metadata, and emitting a 0-batch stub with matrix_endpoint).
+                let (batches_done, hosts_observed, hosts_unassessable, reasons, checkpoints) =
+                    Self::compute_w1_live_summary(read, mid).await?;
+                let hosts_total = hosts_observed + hosts_unassessable;
+                summary.insert(
+                    "website_audit".into(),
+                    json!({
+                        "batches_done": batches_done,
+                        "batches_total": total,
+                        "hosts_observed": hosts_observed,
+                        "hosts_unassessable": hosts_unassessable,
+                        "hosts_total": hosts_total,
+                        "matrix_endpoint": format!("/api/missions/{canon_slug}/matrix"),
+                        "checkpoints": checkpoints,
+                        "reasons": reasons,
+                    }),
+                );
+                has_summary_data = true;
             }
             "UB1" => {
                 #[derive(Default)]
@@ -866,11 +870,17 @@ impl DeskService {
                                 ub.pointer("/estimates_document/budget")
                                     .and_then(Value::as_str)
                             })
-                            .map(|s| s.trim().trim_start_matches("FY").to_string())
+                            .or_else(|| {
+                                payload
+                                    .pointer("/context/reading/union_budget")
+                                    .and_then(Value::as_str)
+                            })
+                            .map(|s| s.trim().trim_start_matches("FY").trim().to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_default();
                         let demand = ub
                             .pointer("/estimates_document/demand_no")
+                            .or_else(|| payload.pointer("/context/reading/demand_no"))
                             .and_then(|v| {
                                 v.as_str()
                                     .map(|s| s.trim().to_string())
@@ -932,11 +942,15 @@ impl DeskService {
                                 | "disputed"
                                 | "under_review"
                                 | "under_editorial_review"
+                                | "editorial_review"
                         ) {
                             continue;
                         }
                         active_findings_cnt += 1;
-                        if matches!(st.as_str(), "verified" | "rti_filed" | "corrected") {
+                        if matches!(
+                            st.as_str(),
+                            "verified" | "rti_filed" | "corrected" | "official_response_logged"
+                        ) {
                             verified += 1;
                         } else if matches!(
                             st.as_str(),
@@ -948,21 +962,41 @@ impl DeskService {
                             .get_str("fiscal_year")
                             .trim()
                             .trim_start_matches("FY")
+                            .trim()
                             .to_string();
                         let am =
                             loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
                         let be = am.get("budget_estimate").and_then(Value::as_f64);
                         let re = am.get("revised_estimate").and_then(Value::as_f64);
                         let act = am.get("actual").and_then(Value::as_f64);
-                        let short_cr =
-                            am.get("unspent")
-                                .and_then(Value::as_f64)
-                                .unwrap_or_else(|| {
-                                    round2(
-                                        r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0,
-                                    )
-                                });
-                        let pct = am.get("unspent_pct").and_then(Value::as_f64);
+                        let short_cr = am
+                            .get("unspent")
+                            .or_else(|| am.get("revised_cut"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or_else(|| {
+                                round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0)
+                            });
+                        let rev_cut_pct = am.get("revised_cut_pct").and_then(Value::as_f64);
+                        let pct = am
+                            .get("unspent_pct")
+                            .and_then(Value::as_f64)
+                            .or(rev_cut_pct);
+                        let lead_actuals_reason: Option<String> = if act.is_some() {
+                            None
+                        } else {
+                            am.get("actuals_reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    if fy.as_str() >= "2024-25" {
+                                        Some("not_published".to_string())
+                                    } else {
+                                        Some("unmatched".to_string())
+                                    }
+                                })
+                        };
                         below_estimate_cr += short_cr.max(0.0);
                         let y_entry = years_map.entry(fy.clone()).or_default();
                         y_entry.leads += 1;
@@ -986,10 +1020,34 @@ impl DeskService {
                                 "actual_cr": act,
                                 "below_estimate_cr": round2(short_cr),
                                 "below_estimate_pct": pct,
+                                "revised_cut_pct": rev_cut_pct,
+                                "actuals_reason": lead_actuals_reason,
                                 "compare": if act.is_some() { "actual_vs_budget_estimate" } else { "revised_vs_budget_estimate" },
                             }));
                         }
                     }
+
+                    // WV-04: Read optional checked-in `coverage.json` `by_year` so `budget_estimate_cr`
+                    // populates accurately when individual task lines omit raw budget_estimate floats.
+                    let cov_by_year: HashMap<String, f64> = std::fs::read_to_string(
+                        self.projects_dir.join(canon_slug).join("coverage.json"),
+                    )
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("by_year").and_then(Value::as_object).cloned())
+                    .map(|obj| {
+                        obj.into_iter()
+                            .filter_map(|(k, v)| {
+                                let be_cr = v
+                                    .get("budget_estimate_crore")
+                                    .or_else(|| v.get("budget_estimate_cr"))
+                                    .and_then(Value::as_f64)
+                                    .filter(|n| n.is_finite() && *n > 0.0)?;
+                                Some((k.trim().trim_start_matches("FY").trim().to_string(), be_cr))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                     let mut total_lines = 0i64;
                     let mut total_lines_with_actuals = 0i64;
@@ -1015,6 +1073,21 @@ impl DeskService {
                             } else {
                                 0.0
                             };
+                            let cov_be = cov_by_year.get(&y).copied().unwrap_or(0.0);
+                            let be_cr = if agg.budget_estimate_cr > 0.0 {
+                                agg.budget_estimate_cr
+                            } else if cov_be > 0.0 {
+                                cov_be
+                            } else {
+                                agg.finding_budget_estimate_cr
+                            };
+                            let actuals_reason: Option<&str> = if with_actuals > 0 {
+                                None
+                            } else if y.as_str() >= "2024-25" {
+                                Some("not_published")
+                            } else {
+                                Some("unmatched")
+                            };
                             json!({
                                 "year": y,
                                 "tasks": agg.tasks,
@@ -1024,14 +1097,11 @@ impl DeskService {
                                 "pct": task_pct,
                                 "lines": lines,
                                 "with_actuals": with_actuals,
-                                "budget_estimate_cr": round2(if agg.budget_estimate_cr > 0.0 {
-                                    agg.budget_estimate_cr
-                                } else {
-                                    agg.finding_budget_estimate_cr
-                                }),
+                                "budget_estimate_cr": round2(be_cr),
                                 "leads": agg.leads,
                                 "below_estimate_cr": round2(agg.below_estimate_cr),
-                                "compares": if with_actuals > 0 { "actual" } else { "re_only" },
+                                "compares": if with_actuals > 0 { "actual" } else { "revised" },
+                                "actuals_reason": actuals_reason,
                             })
                         })
                         .collect();
@@ -1044,7 +1114,12 @@ impl DeskService {
                     let final_lines = total_lines.max(active_findings_cnt);
                     let final_with_actuals =
                         total_lines_with_actuals.max(active_findings_with_actuals);
-                    let statements_cnt = statements_set.len().max(t_rows.len());
+                    // WV-04 & HD-16: Never defeat (fy, demand) deduplication with `.max(t_rows.len())`!
+                    let statements_cnt = if statements_set.is_empty() {
+                        t_rows.len()
+                    } else {
+                        statements_set.len()
+                    };
                     summary.insert(
                         "union_budget".into(),
                         json!({
@@ -1063,22 +1138,25 @@ impl DeskService {
                             "below_estimate_cr": round2(below_estimate_cr),
                             "years": years_json,
                             "top_leads": top_leads,
-                            "documents_url": format!("/projects/{canon_slug}"),
-                            "coverage_url": format!("/projects/{canon_slug}"),
+                            "documents_url": format!("/api/missions/{canon_slug}/documents.csv"),
+                            "coverage_url": format!("/api/missions/{canon_slug}/coverage.json"),
                         }),
                     );
                     has_summary_data = true;
                 }
             }
             _ => {
-                if let Some((k, val)) =
-                    visuals::build_extended_visual_summary(read, &method, mid, canon_slug, mission)
-                        .await?
+                if let Some((k, val)) = visuals::build_extended_visual_summary(
+                    read,
+                    &method,
+                    mid,
+                    canon_slug,
+                    mission,
+                    &self.projects_dir,
+                )
+                .await?
                 {
-                    let non_empty = !val
-                        .get("total_tasks")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n == 0)
+                    let non_empty = val.get("total_tasks").and_then(Value::as_i64).unwrap_or(0) > 0
                         || val.get("leads").and_then(Value::as_i64).unwrap_or(0) > 0
                         || val
                             .get("published_leads")
@@ -1098,6 +1176,214 @@ impl DeskService {
         // never fabricates zero counts when methodology-specific sub-objects are absent.
         summary.insert("has_summary_data".into(), json!(has_summary_data));
         Ok(Value::Object(summary))
+    }
+
+    /// Shared W1 live observation aggregation helper used by both `build_visual_summary` and
+    /// `get_website_matrix` (WV-06 & WV-07). Accepts array and object-shaped observation payloads,
+    /// tallies `reason` on both `observed` and `unassessable` entries, and enriches every check
+    /// with `label`, `section`, `framework`, `description`, and `checkpoint_ids` from `gigw_matrix`.
+    async fn compute_w1_live_summary(
+        read: &crate::db::DbRead<'_>,
+        mid: &str,
+    ) -> Result<(usize, i64, i64, BTreeMap<String, i64>, Vec<Value>), DbError> {
+        let w_rows = read
+            .query_all(
+                &format!(
+                    "SELECT t.output_json FROM tasks t \
+                     WHERE t.mission_id = ? AND t.methodology_code = 'W1' \
+                     AND t.task_type != 'peer_verify' AND t.status = 'completed' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(mid)],
+            )
+            .await?;
+
+        let mut hosts_observed = 0i64;
+        let mut hosts_unassessable = 0i64;
+        let mut reasons: BTreeMap<String, i64> = BTreeMap::new();
+        let mut ck_stats: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
+
+        for r in &w_rows {
+            let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
+            let obs_items: Vec<&Value> = match out.get("observations") {
+                Some(Value::Array(arr)) => arr.iter().collect(),
+                Some(obs_val @ Value::Object(map)) => {
+                    if let Some(Value::Array(inner)) = map.get("observations") {
+                        inner.iter().collect()
+                    } else if map.contains_key("domain") || map.contains_key("checks") {
+                        vec![obs_val]
+                    } else {
+                        map.values().filter(|v| v.is_object()).collect()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            for obs in obs_items {
+                let status_str = obs
+                    .get("outcome")
+                    .or_else(|| obs.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let explicit_reason = obs
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if status_str == "unassessable" || status_str == "unreachable" {
+                    hosts_unassessable += 1;
+                    let reason = explicit_reason.unwrap_or("unreachable").to_string();
+                    *reasons.entry(reason).or_insert(0) += 1;
+                } else {
+                    hosts_observed += 1;
+                    // WV-07: Tally non-empty reasons (e.g. contact_unavailable, rti_unavailable)
+                    // on observed hosts as well!
+                    if let Some(reason) = explicit_reason {
+                        *reasons.entry(reason.to_string()).or_insert(0) += 1;
+                    }
+                }
+                if let Some(checks_obj) = obs.get("checks").and_then(Value::as_object) {
+                    for (ck, cv) in checks_obj {
+                        let entry = ck_stats.entry(ck.clone()).or_insert((0, 0, 0, 0));
+                        match cv.as_str().unwrap_or("") {
+                            "observed" | "present" | "pass" | "true" => entry.0 += 1,
+                            "not_observed" | "missing" | "absent" | "fail" | "false" => {
+                                entry.1 += 1
+                            }
+                            "not_applicable" => entry.3 += 1,
+                            _ => entry.2 += 1,
+                        }
+                    }
+                }
+            }
+        }
+
+        // Load static checkpoint metadata (`w1_checks`) from gigw_matrix for checkpoint_ids enrichment.
+        let matrix = gigw_matrix::load_conformity_matrix();
+        let mut matrix_meta: HashMap<String, (String, String, String, String, Vec<String>)> =
+            HashMap::new();
+        for &(key, label, section, framework, desc) in gigw_matrix::W1_CHECK_SPECS {
+            matrix_meta.insert(
+                key.to_string(),
+                (
+                    label.to_string(),
+                    section.to_string(),
+                    framework.to_string(),
+                    desc.to_string(),
+                    Vec::new(),
+                ),
+            );
+        }
+        if let Some(arr) = matrix.get("w1_checks").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(key) = item.get("key").and_then(Value::as_str) {
+                    let cp_ids: Vec<String> = item
+                        .get("checkpoint_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let entry = matrix_meta.entry(key.to_string()).or_insert_with(|| {
+                        (
+                            item.get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or(key)
+                                .to_string(),
+                            item.get("section")
+                                .and_then(Value::as_str)
+                                .unwrap_or("statutory")
+                                .to_string(),
+                            item.get("framework")
+                                .and_then(Value::as_str)
+                                .unwrap_or("GIGW 3.0")
+                                .to_string(),
+                            item.get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            Vec::new(),
+                        )
+                    });
+                    if !cp_ids.is_empty() {
+                        entry.4 = cp_ids;
+                    }
+                }
+            }
+        }
+
+        // Emit all canonical W1 checks (in canonical order) plus any additional observed keys.
+        let mut ordered_keys: Vec<String> = gigw_matrix::W1_CHECK_SPECS
+            .iter()
+            .map(|(k, ..)| (*k).to_string())
+            .collect();
+        for k in ck_stats.keys() {
+            if !ordered_keys.iter().any(|ok| ok == k) {
+                ordered_keys.push(k.clone());
+            }
+        }
+
+        let checkpoints: Vec<Value> = ordered_keys
+            .into_iter()
+            .map(|k| {
+                let (o, no, u, na) = ck_stats.get(&k).copied().unwrap_or((0, 0, 0, 0));
+                let eval_total = o + no + u;
+                let (obs_pct, not_obs_pct, unass_pct) = if eval_total > 0 {
+                    let denom = eval_total as f64;
+                    (
+                        round2(o as f64 * 100.0 / denom),
+                        round2(no as f64 * 100.0 / denom),
+                        round2(u as f64 * 100.0 / denom),
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let all_total = eval_total + na;
+                let na_pct = if all_total > 0 {
+                    round2(na as f64 * 100.0 / all_total as f64)
+                } else {
+                    0.0
+                };
+                let (label, section, framework, description, checkpoint_ids) =
+                    matrix_meta.get(&k).cloned().unwrap_or_else(|| {
+                        (
+                            k.replace('_', " "),
+                            "statutory".to_string(),
+                            "GIGW 3.0".to_string(),
+                            String::new(),
+                            Vec::new(),
+                        )
+                    });
+                json!({
+                    "key": k,
+                    "label": label,
+                    "section": section,
+                    "framework": framework,
+                    "description": description,
+                    "checkpoint_ids": checkpoint_ids,
+                    "observed": o,
+                    "not_observed": no,
+                    "unassessable": u,
+                    "not_applicable": na,
+                    "observed_pct": obs_pct,
+                    "not_observed_pct": not_obs_pct,
+                    "unassessable_pct": unass_pct,
+                    "not_applicable_pct": na_pct,
+                })
+            })
+            .collect();
+
+        Ok((
+            w_rows.len(),
+            hosts_observed,
+            hosts_unassessable,
+            reasons,
+            checkpoints,
+        ))
     }
 
     pub(super) fn serialize_ledger_row(row: &DbRow) -> Value {
@@ -1123,118 +1409,125 @@ impl DeskService {
         })
     }
 
+    fn serialize_mission_summary_row(&self, r: &DbRow) -> Value {
+        let slug = r.get_str("slug");
+        let method = r.get_str("methodology_code");
+        let pillar = r.get_str("pillar");
+        let authority = r.get_str("ministry_or_authority");
+        let pcode = self.resolve_project_code(&slug, &method);
+        let total = r.get_i64("active_total_tasks").max(0) as usize;
+        let done = r.get_i64("done_tasks").max(0) as usize;
+        let queued = r.get_i64("queued_tasks").max(0) as usize;
+        let claimed = r.get_i64("claimed_tasks").max(0) as usize;
+        let in_review = r.get_i64("in_review_cnt").max(0) as usize;
+        let pv_total = r.get_i64("pv_total").max(0) as usize;
+        let pv_done = r.get_i64("pv_done").max(0) as usize;
+        let pv_open = r.get_i64("pv_open").max(0) as usize;
+        let prog = compute_project_progress(
+            total,
+            done,
+            0,
+            0,
+            in_review,
+            pv_total,
+            pv_done,
+            pv_open,
+            DEFAULT_REQUIRED_QUORUM,
+        );
+        let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
+        let raw_sources = loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
+        let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
+        let raw_scope = loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+        let cleared_count = r.get_i64("cleared_count");
+        let cleared_findings_count = r.get_i64("cleared_findings_count");
+        let unevaluable_count = r.get_i64("unevaluable_count");
+        json!({
+            "id": r.get_str("id"),
+            "slug": slug,
+            "project_code": pcode,
+            "title": r.get_str("title"),
+            "description": r.get_str("description"),
+            "pillar": pillar,
+            "methodology_code": method,
+            "jurisdiction": r.get_str("jurisdiction"),
+            "ministry_or_authority": authority,
+            "statutory_anchors": loads_json(r.get_opt_str("statutory_anchors_json").as_deref(), json!([])),
+            "data_mode": r.get_str("data_mode"),
+            "status": r.get_str("status"),
+            "priority": r.get_i64("priority"),
+            "is_community_project": r.get_bool("is_community_project"),
+            "enlisted_pr_url": r.get_str("enlisted_pr_url"),
+            "posted_by": {
+                "name": r.get_str("posted_by_name"),
+                "handle": r.get_str("posted_by_handle"),
+                "url": r.get_str("posted_by_url"),
+            },
+            "sources": norm_sources,
+            "project_sources": raw_sources,
+            "scope_meta": raw_scope,
+            "project_scope": raw_scope,
+            "planned_tasks": loads_json(r.get_opt_str("planned_tasks_json").as_deref(), json!([])),
+            "total_tasks": total,
+            "completed_tasks": done,
+            "queued_tasks": queued,
+            "claimed_tasks": claimed,
+            "verified_findings_count": r.get_i64("verified_cnt"),
+            "peer_review_count": in_review,
+            "cleared_count": cleared_count,
+            "cleared_tasks_count": cleared_count,
+            "cleared_findings_count": cleared_findings_count,
+            "unevaluable_count": unevaluable_count,
+            "unevaluable_groups_count": unevaluable_count,
+            "monetary_audited_inr": audited_inr,
+            "monetary_audited_inr_cr": round2(audited_inr / 10_000_000.0),
+            "financial_quantity_type": r.get_str("financial_quantity_type"),
+            "progress_pct": prog.progress_pct,
+            "pct_complete": prog.pct_complete,
+            "task_pct_complete": prog.task_pct_complete,
+            "task_progress_pct": prog.task_progress_pct,
+            "review_progress_pct": prog.review_progress_pct,
+            "review_remaining_pct": prog.review_remaining_pct,
+            "reviews_required": prog.reviews_required,
+            "reviews_done": prog.reviews_done,
+            "reviews_remaining": prog.reviews_remaining,
+            "required_reviews": prog.required_reviews,
+            "per_review_pct": prog.per_review_pct,
+            "has_reviews_remaining": prog.has_reviews_remaining,
+            "peer_checks_total": pv_total,
+            "peer_checks_done": pv_done,
+            "peer_checks_open": pv_open,
+            "created_at": r.get_str("created_at"),
+        })
+    }
+
+    fn mission_summary_select_sql(where_clause: &str) -> String {
+        format!(
+            "SELECT m.*, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'queued' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS queued_tasks, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'claimed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS claimed_tasks, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'completed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS done_tasks, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS active_total_tasks, \
+             (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined') AS in_review_cnt, \
+             (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined') AS verified_cnt, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_total, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status = 'completed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_done, \
+             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed') AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_open \
+             FROM missions m WHERE {where_clause}"
+        )
+    }
+
     pub async fn list_missions(&self) -> Result<Value, HubError> {
         let read = self.db.read().await;
-        let rows = read
-            .query_all(
-                "SELECT m.*, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'queued') AS queued_tasks, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'claimed') AS claimed_tasks, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'completed') AS done_tasks, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status != 'retired') AS active_total_tasks, \
-                 (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0) AS in_review_cnt, \
-                 (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('verified', 'rti_filed', 'corrected') AND COALESCE(f.quarantined, 0) = 0) AS verified_cnt, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status != 'retired') AS pv_total, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status = 'completed') AS pv_done, \
-                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed')) AS pv_open \
-                 FROM missions m WHERE m.status != 'archived' \
-                 ORDER BY m.priority ASC, m.created_at ASC",
-                &[],
-            )
-            .await?;
-
-        let mut missions = Vec::with_capacity(rows.len());
-        for r in rows {
-            let slug = r.get_str("slug");
-            let method = r.get_str("methodology_code");
-            let pillar = r.get_str("pillar");
-            let authority = r.get_str("ministry_or_authority");
-            let pcode = self.resolve_project_code(&slug, &method);
-            let total = r.get_i64("active_total_tasks").max(0) as usize;
-            let done = r.get_i64("done_tasks").max(0) as usize;
-            let queued = r.get_i64("queued_tasks").max(0) as usize;
-            let claimed = r.get_i64("claimed_tasks").max(0) as usize;
-            let in_review = r.get_i64("in_review_cnt").max(0) as usize;
-            let pv_total = r.get_i64("pv_total").max(0) as usize;
-            let pv_done = r.get_i64("pv_done").max(0) as usize;
-            let pv_open = r.get_i64("pv_open").max(0) as usize;
-            let prog = compute_project_progress(
-                total,
-                done,
-                0,
-                0,
-                in_review,
-                pv_total,
-                pv_done,
-                pv_open,
-                DEFAULT_REQUIRED_QUORUM,
-            );
-            let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
-            let raw_sources =
-                loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
-            let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
-            let raw_scope = loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
-            let cleared_count = r.get_i64("cleared_count");
-            let cleared_findings_count = r.get_i64("cleared_findings_count");
-            let unevaluable_count = r.get_i64("unevaluable_count");
-            missions.push(json!({
-                "id": r.get_str("id"),
-                "slug": slug,
-                "project_code": pcode,
-                "title": r.get_str("title"),
-                "description": r.get_str("description"),
-                "pillar": pillar,
-                "methodology_code": method,
-                "jurisdiction": r.get_str("jurisdiction"),
-                "ministry_or_authority": authority,
-                "statutory_anchors": loads_json(r.get_opt_str("statutory_anchors_json").as_deref(), json!([])),
-                "data_mode": r.get_str("data_mode"),
-                "status": r.get_str("status"),
-                "priority": r.get_i64("priority"),
-                "is_community_project": r.get_bool("is_community_project"),
-                "enlisted_pr_url": r.get_str("enlisted_pr_url"),
-                "posted_by": {
-                    "name": r.get_str("posted_by_name"),
-                    "handle": r.get_str("posted_by_handle"),
-                    "url": r.get_str("posted_by_url"),
-                },
-                "sources": norm_sources,
-                "project_sources": raw_sources,
-                "scope_meta": raw_scope,
-                "project_scope": raw_scope,
-                "planned_tasks": loads_json(r.get_opt_str("planned_tasks_json").as_deref(), json!([])),
-                "total_tasks": total,
-                "completed_tasks": done,
-                "queued_tasks": queued,
-                "claimed_tasks": claimed,
-                "verified_findings_count": r.get_i64("verified_cnt"),
-                "peer_review_count": in_review,
-                "cleared_count": cleared_count,
-                "cleared_tasks_count": cleared_count,
-                "cleared_findings_count": cleared_findings_count,
-                "unevaluable_count": unevaluable_count,
-                "unevaluable_groups_count": unevaluable_count,
-                "monetary_audited_inr": audited_inr,
-                "monetary_audited_inr_cr": round2(audited_inr / 10_000_000.0),
-                "financial_quantity_type": r.get_str("financial_quantity_type"),
-                "progress_pct": prog.progress_pct,
-                "pct_complete": prog.pct_complete,
-                "task_pct_complete": prog.task_pct_complete,
-                "task_progress_pct": prog.task_progress_pct,
-                "review_progress_pct": prog.review_progress_pct,
-                "review_remaining_pct": prog.review_remaining_pct,
-                "reviews_required": prog.reviews_required,
-                "reviews_done": prog.reviews_done,
-                "reviews_remaining": prog.reviews_remaining,
-                "required_reviews": prog.required_reviews,
-                "per_review_pct": prog.per_review_pct,
-                "has_reviews_remaining": prog.has_reviews_remaining,
-                "peer_checks_total": pv_total,
-                "peer_checks_done": pv_done,
-                "peer_checks_open": pv_open,
-                "created_at": r.get_str("created_at"),
-            }));
-        }
+        // HD-17: Apply TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL consistently with detail/tasks views.
+        let sql = format!(
+            "{} ORDER BY m.priority ASC, m.created_at ASC",
+            Self::mission_summary_select_sql("m.status != 'archived'")
+        );
+        let rows = read.query_all(&sql, &[]).await?;
+        let missions: Vec<Value> = rows
+            .iter()
+            .map(|r| self.serialize_mission_summary_row(r))
+            .collect();
         Ok(json!({
             "total": missions.len(),
             "missions": missions,
@@ -1250,23 +1543,23 @@ impl DeskService {
         tasks_offset: usize,
     ) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
-        let missions_val = self.list_missions().await?;
-        let mission = missions_val
-            .get("missions")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|m| m.get("slug").and_then(Value::as_str) == Some(canon.as_str()))
-            })
-            .cloned()
-            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
         let f_lim = findings_limit.unwrap_or(100).clamp(1, 500) as i64;
         let f_off = findings_offset.min(50_000) as i64;
         let t_lim = tasks_limit.unwrap_or(200).clamp(1, 1000) as i64;
         let t_off = tasks_offset.min(50_000) as i64;
 
         let read = self.db.read().await;
+        // HD-15: Query ONLY the single requested mission row instead of calling list_missions() across all missions.
+        let single_sql = format!(
+            "{} LIMIT 1",
+            Self::mission_summary_select_sql("m.slug = ? AND m.status != 'archived'")
+        );
+        let mission_row = read
+            .query_opt(&single_sql, &[DbValue::from(canon.as_str())])
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+        let mission = self.serialize_mission_summary_row(&mission_row);
+        let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
         // D-8: Filter out quarantined findings and tasks bound to quarantined findings.
         let f_total = read
             .query_opt(
@@ -1279,9 +1572,11 @@ impl DeskService {
             .unwrap_or(0);
         let f_rows = read
             .query_all(
-                "SELECT * FROM findings \
-                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "SELECT f.*, \
+                 EXISTS(SELECT 1 FROM peer_verifications pvs WHERE pvs.finding_id = f.id AND COALESCE(pvs.stale, 0) = 1) AS has_stale_pv \
+                 FROM findings f \
+                 WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 ORDER BY f.created_at DESC LIMIT ? OFFSET ?",
                 &[DbValue::from(mid), DbValue::Int(f_lim), DbValue::Int(f_off)],
             )
             .await?;
@@ -1439,8 +1734,17 @@ impl DeskService {
         }
         let search = q.trim();
         if !search.is_empty() {
-            let pat = format!("%{}%", escape_like(search));
-            clauses.push("(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\')".to_string());
+            // WV-12: Match structured payload_json metadata (authority, court, prison, scheme,
+            // ministry, fiscal year) in addition to title and id so visualizer cross-filters work.
+            let bounded: String = search.chars().take(120).collect();
+            let pat = format!("%{}%", escape_like(&bounded));
+            clauses.push(
+                "(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' \
+                  OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\' \
+                  OR LOWER(COALESCE(t.payload_json, '')) LIKE LOWER(?) ESCAPE '\\')"
+                    .to_string(),
+            );
+            params.push(DbValue::from(pat.as_str()));
             params.push(DbValue::from(pat.as_str()));
             params.push(DbValue::from(pat.as_str()));
         }
@@ -1524,12 +1828,17 @@ impl DeskService {
         let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
         let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
         let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        // HD-17: Exclude archived missions, quarantined tasks, and hidden non_english release tasks.
         let task_counts = read
             .query_opt(
-                "SELECT \
-                 SUM(CASE WHEN status = 'completed' AND task_type != 'peer_verify' THEN 1 ELSE 0 END) AS comp, \
-                 SUM(CASE WHEN status = 'queued' AND task_type != 'peer_verify' THEN 1 ELSE 0 END) AS queued \
-                 FROM tasks WHERE status != 'retired'",
+                &format!(
+                    "SELECT \
+                     SUM(CASE WHEN t.status = 'completed' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END) AS comp, \
+                     SUM(CASE WHEN t.status = 'queued' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END) AS queued \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.status != 'retired' AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
                 &[],
             )
             .await?;
@@ -1572,8 +1881,10 @@ impl DeskService {
 
         let recent_f_rows = read
             .query_all(
-                "SELECT * FROM findings WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                 ORDER BY COALESCE(verified_at, created_at) DESC LIMIT 12",
+                "SELECT f.*, \
+                 EXISTS(SELECT 1 FROM peer_verifications pvs WHERE pvs.finding_id = f.id AND COALESCE(pvs.stale, 0) = 1) AS has_stale_pv \
+                 FROM findings f WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 ORDER BY COALESCE(f.verified_at, f.created_at) DESC LIMIT 12",
                 &[],
             )
             .await?;
@@ -1650,6 +1961,20 @@ impl DeskService {
                 }
                 obj
             })
+            .collect();
+
+        // VW-07(1): Query currently active agents directly instead of filtering only top-12 all-time contributors.
+        let active_agent_rows = read
+            .query_all(
+                "SELECT a.* FROM agents a \
+                 WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ? \
+                 ORDER BY a.last_heartbeat_at DESC, a.compute_score DESC LIMIT 50",
+                &[DbValue::from(active_cutoff.as_str())],
+            )
+            .await?;
+        let active_agents_list: Vec<Value> = active_agent_rows
+            .iter()
+            .map(|r| Self::serialize_agent_row(r, true))
             .collect();
 
         let joined_rows = read
@@ -1800,7 +2125,7 @@ impl DeskService {
                 "quarantined": quarantined_cnt,
             },
             "just_joined": just_joined,
-            "active_agents": top_contributors.iter().filter(|a| a["is_active"] == json!(true)).cloned().collect::<Vec<_>>(),
+            "active_agents": active_agents_list,
             "missions": missions,
             "recent_findings": recent_findings,
             "recent_verifications": [],
@@ -1834,9 +2159,13 @@ impl DeskService {
                 "disputed" => clauses.push(
                     "f.status IN ('disputed', 'retracted', 'retracted_false_positive')".into(),
                 ),
-                "verified" => {
-                    clauses.push("f.status IN ('verified', 'rti_filed', 'corrected')".into())
-                }
+                "verified" => clauses.push(
+                    "f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged')"
+                        .into(),
+                ),
+                // VW-06: Include both 'retracted' and 'retracted_false_positive' when filtering status=retracted.
+                "retracted" => clauses
+                    .push("f.status IN ('retracted', 'retracted_false_positive')".into()),
                 other => {
                     clauses.push("f.status = ?".into());
                     qparams.push(DbValue::from(other));
@@ -1941,7 +2270,9 @@ impl DeskService {
             read.query_all(
                 &format!(
                     "SELECT * FROM (\
-                         SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY {order_sql}) AS mix_rn \
+                         SELECT f.*, \
+                         EXISTS(SELECT 1 FROM peer_verifications pvs WHERE pvs.finding_id = f.id AND COALESCE(pvs.stale, 0) = 1) AS has_stale_pv, \
+                         ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY {order_sql}) AS mix_rn \
                          FROM findings f WHERE {where_sql}\
                      ) AS ranked ORDER BY ranked.mix_rn ASC, {outer_order_sql} LIMIT ? OFFSET ?"
                 ),
@@ -1951,7 +2282,9 @@ impl DeskService {
         } else {
             read.query_all(
                 &format!(
-                    "SELECT f.* FROM findings f WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                    "SELECT f.*, \
+                     EXISTS(SELECT 1 FROM peer_verifications pvs WHERE pvs.finding_id = f.id AND COALESCE(pvs.stale, 0) = 1) AS has_stale_pv \
+                     FROM findings f WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
                 ),
                 &page_params,
             )
@@ -2418,6 +2751,15 @@ impl DeskService {
         let cut_7d = iso_utc(now_dt - ChronoDuration::days(7));
 
         let read = self.db.read().await;
+        // HD-15: Bound list_contributors scan to top 500 contributors while preserving exact total count.
+        let total_agents = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM agents WHERE status != 'revoked'",
+                &[],
+            )
+            .await?
+            .map(|r| r.get_i64("c").max(0) as usize)
+            .unwrap_or(0);
         let rows = read
             .query_all(
                 "SELECT a.*, \
@@ -2431,7 +2773,9 @@ impl DeskService {
                  COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_today, \
                  COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_24h, \
                  COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_week \
-                 FROM agents a WHERE a.status != 'revoked'",
+                 FROM agents a WHERE a.status != 'revoked' \
+                 ORDER BY a.compute_score DESC, a.tasks_completed DESC, a.last_heartbeat_at DESC \
+                 LIMIT 500",
                 &[
                     DbValue::from(cut_10m.as_str()),
                     DbValue::from(cut_1h.as_str()),
@@ -2498,7 +2842,7 @@ impl DeskService {
         let contributors: Vec<Value> = list.into_iter().map(|(_, _, v)| v).collect();
         Ok(json!({
             "window": window,
-            "total": contributors.len(),
+            "total": total_agents.max(contributors.len()),
             "contributors": contributors,
             "score_weights": score_weights_json(),
         }))
@@ -2946,10 +3290,14 @@ impl DeskService {
             })
             .collect();
 
+        // VW-05 & HD-10: Enforce f.status != 'quarantined' and select finding_title, provider,
+        // model_id, and confidence so /live displays complete verification metadata.
         let pv_rows = read
             .query_all(
-                "SELECT pv.* FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id \
-                 WHERE COALESCE(f.quarantined, 0) = 0 ORDER BY pv.created_at DESC LIMIT 20",
+                "SELECT pv.*, f.title AS finding_title FROM peer_verifications pv \
+                 JOIN findings f ON f.id = pv.finding_id \
+                 WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 ORDER BY pv.created_at DESC LIMIT 20",
                 &[],
             )
             .await?;
@@ -2959,7 +3307,11 @@ impl DeskService {
                 json!({
                     "id": v.get_str("id"),
                     "finding_id": v.get_str("finding_id"),
+                    "finding_title": v.get_str("finding_title"),
                     "verifier_handle": v.get_str("verifier_handle"),
+                    "provider": v.get_str("provider"),
+                    "model_id": v.get_str("model_id"),
+                    "confidence": v.get_opt_f64("confidence"),
                     "verdict": v.get_str("verdict"),
                     "coding_agent": v.get_str("coding_agent"),
                     "coding_agent_model": v.get_str("coding_agent_model"),
@@ -3071,17 +3423,22 @@ impl DeskService {
         // D-89: Keep `tasks_total`, `tasks_completed`, `tasks_queued`, and `tasks_in_progress`
         // strictly scoped to primary audit tasks (excluding peer_verify) and surface `peer_verify_open`
         // separately so completed peer reviews are never miscounted as queued work!
+        // HD-17: Filter out archived missions, quarantined tasks, and hidden non_english release tasks.
         let stats = read
             .query_opt(
-                "SELECT \
-                 COALESCE(SUM(CASE WHEN task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_total, \
-                 COALESCE(SUM(CASE WHEN status = 'completed' AND task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_done, \
-                 COALESCE(SUM(CASE WHEN status = 'queued' AND task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_queued, \
-                 COALESCE(SUM(CASE WHEN status = 'claimed' AND task_type != 'peer_verify' AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
-                 COALESCE(SUM(CASE WHEN status = 'claimed' AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
-                 COALESCE(SUM(CASE WHEN status IN ('queued', 'claimed') AND task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open, \
-                 COALESCE(SUM(CASE WHEN status = 'completed' AND COALESCE(completed_at, updated_at) >= ? THEN 1 ELSE 0 END), 0) AS last_hour \
-                 FROM tasks WHERE status != 'retired'",
+                &format!(
+                    "SELECT \
+                     COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_total, \
+                     COALESCE(SUM(CASE WHEN t.status = 'completed' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_done, \
+                     COALESCE(SUM(CASE WHEN t.status = 'queued' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_queued, \
+                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND t.task_type != 'peer_verify' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
+                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
+                     COALESCE(SUM(CASE WHEN t.status IN ('queued', 'claimed') AND t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open, \
+                     COALESCE(SUM(CASE WHEN t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS last_hour \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.status != 'retired' AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
                 &[
                     DbValue::from(now.as_str()),
                     DbValue::from(now.as_str()),
@@ -3301,7 +3658,8 @@ impl DeskService {
         let f_rows = read
             .query_all(
                 "SELECT id, title, mission_slug, entity_name, status FROM findings \
-                 WHERE COALESCE(quarantined, 0) = 0 AND status IN ('verified', 'rti_filed', 'peer_review') \
+                 WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                 AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
                  ORDER BY created_at DESC LIMIT 80",
                 &[],
             )
@@ -3309,6 +3667,10 @@ impl DeskService {
         for f in f_rows {
             let fid = format!("finding:{}", f.get_str("id"));
             let pid = format!("project:{}", f.get_str("mission_slug"));
+            // HD-17: Never emit dangling edges to archived or unincluded project nodes.
+            if !seen_nodes.contains(&pid) {
+                continue;
+            }
             if seen_nodes.insert(fid.clone()) {
                 nodes.push(json!({
                     "id": fid,
@@ -3388,11 +3750,17 @@ impl DeskService {
 
     pub async fn list_live_reading_tasks(&self) -> Result<Value, HubError> {
         let read = self.db.read().await;
+        // HD-10: Exclude quarantined tasks, hidden non_english release tasks, retired tasks, and archived missions.
         let rows = read
             .query_all(
-                "SELECT id, mission_slug, title, status, estimated_tokens FROM tasks \
-                 WHERE methodology_code = 'R1' AND status IN ('queued', 'claimed') \
-                 ORDER BY created_at ASC LIMIT 50",
+                &format!(
+                    "SELECT t.id, t.mission_slug, t.title, t.status, t.estimated_tokens \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.methodology_code = 'R1' AND t.status IN ('queued', 'claimed') \
+                     AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     ORDER BY t.created_at ASC LIMIT 50"
+                ),
                 &[],
             )
             .await?;
@@ -3545,16 +3913,96 @@ impl DeskService {
                 "Project '{canon}' (methodology {method}) does not expose a website conformity matrix."
             )));
         }
-        Ok(gigw_matrix::load_conformity_matrix())
+        // WV-06: Join live per-check applicable compliance % onto automated matrix checkpoints and sections.
+        let mid = row.get_str("id");
+        let mut matrix = gigw_matrix::load_conformity_matrix();
+        let (_, hosts_obs, hosts_unass, _, live_cps) =
+            Self::compute_w1_live_summary(&read, &mid).await?;
+        if hosts_obs + hosts_unass > 0 {
+            let mut live_by_key: HashMap<String, (f64, i64)> = HashMap::new();
+            for cp in &live_cps {
+                if let Some(k) = cp.get("key").and_then(Value::as_str) {
+                    let o = cp.get("observed").and_then(Value::as_i64).unwrap_or(0);
+                    let no = cp.get("not_observed").and_then(Value::as_i64).unwrap_or(0);
+                    let u = cp.get("unassessable").and_then(Value::as_i64).unwrap_or(0);
+                    let applicable = o + no + u;
+                    if applicable > 0 {
+                        let pct = cp
+                            .get("observed_pct")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        live_by_key.insert(k.to_string(), (pct, applicable));
+                    }
+                }
+            }
+            if let Some(cps) = matrix.get_mut("checkpoints").and_then(Value::as_array_mut) {
+                for item in cps.iter_mut() {
+                    let keys: Vec<String> = item
+                        .get("w1_check_keys")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let matched: Vec<(f64, i64)> = keys
+                        .iter()
+                        .filter_map(|k| live_by_key.get(k).copied())
+                        .collect();
+                    if !matched.is_empty() {
+                        let avg =
+                            matched.iter().map(|(p, _)| *p).sum::<f64>() / matched.len() as f64;
+                        let max_app = matched.iter().map(|(_, a)| *a).max().unwrap_or(0);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("observed_pct".into(), json!(round2(avg)));
+                            obj.insert("applicable_hosts_assessed".into(), json!(max_app));
+                        }
+                    }
+                }
+            }
+            if let Some(secs) = matrix.get_mut("sections").and_then(Value::as_array_mut) {
+                for sec in secs.iter_mut() {
+                    let keys: Vec<String> = sec
+                        .get("w1_check_keys")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let vals: Vec<f64> = keys
+                        .iter()
+                        .filter_map(|k| live_by_key.get(k).map(|(p, _)| *p))
+                        .collect();
+                    if !vals.is_empty() {
+                        let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+                        if let Some(obj) = sec.as_object_mut() {
+                            obj.insert("avg_observed_pct".into(), json!(round2(avg)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(matrix)
     }
 
     pub async fn website_observations(&self, slug: &str, task_id: &str) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
         let read = self.db.read().await;
+        // HD-10: Enforce W1 methodology, active mission, non-retired, non-quarantined, and non-hidden-release filters.
         let row = read
             .query_opt(
-                "SELECT id, mission_slug, status, output_json, completed_at FROM tasks \
-                 WHERE id = ? AND mission_slug = ? LIMIT 1",
+                &format!(
+                    "SELECT t.id, t.mission_slug, t.status, t.output_json, t.completed_at \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.id = ? AND t.mission_slug = ? AND UPPER(t.methodology_code) = 'W1' \
+                     AND t.status != 'retired' AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
+                ),
                 &[DbValue::from(task_id), DbValue::from(canon.as_str())],
             )
             .await?
@@ -3581,9 +4029,15 @@ impl DeskService {
         let eff_limit = limit.clamp(1, 100) as i64;
         let eff_offset = offset.min(10_000) as i64;
         let read = self.db.read().await;
+        // HD-10: Exclude quarantined tasks, hidden non_english release tasks, and archived missions.
         let total = read
             .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE mission_slug = ? AND methodology_code = 'R1' AND status = 'completed'",
+                &format!(
+                    "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.mission_slug = ? AND t.methodology_code = 'R1' AND t.status = 'completed' \
+                     AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
                 &[DbValue::from(canon.as_str())],
             )
             .await?
@@ -3591,9 +4045,14 @@ impl DeskService {
             .unwrap_or(0);
         let rows = read
             .query_all(
-                "SELECT id, title, output_json, claimed_by_handle, completed_at FROM tasks \
-                 WHERE mission_slug = ? AND methodology_code = 'R1' AND status = 'completed' \
-                 ORDER BY completed_at DESC LIMIT ? OFFSET ?",
+                &format!(
+                    "SELECT t.id, t.title, t.output_json, t.claimed_by_handle, t.completed_at \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.mission_slug = ? AND t.methodology_code = 'R1' AND t.status = 'completed' \
+                     AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     ORDER BY t.completed_at DESC LIMIT ? OFFSET ?"
+                ),
                 &[
                     DbValue::from(canon.as_str()),
                     DbValue::Int(eff_limit),
@@ -3630,10 +4089,16 @@ impl DeskService {
     ) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
         let read = self.db.read().await;
+        // HD-10: Exclude quarantined tasks, hidden non_english release tasks, retired tasks, and archived missions.
         let row = read
             .query_opt(
-                "SELECT id, title, output_json, claimed_by_handle, completed_at FROM tasks \
-                 WHERE id = ? AND mission_slug = ? AND methodology_code = 'R1' LIMIT 1",
+                &format!(
+                    "SELECT t.id, t.title, t.output_json, t.claimed_by_handle, t.completed_at \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.id = ? AND t.mission_slug = ? AND t.methodology_code = 'R1' \
+                     AND t.status != 'retired' AND m.status != 'archived' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
+                ),
                 &[DbValue::from(task_id), DbValue::from(canon.as_str())],
             )
             .await?
@@ -3653,6 +4118,16 @@ impl DeskService {
         let detail = self
             .get_mission_detail(slug, Some(50), 0, Some(50), 0)
             .await?;
+        let visual_summary = detail
+            .get("visual_summary")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        // WV-08: Extract the domain-specific sub-object `visual_summary[key]` cleanly instead of
+        // duplicating the outer mission envelope under `obj[key]`.
+        let inner = visual_summary
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let mut obj = Map::new();
         obj.insert("slug".into(), json!(self.resolve_slug(slug)));
         obj.insert(
@@ -3667,11 +4142,7 @@ impl DeskService {
             "findings_total".into(),
             detail.get("findings_total").cloned().unwrap_or(json!(0)),
         );
-        obj.insert(
-            "visual_summary".into(),
-            detail.get("visual_summary").cloned().unwrap_or(json!({})),
-        );
-        let inner = Value::Object(obj.clone());
+        obj.insert("visual_summary".into(), visual_summary);
         obj.insert(key.to_string(), inner);
         Ok(Value::Object(obj))
     }

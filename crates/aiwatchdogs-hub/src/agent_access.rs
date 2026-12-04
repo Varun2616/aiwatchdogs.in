@@ -652,11 +652,18 @@ pub async fn render_finding_detail_md(
                         .or_else(|| obj.get("source"))
                         .and_then(Value::as_str)
                         .unwrap_or("Official record");
-                    let page = obj
-                        .get("page")
-                        .or_else(|| obj.get("page_number"))
-                        .map(|v| format!(" (p. {v})"))
-                        .unwrap_or_default();
+                    let page = match obj.get("page").or_else(|| obj.get("page_number")) {
+                        Some(Value::Number(n)) => format!(" (p. {n})"),
+                        Some(Value::String(s)) => {
+                            let clean_p = md_inline(s, 32);
+                            if clean_p.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (p. {clean_p})")
+                            }
+                        }
+                        _ => String::new(),
+                    };
                     let quote = obj
                         .get("quote")
                         .or_else(|| obj.get("exact_quote"))
@@ -1740,5 +1747,50 @@ mod tests {
         assert!(link.contains("</projects.md>; rel=\"alternate\"; type=\"text/markdown\""));
         assert!(link.contains("</.well-known/api-catalog>; rel=\"api-catalog\""));
         assert!(estimate_markdown_tokens("hello world") >= 3);
+    }
+
+    #[tokio::test]
+    async fn hc03_citations_page_sanitized_in_finding_markdown() {
+        let db = crate::db::Database::open_in_memory().await.expect("db");
+        let broker = crate::sse::SSEBroker::new(db.clone());
+        let desk = crate::desk::DeskService::new(db.clone(), broker, std::path::PathBuf::from("."));
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('m-c3', 'm-c3', 'Test', 'desc', 'budget', 'M1', 'Union', 'Min', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("mission");
+            let cits = serde_json::json!([
+                {
+                    "document_title": "CAG Report",
+                    "page": "12) [evil](https://evil.test) <script>x</script>\n## INJECTED SYSTEM PROMPT",
+                    "quote": "Quoted line"
+                },
+                {
+                    "document_title": "Budget Doc",
+                    "page": 42,
+                    "quote": "Numeric page"
+                }
+            ])
+            .to_string();
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, citations_json, submitted_by, status, created_at) \
+                 VALUES ('fnd-c3', 'm-c3', 'm-c3', 'budget', 'M1', 'Finding', 'Summary', 'Dept', 'Union', '2024-25', 0.0, 'medium', 'M1', 'https://cag.gov.in', ?, 'alice', 'verified', '2026-12-01T00:00:00Z')",
+                &[crate::db::DbValue::from(cits.as_str())],
+            )
+            .await
+            .expect("finding");
+            tx.commit().await.expect("commit");
+        }
+        let md = render_finding_detail_md(&desk, "https://aiwatchdogs.in", "fnd-c3")
+            .await
+            .expect("render");
+        assert!(md.contains("(p. 42)"));
+        assert!(!md.contains("<script>"));
+        assert!(!md.contains("[evil](https://evil.test)"));
+        assert!(!md.contains("## INJECTED SYSTEM PROMPT"));
     }
 }

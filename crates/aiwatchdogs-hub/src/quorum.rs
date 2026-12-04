@@ -62,22 +62,49 @@ pub fn norm_attr(val: &str) -> String {
     val.trim().to_lowercase()
 }
 
+fn fold_confusable_char(ch: char) -> char {
+    match ch {
+        // Common Cyrillic/Greek/Latin-lookalike confusables (HC-20)
+        '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a',
+        '\u{0432}' | '\u{0412}' | '\u{0392}' => 'b',
+        '\u{0441}' | '\u{0421}' | '\u{03F2}' => 'c',
+        '\u{0501}' => 'd',
+        '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e',
+        '\u{04BB}' | '\u{041D}' | '\u{0397}' => 'h',
+        '\u{0456}' | '\u{0406}' | '\u{03B9}' | '\u{0399}' => 'i',
+        '\u{0458}' | '\u{0408}' => 'j',
+        '\u{043A}' | '\u{041A}' | '\u{03BA}' | '\u{039A}' => 'k',
+        '\u{043C}' | '\u{041C}' | '\u{039C}' => 'm',
+        '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o',
+        '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p',
+        '\u{0455}' | '\u{0405}' => 's',
+        '\u{0442}' | '\u{0422}' | '\u{03C4}' | '\u{03A4}' => 't',
+        '\u{0443}' | '\u{0423}' | '\u{03C5}' | '\u{03A5}' => 'y',
+        '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x',
+        '\u{03BD}' => 'v',
+        '\u{039D}' => 'n',
+        '\u{0396}' => 'z',
+        // Fullwidth ASCII letters and digits (U+FF10..=U+FF19, U+FF21..=U+FF3A, U+FF41..=U+FF5A)
+        '\u{FF10}'..='\u{FF19}' => char::from_u32(ch as u32 - 0xFF10 + '0' as u32).unwrap_or(ch),
+        '\u{FF21}'..='\u{FF3A}' => char::from_u32(ch as u32 - 0xFF21 + 'a' as u32).unwrap_or(ch),
+        '\u{FF41}'..='\u{FF5A}' => char::from_u32(ch as u32 - 0xFF41 + 'a' as u32).unwrap_or(ch),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
 fn canonical_independence_key(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_sep = false;
     for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
+        let lower = fold_confusable_char(ch);
         if lower.is_ascii_alphanumeric() {
             out.push(lower);
             prev_sep = false;
-        } else if matches!(lower, '-' | '_' | '.' | ' ' | '\t' | '/') {
-            if !out.is_empty() && !prev_sep {
-                out.push('-');
-                prev_sep = true;
-            }
-        } else {
-            out.push(lower);
-            prev_sep = false;
+        } else if !out.is_empty() && !prev_sep {
+            // Treat punctuation (`+`, `(`, `)`, `/`, `.`, `_`, `-`, whitespace, etc.) uniformly
+            // as separators so trivial decorative suffixes/wrappers cannot bypass independence checks.
+            out.push('-');
+            prev_sep = true;
         }
     }
     while out.ends_with('-') {
@@ -106,27 +133,30 @@ pub fn is_known_verdict(verdict: &str) -> bool {
 
 /// Return `true` when strict harness/model attribution is enforced for peer reviews.
 pub fn is_attribution_required() -> bool {
+    let strict_prod = aiwatchdogs_core::safety::is_production_env()
+        || aiwatchdogs_core::safety::is_strict_production_env();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_ATTRIBUTION") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
             return true;
         }
         if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            if strict_prod {
+                tracing::warn!(
+                    "Ignoring AIWATCHDOGS_REQUIRE_ATTRIBUTION=0 in strict production environment; attribution remains mandatory."
+                );
+                return true;
+            }
             return false;
         }
+    }
+    if strict_prod {
+        return true;
     }
     let env_name = std::env::var("AIWATCHDOGS_ENV")
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-        || matches!(env_name.as_str(), "prod" | "production")
-    {
-        return true;
-    }
     if matches!(
         std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
             .unwrap_or_default()
@@ -150,12 +180,20 @@ pub fn is_attribution_required() -> bool {
 
 /// Return `true` when participants must carry either a registration IP hash or a verified GitHub ID.
 pub fn is_strict_sybil_identity_required() -> bool {
+    let strict_prod = aiwatchdogs_core::safety::is_production_env()
+        || aiwatchdogs_core::safety::is_strict_production_env();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
             return true;
         }
         if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            if strict_prod {
+                tracing::warn!(
+                    "Ignoring AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB=0 in strict production environment; Sybil identity guard remains mandatory."
+                );
+                return true;
+            }
             return false;
         }
     }
@@ -354,8 +392,10 @@ pub fn check_pairwise_verifier_independence(
 
     for entry in existing_participants {
         let p_handle = norm_attr(&entry.handle);
-        let p_gh_uid = norm_attr(&entry.github_user_id);
-        let p_ip = norm_attr(&entry.registered_ip_hash);
+        let is_handle_only_marker = matches!(
+            entry.source_label.as_str(),
+            "stale_peer_verification" | "excluded_peer_verification"
+        );
 
         if !cand_handle.is_empty() && p_handle == cand_handle {
             if entry.source_label == "active_lease" {
@@ -367,6 +407,16 @@ pub fn check_pairwise_verifier_independence(
                 "Duplicate verification prohibited: agent '{cand_handle_raw}' has already verified finding '{finding_id}'."
             ));
         }
+        // HD-01 / HC-01 / HD-12: Stale pre-correction and excluded peer verification markers
+        // enforce handle-only uniqueness (preventing DB UNIQUE(finding_id, contributor_id) conflicts)
+        // and carry blank IP/GitHub/harness/model fields; they MUST NOT participate in pairwise
+        // Sybil or diversity checks, which would otherwise deadlock all post-correction reviewers.
+        if is_handle_only_marker {
+            continue;
+        }
+
+        let p_gh_uid = norm_attr(&entry.github_user_id);
+        let p_ip = norm_attr(&entry.registered_ip_hash);
         if !cand_gh_uid.is_empty() && !p_gh_uid.is_empty() && cand_gh_uid == p_gh_uid {
             return Some(format!(
                 "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another reviewer on finding '{finding_id}'."
@@ -965,5 +1015,118 @@ mod tests {
         let q_75 = (usize::MAX / 4) * 3;
         let d_25 = usize::MAX / 4;
         assert!(meets_consensus_threshold(q_75, d_25));
+    }
+
+    #[test]
+    fn hd01_hc01_hd12_stale_and_excluded_markers_do_not_deadlock_prod_sybil_guard() {
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: "author-1".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "claude-opus-4-6".into(),
+            github_verified: true,
+            github_user_id: "1001".into(),
+            registered_ip_hash: "ip_author".into(),
+        };
+        // Blank markers inserted by Desk::load_finding_participants for stale/excluded votes
+        let existing = vec![
+            ParticipantIdentity {
+                source_label: "stale_peer_verification".into(),
+                handle: "old-rev-1".into(),
+                coding_agent: String::new(),
+                coding_agent_model: String::new(),
+                github_verified: false,
+                github_user_id: String::new(),
+                registered_ip_hash: String::new(),
+            },
+            ParticipantIdentity {
+                source_label: "excluded_peer_verification".into(),
+                handle: "excl-rev-1".into(),
+                coding_agent: String::new(),
+                coding_agent_model: String::new(),
+                github_verified: false,
+                github_user_id: String::new(),
+                registered_ip_hash: String::new(),
+            },
+        ];
+
+        // Brand-new GitHub-verified reviewer MUST be eligible under strict production Sybil guard
+        let fresh_candidate = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "fresh-rev-2".into(),
+            coding_agent: "Codex".into(),
+            coding_agent_model: "gpt-5.4".into(),
+            github_verified: true,
+            github_user_id: "2002".into(),
+            registered_ip_hash: "ip_fresh".into(),
+        };
+        assert_eq!(
+            check_pairwise_verifier_independence(
+                "fnd-corrected-1",
+                &fresh_candidate,
+                &author,
+                &existing,
+                Some(true),
+                Some(true),
+            ),
+            None,
+            "stale/excluded blank markers must never trigger Sybil deadlock in production"
+        );
+
+        // Exact prior stale/excluded contributor handle MUST still be rejected to prevent UNIQUE crash
+        let stale_handle_cand = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "old-rev-1".into(),
+            coding_agent: "Cursor".into(),
+            coding_agent_model: "gemini-2.5-pro".into(),
+            github_verified: true,
+            github_user_id: "3003".into(),
+            registered_ip_hash: "ip_old".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "fnd-corrected-1",
+                &stale_handle_cand,
+                &author,
+                &existing,
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "prior stale handle must remain blocked from duplicate insert"
+        );
+
+        let excl_handle_cand = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "excl-rev-1".into(),
+            coding_agent: "Windsurf".into(),
+            coding_agent_model: "llama-4".into(),
+            github_verified: true,
+            github_user_id: "4004".into(),
+            registered_ip_hash: "ip_excl".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "fnd-corrected-1",
+                &excl_handle_cand,
+                &author,
+                &existing,
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "prior excluded handle must remain blocked from duplicate insert"
+        );
+    }
+
+    #[test]
+    fn hc20_canonical_independence_key_folds_punctuation_and_confusables() {
+        assert_eq!(norm_harness("Claude Code+"), norm_harness("Claude Code"));
+        assert_eq!(norm_harness("Claude Code()"), norm_harness("Claude Code"));
+        assert_eq!(
+            norm_harness("Cl\u{0430}ude C\u{043E}de"),
+            norm_harness("Claude Code")
+        );
+        assert_eq!(norm_model("gpt-5.4+"), norm_model("gpt-5.4"));
     }
 }

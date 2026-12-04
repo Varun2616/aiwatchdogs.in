@@ -77,6 +77,15 @@ function isPopulatedSummaryObject(val: unknown): boolean {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
 }
 
+function safeMissionAssetPath(
+  safe: string | null,
+  suffix: '.csv' | '.json',
+): string | null {
+  if (!safe) return null;
+  const pathOnly = safe.split(/[?#]/, 1)[0].toLowerCase();
+  return pathOnly.endsWith(suffix) ? safe : null;
+}
+
 /**
  * Determine whether `visualSummary` carries the methodology-specific measurement
  * sub-object required to render domain charts without fabricating zeros for missing data.
@@ -86,7 +95,14 @@ export function hasMethodologyVisualSummary(
   visualSummary: ProjectVisualSummary | undefined,
 ): boolean {
   const code = (visualSummary?.methodology_code || methodologyCode || '').toUpperCase();
-  if (code === 'P1' || code === 'S1' || code === 'R1' || code === 'X1' || !code) {
+  if (
+    code === 'P1' ||
+    code === 'S1' ||
+    code === 'R1' ||
+    code === 'X1' ||
+    code === WEBSITE_METHOD ||
+    !code
+  ) {
     return true;
   }
   if (!visualSummary || visualSummary.has_summary_data === false) {
@@ -466,7 +482,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.only_one_bid?.documents_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.only_one_bid?.documents_url), '.csv') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -474,7 +490,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.only_one_bid?.coverage_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.only_one_bid?.coverage_url), '.json') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -494,7 +510,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.sovereign_lies?.documents_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.sovereign_lies?.documents_url), '.csv') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -502,7 +518,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.sovereign_lies?.coverage_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.sovereign_lies?.coverage_url), '.json') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -530,7 +546,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.auditing_government_exams?.documents_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.auditing_government_exams?.documents_url), '.csv') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -538,7 +554,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.auditing_government_exams?.coverage_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.auditing_government_exams?.coverage_url), '.json') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -566,7 +582,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.documents_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.documents_url), '.csv') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -574,7 +590,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.coverage_url) ||
+                        safeMissionAssetPath(safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.coverage_url), '.json') ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -1998,6 +2014,12 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerError, setPickerError] = useState<string | null>(null);
   const [pickerRetryTick, setPickerRetryTick] = useState(0);
+  // Keep TaskPicker's open count decoupled from search-filtered lower-table `result.counts.open`.
+  const [unfilteredOpenTotal, setUnfilteredOpenTotal] = useState<number | null>(null);
+
+  useEffect(() => {
+    setUnfilteredOpenTotal(null);
+  }, [detail.slug]);
 
   useEffect(() => {
     const trimmed = pickerQuery.trim();
@@ -2045,7 +2067,12 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         controller.signal,
       )
       .then((res) => {
-        if (!controller.signal.aborted) setResult(res);
+        if (!controller.signal.aborted) {
+          setResult(res);
+          if (!debouncedQuery) {
+            setUnfilteredOpenTotal(res.counts.open);
+          }
+        }
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -2058,10 +2085,10 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
     return () => controller.abort();
   }, [detail, status, debouncedQuery, page, taskRetryTick]);
 
-  const openTotal = result?.counts.open ?? sc?.queued ?? detail.queued_tasks ?? 0;
+  const pickerOpenTotal = unfilteredOpenTotal ?? sc?.queued ?? detail.queued_tasks ?? 0;
 
   useEffect(() => {
-    if (openTotal <= 0 && !debouncedPickerQuery) {
+    if (pickerOpenTotal <= 0 && !debouncedPickerQuery) {
       setPickerResult(null);
       setPickerError(null);
       setPickerLoading(false);
@@ -2099,19 +2126,19 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         if (!controller.signal.aborted) setPickerLoading(false);
       });
     return () => controller.abort();
-  }, [detail.slug, detail.completed_tasks, openTotal, debouncedPickerQuery, pickerPage, pickerRetryTick]);
+  }, [detail.slug, detail.completed_tasks, pickerOpenTotal, debouncedPickerQuery, pickerPage, pickerRetryTick]);
 
   const inlineClaimable = useMemo(
     () => inlineTasks.filter((t) => t.status === 'queued').slice(0, PICKER_MAX_OPTIONS),
     [inlineTasks],
   );
   const claimableTasks = pickerResult ? pickerResult.tasks : inlineClaimable;
-  const effectiveOpenTotal = Math.max(openTotal, pickerResult?.counts.open ?? 0, claimableTasks.length);
+  const effectiveOpenTotal = Math.max(pickerOpenTotal, pickerResult?.counts.open ?? 0, claimableTasks.length);
   const pickerMatchingTotal = pickerResult ? pickerResult.total : effectiveOpenTotal;
 
   const tabCounts: Record<ProjectTaskStatusFilter, number> = result?.counts ?? {
     all: sc?.total ?? detail.total_tasks,
-    open: openTotal,
+    open: pickerOpenTotal,
     claimed: sc?.claimed ?? detail.claimed_tasks ?? 0,
     completed: sc?.completed ?? detail.completed_tasks,
   };

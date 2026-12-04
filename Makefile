@@ -66,7 +66,7 @@ test:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
 	python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
-	cd web && npm test && npx tsc --noEmit && npm run build
+	cd web && npm test && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build
 
 test-release:
 	cargo test --locked --workspace --release
@@ -98,13 +98,40 @@ try:
     with open(gh_path, "w", encoding="utf-8") as fh:
         fh.write(
             "#!/usr/bin/env python3\n"
-            "import os, sys, subprocess\n"
+            "import json, os, sys, subprocess\n"
             "args = sys.argv[1:]\n"
             "assert args[0] == 'api'\n"
+            "if len(args) >= 4 and args[1] == '-X' and args[2] == 'POST' and '/statuses/' in args[3]:\n"
+            "    ep = args[3]\n"
+            "    target_sha = ep.rsplit('/statuses/', 1)[1]\n"
+            "    fields = {}\n"
+            "    i = 4\n"
+            "    while i < len(args):\n"
+            "        if args[i] == '-f' and i + 1 < len(args):\n"
+            "            k, _, v = args[i + 1].partition('=')\n"
+            "            fields[k] = v\n"
+            "            i += 2\n"
+            "        else:\n"
+            "            i += 1\n"
+            "    out_path = os.environ['MOCK_STATUS_POSTS']\n"
+            "    records = json.load(open(out_path, encoding='utf-8')) if os.path.exists(out_path) else []\n"
+            "    records.append({'sha': target_sha, **fields})\n"
+            "    with open(out_path, 'w', encoding='utf-8') as out:\n"
+            "        json.dump(records, out)\n"
+            "    sys.stdout.write(json.dumps({'id': len(records), **fields}))\n"
+            "    sys.exit(0)\n"
             "ep = args[1]\n"
-            "if '/statuses' in ep: raw = os.environ['MOCK_STATUSES']\n"
+            "if '/statuses' in ep:\n"
+            "    target_sha = ep.split('/commits/', 1)[1].split('/statuses', 1)[0]\n"
+            "    by_sha = json.loads(os.environ.get('MOCK_STATUSES_BY_SHA', '{}'))\n"
+            "    statuses = list(by_sha.get(target_sha, json.loads(os.environ['MOCK_STATUSES'])))\n"
+            "    out_path = os.environ.get('MOCK_STATUS_POSTS', '')\n"
+            "    if out_path and os.path.exists(out_path):\n"
+            "        for rec in json.load(open(out_path, encoding='utf-8')):\n"
+            "            if rec['sha'] == target_sha:\n"
+            "                statuses.append({'context': rec.get('context'), 'state': rec.get('state'), 'created_at': '2026-12-03T10:10:00Z', 'id': 999, 'creator': {'login': 'github-actions[bot]'}})\n"
+            "    raw = json.dumps(statuses)\n"
             "elif '/compare/' in ep: raw = os.environ['MOCK_COMPARE']\n"
-            "elif '/actions/workflows/' in ep: raw = os.environ['MOCK_RUNS']\n"
             "elif '/pulls' in ep: raw = os.environ['MOCK_PULLS']\n"
             "else: raise SystemExit(f'unexpected endpoint {ep}')\n"
             "if '--jq' in args:\n"
@@ -119,16 +146,23 @@ try:
         fh.write(
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
+            "if os.environ.get('MOCK_CURL_FAIL') == '1':\n"
+            "    sys.stderr.write('simulated webhook failure\\n')\n"
+            "    sys.exit(22)\n"
             "with open(os.environ['MOCK_CURL_OUT'], 'w', encoding='utf-8') as out:\n"
             "    out.write(sys.stdin.read())\n"
         )
     os.chmod(curl_path, stat.S_IRWXU)
     sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    sha2 = "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
 
-    def run_case(name, extra_env, expect_rc=0, expect_posted=False):
+    def run_case(name, extra_env, expect_rc=0, expect_posted=False, shared_posts_file=None):
         out_f = os.path.join(tmp, f"curl-{name}.json")
+        posts_f = shared_posts_file or os.path.join(tmp, f"status-posts-{name}.json")
         if os.path.exists(out_f):
             os.remove(out_f)
+        if not shared_posts_file and os.path.exists(posts_f):
+            os.remove(posts_f)
         env = dict(os.environ)
         env.update({
             "PATH": bindir + ":" + env.get("PATH", ""),
@@ -141,11 +175,11 @@ try:
             "HEAD_SHA": sha,
             "GITHUB_RUN_ID": "101",
             "MOCK_CURL_OUT": out_f,
+            "MOCK_STATUS_POSTS": posts_f,
             "MOCK_STATUSES": json.dumps([
                 {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}}
             ]),
             "MOCK_COMPARE": json.dumps({"status": "identical", "behind_by": 0}),
-            "MOCK_RUNS": json.dumps({"workflow_runs": []}),
             "MOCK_PULLS": json.dumps([
                 {"number": 42, "title": "feat: add audit check", "html_url": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/42", "merged_at": "2026-12-03T09:59:00Z", "base": {"ref": "main"}, "user": {"login": "civicdev"}}
             ]),
@@ -157,37 +191,64 @@ try:
         assert posted == expect_posted, f"{name}: posted={posted} != {expect_posted} out={res.stdout}"
         return json.loads(open(out_f, encoding="utf-8").read()) if posted else None
 
-    run_case("empty_webhook", {"WEBHOOK": ""}, 0, False)
+    # 1. Early no-op exit 0 (empty webhook) must NOT record discord/announced, allowing later retry.
+    noop_posts = os.path.join(tmp, "noop-posts.json")
+    run_case("empty_webhook", {"WEBHOOK": ""}, 0, False, shared_posts_file=noop_posts)
+    assert not os.path.exists(noop_posts)
+    run_case("retry_after_empty_webhook", {}, 0, True, shared_posts_file=noop_posts)
+
+    # 2. Invalid SHA fails fast.
     run_case("invalid_sha", {"STATUS_SHA": "not-a-sha!"}, 1, False)
+
+    # 3. Stale success followed by failure is skipped without recording discord/announced.
     run_case("stale_success_then_fail", {"MOCK_STATUSES": json.dumps([
         {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
         {"context": "Vercel", "state": "failure", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
     ])}, 0, False)
-    run_case("redeploy_after_prior_failed_run", {
-        "MOCK_STATUSES": json.dumps([
-            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
-            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
-        ]),
-        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 100, "conclusion": "failure"}]}),
-    }, 0, True)
-    run_case("duplicate_after_prior_succeeded_run", {
-        "MOCK_STATUSES": json.dumps([
-            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
-            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
-        ]),
-        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 100, "conclusion": "success"}]}),
-    }, 0, False)
-    run_case("current_run_id_ignored_in_dedupe", {
-        "GITHUB_RUN_ID": "101",
-        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 101, "conclusion": "success"}]}),
-    }, 0, True)
+
+    # 4. Failed Discord delivery must NOT write discord/announced, so redeploy retries cleanly.
+    retry_posts = os.path.join(tmp, "retry-posts.json")
+    run_case("failed_discord_delivery", {"MOCK_CURL_FAIL": "1"}, 22, False, shared_posts_file=retry_posts)
+    assert not os.path.exists(retry_posts)
+    run_case("redeploy_after_prior_failed_run", {}, 0, True, shared_posts_file=retry_posts)
+
+    # 5. Redeploy of already-announced commit (discord/announced=success) is deduplicated.
+    run_case("duplicate_after_prior_announced_status", {}, 0, False, shared_posts_file=retry_posts)
+
+    # 6. Rapid merge: SHA1 announced while HEAD_SHA=SHA2 must NOT suppress SHA2!
+    rapid_posts = os.path.join(tmp, "rapid-posts.json")
+    run_case("rapid_merge_sha1", {
+        "STATUS_SHA": sha,
+        "HEAD_SHA": sha2,
+        "MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 1}),
+    }, 0, True, shared_posts_file=rapid_posts)
+    run_case("rapid_merge_sha2", {
+        "STATUS_SHA": sha2,
+        "HEAD_SHA": sha2,
+        "MOCK_COMPARE": json.dumps({"status": "identical", "behind_by": 0}),
+    }, 0, True, shared_posts_file=rapid_posts)
+    # Redeploying SHA1 while HEAD_SHA is still SHA2 is deduplicated via SHA1's discord/announced status.
+    run_case("rapid_merge_sha1_redeploy_dedup", {
+        "STATUS_SHA": sha,
+        "HEAD_SHA": sha2,
+        "MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 1}),
+    }, 0, False, shared_posts_file=rapid_posts)
+
+    # 7. Commit too far behind main is skipped.
     run_case("too_far_behind", {"MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 11})}, 0, False)
+
+    # 8. Changelog bot PR is skipped.
     run_case("changelog_bot_skip", {"MOCK_PULLS": json.dumps([
         {"number": 43, "title": "chore(changelog): sync", "html_url": "https://example/43", "merged_at": "2026-12-03T09:59:00Z", "base": {"ref": "main"}, "user": {"login": "github-actions[bot]"}},
     ])}, 0, False)
-    payload = run_case("valid_announce", {}, 0, True)
+
+    # 9. Valid announcement posts payload with allowed_mentions=[] and records discord/announced on SHA.
+    valid_posts = os.path.join(tmp, "valid-posts.json")
+    payload = run_case("valid_announce", {}, 0, True, shared_posts_file=valid_posts)
     assert payload["allowed_mentions"] == {"parse": []} and "#42 feat: add audit check" in payload["content"], payload
-    print("announce-live-prs.yml tests OK (9/9 cases passed)")
+    status_posts = json.load(open(valid_posts, encoding="utf-8"))
+    assert len(status_posts) == 1 and status_posts[0]["sha"] == sha and status_posts[0]["context"] == "discord/announced" and status_posts[0]["state"] == "success", status_posts
+    print("announce-live-prs.yml tests OK (12/12 cases passed)")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 endef
@@ -210,6 +271,9 @@ test-workflows:
 		echo "Dockerfile policy checks OK" \
 	'
 	@python3 -c "$$ANNOUNCE_TEST_PY"
+	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then \
+		docker compose --profile tls config -q && echo "Docker Compose (--profile tls) config OK"; \
+	fi
 
 validate:
 	cargo run --release --locked --bin aiwatchdogs -- project validate
@@ -225,17 +289,17 @@ run-swarm:
 		RUN_SUFFIX=$$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n'); \
 		trap 'rm -rf "$$TMP_DIR"' EXIT; \
 		echo "--> [Node 1/4] auditor-alpha-$${RUN_SUFFIX}: claiming real Government of India anomaly_scan tasks..."; \
-		AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/auditor-alpha.json" \
-			cargo run --release --bin aiwatchdogs -- run --hub "$(HUB_URL)" --handle "auditor-alpha-$${RUN_SUFFIX}" --coding-agent "Claude Code" --coding-agent-model "claude-sonnet-4-6" --provider rule-engine --mode investigate --max-tasks 2; \
+		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/auditor-alpha.json" \
+			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "auditor-alpha-$${RUN_SUFFIX}" --coding-agent "Claude Code" --coding-agent-model "claude-sonnet-4-6" --provider rule-engine --mode investigate --max-tasks 2; \
 		echo "--> [Node 2/4] verifier-beta-$${RUN_SUFFIX}: independent peer verification pass 1..."; \
-		AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-beta.json" \
-			cargo run --release --bin aiwatchdogs -- run --hub "$(HUB_URL)" --handle "verifier-beta-$${RUN_SUFFIX}" --coding-agent "Codex" --coding-agent-model "gpt-5.4" --provider rule-engine --mode verify --max-tasks 2; \
+		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-beta.json" \
+			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-beta-$${RUN_SUFFIX}" --coding-agent "Codex" --coding-agent-model "gpt-5.4" --provider rule-engine --mode verify --max-tasks 2; \
 		echo "--> [Node 3/4] verifier-gamma-$${RUN_SUFFIX}: independent peer verification pass 2..."; \
-		AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-gamma.json" \
-			cargo run --release --bin aiwatchdogs -- run --hub "$(HUB_URL)" --handle "verifier-gamma-$${RUN_SUFFIX}" --coding-agent "Gemini CLI" --coding-agent-model "gemini-3-flash" --provider rule-engine --mode verify --max-tasks 2; \
+		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-gamma.json" \
+			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-gamma-$${RUN_SUFFIX}" --coding-agent "Gemini CLI" --coding-agent-model "gemini-3-flash" --provider rule-engine --mode verify --max-tasks 2; \
 		echo "--> [Node 4/4] verifier-delta-$${RUN_SUFFIX}: independent peer verification pass 3 (quorum promotion)..."; \
-		AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-delta.json" \
-			cargo run --release --bin aiwatchdogs -- run --hub "$(HUB_URL)" --handle "verifier-delta-$${RUN_SUFFIX}" --coding-agent "Cursor" --coding-agent-model "composer-2" --provider rule-engine --mode verify --max-tasks 2
+		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-delta.json" \
+			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-delta-$${RUN_SUFFIX}" --coding-agent "Cursor" --coding-agent-model "composer-2" --provider rule-engine --mode verify --max-tasks 2
 
 docker-up:
 	docker compose up --build

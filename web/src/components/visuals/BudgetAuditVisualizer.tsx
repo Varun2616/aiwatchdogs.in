@@ -13,7 +13,16 @@ import {
   fmtPct,
   formatSignedPct,
   extractNumericMetric,
+  plainFiscalYear,
+  isExcludedEditorialFinding,
 } from './shared';
+
+const EXCLUDED_BUDGET_VARIANCE_STATUSES = new Set([
+  'cleared',
+  'resolved_explained',
+  'disputed',
+  'under_review',
+]);
 
 /* ---------- 3A. P1 / Budget Audit Divergence & Force Coverage ---------- */
 
@@ -39,7 +48,11 @@ export function BudgetAuditVisualizer({
       return budget.top_divergences;
     }
     return findings
-      .filter((f) => !f.quarantined)
+      .filter(
+        (f) =>
+          !isExcludedEditorialFinding(f) &&
+          !EXCLUDED_BUDGET_VARIANCE_STATUSES.has(String(f.status || '').trim().toLowerCase()),
+      )
       .slice(0, 12)
       .map((f) => ({
         finding_id: String(f.id),
@@ -54,18 +67,31 @@ export function BudgetAuditVisualizer({
       }));
   }, [budget, findings]);
 
+  const budgetExt = budget as
+    | (NonNullable<typeof budget> & { verified_exposure_inr_cr?: number | null })
+    | undefined;
   const groups = budget?.groups ?? [];
   const verifiedCount = budget?.verified_count ?? mission.verified_findings_count ?? 0;
   const peerReviewCount = budget?.peer_review_count ?? mission.peer_review_count ?? 0;
   const clearedCount = budget?.cleared_count ?? mission.cleared_count ?? 0;
   const disputedCount = budget?.disputed_count ?? 0;
-  const totalExposureCr =
-    budget?.total_exposure_inr_cr ??
-    mission.unique_coverage_inr_cr ??
-    mission.monetary_audited_inr_cr ??
-    0;
+  const verifiedExposureCr =
+    budgetExt?.verified_exposure_inr_cr != null &&
+    Number.isFinite(Number(budgetExt.verified_exposure_inr_cr))
+      ? Math.max(0, Number(budgetExt.verified_exposure_inr_cr))
+      : null;
+  const reportedExposureCr =
+    budget?.total_exposure_inr_cr != null && Number.isFinite(Number(budget.total_exposure_inr_cr))
+      ? Math.max(0, Number(budget.total_exposure_inr_cr))
+      : null;
+  const auditedVolumeCr =
+    reportedExposureCr == null
+      ? Math.max(0, Number(mission.unique_coverage_inr_cr ?? mission.monetary_audited_inr_cr ?? 0) || 0)
+      : 0;
 
-  const hasPctValues = divergences.some((d) => d.pct_difference !== null);
+  const hasPctValues = divergences.some(
+    (d) => d.pct_difference !== null && d.pct_difference !== undefined && Number.isFinite(Number(d.pct_difference)),
+  );
   const maxAbsPct = useMemo(() => {
     const vals = divergences
       .map((d) => (d.pct_difference !== null ? Math.abs(d.pct_difference) : 0))
@@ -106,12 +132,28 @@ export function BudgetAuditVisualizer({
               {disputedCount.toLocaleString('en-IN')} {FINDING_TAGS.disputed.label}
             </span>
           ) : null}
-          {totalExposureCr > 0 ? (
+          {verifiedExposureCr != null ? (
+            <>
+              {verifiedExposureCr > 0 ? (
+                <span className="tag-mono">{formatInrCr(verifiedExposureCr)} verified</span>
+              ) : null}
+              {reportedExposureCr != null && reportedExposureCr > verifiedExposureCr ? (
+                <span className="tag-mono">
+                  {formatInrCr(reportedExposureCr)} reported exposure
+                  {verifiedCount === 0 ? ' (0 verified)' : ' total'}
+                </span>
+              ) : null}
+            </>
+          ) : reportedExposureCr != null && reportedExposureCr > 0 ? (
             <span className="tag-mono">
               {verifiedCount === 0
-                ? `${formatInrCr(totalExposureCr)} reported exposure (0 verified)`
-                : `${formatInrCr(totalExposureCr)} verified`}
+                ? `${formatInrCr(reportedExposureCr)} reported exposure (0 verified)`
+                : peerReviewCount > 0
+                  ? `${formatInrCr(reportedExposureCr)} reported exposure (${verifiedCount.toLocaleString('en-IN')} verified)`
+                  : `${formatInrCr(reportedExposureCr)} verified`}
             </span>
+          ) : auditedVolumeCr > 0 ? (
+            <span className="tag-mono">{formatInrCr(auditedVolumeCr)} audited</span>
           ) : null}
         </div>
       </div>
@@ -146,13 +188,24 @@ export function BudgetAuditVisualizer({
                       : findingTag.tone === 'cleared' || findingTag.tone === 'neutral'
                         ? 'cleared'
                         : 'review';
-                const widthPct =
-                  hasPctValues && item.pct_difference !== null
-                    ? Math.max(4, Math.min(100, (Math.abs(item.pct_difference) / maxAbsPct) * 100))
-                    : Math.max(
+                const rowHasPct =
+                  item.pct_difference !== null &&
+                  item.pct_difference !== undefined &&
+                  Number.isFinite(Number(item.pct_difference));
+                const showPctBar = hasPctValues && rowHasPct;
+                const showExposureBar = !hasPctValues && (item.monetary_exposure_inr_cr || 0) > 0;
+                const widthPct = showPctBar
+                  ? Math.max(
+                      4,
+                      Math.min(100, (Math.abs(Number(item.pct_difference)) / maxAbsPct) * 100),
+                    )
+                  : showExposureBar
+                    ? Math.max(
                         4,
                         Math.min(100, ((item.monetary_exposure_inr_cr || 0) / maxExposure) * 100),
-                      );
+                      )
+                    : 0;
+                const displayFy = item.fiscal_year ? plainFiscalYear(item.fiscal_year) : '';
                 const isHovered = hoveredDivIdx === idx;
 
                 return (
@@ -162,10 +215,10 @@ export function BudgetAuditVisualizer({
                         <div className="pv-tooltip-title">{item.title}</div>
                         <div className="pv-tooltip-row tabular">
                           <span>{item.entity_name}</span>
-                          {item.fiscal_year ? <span>· FY {item.fiscal_year}</span> : null}
+                          {displayFy ? <span>· FY {displayFy}</span> : null}
                         </div>
                         <div className="pv-tooltip-row tabular">
-                          {item.pct_difference !== null ? (
+                          {rowHasPct ? (
                             <strong>Variance {formatSignedPct(item.pct_difference)}</strong>
                           ) : null}
                           {item.monetary_exposure_inr_cr > 0 ? (
@@ -187,36 +240,38 @@ export function BudgetAuditVisualizer({
                       onFocus={() => setHoveredDivIdx(idx)}
                       onBlur={() => setHoveredDivIdx(null)}
                       onClick={() => onSelectFinding?.(item.finding_id)}
-                      aria-label={`${item.entity_name}: ${item.pct_difference !== null ? formatSignedPct(item.pct_difference) : formatInrCr(item.monetary_exposure_inr_cr)}, ${findingTag.label}`}
+                      aria-label={`${item.entity_name}: ${rowHasPct ? formatSignedPct(item.pct_difference) : formatInrCr(item.monetary_exposure_inr_cr)}, ${findingTag.label}`}
                     >
                       <div className="pv-div-label">
                         <span className="pv-div-entity">{item.entity_name}</span>
                         <span className="pv-div-meta">
-                          {item.fiscal_year || item.rule_triggered || findingTag.label}
+                          {displayFy ? `FY ${displayFy}` : item.rule_triggered || findingTag.label}
                         </span>
                       </div>
 
                       <div className="pv-div-track" aria-hidden="true">
-                        {hasPctValues ? (
+                        {showPctBar ? (
                           <span
                             className="pv-div-threshold"
                             style={{ left: `${thresholdPosPct}%` }}
                             title="20% variance threshold"
                           />
                         ) : null}
-                        <span
-                          className={`pv-div-bar pv-div-bar--${barKind}`}
-                          style={{ width: `${widthPct}%` }}
-                        />
+                        {widthPct > 0 ? (
+                          <span
+                            className={`pv-div-bar pv-div-bar--${barKind}`}
+                            style={{ width: `${widthPct}%` }}
+                          />
+                        ) : null}
                       </div>
 
                       <div className="pv-div-val tabular">
                         <strong>
-                          {item.pct_difference !== null
+                          {rowHasPct
                             ? formatSignedPct(item.pct_difference)
                             : formatInrCr(item.monetary_exposure_inr_cr)}
                         </strong>
-                        {item.pct_difference !== null && item.monetary_exposure_inr_cr > 0 ? (
+                        {rowHasPct && item.monetary_exposure_inr_cr > 0 ? (
                           <span className="pv-div-exposure">
                             {formatInrCr(item.monetary_exposure_inr_cr)}
                           </span>

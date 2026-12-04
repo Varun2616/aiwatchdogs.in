@@ -185,7 +185,7 @@ and the JSON to paste in.
 
 Do not fork, clone, push or open the pull request yourself unless the person
 explicitly asks you to. If they do ask you to open the PR from a local clone,
-run `uv run aiwatchdogs project validate projects/<slug>.json` first.
+run `aiwatchdogs project validate projects/<slug>.json` (or `cargo run --release --locked --bin aiwatchdogs -- project validate projects/<slug>.json`) first.
 
 ## Step 5. Tell them what happens next
 

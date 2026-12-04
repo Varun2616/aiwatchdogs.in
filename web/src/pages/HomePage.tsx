@@ -221,20 +221,42 @@ export function HomePage({
   const joinVideoWrapRef = useRef<HTMLElement | null>(null);
   const [joinVideoReady, setJoinVideoReady] = useState(false);
   const [hourContribs, setHourContribs] = useState<AgentRecord[]>([]);
+  const hourFetchAbortRef = useRef<AbortController | null>(null);
+  const lastHourFetchAtRef = useRef<number>(0);
 
   useEffect(() => {
-    let cancelled = false;
+    return () => {
+      hourFetchAbortRef.current?.abort();
+      hourFetchAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const now = Date.now();
+    if (
+      hourFetchAbortRef.current ||
+      (lastHourFetchAtRef.current > 0 && now - lastHourFetchAtRef.current < 30_000)
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    hourFetchAbortRef.current = controller;
     api
-      .getContributors('hour')
+      .getContributors('hour', { signal: controller.signal })
       .then((list) => {
-        if (!cancelled) setHourContribs(list);
+        if (!controller.signal.aborted) {
+          lastHourFetchAtRef.current = Date.now();
+          setHourContribs(list);
+        }
       })
       .catch(() => {
         // Ignore transient hourly leaderboard errors; head/swarmLive still populate rows.
+      })
+      .finally(() => {
+        if (hourFetchAbortRef.current === controller) {
+          hourFetchAbortRef.current = null;
+        }
       });
-    return () => {
-      cancelled = true;
-    };
   }, [head?.generated_at, swarmLive?.generated_at]);
 
   useEffect(() => {

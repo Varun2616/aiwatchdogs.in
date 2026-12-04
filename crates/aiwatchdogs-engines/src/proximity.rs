@@ -11,29 +11,20 @@
 //!    - Electoral disclosure proximity strictly requiring a valid measured `days_gap <= 180` (never emitting `within_N/Ad_of_award`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
 
 use aiwatchdogs_connectors::normalize_company_name;
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::{Datelike, NaiveDate};
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const INR_CRORE: f64 = 10_000_000.0;
-
-static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
-    )
-    .expect("valid static regex")
-});
+const MAX_PLAUSIBLE_DAYS: f64 = 365_000.0;
 
 fn neutralize_text(text: &str) -> String {
-    NEUTRAL_REPLACE_RE
-        .replace_all(text, "governance-review")
-        .into_owned()
+    sanitize_external_neutrality_text(text)
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -373,6 +364,7 @@ fn run_electoral_bond_csr_disclosure(
     let mut eb_rows: Vec<&Record> = Vec::new();
     let mut inline_csr_rows: Vec<Record> = Vec::new();
     let mut already_joined = false;
+    let mut unmatched_records: usize = 0;
 
     for rec in records {
         if [
@@ -382,6 +374,10 @@ fn run_electoral_bond_csr_disclosure(
             "Name of the Political Party",
             "bond_number",
             "Bond Number",
+            "date_of_purchase",
+            "Date of Purchase",
+            "date_of_encashment",
+            "Date of Encashment",
         ]
         .iter()
         .any(|k| rec.contains_key(*k))
@@ -398,6 +394,8 @@ fn run_electoral_bond_csr_disclosure(
             .any(|k| rec.contains_key(*k))
         {
             inline_csr_rows.push(rec.clone());
+        } else {
+            unmatched_records += 1;
         }
     }
 
@@ -442,7 +440,10 @@ fn run_electoral_bond_csr_disclosure(
 
     let mut entities: BTreeMap<String, EbEntity> = BTreeMap::new();
     let mut total_audited = 0.0_f64;
-    let mut unevaluable_records: usize = 0;
+    let mut unevaluable_records: usize = unmatched_records;
+    if eb_rows.is_empty() && !records.is_empty() && unevaluable_records == 0 {
+        unevaluable_records += records.len();
+    }
 
     for (idx, rec) in eb_rows.iter().enumerate() {
         let amt = first_num(rec, &["amount", "Denominations"], 0.0);
@@ -809,9 +810,13 @@ fn run_electoral_bond_csr_disclosure(
                 let ratio_str = eb_to_csr_ratio
                     .map(|r| format!(", with disclosed bond value at {r:.2}x annual CSR outlay. "))
                     .unwrap_or_else(|| ". ".to_string());
+                let safe_csr_company = entry
+                    .matched_csr_company_name
+                    .as_deref()
+                    .map(neutralize_text);
                 format!(
                     "Separate MCA National CSR Registry record ({}, CSR CIN {}) lists published CSR outlay of INR {:.2} Cr{rank_str}{ratio_str}",
-                    entry.matched_csr_company_name.as_deref().unwrap_or("None"),
+                    safe_csr_company.as_deref().unwrap_or("None"),
                     entry.matched_csr_cin.as_deref().unwrap_or("None"),
                     entry.csr_total_inr / INR_CRORE
                 )
@@ -924,11 +929,20 @@ fn run_electoral_bond_csr_disclosure(
         );
         metrics.insert("bond_source_cin".into(), json!(entry.bond_source_cin));
         metrics.insert("matched_csr_cin".into(), json!(entry.matched_csr_cin));
+        let safe_all_purchasers: Vec<String> =
+            raw_purchasers.iter().map(|p| neutralize_text(p)).collect();
+        let safe_cand_names: Vec<String> = cand_names.iter().map(|n| neutralize_text(n)).collect();
         metrics.insert(
             "matched_csr_company_name".into(),
-            json!(entry.matched_csr_company_name),
+            json!(entry
+                .matched_csr_company_name
+                .as_deref()
+                .map(neutralize_text)),
         );
-        metrics.insert("bond_source_purchaser_names".into(), json!(raw_purchasers));
+        metrics.insert(
+            "bond_source_purchaser_names".into(),
+            json!(safe_all_purchasers),
+        );
         metrics.insert("join_basis".into(), json!(entry.join_basis));
         metrics.insert("join_match_tier".into(), json!(entry.join_match_tier));
         metrics.insert(
@@ -938,7 +952,7 @@ fn run_electoral_bond_csr_disclosure(
         metrics.insert("join_ambiguous".into(), json!(entry.join_ambiguous));
         metrics.insert("join_candidate_count".into(), json!(cand_cins.len()));
         metrics.insert("join_candidate_cins".into(), json!(cand_cins));
-        metrics.insert("join_candidate_names".into(), json!(cand_names));
+        metrics.insert("join_candidate_names".into(), json!(safe_cand_names));
         metrics.insert("company_name".into(), json!(safe_company));
         metrics.insert(
             "disclosed_bond_value_inr".into(),
@@ -1101,6 +1115,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     // Pre-compute overlaps & deterministic order-independent canonical winner per tender_id
     let mut row_overlaps: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(records.len());
+    let mut row_has_bidder_data: Vec<bool> = Vec::with_capacity(records.len());
     type RankKey = (f64, String, String, String);
     let mut canonical_overlap_winner: HashMap<String, (RankKey, usize)> = HashMap::new();
 
@@ -1134,6 +1149,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
+        row_has_bidder_data.push(bidders_list.len() >= 2);
         let (s_dins, s_addrs) = find_bidder_overlaps(&bidders_list);
         let has_overlap = !s_dins.is_empty() || !s_addrs.is_empty();
         row_overlaps.push((s_dins, s_addrs));
@@ -1188,11 +1204,16 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let explicit_age_flt = to_float_opt(rec.get("company_age_days"));
         let mut date_chronology_incompatible = false;
         let company_age_days: Option<i64> = if let Some(age_f) = explicit_age_flt {
-            let age_i = age_f.round() as i64;
-            if age_i < 0 {
+            if !age_f.is_finite() || age_f.abs() > MAX_PLAUSIBLE_DAYS {
                 date_chronology_incompatible = true;
+                None
+            } else {
+                let age_i = age_f.round() as i64;
+                if age_i < 0 {
+                    date_chronology_incompatible = true;
+                }
+                Some(age_i)
             }
-            Some(age_i)
         } else if let (Some(id), Some(ad)) = (inc_dt, award_dt) {
             let diff = (ad - id).num_days();
             if diff < 0 {
@@ -1212,7 +1233,8 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             && award_val >= major_contract_inr;
 
         let (ref shared_dins, ref shared_addrs) = row_overlaps[idx];
-        let overlap_flag = (!shared_dins.is_empty() || !shared_addrs.is_empty())
+        let has_row_overlap = !shared_dins.is_empty() || !shared_addrs.is_empty();
+        let overlap_flag = has_row_overlap
             && canonical_overlap_winner
                 .get(&tender_id)
                 .is_some_and(|&(_, winner_idx)| winner_idx == idx);
@@ -1228,10 +1250,16 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .or_else(|| rec.get("bond_purchase_date")),
         );
         let explicit_gap_flt = to_float_opt(rec.get("days_between_disclosure_and_award"));
+        let mut gap_out_of_range = false;
         let days_gap: Option<i64> = if let Some(g) = explicit_gap_flt {
-            Some((g.round() as i64).abs())
+            if !g.is_finite() || g.abs() > MAX_PLAUSIBLE_DAYS {
+                gap_out_of_range = true;
+                None
+            } else {
+                Some(g.abs().round().min(i64::MAX as f64) as i64)
+            }
         } else if let (Some(dd), Some(ad)) = (disc_dt, award_dt) {
-            Some((ad - dd).num_days().abs())
+            Some((ad - dd).num_days().saturating_abs())
         } else {
             None
         };
@@ -1241,9 +1269,20 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             && days_gap.is_some_and(|d| d <= 180);
         let disclosure_unmeasured =
             electoral_inr > 0.0 && award_val >= electoral_award_cutoff && days_gap.is_none();
+        let has_any_evaluable_signal = (company_age_days.is_some()
+            && !date_chronology_incompatible)
+            || row_has_bidder_data[idx]
+            || (electoral_inr > 0.0 && days_gap.is_some());
 
         if !(new_entity_flag || overlap_flag || disclosure_proximity_flag) {
-            if date_chronology_incompatible || disclosure_unmeasured || award_val_raw < 0.0 {
+            if has_row_overlap {
+                // Losing co-colliding bidder row on a flagged tender: deduplicated, not cleared.
+            } else if date_chronology_incompatible
+                || gap_out_of_range
+                || disclosure_unmeasured
+                || award_val_raw < 0.0
+                || !has_any_evaluable_signal
+            {
                 unevaluable_count += 1;
             } else {
                 cleared_count += 1;
@@ -1450,7 +1489,7 @@ mod tests {
                 "award_date": "2024-01-01",
                 "award_value_inr": 20_000_000.0
             })),
-            // "NA" company_age_days -> None, NOT 0!
+            // "NA" company_age_days with no other evaluable signals -> unevaluable (neither age=0 nor false cleared!)
             rec(json!({
                 "tender_id": "T-NA",
                 "buyer_name": "NHAI",
@@ -1466,19 +1505,27 @@ mod tests {
                 "award_value_inr": 80_000_000.0,
                 "electoral_bond_inr": 10_000_000.0
             })),
+            // Mature company (>180d) with valid evaluable age -> genuinely cleared
+            rec(json!({
+                "tender_id": "T-OK",
+                "buyer_name": "NHAI",
+                "vendor_name": "Established Corp",
+                "company_age_days": 500,
+                "award_value_inr": 20_000_000.0
+            })),
         ];
         let out = run_m8(&records, &Context::new()).expect("m8");
         assert!(
             out.leads.is_empty(),
-            "none of these 3 rows should emit a lead"
+            "none of these 4 rows should emit a lead"
         );
         assert_eq!(
-            out.unevaluable_count, 2,
-            "negative age + unmeasured electoral gap"
+            out.unevaluable_count, 3,
+            "negative age + NA-only age + unmeasured electoral gap"
         );
         assert_eq!(
             out.cleared_count, 1,
-            "NA age without other triggers cleared"
+            "established company with evaluable age cleared"
         );
         assert_eq!(
             out.engine_meta.get("incompatible_date_count"),
@@ -1634,5 +1681,73 @@ mod tests {
         );
         assert_eq!(out.engine_meta.get("cleared_entities"), Some(&json!(1)));
         assert_eq!(out.engine_meta.get("distinct_entities"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn ec11_ec12_ec18_proximity_overflow_wrong_schema_eb_date_only_and_neutrality() {
+        // EC-12: extreme negative days_between_disclosure_and_award must not panic or wrap to trigger lead
+        let overflow_rec = vec![rec(json!({
+            "tender_id": "T-OVF",
+            "buyer_name": "NHAI",
+            "vendor_name": "Overflow Corp",
+            "award_value_inr": 80_000_000.0,
+            "electoral_bond_inr": 10_000_000.0,
+            "days_between_disclosure_and_award": -1e20
+        }))];
+        let out_ovf = run_m8(&overflow_rec, &Context::new()).expect("m8 ec12");
+        assert!(out_ovf.leads.is_empty());
+        assert_eq!(out_ovf.cleared_count, 0);
+        assert_eq!(out_ovf.unevaluable_count, 1);
+
+        // EC-11: wrong-schema row -> unevaluable, NOT cleared
+        let wrong_schema = vec![rec(json!({"unrelated_col": "abc"}))];
+        let out_ws = run_m8(&wrong_schema, &Context::new()).expect("m8 wrong schema");
+        assert!(out_ws.leads.is_empty());
+        assert_eq!(out_ws.cleared_count, 0);
+        assert_eq!(out_ws.unevaluable_count, 1);
+
+        // EC-11: shared-DIN tender losing co-colliding bidder must NOT be marked cleared
+        let ovl_rows = vec![
+            rec(
+                json!({"tender_id": "T-COLL", "buyer_name": "PWD", "vendor_name": "Bidder A", "director_dins": "11223344", "award_value_inr": 5_000_000.0}),
+            ),
+            rec(
+                json!({"tender_id": "T-COLL", "buyer_name": "PWD", "vendor_name": "Bidder B", "director_dins": "11223344", "award_value_inr": 25_000_000.0}),
+            ),
+        ];
+        let out_ovl = run_m8(&ovl_rows, &Context::new()).expect("m8 ovl");
+        assert_eq!(out_ovl.leads.len(), 1);
+        assert_eq!(out_ovl.cleared_count, 0);
+
+        // EC-11: Electoral bond ledger with Date of Purchase only -> unevaluable, NOT cleared
+        let eb_date_only = vec![rec(json!({"Date of Purchase": "2023-04-10"}))];
+        let out_eb = run_m8(&eb_date_only, &Context::new()).expect("m8 eb date only");
+        assert!(out_eb.leads.is_empty());
+        assert_eq!(out_eb.cleared_count, 0);
+        assert_eq!(out_eb.unevaluable_count, 1);
+
+        // EC-18: CSR matched company name neutralized in summary & anomaly_metrics
+        let eb_neut = vec![
+            rec(json!({
+                "purchaser_name": "ALPHA VENTURES LTD",
+                "political_party_name": "Party X",
+                "amount": 600_000_000.0,
+                "bond_source_cin": "L12345MH2000PLC000099"
+            })),
+            rec(json!({
+                "cin": "L12345MH2000PLC000099",
+                "company_name": "Siphoning Ventures Ltd",
+                "csr_total": 10.0
+            })),
+        ];
+        let out_n = run_m8(&eb_neut, &Context::new()).expect("m8 ec18");
+        assert_eq!(out_n.leads.len(), 1);
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&out_n.leads[0].summary).is_empty());
+        let csr_name = out_n.leads[0]
+            .anomaly_metrics
+            .get("matched_csr_company_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(csr_name).is_empty());
     }
 }

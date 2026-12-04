@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -91,13 +92,6 @@ static EXPLICIT_PENDING_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 static EXPLICIT_DATE_IN_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2})|(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2})|(20\d{2}-\d{2}-\d{2}))\b",
-    )
-    .expect("valid static regex")
-});
-
-static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
     )
     .expect("valid static regex")
 });
@@ -314,9 +308,7 @@ fn title_case(s: &str) -> String {
 }
 
 fn neutralize_text(text: &str) -> String {
-    NEUTRAL_REPLACE_RE
-        .replace_all(text, "compliance-issue")
-        .into_owned()
+    sanitize_external_neutrality_text(text)
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -587,7 +579,7 @@ fn domain_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
+fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
     struct TreasuryEntry {
         demand_no: String,
         ministry_name: String,
@@ -604,6 +596,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
     }
 
     let mut groups: BTreeMap<(String, String, String, String), TreasuryEntry> = BTreeMap::new();
+    let mut skipped_unevaluable: usize = 0;
     for (idx, rec) in records.iter().enumerate() {
         let month_raw = first_nonempty_str(rec, &["Month", "month"], "");
         let prefix: String = month_raw.chars().take(3).collect::<String>().to_uppercase();
@@ -611,6 +604,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
         let year_val = safe_int(rec.get("Year").or_else(|| rec.get("year")), 0);
         let amt = to_float(rec.get("Amount").or_else(|| rec.get("amount")), 0.0);
         if m_num == 0 || year_val <= 1900 {
+            skipped_unevaluable += 1;
             continue;
         }
 
@@ -682,6 +676,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
     let mut rolled: Vec<Record> = Vec::new();
     for entry in groups.into_values() {
         if entry.months_seen.is_empty() || entry.actual_inr <= 0.0 {
+            skipped_unevaluable += 1;
             continue;
         }
         let quarters_seen: HashSet<u8> = entry
@@ -715,7 +710,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
         m.insert("source_url".into(), json!(entry.source_url));
         rolled.push(m);
     }
-    rolled
+    (rolled, skipped_unevaluable)
 }
 
 fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
@@ -1028,23 +1023,26 @@ fn eval_cga_monthly_accounts(
         let months_elapsed = safe_int(rec.get("months_elapsed_fy"), 9).clamp(1, 12);
         let be_inr = get_inr(rec, "be_inr", "be_crore");
         let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
-        let actual_inr = actual_opt.unwrap_or(0.0);
-        total_audited += be_inr.abs().max(actual_inr.abs());
 
         if be_inr <= 0.0 {
-            cleared_count += 1;
+            total_audited += actual_opt.unwrap_or(0.0).abs();
+            unevaluable_count += 1;
             continue;
         }
 
         let explicit_actual_pct = to_float_opt(rec.get("actual_to_be_pct"));
         let actual_pct = if let Some(ep) = explicit_actual_pct {
             ep
-        } else if actual_opt.is_some() {
-            (actual_inr / be_inr) * 100.0
+        } else if let Some(act) = actual_opt {
+            (act / be_inr) * 100.0
         } else {
+            total_audited += be_inr.abs();
             unevaluable_count += 1;
             continue;
         };
+
+        let effective_actual_inr = actual_opt.unwrap_or_else(|| be_inr * (actual_pct / 100.0));
+        total_audited += be_inr.abs().max(effective_actual_inr.abs());
 
         let pro_rata_pct = (months_elapsed as f64 / 12.0) * 100.0;
         let implied_remaining_pct = (100.0 - actual_pct).max(0.0);
@@ -1065,7 +1063,7 @@ fn eval_cga_monthly_accounts(
             && is_expenditure
             && implied_remaining_pct > q4_ceiling_pct
             && be_inr >= 5000.0 * INR_CRORE;
-        let be_exceeded_flag = actual_pct > 100.0 && actual_inr > be_inr;
+        let be_exceeded_flag = actual_pct > 100.0 && effective_actual_inr > be_inr;
         let pro_rata_divergence_flag =
             pacing_gap_pp.abs() > variance_ceiling_pct && be_inr >= 5000.0 * INR_CRORE;
 
@@ -1091,8 +1089,8 @@ fn eval_cga_monthly_accounts(
             ));
         }
 
-        let remaining_inr = (be_inr - actual_inr).max(0.0);
-        let excess_over_be = (actual_inr - be_inr).max(0.0);
+        let remaining_inr = (be_inr - effective_actual_inr).max(0.0);
+        let excess_over_be = (effective_actual_inr - be_inr).max(0.0);
         let pro_rata_inr = be_inr * (pro_rata_pct / 100.0);
         let exposure_inr = (if q4_backlog_flag { remaining_inr } else { 0.0 })
             .max(if be_exceeded_flag {
@@ -1101,7 +1099,7 @@ fn eval_cga_monthly_accounts(
                 0.0
             })
             .max(if pro_rata_divergence_flag {
-                (actual_inr - pro_rata_inr).abs()
+                (effective_actual_inr - pro_rata_inr).abs()
             } else {
                 0.0
             });
@@ -1116,7 +1114,7 @@ fn eval_cga_monthly_accounts(
 
         let summary = format!(
             "CGA Union Monthly Accounts pacing signal for '{entity}' ({fy}, up to {period}): actual utilization stands at INR {} Cr ({actual_pct:.1}% of BE INR {} Cr vs {pro_rata_pct:.1}% pro-rata benchmark; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
-            format_commas_2(actual_inr / INR_CRORE),
+            format_commas_2(effective_actual_inr / INR_CRORE),
             format_commas_2(be_inr / INR_CRORE),
             rules_hit.join("; ")
         );
@@ -1130,7 +1128,10 @@ fn eval_cga_monthly_accounts(
         let mut metrics = Map::new();
         metrics.insert("demand_no".into(), json!(demand_no));
         metrics.insert("be_inr".into(), json!(round_dp(be_inr, 2)));
-        metrics.insert("actual_inr".into(), json!(round_dp(actual_inr, 2)));
+        metrics.insert(
+            "actual_inr".into(),
+            json!(round_dp(effective_actual_inr, 2)),
+        );
         metrics.insert("actual_to_be_pct".into(), json!(round_dp(actual_pct, 2)));
         metrics.insert("pro_rata_pct".into(), json!(round_dp(pro_rata_pct, 2)));
         metrics.insert(
@@ -1172,7 +1173,7 @@ fn eval_cga_monthly_accounts(
                 excerpt: Some(format!(
                     "CGA {entity} ({period}): BE=INR {} Cr, Actual=INR {} Cr ({actual_pct:.1}%)",
                     format_commas_2(be_inr / INR_CRORE),
-                    format_commas_2(actual_inr / INR_CRORE)
+                    format_commas_2(effective_actual_inr / INR_CRORE)
                 )),
                 extra: cit_extra,
                 ..Default::default()
@@ -1252,11 +1253,16 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let mut unevaluable_count: usize = 0;
-    let rolled_owned: Option<Vec<Record>> = if sample.contains_key("Month")
-        && sample.contains_key("Amount")
-        && (sample.contains_key("District") || sample.contains_key("Major Head Description"))
-    {
-        Some(rollup_monthly_treasury(records))
+    let has_treasury_schema = (sample.contains_key("Month") || sample.contains_key("month"))
+        && (sample.contains_key("Amount") || sample.contains_key("amount"))
+        && (sample.contains_key("District")
+            || sample.contains_key("district")
+            || sample.contains_key("Major Head Description")
+            || sample.contains_key("major_head_description"));
+    let rolled_owned: Option<Vec<Record>> = if has_treasury_schema {
+        let (rows, treas_uneval) = rollup_monthly_treasury(records);
+        unevaluable_count += treas_uneval;
+        Some(rows)
     } else if sample.contains_key("demand_grant_no_en")
         && sample.contains_key("budget_estimates_previous_financial_year")
     {
@@ -2519,15 +2525,20 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
-    if !raw_pages.is_empty() {
-        let hint = ctx.get("jurisdiction").and_then(Value::as_str);
-        normalized_records.extend(extract_paras_from_pages(&raw_pages, hint));
-    }
-
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared_count: usize = 0;
     let mut unevaluable_count: usize = 0;
     let mut total_audited = 0.0_f64;
+
+    if !raw_pages.is_empty() {
+        let hint = ctx.get("jurisdiction").and_then(Value::as_str);
+        let extracted = extract_paras_from_pages(&raw_pages, hint);
+        if extracted.is_empty() {
+            unevaluable_count += raw_pages.len();
+        } else {
+            normalized_records.extend(extracted);
+        }
+    }
 
     for (idx, rec) in normalized_records.iter().enumerate() {
         let impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
@@ -2714,7 +2725,10 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .unwrap_or(Value::Null),
         );
         metrics.insert("amount_linkage".into(), json!(amount_linkage));
-        metrics.insert("linked_evidence_sentence".into(), json!(linked_sentence));
+        metrics.insert(
+            "linked_evidence_sentence".into(),
+            json!(linked_sentence.as_deref().map(neutralize_text)),
+        );
         metrics.insert("atn_status".into(), json!(status));
         metrics.insert("years_pending".into(), json!(years_pending_val));
         metrics.insert("disposition_evidence_date".into(), json!(disposition_date));
@@ -3093,5 +3107,79 @@ mod tests {
         assert!((sgb_nonnull[0].1 - 673_220_000_000.0).abs() < 1.0);
         assert_eq!(sgb_nonnull[1].0, "p8-union-sovereign-gold-bond-scheme-0069");
         assert!((sgb_nonnull[1].1 - 20_220_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn ec11_ec13_ec18_cga_effective_actual_treasury_and_m6_unevaluable_and_neutrality() {
+        // EC-13 & EC-11: CGA row with be_inr=0 -> unevaluable; CGA row with actual_to_be_pct=120 & omitted actual_inr
+        let cga_rows = vec![
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Zero BE Head",
+                "be_crore": 0.0,
+                "actual_crore": 10.0
+            })),
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Capital Expenditure",
+                "be_crore": 10_000.0,
+                "actual_to_be_pct": 120.0,
+                "months_elapsed_fy": 9
+            })),
+        ];
+        let cga_out = run_m5(&cga_rows, &Context::new()).expect("m5 cga");
+        assert_eq!(cga_out.unevaluable_count, 1);
+        assert_eq!(cga_out.cleared_count, 0);
+        assert_eq!(cga_out.leads.len(), 1);
+        let lead = &cga_out.leads[0];
+        assert!(lead.rule_triggered.contains("mid_year_BE_exceeded"));
+        assert_eq!(
+            lead.anomaly_metrics.get("actual_inr"),
+            Some(&json!(12_000.0 * INR_CRORE))
+        );
+        assert!((lead.monetary_exposure_inr - 4_500.0 * INR_CRORE).abs() < 1.0);
+        assert!(!lead.summary.contains("INR 0.00 Cr"));
+
+        // EC-11: Lowercase monthly treasury with malformed rows -> counted in unevaluable_count
+        let bad_treasury = vec![rec(json!({
+            "month": "INVALID",
+            "year": 0,
+            "amount": 100.0,
+            "district": "Guntur"
+        }))];
+        let treas_out = run_m5(&bad_treasury, &Context::new()).expect("m5 bad treasury");
+        assert!(treas_out.leads.is_empty());
+        assert_eq!(treas_out.cleared_count, 0);
+        assert_eq!(treas_out.unevaluable_count, 1);
+
+        // EC-11: M6 raw pages yielding zero paras -> unevaluable_count == raw_pages.len()
+        let unparseable_pages = vec![
+            rec(json!({"page": 1, "raw_text": "Scanned image cover page without paras"})),
+            rec(json!({"page": 2, "raw_text": "Blank table of contents"})),
+        ];
+        let m6_empty = run_m6(&unparseable_pages, &Context::new()).expect("m6 unparseable");
+        assert!(m6_empty.leads.is_empty());
+        assert_eq!(m6_empty.cleared_count, 0);
+        assert_eq!(m6_empty.unevaluable_count, 2);
+
+        // EC-18: M6 neutralizes linked_evidence_sentence in anomaly_metrics
+        let m6_neut = run_m6(
+            &[rec(json!({
+                "para_id": "Para 3.1",
+                "ministry_name": "Ministry of Roads",
+                "quantified_impact_inr": 5.0 * INR_CRORE,
+                "atn_status": "unresolved",
+                "linked_evidence_sentence": "Audit observed Rs 5 crore siphoned from grant"
+            }))],
+            &Context::new(),
+        )
+        .expect("m6 neut");
+        assert_eq!(m6_neut.leads.len(), 1);
+        let sent = m6_neut.leads[0]
+            .anomaly_metrics
+            .get("linked_evidence_sentence")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(sent).is_empty());
     }
 }

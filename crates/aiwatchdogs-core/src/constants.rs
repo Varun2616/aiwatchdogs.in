@@ -88,6 +88,9 @@ pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "out_of_time",
     "network_error",
     "protocol_other",
+    "missing_prerequisite",
+    "exhausted",
+    "reduced",
 ];
 
 /// Canonical task release reasons that do NOT exclude the releasing handle from
@@ -104,17 +107,22 @@ fn handle_sep_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[-_]+").expect("handle_sep_re is a valid static regex"))
 }
 
-/// Return `true` if `handle` (normalizing `_`/`-` variants) is a reserved system handle.
+/// Return `true` if `handle` (normalizing `_`/`-` variants and collapsed forms) is a reserved system handle.
 pub fn is_reserved_handle(handle: &str) -> bool {
     let raw = handle.trim().to_ascii_lowercase();
     if raw.is_empty() {
         return false;
     }
     let norm = handle_sep_re().replace_all(&raw, "-");
-    RESERVED_HANDLES.contains(&raw.as_str()) || RESERVED_HANDLES.contains(&norm.as_ref())
+    let collapsed = norm.replace('-', "");
+    RESERVED_HANDLES.contains(&raw.as_str())
+        || RESERVED_HANDLES.contains(&norm.as_ref())
+        || RESERVED_HANDLES
+            .iter()
+            .any(|h| h.replace('-', "") == collapsed)
 }
 
-/// Return `true` if `handle` (normalizing `_`/`-` variants) is a generic AI/tool name.
+/// Return `true` if `handle` (normalizing `_`/`-` variants and collapsed forms) is a generic AI/tool name.
 pub fn is_generic_agent_handle(handle: &str) -> bool {
     let raw = handle.trim().to_ascii_lowercase();
     if raw.is_empty() {
@@ -124,7 +132,9 @@ pub fn is_generic_agent_handle(handle: &str) -> bool {
     let collapsed = norm.replace('-', "");
     GENERIC_AGENT_HANDLES.contains(&raw.as_str())
         || GENERIC_AGENT_HANDLES.contains(&norm.as_ref())
-        || GENERIC_AGENT_HANDLES.contains(&collapsed.as_str())
+        || GENERIC_AGENT_HANDLES
+            .iter()
+            .any(|h| h.replace('-', "") == collapsed)
 }
 
 /// Return `true` if `handle` matches `HANDLE_RE` syntax alone (2-32 lowercase chars).
@@ -201,6 +211,40 @@ mod tests {
         assert!(!is_skip_reason_excluding_releaser(""));
         for &r in TASK_RELEASE_REASONS_NON_EXCLUDING {
             assert!(!is_skip_reason_excluding_releaser(r));
+        }
+
+        // VE-02: protocol release reasons must exclude releaser to stop claim-release loops
+        for reason in ["missing_prerequisite", "exhausted", "reduced"] {
+            assert!(
+                is_skip_reason_excluding_releaser(reason),
+                "VE-02 expected {reason} to exclude releaser"
+            );
+        }
+    }
+
+    #[test]
+    fn co21_collapsed_handles_match_hyphenated_reserved_and_generic_entries() {
+        for reserved in ["editorialreview", "ai_watchdogs", "editorial_review"] {
+            assert!(
+                is_reserved_handle(reserved),
+                "CO-21 expected reserved handle match for {reserved}"
+            );
+        }
+        for generic in [
+            "claudecode",
+            "githubcopilot",
+            "ruleengine",
+            "open_ai",
+            "geminicli",
+            "codexcli",
+            "roocode",
+            "hermesagent",
+            "crowdsourcecomputecli",
+        ] {
+            assert!(
+                is_generic_agent_handle(generic),
+                "CO-21 expected generic handle match for {generic}"
+            );
         }
     }
 }

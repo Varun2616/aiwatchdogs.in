@@ -21,6 +21,7 @@ jobs:
   rust-coverage:
     name: Rust Workspace Line Coverage (cargo-llvm-cov)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -67,6 +68,7 @@ jobs:
   web-coverage:
     name: Web Dashboard Test Coverage (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web

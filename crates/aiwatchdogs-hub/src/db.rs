@@ -1,5 +1,5 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! with Schema v29 idempotent bootstrap, strict PostgreSQL TLS enforcement, credential redaction,
+//! with Schema v32 idempotent bootstrap, strict PostgreSQL TLS enforcement, credential redaction,
 //! SQLite-to-PostgreSQL SQL translation, and monotonic write-generation tracking.
 
 use chrono::{SecondsFormat, Utc};
@@ -782,14 +782,27 @@ pub(crate) fn enforce_pg_sslmode_with_flags(
         for mode in &sslmodes {
             if !matches!(mode.as_str(), "require" | "verify-ca" | "verify-full") {
                 return Err(DbError::InsecureTls(format!(
-                    "Refusing insecure PostgreSQL sslmode '{mode}' for non-loopback host '{host_label}'. Use sslmode=require or verify-full."
+                    "Refusing insecure PostgreSQL sslmode '{mode}' for non-loopback host '{host_label}'. Use sslmode=verify-full (or sslmode=require)."
                 )));
+            }
+            if mode == "require" && strict_prod {
+                tracing::warn!(
+                    host = %host_label,
+                    "PostgreSQL connection uses sslmode=require (encrypts transport without CA/hostname verification); prefer sslmode=verify-full in production."
+                );
             }
         }
         return Ok(normalized);
     }
 
-    query_items.push(("sslmode".to_string(), "require".to_string()));
+    // HC-18: Default omitted sslmode to verify-full in strict production so active MITM is blocked
+    // by default while explicit sslmode=require remains accepted for Neon/self-signed compatibility.
+    let default_mode = if strict_prod {
+        "verify-full"
+    } else {
+        "require"
+    };
+    query_items.push(("sslmode".to_string(), default_mode.to_string()));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in &query_items {
         ser.append_pair(k, v);
@@ -948,7 +961,14 @@ fn ensure_private_dir(parent: &Path, create_dir: bool) -> Result<(), DbError> {
         #[cfg(unix)]
         if create_dir {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if let Err(e) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(
+                    dir = %parent.display(),
+                    error = %e,
+                    "Failed to enforce mode 0700 on SQLite directory"
+                );
+            }
         }
         return Ok(());
     }
@@ -960,7 +980,14 @@ fn ensure_private_dir(parent: &Path, create_dir: bool) -> Result<(), DbError> {
             builder.recursive(true).mode(0o700);
             builder.create(parent)?;
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if let Err(e) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(
+                    dir = %parent.display(),
+                    error = %e,
+                    "Failed to enforce mode 0700 on created SQLite directory"
+                );
+            }
         }
         #[cfg(not(unix))]
         {
@@ -974,21 +1001,108 @@ fn ensure_sqlite_file_mode_0600(path: &Path) -> Result<(), DbError> {
     if path == Path::new(":memory:") {
         return Ok(());
     }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(DbError::PathSecurity(format!(
+                    "Refusing symlink or non-regular SQLite database file: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Err(create_err) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                {
+                    if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(DbError::Io(create_err));
+                    }
+                    let meta = std::fs::symlink_metadata(path)?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(DbError::PathSecurity(format!(
+                            "Refusing symlink or non-regular SQLite database file: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Err(e) => return Err(DbError::Io(e)),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if !path.exists() {
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path);
-        }
-        if path.exists() {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "Failed to enforce mode 0600 on SQLite database file"
+            );
         }
     }
     Ok(())
+}
+
+/// Enforce mode `0600` (and reject symlinks) on SQLite WAL/SHM sidecar files (`<db>-wal`, `<db>-shm`)
+/// to satisfy HC-18 and the RUSTSEC-2026-0459 (`VH-01`) local WAL-permission mitigation.
+fn ensure_sqlite_wal_sidecars_mode_0600(path: &Path) -> Result<(), DbError> {
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let mut base_os = path.as_os_str().to_os_string();
+    for suffix in ["-wal", "-shm"] {
+        base_os.clear();
+        base_os.push(path.as_os_str());
+        base_os.push(suffix);
+        let sidecar = PathBuf::from(&base_os);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(DbError::PathSecurity(format!(
+                        "Refusing symlink or non-regular SQLite sidecar file: {}",
+                        sidecar.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) =
+                        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!(
+                            path = %sidecar.display(),
+                            error = %e,
+                            "Failed to enforce mode 0600 on SQLite WAL/SHM sidecar"
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DbError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Run synchronous `rusqlite` work via `tokio::task::block_in_place` whenever executing inside a
+/// multi-threaded Tokio runtime so SQLite disk I/O and `PRAGMA busy_timeout=5000` waits never
+/// starve async worker threads (HC-05). Falls back to direct execution on single-threaded test
+/// runtimes where `block_in_place` is unsupported.
+#[inline]
+fn run_blocking_sqlite<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }
 
 pub fn resolve_db_path(explicit: Option<&Path>, create_dir: bool) -> Result<PathBuf, DbError> {
@@ -2613,7 +2727,9 @@ impl Drop for DbTx<'_> {
     fn drop(&mut self) {
         if let DbTxInner::Sqlite { guard, committed } = &mut self.inner {
             if !*committed {
-                let _ = guard.execute_batch("ROLLBACK;");
+                run_blocking_sqlite(|| {
+                    let _ = guard.execute_batch("ROLLBACK;");
+                });
             }
         }
         // For Postgres, dropping an uncommitted sqlx::Transaction automatically rolls back.
@@ -2635,7 +2751,9 @@ impl<'a> DbTx<'a> {
 
     pub async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {
         match &mut self.inner {
-            DbTxInner::Sqlite { guard, .. } => sqlite_execute_on_conn(guard, sql, params),
+            DbTxInner::Sqlite { guard, .. } => {
+                run_blocking_sqlite(|| sqlite_execute_on_conn(guard, sql, params))
+            }
             DbTxInner::Postgres { tx } => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(0);
@@ -2660,10 +2778,10 @@ impl<'a> DbTx<'a> {
         params: &[DbValue],
     ) -> Result<Vec<DbRow>, DbError> {
         match &mut self.inner {
-            DbTxInner::Sqlite { guard, .. } => {
+            DbTxInner::Sqlite { guard, .. } => run_blocking_sqlite(|| {
                 let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
                 sqlite_rows_from_stmt(&mut stmt, params)
-            }
+            }),
             DbTxInner::Postgres { tx } => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(Vec::new());
@@ -2698,7 +2816,7 @@ impl<'a> DbTx<'a> {
     pub async fn commit(mut self) -> Result<(), DbError> {
         match &mut self.inner {
             DbTxInner::Sqlite { guard, committed } => {
-                guard.execute_batch("COMMIT;").map_err(map_sqlite_err)?;
+                run_blocking_sqlite(|| guard.execute_batch("COMMIT;").map_err(map_sqlite_err))?;
                 *committed = true;
             }
             DbTxInner::Postgres { tx } => {
@@ -2734,8 +2852,10 @@ impl<'a> DbRead<'a> {
         match &self.inner {
             DbReadInner::Sqlite(conn_mutex) => {
                 let guard = conn_mutex.lock().await;
-                let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
-                sqlite_rows_from_stmt(&mut stmt, params)
+                run_blocking_sqlite(|| {
+                    let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
+                    sqlite_rows_from_stmt(&mut stmt, params)
+                })
             }
             DbReadInner::Postgres(pool) => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
@@ -2841,19 +2961,28 @@ impl Database {
                     "Cannot open :memory: SQLite database in read_only mode".to_string(),
                 ));
             }
-            if !resolved.is_file() {
-                return Err(DbError::PathSecurity(format!(
+            let meta = std::fs::symlink_metadata(&resolved).map_err(|_| {
+                DbError::PathSecurity(format!(
                     "Read-only SQLite database does not exist: {}",
+                    resolved.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(DbError::PathSecurity(format!(
+                    "Refusing symlink or non-regular read-only SQLite database: {}",
                     resolved.display()
                 )));
             }
-            let conn = rusqlite::Connection::open_with_flags(
-                &resolved,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(map_sqlite_err)?;
-            let _ = conn.busy_timeout(Duration::from_millis(5000));
+            let conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
+                let conn = rusqlite::Connection::open_with_flags(
+                    &resolved,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(map_sqlite_err)?;
+                let _ = conn.busy_timeout(Duration::from_millis(5000));
+                Ok(conn)
+            })?;
             let shared = Arc::new(Mutex::new(conn));
             return Ok(Self {
                 backend: DbBackend::Sqlite {
@@ -2874,37 +3003,45 @@ impl Database {
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-        let write_conn = if is_memory {
-            rusqlite::Connection::open_in_memory().map_err(map_sqlite_err)?
-        } else {
-            rusqlite::Connection::open_with_flags(&resolved, open_flags).map_err(map_sqlite_err)?
-        };
-        write_conn
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-            )
-            .map_err(map_sqlite_err)?;
+        let write_conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
+            let write_conn = if is_memory {
+                rusqlite::Connection::open_in_memory().map_err(map_sqlite_err)?
+            } else {
+                rusqlite::Connection::open_with_flags(&resolved, open_flags)
+                    .map_err(map_sqlite_err)?
+            };
+            write_conn
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(write_conn)
+        })?;
         if !is_memory {
             ensure_sqlite_file_mode_0600(&resolved)?;
+            ensure_sqlite_wal_sidecars_mode_0600(&resolved)?;
         }
 
         let write_arc = Arc::new(Mutex::new(write_conn));
         let read_arc = if is_memory {
             Arc::clone(&write_arc)
         } else {
-            let rconn = rusqlite::Connection::open_with_flags(
-                &resolved,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(map_sqlite_err)?;
-            let _ = rconn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+            let rconn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
+                let rconn = rusqlite::Connection::open_with_flags(
+                    &resolved,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(map_sqlite_err)?;
+                let _ = rconn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+                Ok(rconn)
+            })?;
             Arc::new(Mutex::new(rconn))
         };
 
         let db = Self {
             backend: DbBackend::Sqlite {
-                path: resolved,
+                path: resolved.clone(),
                 write_conn: write_arc,
                 read_conn: read_arc,
             },
@@ -2912,6 +3049,9 @@ impl Database {
             write_generation: Arc::new(AtomicU64::new(0)),
         };
         db.bootstrap_schema().await?;
+        if !is_memory {
+            ensure_sqlite_wal_sidecars_mode_0600(&resolved)?;
+        }
         Ok(db)
     }
 
@@ -2990,9 +3130,11 @@ impl Database {
         match &self.backend {
             DbBackend::Sqlite { write_conn, .. } => {
                 let guard = write_conn.lock().await;
-                guard
-                    .execute_batch("BEGIN IMMEDIATE;")
-                    .map_err(map_sqlite_err)?;
+                run_blocking_sqlite(|| {
+                    guard
+                        .execute_batch("BEGIN IMMEDIATE;")
+                        .map_err(map_sqlite_err)
+                })?;
                 Ok(DbTx {
                     inner: DbTxInner::Sqlite {
                         guard,
@@ -3038,19 +3180,18 @@ impl Database {
         .unwrap_or(0)
     }
 
-    /// Idempotently bootstrap all Schema v29 tables, missing columns on upgraded DBs, and indexes.
+    /// Idempotently bootstrap all Schema v32 tables, missing columns on upgraded DBs, and indexes.
     pub async fn bootstrap_schema(&self) -> Result<(), DbError> {
         if self.read_only {
             return Ok(());
         }
         let mut tx = self.tx_no_bump().await?;
         if tx.is_postgres() {
-            let _ = tx
-                .query_opt(
-                    "SELECT pg_advisory_xact_lock(?)",
-                    &[DbValue::Int(PG_SCHEMA_ADVISORY_LOCK_KEY)],
-                )
-                .await;
+            tx.query_opt(
+                "SELECT pg_advisory_xact_lock(?)",
+                &[DbValue::Int(PG_SCHEMA_ADVISORY_LOCK_KEY)],
+            )
+            .await?;
         }
 
         let stmts = split_sql_statements(SCHEMA_V29_SQL);
@@ -3600,5 +3741,64 @@ mod tests {
             dup_err.is_integrity(),
             "expected integrity error, got {dup_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn hc18_vh01_sqlite_symlink_rejected_wal_0600_and_strict_prod_pg_verify_full() {
+        // Strict prod defaults omitted sslmode to verify-full while accepting explicit sslmode=require
+        let prod_default =
+            enforce_pg_sslmode_with_flags("postgres://u:p@db.neon.tech/app", false, true)
+                .expect("strict prod default");
+        assert!(
+            prod_default.contains("sslmode=verify-full"),
+            "strict prod omitted sslmode should default to verify-full: {prod_default}"
+        );
+        assert!(
+            enforce_pg_sslmode_with_flags(
+                "postgres://u:p@db.neon.tech/app?sslmode=require",
+                false,
+                true,
+            )
+            .is_ok(),
+            "explicit sslmode=require remains accepted for Neon/self-signed compatibility"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir = tempfile::tempdir().expect("tempdir");
+            let real_target = dir.path().join("target.db");
+            std::fs::write(&real_target, b"").expect("write target");
+            let link_db = dir.path().join("symlink.db");
+            symlink(&real_target, &link_db).expect("symlink");
+            let err = Database::open(Some(&link_db), None, false, false)
+                .await
+                .expect_err("symlink SQLite file must be rejected");
+            assert!(matches!(err, DbError::PathSecurity(_)), "got {err:?}");
+
+            // Regular WAL DB must enforce 0600 on both main file and materialized -wal/-shm sidecars
+            let ok_db_path = dir.path().join("secure.db");
+            let db = Database::open(Some(&ok_db_path), None, false, false)
+                .await
+                .expect("open secure db");
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO seed_state (key, version, updated_at) VALUES ('k', '1', '2026-12-04T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("insert");
+            tx.commit().await.expect("commit");
+            ensure_sqlite_wal_sidecars_mode_0600(&ok_db_path).expect("sidecar mode");
+            for suffix in ["", "-wal", "-shm"] {
+                let mut os = ok_db_path.as_os_str().to_os_string();
+                os.push(suffix);
+                let p = PathBuf::from(os);
+                if p.exists() {
+                    let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "expected 0600 on {}", p.display());
+                }
+            }
+        }
     }
 }

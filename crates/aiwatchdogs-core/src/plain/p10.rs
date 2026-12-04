@@ -1063,16 +1063,24 @@ pub fn render(finding: &Value) -> (String, String) {
         None
     };
 
-    let (headline, mut brief) = match days {
+    let (mut headline, mut brief) = match days {
         Some(d) => render_overrun(m, &court, &prison, &order_type, d, &comp),
         None => render_order(m, finding, &court, &prison, &order_type, &comp),
     };
 
-    if headline.is_empty()
-        || !scan_forbidden_terms(&headline).is_empty()
-        || caution_re().is_match(&headline)
-    {
+    if headline.is_empty() {
         return (String::new(), String::new());
+    }
+    if !scan_forbidden_terms(&headline).is_empty() || caution_re().is_match(&headline) {
+        let fallback = if !court.is_empty()
+            && scan_forbidden_terms(&court).is_empty()
+            && !caution_re().is_match(&court)
+        {
+            format!("{court} order on custody and release")
+        } else {
+            "Court order on custody and release".to_string()
+        };
+        headline = fallback;
     }
     if !scan_forbidden_terms(&brief).is_empty() || caution_re().is_match(&brief) {
         brief.clear();

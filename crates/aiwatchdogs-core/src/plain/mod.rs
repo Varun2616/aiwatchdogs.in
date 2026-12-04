@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plain::common::{
-    char_len, clean_str, clean_val, clip, fmt_days, fmt_inr, fmt_pct, generic, metrics, num,
+    char_len, clean_str, clean_val, clip, fmt_days, fmt_inr, fmt_pct_f64, generic, metrics, num,
     BRIEF_MAX, HEADLINE_MAX,
 };
 use crate::safety::scan_forbidden_terms;
@@ -83,12 +83,20 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
         return Some(inr);
     }
     let m = metrics(finding)?;
+    let overrun_verified = m
+        .get("stage_2_continued_detention_verified")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && m.get("overrun_days_verified").and_then(Value::as_bool) != Some(false);
     for key in [
         "overrun_days",
         "delay_days",
         "days_elapsed",
         "fulfillment_days",
     ] {
+        if key == "overrun_days" && !overrun_verified {
+            continue;
+        }
         if num(m.get(key)).is_some_and(|v| v > 0.0) {
             let d = fmt_days(m.get(key));
             if !d.is_empty() {
@@ -96,16 +104,27 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
             }
         }
     }
+    if let Some(v) = num(m.get("pct_difference")) {
+        if v.is_finite() && v != 0.0 {
+            let p = fmt_pct_f64(v);
+            if !p.is_empty() {
+                return Some(if v < 0.0 { format!("-{p}") } else { p });
+            }
+        }
+    }
     for key in [
-        "pct_difference",
         "unspent_pct",
         "revised_cut_pct",
         "single_teacher_share_pct",
         "winner_share_by_count_pct",
     ] {
-        let p = fmt_pct(m.get(key));
-        if !p.is_empty() {
-            return Some(p);
+        if let Some(v) = num(m.get(key)) {
+            if v.is_finite() && v > 0.0 && v <= 100.0 {
+                let p = fmt_pct_f64(v);
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
         }
     }
     None
@@ -455,5 +474,148 @@ mod tests {
         let pb_or1 = plain_brief(&or1_finding);
         assert!(pb_or1.headline.contains("double payment"));
         assert!(pb_or1.brief.contains("not a finding about any one payment"));
+    }
+
+    #[test]
+    fn wave1_plain_regressions_co09_co13_co17_co18_co19_co22_ve07() {
+        // CO-09: multi-byte UTF-8 in P9 authority/exam names must never panic
+        let p9_utf8 = json!({
+            "methodology_code": "P9",
+            "rule_triggered": "P9-POSTPONED",
+            "anomaly_metrics": {
+                "authority": "परीक्षा Board (₹TEST)",
+                "exam_name": "परीक्षा — Recruitment Examination 2025",
+                "disruption_type": "postponed",
+                "delay_days": 14
+            }
+        });
+        let (h9, _) = p9::render(&p9_utf8);
+        assert!(!h9.is_empty());
+
+        // CO-13: extract_headline_metric gates unverified overrun_days, bounds shares, keeps sign
+        let unverified_overrun = json!({
+            "methodology_code": "P10",
+            "anomaly_metrics": {
+                "overrun_days": 45,
+                "stage_2_continued_detention_verified": false
+            }
+        });
+        assert_eq!(
+            render_plain_finding(&unverified_overrun).headline_metric,
+            None
+        );
+
+        let verified_overrun = json!({
+            "methodology_code": "P10",
+            "anomaly_metrics": {
+                "overrun_days": 45,
+                "stage_2_continued_detention_verified": true,
+                "overrun_days_verified": true
+            }
+        });
+        assert_eq!(
+            render_plain_finding(&verified_overrun)
+                .headline_metric
+                .as_deref(),
+            Some("45 days")
+        );
+
+        let invalid_share = json!({
+            "methodology_code": "P7",
+            "anomaly_metrics": {
+                "winner_share_by_count_pct": 500.0
+            }
+        });
+        assert_eq!(render_plain_finding(&invalid_share).headline_metric, None);
+
+        let neg_diff = json!({
+            "methodology_code": "P1",
+            "anomaly_metrics": {
+                "pct_difference": -35.0
+            }
+        });
+        assert_eq!(
+            render_plain_finding(&neg_diff).headline_metric.as_deref(),
+            Some("-35%")
+        );
+
+        // CO-17: P9 tainted who drops who; P10 caution-rejected headline never leaks via generic()
+        let p9_tainted_who = json!({
+            "methodology_code": "P9",
+            "rule_triggered": "P9-POSTPONED",
+            "anomaly_metrics": {
+                "authority": "Anti-Cheating Examination Board",
+                "exam_name": "Paper Leak Investigation Exam",
+                "disruption_type": "postponed",
+                "delay_days": 10
+            }
+        });
+        let pb_p9 = plain_brief(&p9_tainted_who);
+        assert!(
+            !pb_p9.headline.to_lowercase().contains("cheating")
+                && !pb_p9.headline.to_lowercase().contains("leak"),
+            "CO-17 P9 leaked caution term: {:?}",
+            pb_p9
+        );
+
+        let p10_caution = json!({
+            "methodology_code": "P10",
+            "title": "Custodial death and illegal detention complaint",
+            "summary": "Unfiltered raw summary alleging arrest misconduct.",
+            "anomaly_metrics": {
+                "acquittal_court": "High Court of Allahabad",
+                "acquittal_order_type": "bail_release_order",
+                "case_title": "Alleged Illegal Detention and Murder Trial"
+            }
+        });
+        let pb_p10 = plain_brief(&p10_caution);
+        let p10_low = format!("{} {}", pb_p10.headline, pb_p10.brief).to_lowercase();
+        assert!(
+            !p10_low.contains("illegal detention"),
+            "CO-17 leaked via generic(): {pb_p10:?}"
+        );
+        assert!(
+            !p10_low.contains("custodial death"),
+            "CO-17 leaked via generic(): {pb_p10:?}"
+        );
+
+        // CO-18: p8::tidy must not corrupt FIRs/DPRs/ATRs into FI₹/DP₹/AT₹
+        assert_eq!(
+            p8::tidy("FIRs 120, DPRs 2024, ATRs 15, Rs. 500, INR 200"),
+            "FIRs 120, DPRs 2024, ATRs 15, ₹500, ₹200"
+        );
+
+        // CO-19: first_sentence skips Govt., No., Dr., Rs. abbreviations
+        assert_eq!(
+            common::first_sentence(
+                "Govt. Order No. 42 by Dr. Rao approved Rs. 5 crore. Balance remains unspent."
+            ),
+            "Govt. Order No. 42 by Dr. Rao approved Rs. 5 crore."
+        );
+
+        // CO-22: fmt_inr_f64 suppresses sub-rupee values instead of printing ₹0
+        assert_eq!(common::fmt_inr_f64(0.4), "");
+
+        // VE-07: P5-CONCENTRATION-UNDERSTAFFING fallback populates SHARE and GOV signals
+        let p5_under = json!({
+            "methodology_code": "P5",
+            "rule_triggered": "P5-CONCENTRATION-UNDERSTAFFING",
+            "anomaly_metrics": {
+                "state_name": "Jharkhand",
+                "academic_year": "2023-24",
+                "single_teacher_schools": 5000,
+                "total_schools": 35000,
+                "single_teacher_share_pct": 14.3,
+                "gov_primary_1_5_schools": 20000,
+                "gov_primary_1_5_teachers": 36000,
+                "gov_primary_teachers_per_school": 1.8
+            }
+        });
+        let (h5, b5) = p5::render(&p5_under);
+        assert!(h5.contains("14.3%"), "VE-07 P5 headline={h5:?}");
+        assert!(
+            b5.contains("1.8 teachers each"),
+            "VE-07 P5 brief missing GOV sentence: {b5:?}"
+        );
     }
 }

@@ -22,7 +22,7 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
 - **Paired Secondary Document:** https://indian-high-court-judgments.s3.amazonaws.com/data/pdf/year=2023/court=1_12/bench=kashmirhc/JKHC010033252022_1_2023-12-26.pdf
 
 ## Corpus Coverage (`1,000` Tasks · 2021–2026 · Live Byte-Stability Verified)
-- **4-Stage Chain & Impact Totals:** `13` full 4-stage chains · `109` 3-stage chains · `90` verified contempt proceedings · `429` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,225,000` verified Article 21 compensation · `275` explicitly named prisons
+- **4-Stage Chain & Impact Totals:** `13` full 4-stage chains · `109` 3-stage chains · `90` verified contempt proceedings · `429` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,225,000` verified Article 21 compensation · `267` explicitly named prisons
 - **Portal Category Breakdown (All 8 Official Categories):**
   - `court_portal` (Court Portals (SCI & High Courts)): `752` tasks (`63` cleared controls)
   - `parliament` (Parliament (Digital Sansad)): `130` tasks (`46` cleared controls)

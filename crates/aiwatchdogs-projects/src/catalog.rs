@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use aiwatchdogs_core::safety::{
-    compute_sha256, is_strict_production_env, validate_safe_http_url, validate_safe_http_url_opts,
+    compute_sha256, is_production_env, is_strict_production_env, validate_safe_http_url,
+    validate_safe_http_url_opts,
 };
 use crowdsourcecompute::manifest::validate_manifest;
 use crowdsourcecompute::models::{
@@ -47,6 +49,51 @@ pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiw
 
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
 const LOCAL_ORIGIN_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1", "testserver"];
+/// Maximum size permitted when reading any project manifest JSON file on disk (64 MiB).
+const MAX_PROJECT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn read_regular_manifest_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Failed reading metadata for project manifest '{}': {e}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Refused non-regular or symlink project manifest '{}'.",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_PROJECT_JSON_BYTES {
+        return Err(format!(
+            "Project manifest '{}' size ({} bytes) exceeds maximum limit of {} bytes.",
+            path.display(),
+            meta.len(),
+            MAX_PROJECT_JSON_BYTES
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed opening project manifest '{}': {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_PROJECT_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading project manifest '{}': {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_PROJECT_JSON_BYTES {
+        return Err(format!(
+            "Project manifest '{}' exceeded maximum read limit of {} bytes.",
+            path.display(),
+            MAX_PROJECT_JSON_BYTES
+        ));
+    }
+    Ok(bytes)
+}
 
 /// One loaded project manifest file on disk (valid or invalid).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,7 +266,7 @@ pub fn try_project_paths(projects_dir: &Path) -> Result<Vec<PathBuf>, String> {
             )
         })?;
         let p = entry.path();
-        if p.is_file()
+        if is_regular_non_symlink_file(&p)
             && p.extension().is_some_and(|ext| ext == "json")
             && p.file_name()
                 .and_then(|n| n.to_str())
@@ -276,12 +323,7 @@ pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let bytes = fs::read(&path).map_err(|e| {
-            format!(
-                "Failed reading project manifest '{}' for fingerprint: {e}",
-                path.display()
-            )
-        })?;
+        let bytes = read_regular_manifest_bytes_bounded(&path)?;
         let file_hash = compute_sha256(&bytes);
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
@@ -323,7 +365,18 @@ fn load_projects_from_paths(paths: Vec<PathBuf>) -> CatalogLoadResult {
             .unwrap_or_default();
         all_present_stems.push(stem.clone());
 
-        let raw_text = match fs::read_to_string(&path) {
+        let raw_bytes = match read_regular_manifest_bytes_bounded(&path) {
+            Ok(b) => b,
+            Err(exc) => {
+                files.push(ProjectFile {
+                    path,
+                    data: Value::Object(Map::new()),
+                    errors: vec![format!("Invalid JSON: {exc}")],
+                });
+                continue;
+            }
+        };
+        let raw_text = match String::from_utf8(raw_bytes) {
             Ok(t) => t,
             Err(exc) => {
                 files.push(ProjectFile {
@@ -632,17 +685,21 @@ struct RawHeaderDoc {
 }
 
 fn read_header_file(path: &Path) -> Option<ProjectHeader> {
-    let file = fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let raw: RawHeaderDoc = serde_json::from_reader(reader).ok()?;
+    let raw_bytes = read_regular_manifest_bytes_bounded(path).ok()?;
+    let raw: RawHeaderDoc = serde_json::from_slice(&raw_bytes).ok()?;
 
     let slug = raw
         .slug
         .as_ref()
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
+        .filter(|s| !s.is_empty() && s.chars().count() <= 64 && SLUG_RE.is_match(s))?
         .to_string();
+
+    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if file_stem != slug {
+        return None;
+    }
 
     let status = raw
         .status
@@ -652,6 +709,12 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
         .filter(|s| !s.is_empty())
         .unwrap_or("active")
         .to_ascii_lowercase();
+    if !matches!(
+        status.as_str(),
+        "active" | "paused" | "archived" | "needs_data" | "completed"
+    ) {
+        return None;
+    }
 
     let project_code = raw
         .project_code
@@ -720,19 +783,8 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
     })
 }
 
-/// Return lightweight headers for all active projects in `projects_dir`, sorted by sequential
-/// project code (`P1`, `P2`, ...) and then slug.
-///
-/// Guards malformed JSON / non-object JSON cleanly and excludes `paused`, `archived`, and
-/// `needs_data` projects.
-pub fn list_active_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
-    let mut active: Vec<ProjectHeader> = project_paths(projects_dir)
-        .iter()
-        .filter_map(|p| read_header_file(p))
-        .filter(|h| h.status == "active")
-        .collect();
-
-    active.sort_by(|a, b| {
+fn sort_project_headers(headers: &mut [ProjectHeader]) {
+    headers.sort_by(|a, b| {
         let key = |h: &ProjectHeader| -> (u8, u32, String) {
             if let Some(ref code) = h.project_code {
                 let upper = code.trim().to_ascii_uppercase();
@@ -746,7 +798,32 @@ pub fn list_active_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
         };
         key(a).cmp(&key(b))
     });
+}
 
+/// Return lightweight headers for all non-archived projects (`status != "archived"`) in
+/// `projects_dir`, preserving `paused` and `needs_data` project codes and `formerly` aliases
+/// consistently with full catalog sync (`VE-08`).
+pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
+    let mut headers: Vec<ProjectHeader> = project_paths(projects_dir)
+        .iter()
+        .filter_map(|p| read_header_file(p))
+        .filter(|h| h.status != "archived")
+        .collect();
+    sort_project_headers(&mut headers);
+    headers
+}
+
+/// Return lightweight headers for all active projects in `projects_dir`, sorted by sequential
+/// project code (`P1`, `P2`, ...) and then slug.
+///
+/// Guards malformed JSON / non-object JSON / invalid slugs cleanly and excludes `paused`,
+/// `archived`, and `needs_data` projects.
+pub fn list_active_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
+    let mut active: Vec<ProjectHeader> = list_project_headers(projects_dir)
+        .into_iter()
+        .filter(|h| h.status == "active")
+        .collect();
+    sort_project_headers(&mut active);
     active
 }
 
@@ -875,6 +952,57 @@ fn is_safe_csc_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
     LOOPBACK_HOSTS.contains(&host)
 }
 
+fn is_catalog_prod_env() -> bool {
+    is_production_env() || is_strict_production_env()
+}
+
+fn sanitize_csc_payload_urls(payload: &mut Map<String, Value>, origin: &str, allow_local: bool) {
+    const SINGLE_URL_KEYS: &[&str] = &[
+        "retrieval_url",
+        "dataset_url",
+        "secondary_url",
+        "secondary_dataset_url",
+        "archive_url",
+        "secondary_archive_url",
+        "source_landing_page",
+        "mirror_catalog_url",
+        "source_url",
+        "url",
+    ];
+    const LIST_URL_KEYS: &[&str] = &["fallback_urls", "secondary_fallback_urls", "seed_urls"];
+
+    let resolve_and_check = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let resolved = if trimmed.starts_with('/') {
+            format!("{origin}{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        is_safe_csc_input_url(&resolved, allow_local)
+    };
+
+    for &k in SINGLE_URL_KEYS {
+        let unsafe_url = payload
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|u| !resolve_and_check(u));
+        if unsafe_url {
+            payload.remove(k);
+        }
+    }
+    for &k in LIST_URL_KEYS {
+        if let Some(Value::Array(arr)) = payload.get_mut(k) {
+            arr.retain(|v| v.as_str().is_some_and(&resolve_and_check));
+        }
+    }
+    if let Some(Value::Object(ctx)) = payload.get_mut("context") {
+        sanitize_csc_payload_urls(ctx, origin, allow_local);
+    }
+}
+
 fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> Vec<UnitInput> {
     let origin = hub_url.trim().trim_end_matches('/');
     let origin_host = Url::parse(origin)
@@ -884,8 +1012,7 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
                 .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
         })
         .unwrap_or_default();
-    let allow_local =
-        !is_strict_production_env() && LOCAL_ORIGIN_HOSTS.contains(&origin_host.as_str());
+    let allow_local = !is_catalog_prod_env() && LOCAL_ORIGIN_HOSTS.contains(&origin_host.as_str());
 
     let mut inputs = Vec::new();
     let mut add_input = |name: &str, raw_url: Option<&Value>, raw_sha: Option<&Value>| {
@@ -916,6 +1043,8 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
         });
     };
 
+    let ctx_obj = task_payload.get("context").and_then(Value::as_object);
+
     let primary_url = task_payload
         .get("retrieval_url")
         .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
@@ -929,11 +1058,35 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
     let secondary_url = task_payload
         .get("secondary_dataset_url")
         .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        .or_else(|| task_payload.get("secondary_url"));
+        .or_else(|| {
+            task_payload
+                .get("secondary_url")
+                .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+        .or_else(|| {
+            ctx_obj.and_then(|c| {
+                c.get("secondary_url")
+                    .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            })
+        });
     let secondary_sha = task_payload
         .get("secondary_expected_sha256")
         .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        .or_else(|| task_payload.get("secondary_sha256"));
+        .or_else(|| {
+            task_payload
+                .get("secondary_sha256")
+                .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+        .or_else(|| {
+            ctx_obj.and_then(|c| {
+                c.get("secondary_expected_sha256")
+                    .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        c.get("secondary_sha256")
+                            .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    })
+            })
+        });
     add_input("secondary-source", secondary_url, secondary_sha);
 
     inputs
@@ -968,17 +1121,20 @@ pub fn export_csc_manifest_with_limit(
     if hub_clean.is_empty() {
         return Err("hub_url must not be empty.".to_string());
     }
-    let allow_local_hub = !is_strict_production_env();
+    let allow_local_hub = !is_catalog_prod_env();
+    let hub_origin_host = Url::parse(hub_clean)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    let allow_local_inputs =
+        allow_local_hub && LOCAL_ORIGIN_HOSTS.contains(&hub_origin_host.trim_end_matches('.'));
     let hub_ok = validate_safe_http_url_opts(hub_clean, true, false, 2048).is_ok()
         || (allow_local_hub
             && validate_safe_http_url(hub_clean, true).is_ok()
-            && Url::parse(hub_clean)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
-                })
-                .is_some_and(|h| LOCAL_ORIGIN_HOSTS.contains(&h.trim_end_matches('.'))));
+            && LOCAL_ORIGIN_HOSTS.contains(&hub_origin_host.trim_end_matches('.')));
     if !hub_ok {
         return Err(format!(
             "hub_url must be a valid public https:// URL (got '{hub_clean}')."
@@ -1158,6 +1314,7 @@ pub fn export_csc_manifest_with_limit(
         let inputs = extract_csc_unit_inputs(t_payload, hub_clean);
 
         let mut unit_payload = t_payload.clone();
+        sanitize_csc_payload_urls(&mut unit_payload, hub_clean, allow_local_inputs);
         unit_payload.insert(
             "methodology_code".to_string(),
             Value::String(t_method.clone()),
@@ -1170,11 +1327,19 @@ pub fn export_csc_manifest_with_limit(
             .filter(|&v| v > 0)
             .unwrap_or(100_000);
 
+        let is_unit_staged_method = matches!(t_method.as_str(), "S1" | "R1" | "X1");
+        if !is_staged && is_unit_staged_method {
+            unit_payload.insert(
+                "pipeline_stage".to_string(),
+                Value::String(t_method.clone()),
+            );
+        }
+
         units.push(SeedUnit {
             id: uid,
             kind,
             difficulty: "solid".to_string(),
-            stage: if is_staged {
+            stage: if is_staged && is_unit_staged_method {
                 Some(t_method.clone())
             } else {
                 None

@@ -16,7 +16,9 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{scrub_pii, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
+};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -163,7 +165,7 @@ static NEUTRAL_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static NEGATED_DISRUPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:not|no|without|never)\s+(?:been\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted)\b",
+        r"(?i)(?:\b(?:(?:will|shall|would|can|could|may|might|should|is|are|was|were|has|have|had)\s+)?(?:not|no|without|never)\s+(?:be\s+|been\s+|being\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted)(?:\s+(?:or|nor)\s+(?:be\s+|been\s+|being\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted))*\b|\bneither\s+(?:be\s+|been\s+|being\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted)\s+nor\s+(?:be\s+|been\s+|being\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted)\b)",
     )
     .expect("valid static regex")
 });
@@ -222,8 +224,26 @@ static P9_REF_MON_D_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static P9_NOTICE_DATED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:notice|press\s+release|corrigendum|addendum|notification|circular|office\s+order)\s+dated\b")
+    Regex::new(r"(?i)\b(?:notice|press\s+release|corrigendum|addendum|notification|circular|office\s+order|record)\s+dated\b")
         .expect("valid static regex")
+});
+static CANDIDATE_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:candidates?|applicants?|students?|examinees?|aspirants?|test[\s-]?takers?|registrations?|registered|appeared|appearing|enrolled|enrolment|enrollment|admit\s+cards?|roll\s+numbers?|hall\s+tickets?|participants?|attendees?|attendance|sat\s+for|shortlisted|qualified)\b",
+    )
+    .expect("valid CANDIDATE_CONTEXT_RE")
+});
+static NON_CANDIDATE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:rs\.?|inr|₹|rupees?|fee|fees|fine|penalty|section|sec\.?|act|advt\.?\s*no\.?|notification\s+no\.?|order\s+no\.?|f\.?\s*no\.?|notice\s+no\.?)\s*$",
+    )
+    .expect("valid NON_CANDIDATE_PREFIX_RE")
+});
+static NON_CANDIDATE_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\s*(?:posts?|vacanc(?:y|ies)|seats?|centres?|centers?|cities|districts?|shifts?|slots?|papers?|questions?|marks?|minutes?|hours?|days?|months?|years?|crore\s+rupees|lakhs?\s+rupees|rupees|inr)\b",
+    )
+    .expect("valid NON_CANDIDATE_SUFFIX_RE")
 });
 static TIME_SPAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?\b").expect("valid static regex"));
@@ -1190,10 +1210,10 @@ fn nfkc_compat_fold(text: &str) -> String {
 
 fn neutral_text(text: &str) -> String {
     let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = cleaned.as_ref();
+    let src = sanitize_external_neutrality_text(cleaned.as_ref());
     let mut out = String::with_capacity(src.len());
     let mut last_end = 0usize;
-    for m in NEUTRAL_WORD_RE.find_iter(src) {
+    for m in NEUTRAL_WORD_RE.find_iter(&src) {
         let start = m.start();
         let end = m.end();
         let prev_is_alpha = src[..start]
@@ -1212,6 +1232,13 @@ fn neutral_text(text: &str) -> String {
     }
     out.push_str(&src[last_end..]);
     out
+}
+
+fn safe_https_url(val: Option<&Value>) -> String {
+    let Some(raw) = value_as_nonempty_str(val) else {
+        return String::new();
+    };
+    validate_safe_http_url_opts(&raw, true, false, 2048).unwrap_or_default()
 }
 
 fn truncate_chars_with_ellipsis(text: &str, max_len: usize) -> String {
@@ -1403,14 +1430,28 @@ where
             let Some(m) = caps.get(1) else { continue };
             let start = m.start();
             let end = caps.get(0).map(|x| x.end()).unwrap_or(m.end());
-            let prev_sep = masked[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| matches!(c, '.' | '/' | '-' | ':'));
-            let next_sep = masked[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| matches!(c, '.' | '/' | '-' | ':'));
+            let prev_char = masked[..start].chars().next_back();
+            let prev_prev_char = masked[..start].chars().rev().nth(1);
+            // Allow compact colon prefixes ("Candidates:50000") and spaced dashes (" - 50,000");
+            // reject dotted decimals/sections (".500"), slashes ("/500"), clock/ratios ("10:500"),
+            // and identifier dashes ("ID-500").
+            let prev_sep = match prev_char {
+                Some('.' | '/') => true,
+                Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
+                Some('-') => prev_prev_char.is_some_and(|c| c.is_ascii_alphanumeric()),
+                _ => false,
+            };
+            let mut next_chars = masked[end..].chars();
+            let next_char = next_chars.next();
+            let next_next_char = next_chars.next();
+            // Allow sentence-ending period (e.g. "was 9,08,580." or "24 lakh."); reject dotted
+            // version/section/date fragments where '.' is followed by alphanumeric (e.g. "15.06").
+            let next_sep = match next_char {
+                Some('/') => true,
+                Some('.') | Some(':') => next_next_char.is_some_and(|c| c.is_ascii_alphanumeric()),
+                Some('-') => next_next_char.is_some_and(|c| c.is_ascii_alphabetic()),
+                _ => false,
+            };
             if prev_sep || next_sep {
                 continue;
             }
@@ -1421,6 +1462,31 @@ where
                 continue;
             };
             if !base.is_finite() {
+                continue;
+            }
+            // Require candidate/applicant/student context nearby and exclude currency/vacancy/notice numbers.
+            let mut ctx_start = start.saturating_sub(140);
+            while ctx_start < start && !masked.is_char_boundary(ctx_start) {
+                ctx_start += 1;
+            }
+            let mut ctx_end = (end + 140).min(masked.len());
+            while ctx_end > end && !masked.is_char_boundary(ctx_end) {
+                ctx_end -= 1;
+            }
+            let mut prefix_start = start.saturating_sub(32);
+            while prefix_start < start && !masked.is_char_boundary(prefix_start) {
+                prefix_start += 1;
+            }
+            let mut suffix_end = (end + 32).min(masked.len());
+            while suffix_end > end && !masked.is_char_boundary(suffix_end) {
+                suffix_end -= 1;
+            }
+            if NON_CANDIDATE_PREFIX_RE.is_match(&masked[prefix_start..start])
+                || NON_CANDIDATE_SUFFIX_RE.is_match(&masked[end..suffix_end])
+            {
+                continue;
+            }
+            if !CANDIDATE_CONTEXT_RE.is_match(&masked[ctx_start..ctx_end]) {
                 continue;
             }
             if unit.is_some() {
@@ -2343,7 +2409,20 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ));
     }
 
-    let delay_days_early = parse_optional_nonneg_int(spec.get("delay_days"), MAX_DELAY_DAYS);
+    let delay_days_raw = spec.get("delay_days");
+    let delay_days_present = delay_days_raw
+        .is_some_and(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()));
+    let delay_days_early = parse_optional_nonneg_int(delay_days_raw, MAX_DELAY_DAYS);
+    if delay_days_present && delay_days_early.is_none() {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_delay_days",
+            format!(
+                "P9 unevaluable ({case_key}): delay_days must be a non-negative integer within 0..={MAX_DELAY_DAYS} when provided."
+            ),
+            &case_key,
+        ));
+    }
     if disruption_type == "flawless_conduct" && delay_days_early.is_some_and(|d| d != 0) {
         let d = delay_days_early.unwrap_or(0);
         return Ok(make_unevaluable(
@@ -2354,6 +2433,27 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             ),
             &case_key,
         ));
+    }
+    if matches!(
+        disruption_type.as_str(),
+        "postponed" | "rescheduled" | "delayed"
+    ) && event_dt > sched_dt
+    {
+        if let Some(d) = delay_days_early.filter(|&d| d > 0) {
+            let derived_delay = (event_dt - sched_dt).num_days();
+            if (d - derived_delay).abs() > 30 {
+                meta.insert("claimed_delay_days".into(), json!(d));
+                meta.insert("derived_delay_days".into(), json!(derived_delay));
+                return Ok(make_unevaluable(
+                    meta,
+                    "delay_days_date_mismatch",
+                    format!(
+                        "P9 unevaluable ({case_key}): explicit delay_days ({d}) materially diverges from (actual_or_event_date - scheduled_date) = {derived_delay} days."
+                    ),
+                    &case_key,
+                ));
+            }
+        }
     }
 
     let schedule_tokens: Vec<String> = spec
@@ -2545,12 +2645,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
-    let retrieval_url = value_as_nonempty_str(ctx.get("retrieval_url"))
-        .or_else(|| value_as_nonempty_str(ctx.get("dataset_url")))
-        .unwrap_or_default();
-    let secondary_url = value_as_nonempty_str(ctx.get("secondary_url"))
-        .or_else(|| value_as_nonempty_str(ctx.get("secondary_dataset_url")))
-        .unwrap_or_default();
+    let retrieval_url = safe_https_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
+    let secondary_url = safe_https_url(
+        ctx.get("secondary_url")
+            .or_else(|| ctx.get("secondary_dataset_url")),
+    );
     let has_secondary = !secondary_records.is_empty()
         || (!secondary_url.is_empty() && secondary_url != retrieval_url);
 
@@ -2791,9 +2890,10 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ));
     }
     let conduct_dt = explicit_conduct_dt.unwrap_or_else(|| {
-        if disruption_type == "flawless_conduct"
+        if (disruption_type == "flawless_conduct"
             && event_dt != sched_dt
-            && delay_days.unwrap_or(0) == 0
+            && delay_days.unwrap_or(0) == 0)
+            || disruption_type == "cancelled_after_conduct"
         {
             sched_dt
         } else {
@@ -2811,9 +2911,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let outcome_publication_date_iso =
         outcome_publication_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
-    // D-10 temporal guard: reject notices dated after as_of_date (and never clear a
-    // flawless_conduct exam whose conduct date or confirming notice date exceeds as_of_date).
+    // D-10 temporal guard: reject notices dated after as_of_date (including inferred notice dates
+    // when explicit notice_date is omitted, and already-occurred events after as_of_date).
     let effective_as_of = as_of_dt.unwrap_or(win_end);
+    let outcome_document_ref_early = clean_exam_text(spec.get("outcome_document_ref"), Some(200));
+    let outcome_summary_early = clean_exam_text(spec.get("outcome_summary"), Some(600));
     if let Some(nd) = explicit_notice_dt {
         if nd > effective_as_of {
             meta.insert(
@@ -2826,6 +2928,59 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 format!(
                     "P9 unevaluable ({case_key}): notice_date ({}) is after audit as_of_date ({}).",
                     nd.format("%Y-%m-%d"),
+                    effective_as_of.format("%Y-%m-%d"),
+                ),
+                &case_key,
+            ));
+        }
+    } else {
+        let mut inferred_notice_dates: Vec<NaiveDate> =
+            extract_p9_ref_dates(&outcome_document_ref_early);
+        if P9_NOTICE_DATED_TOKEN_RE.is_match(&outcome_summary_early) {
+            for m in P9_NOTICE_DATED_TOKEN_RE.find_iter(&outcome_summary_early) {
+                let mut end_i = (m.end() + 40).min(outcome_summary_early.len());
+                while end_i > m.end() && !outcome_summary_early.is_char_boundary(end_i) {
+                    end_i -= 1;
+                }
+                inferred_notice_dates
+                    .extend(extract_p9_ref_dates(&outcome_summary_early[m.end()..end_i]));
+            }
+        }
+        for tok in &outcome_tokens {
+            if P9_NOTICE_DATED_TOKEN_RE.is_match(tok) {
+                inferred_notice_dates.extend(extract_p9_ref_dates(tok));
+            }
+        }
+        if let Some(future_nd) = inferred_notice_dates
+            .into_iter()
+            .find(|&d| d > effective_as_of)
+        {
+            meta.insert(
+                "inferred_notice_date".into(),
+                json!(future_nd.format("%Y-%m-%d").to_string()),
+            );
+            return Ok(make_unevaluable(
+                meta,
+                "notice_date_after_as_of_date",
+                format!(
+                    "P9 unevaluable ({case_key}): inferred outcome notice date ({}) is after audit as_of_date ({}).",
+                    future_nd.format("%Y-%m-%d"),
+                    effective_as_of.format("%Y-%m-%d"),
+                ),
+                &case_key,
+            ));
+        }
+        if disruption_type == "partial_reexam_or_glitch" && event_dt > effective_as_of {
+            meta.insert(
+                "actual_or_event_date".into(),
+                json!(event_dt.format("%Y-%m-%d").to_string()),
+            );
+            return Ok(make_unevaluable(
+                meta,
+                "notice_date_after_as_of_date",
+                format!(
+                    "P9 unevaluable ({case_key}): partial_reexam_or_glitch actual_or_event_date ({}) is after audit as_of_date ({}) with no prior notice_date.",
+                    event_dt.format("%Y-%m-%d"),
                     effective_as_of.format("%Y-%m-%d"),
                 ),
                 &case_key,
@@ -2875,9 +3030,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 &case_key,
             ));
         }
-    } else if disruption_type == "cancelled_after_conduct"
-        && explicit_conduct_dt.is_some_and(|cd| cd > effective_as_of)
-    {
+    } else if disruption_type == "cancelled_after_conduct" && conduct_dt > effective_as_of {
         return Ok(make_unevaluable(
             meta,
             "conduct_date_after_as_of_date",
@@ -3085,22 +3238,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let raw_record_url = value_as_nonempty_str(selector.get("record_url")).unwrap_or_default();
-    let safe_record_url = if !raw_record_url.is_empty()
-        && validate_safe_http_url_opts(&raw_record_url, false, false, 2048).is_ok()
-    {
-        raw_record_url
-    } else {
-        String::new()
-    };
+    let safe_record_url = safe_https_url(selector.get("record_url"));
 
-    let landing_url = if !safe_record_url.is_empty() {
-        safe_record_url
-    } else {
-        value_as_nonempty_str(ctx.get("source_landing_page"))
-            .or_else(|| value_as_nonempty_str(ctx.get("source_url")))
-            .unwrap_or_else(|| retrieval_url.clone())
-    };
+    let landing_url = [
+        safe_record_url,
+        safe_https_url(ctx.get("source_landing_page")),
+        safe_https_url(ctx.get("source_url")),
+        retrieval_url.clone(),
+    ]
+    .into_iter()
+    .find(|u| !u.is_empty())
+    .unwrap_or_default();
     let pri_sha_resolved = expected_sha.or(observed_sha);
     let sec_sha_resolved = expected_sec_sha.or(observed_sec_sha);
     let official_publisher = {
@@ -3112,29 +3260,20 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
 
-    let schedule_url = if schedule_uses_secondary && !secondary_url.is_empty() {
-        secondary_url.clone()
+    let (schedule_url, schedule_sha) = if schedule_uses_secondary && !secondary_url.is_empty() {
+        (secondary_url.clone(), sec_sha_resolved.clone())
     } else if !retrieval_url.is_empty() {
-        retrieval_url.clone()
+        (retrieval_url.clone(), pri_sha_resolved.clone())
     } else {
-        landing_url.clone()
+        // Never bind PDF/dataset SHA-256 to an unhashed HTML landing page URL.
+        (landing_url.clone(), None)
     };
-    let schedule_sha = if schedule_uses_secondary {
-        sec_sha_resolved.clone()
-    } else {
-        pri_sha_resolved.clone()
-    };
-    let outcome_url = if outcome_uses_secondary && !secondary_url.is_empty() {
-        secondary_url.clone()
+    let (outcome_url, outcome_sha) = if outcome_uses_secondary && !secondary_url.is_empty() {
+        (secondary_url.clone(), sec_sha_resolved.clone())
     } else if !retrieval_url.is_empty() {
-        retrieval_url.clone()
+        (retrieval_url.clone(), pri_sha_resolved.clone())
     } else {
-        landing_url.clone()
-    };
-    let outcome_sha = if outcome_uses_secondary {
-        sec_sha_resolved.clone()
-    } else {
-        pri_sha_resolved.clone()
+        (landing_url.clone(), None)
     };
 
     let section_hint = clean_exam_text(selector.get("section_hint"), Some(120));
@@ -3235,10 +3374,15 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         outcome_ver.best_page,
     );
 
-    let bench_url = if !landing_url.is_empty() {
+    let (bench_url, bench_sha) = if !retrieval_url.is_empty() {
+        (retrieval_url.clone(), pri_sha_resolved.clone())
+    } else {
+        (landing_url.clone(), None)
+    };
+    let bench_landing = if !landing_url.is_empty() {
         landing_url.clone()
     } else {
-        retrieval_url.clone()
+        bench_url.clone()
     };
     let benchmark_cit = build_citation(
         "statutory_benchmark",
@@ -3248,11 +3392,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             statutory_anchor.clone()
         },
-        bench_url.clone(),
         bench_url,
+        bench_landing,
         official_publisher,
         format!("rule={rule_triggered}; disruption={disruption_type}; reason={reason_category}"),
-        pri_sha_resolved.clone(),
+        bench_sha,
         clean_exam_str(
             &format!(
                 "{rule_triggered}: Scheduled {scheduled_date_iso} vs Event {actual_or_event_date_iso} ({disruption_label}); verified {} schedule token(s) and {} outcome token(s) via word-boundary match in official bytes.",
@@ -3347,6 +3491,14 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     anomaly_metrics.insert("as_of_date".into(), json!(as_of_iso));
     anomaly_metrics.insert("source_locator".into(), json!(source_locator));
 
+    let (lead_source_url, lead_artifact_sha256) = if !retrieval_url.is_empty() {
+        (Some(retrieval_url), pri_sha_resolved)
+    } else if !landing_url.is_empty() {
+        (Some(landing_url), None)
+    } else {
+        (None, None)
+    };
+
     let entity_short = truncate_chars(&authority, 160);
     let lead = AuditLead {
         title: lead_title,
@@ -3365,14 +3517,8 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         citations: vec![schedule_cit, outcome_cit, benchmark_cit],
         benign_explanations: benign_list,
         suggested_authority: entity_short,
-        source_url: if !landing_url.is_empty() {
-            Some(landing_url)
-        } else if !retrieval_url.is_empty() {
-            Some(retrieval_url)
-        } else {
-            None
-        },
-        artifact_sha256: pri_sha_resolved,
+        source_url: lead_source_url,
+        artifact_sha256: lead_artifact_sha256,
         editorial_interpretation: None,
         plain_brief: None,
         plain_detail: None,
@@ -4256,5 +4402,223 @@ mod tests {
         let out_null = run_p9(&recs, &ctx_null).expect("run_p9 null notice_date");
         assert_eq!(out_null.leads.len(), 1);
         assert_eq!(out_null.unevaluable_count, 0);
+    }
+
+    #[test]
+    fn ei06_sentence_ending_candidate_counts_verify_and_non_candidate_numbers_reject() {
+        let seg_period = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: "Total number of candidates who appeared in UGC-NET June 2024 was 9,08,580."
+                .into(),
+            norm_text: String::new(),
+        };
+        assert!(verify_affected_candidates_in_segments(
+            908_580,
+            [&seg_period]
+        ));
+
+        let seg_lakh_colon = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: "Total affected candidates:24 lakh.".into(),
+            norm_text: String::new(),
+        };
+        assert!(verify_affected_candidates_in_segments(
+            2_400_000,
+            [&seg_lakh_colon]
+        ));
+
+        // Unrelated notice/fee/vacancy numbers without candidate context must NOT verify!
+        let seg_non_cand = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text:
+                "Notice No. 50000: examination fee is Rs. 500 for 50000 posts across 200 centres."
+                    .into(),
+            norm_text: String::new(),
+        };
+        assert!(!verify_affected_candidates_in_segments(
+            50_000,
+            [&seg_non_cand]
+        ));
+        assert!(!verify_affected_candidates_in_segments(
+            500,
+            [&seg_non_cand]
+        ));
+    }
+
+    #[test]
+    fn ei14_modal_negation_and_missing_notice_date_future_guard() {
+        // 1. "shall not be cancelled" must NOT conflict with flawless_conduct or reclassify postponed!
+        let (resolved, conflict, _) = crosscheck_disruption_against_evidence(
+            "flawless_conduct",
+            false,
+            Some("Clarification: The examination shall not be cancelled and was neither postponed nor disrupted."),
+        );
+        assert_eq!(resolved, "flawless_conduct");
+        assert!(!conflict);
+
+        // 2. partial_reexam_or_glitch with missing notice_date and event_date > as_of_date fails closed
+        let mut spec_future =
+            base_spec("partial_reexam_or_glitch", "technical_or_cbt_glitch", false);
+        spec_future.insert("scheduled_date".into(), json!("2026-11-20"));
+        spec_future.insert("actual_or_event_date".into(), json!("2026-12-10"));
+        spec_future.insert(
+            "outcome_summary".into(),
+            json!("Official DSSSB record dated 2026-12-10 recorded a technical glitch."),
+        );
+        spec_future.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "20.11.2026"]),
+        );
+        spec_future.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["10.12.2026", "technical glitch"]),
+        );
+        let mut ctx_future = Map::new();
+        ctx_future.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx_future.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_future),
+        );
+        let recs_future = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 20.11.2026; DSSSB record dated 10.12.2026 documented technical glitch.",
+            None,
+        )];
+        let out_future = run_p9(&recs_future, &ctx_future).expect("p9 ei14 future");
+        assert!(out_future.leads.is_empty());
+        assert_eq!(out_future.unevaluable_count, 1);
+        assert_eq!(
+            out_future.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // 3. cancelled_after_conduct without explicit conduct_date uses sched_dt, NOT future event_dt!
+        let mut spec_cac = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_cac.insert("scheduled_date".into(), json!("2026-11-26"));
+        spec_cac.insert("actual_or_event_date".into(), json!("2026-12-02"));
+        spec_cac.insert("notice_date".into(), json!("2026-11-27"));
+        spec_cac.insert(
+            "outcome_document_ref".into(),
+            json!("SSC Notice dated 27.11.2026"),
+        );
+        spec_cac.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "26.11.2026"]),
+        );
+        spec_cac.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "27.11.2026"]),
+        );
+        let mut ctx_cac = Map::new();
+        ctx_cac.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx_cac.insert("auditing_government_exams".into(), Value::Object(spec_cac));
+        let recs_cac = vec![page_rec(
+            "primary",
+            "UGC-NET conducted 26.11.2026 cancelled via notice dated 27.11.2026; re-exam 02.12.2026.",
+            None,
+        )];
+        let out_cac = run_p9(&recs_cac, &ctx_cac).expect("p9 ei14 cac");
+        assert_eq!(out_cac.leads.len(), 1);
+        assert_eq!(
+            out_cac.leads[0].anomaly_metrics.get("conduct_date"),
+            Some(&json!("2026-11-26"))
+        );
+    }
+
+    #[test]
+    fn ei15_p9_validates_urls_and_binds_sha_strictly_to_retrieval_url() {
+        let spec = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        let sha = "d".repeat(64);
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        ctx.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/notice.pdf"),
+        );
+        ctx.insert(
+            "source_landing_page".into(),
+            json!("https://nta.ac.in/portal"),
+        );
+        ctx.insert("secondary_url".into(), json!("javascript:alert(1)"));
+        ctx.insert("expected_sha256".into(), json!(sha));
+        let recs = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("p9 ei15");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].source_url.as_deref(),
+            Some("https://nta.ac.in/notice.pdf")
+        );
+        assert_eq!(out.leads[0].artifact_sha256.as_deref(), Some(sha.as_str()));
+        for cit in &out.leads[0].citations {
+            if cit.source_sha256.is_some() {
+                assert_eq!(
+                    cit.source_url.as_deref(),
+                    Some("https://nta.ac.in/notice.pdf"),
+                    "SHA-256 must bind strictly to retrieval_url, never landing_url"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ei22_invalid_or_divergent_delay_days_fails_closed() {
+        // 1. Out-of-range delay_days (2000 > MAX_DELAY_DAYS) on flawless_conduct MUST fail closed, never clear!
+        let mut spec_oob = base_spec("flawless_conduct", "none_flawless", false);
+        spec_oob.insert("delay_days".into(), json!(2000));
+        let mut ctx_oob = Map::new();
+        ctx_oob.insert("auditing_government_exams".into(), Value::Object(spec_oob));
+        let recs = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 conducted smoothly on 19.06.2024.",
+            None,
+        )];
+        let out_oob = run_p9(&recs, &ctx_oob).expect("p9 ei22 oob");
+        assert_eq!(out_oob.cleared_count, 0);
+        assert_eq!(out_oob.unevaluable_count, 1);
+        assert_eq!(
+            out_oob.engine_meta.get("reason"),
+            Some(&json!("invalid_delay_days"))
+        );
+
+        // 2. Explicit delay_days (366) materially diverging from 270-day postponed span fails closed!
+        let mut spec_div = base_spec("postponed", "administrative_or_logistical", false);
+        spec_div.insert("scheduled_date".into(), json!("2025-09-01"));
+        spec_div.insert("actual_or_event_date".into(), json!("2026-05-29"));
+        spec_div.insert("delay_days".into(), json!(366));
+        spec_div.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "01.09.2025"]),
+        );
+        spec_div.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "29.05.2026"]),
+        );
+        let mut ctx_div = Map::new();
+        ctx_div.insert("auditing_government_exams".into(), Value::Object(spec_div));
+        let out_div = run_p9(&recs, &ctx_div).expect("p9 ei22 div");
+        assert!(out_div.leads.is_empty());
+        assert_eq!(out_div.unevaluable_count, 1);
+        assert_eq!(
+            out_div.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
     }
 }

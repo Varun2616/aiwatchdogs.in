@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use chrono::NaiveDate;
 use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use url::Url;
 use aiwatchdogs_core::models::LoadedDataset;
 use aiwatchdogs_core::safety::validate_safe_http_url_opts;
 
-use crate::formats::collapse_ws;
+use crate::formats::{collapse_ws, decode_text_bytes};
 use crate::http::{fetch_url_with_validator, FetchOptions, DEFAULT_POLITE_INTERVAL_SECS};
 use crate::loader::{load_dataset_with_validator, LoadDatasetOptions};
 use crate::ConnectorError;
@@ -34,8 +34,9 @@ static IDENT_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").expect("valid static regex"));
 static DATE_ISO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(20\d{2})-(\d{2})-(\d{2})\b").expect("valid static regex"));
-static DATE_DMY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d{2})-(\d{2})-(20\d{2})\b").expect("valid static regex"));
+static DATE_DMY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{2})[-./](\d{2})[-./](20\d{2})\b").expect("valid static regex")
+});
 static FY_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(20\d{2})\s*[-–]\s*(20\d{2}|\d{2})").expect("valid static regex")
 });
@@ -235,6 +236,22 @@ pub fn validate_portal_doc_id(doc_id: &str) -> Result<String, ConnectorError> {
     Ok(cleaned.to_string())
 }
 
+fn build_portal_viewer_url(
+    base_url: &str,
+    viewer_path: &str,
+    query_param: &str,
+    clean_id: &str,
+) -> Result<Url, ConnectorError> {
+    let base = Url::parse(base_url).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    let mut joined = base
+        .join(viewer_path.trim())
+        .map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    joined
+        .query_pairs_mut()
+        .append_pair(query_param.trim(), clean_id);
+    Ok(joined)
+}
+
 /// Build the configured document viewer/download URL for a validated document id.
 pub fn resolve_portal_download_url(
     doc_id: &str,
@@ -244,24 +261,43 @@ pub fn resolve_portal_download_url(
     let _ = validate_config_tokens(cfg)?;
     let base_str = validate_portal_url(landing_page.unwrap_or(&cfg.landing_url), cfg)?;
     let clean_id = validate_portal_doc_id(doc_id)?;
-    let encoded_id = utf8_percent_encode(&clean_id, NON_ALPHANUMERIC).to_string();
-    let base = Url::parse(&base_str).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
-    let joined = base
-        .join(&format!(
-            "{}?{}={encoded_id}",
-            cfg.viewer_path.trim(),
-            cfg.doc_id_query_param.trim()
-        ))
-        .map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    let joined = build_portal_viewer_url(
+        &base_str,
+        &cfg.viewer_path,
+        &cfg.doc_id_query_param,
+        &clean_id,
+    )?;
     validate_portal_url(joined.as_str(), cfg)
 }
 
 fn parse_portal_date(value: &str) -> Option<String> {
-    if let Some(caps) = DATE_ISO_RE.captures(value) {
-        return Some(format!("{}-{}-{}", &caps[1], &caps[2], &caps[3]));
+    for caps in DATE_ISO_RE.captures_iter(value) {
+        let Ok(y) = caps[1].parse::<i32>() else {
+            continue;
+        };
+        let Ok(m) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(d) = caps[3].parse::<u32>() else {
+            continue;
+        };
+        if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+            return Some(dt.format("%Y-%m-%d").to_string());
+        }
     }
-    if let Some(caps) = DATE_DMY_RE.captures(value) {
-        return Some(format!("{}-{}-{}", &caps[3], &caps[2], &caps[1]));
+    for caps in DATE_DMY_RE.captures_iter(value) {
+        let Ok(d) = caps[1].parse::<u32>() else {
+            continue;
+        };
+        let Ok(m) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(y) = caps[3].parse::<i32>() else {
+            continue;
+        };
+        if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+            return Some(dt.format("%Y-%m-%d").to_string());
+        }
     }
     None
 }
@@ -321,27 +357,84 @@ fn is_break_tag(tag: &str) -> bool {
     matches!(tag, "br" | "p" | "div" | "li" | "hr")
 }
 
+const MAX_PORTAL_DOM_DEPTH: usize = 256;
+const MAX_PORTAL_DOM_NODES: usize = 200_000;
+const MAX_PORTAL_CELL_CHARS: usize = 16_384;
+
 fn extract_cell_text_no_inline_space(el_ref: ElementRef<'_>, out: &mut String) {
-    for child in el_ref.children() {
+    enum Work<'a> {
+        Enter(ElementRef<'a>, usize),
+        Text(&'a str),
+        EmitSpace,
+    }
+
+    let mut stack: Vec<Work<'_>> = Vec::with_capacity(64);
+    let children: Vec<_> = el_ref.children().collect();
+    for child in children.into_iter().rev() {
         match child.value() {
-            Node::Text(txt) => out.push_str(txt),
-            Node::Element(el) => {
+            Node::Text(txt) => stack.push(Work::Text(txt.as_ref())),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    stack.push(Work::Enter(child_el, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut visited = 0usize;
+    while let Some(item) = stack.pop() {
+        if out.len() >= MAX_PORTAL_CELL_CHARS || visited >= MAX_PORTAL_DOM_NODES {
+            break;
+        }
+        match item {
+            Work::EmitSpace => out.push(' '),
+            Work::Text(s) => {
+                visited += 1;
+                let rem = MAX_PORTAL_CELL_CHARS.saturating_sub(out.len());
+                if rem > 0 {
+                    if s.len() <= rem {
+                        out.push_str(s);
+                    } else {
+                        for ch in s.chars() {
+                            if out.len() + ch.len_utf8() > MAX_PORTAL_CELL_CHARS {
+                                break;
+                            }
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            Work::Enter(curr_el, depth) => {
+                visited += 1;
+                let el = curr_el.value();
                 let tag = el.name().to_ascii_lowercase();
+                // Do not descend into nested <table> elements (outer layout rows
+                // must not concatenate nested table text into their cell).
+                if tag == "table" || depth >= MAX_PORTAL_DOM_DEPTH {
+                    continue;
+                }
                 let is_hidden = el
                     .attr("style")
                     .is_some_and(|s| DISPLAY_NONE_RE.is_match(s));
                 let add_space = is_break_tag(&tag) || is_hidden;
                 if add_space {
                     out.push(' ');
+                    stack.push(Work::EmitSpace);
                 }
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    extract_cell_text_no_inline_space(child_el, out);
-                }
-                if add_space {
-                    out.push(' ');
+                let sub: Vec<_> = curr_el.children().collect();
+                for child in sub.into_iter().rev() {
+                    match child.value() {
+                        Node::Text(txt) => stack.push(Work::Text(txt.as_ref())),
+                        Node::Element(_) => {
+                            if let Some(child_el) = ElementRef::wrap(child) {
+                                stack.push(Work::Enter(child_el, depth + 1));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
-            _ => {}
         }
     }
 }
@@ -374,11 +467,38 @@ fn capture_doc_id_in_cell(
     if let Some(id) = capture_doc_id_from_attrs(cell_el.value(), query_re, onclick_re) {
         return Some(id);
     }
-    static A_SEL: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("a").expect("valid a selector"));
-    for a in cell_el.select(&A_SEL) {
-        if let Some(id) = capture_doc_id_from_attrs(a.value(), query_re, onclick_re) {
-            return Some(id);
+    // Iterative DFS that stops at nested <table> boundaries so outer layout rows
+    // never steal inner table doc IDs or poison `seen_ids`.
+    let mut stack: Vec<(ElementRef<'_>, usize)> = Vec::with_capacity(32);
+    let children: Vec<_> = cell_el.children().collect();
+    for child in children.into_iter().rev() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            stack.push((child_el, 1));
+        }
+    }
+    let mut visited = 0usize;
+    while let Some((curr_el, depth)) = stack.pop() {
+        if visited >= MAX_PORTAL_DOM_NODES {
+            break;
+        }
+        visited += 1;
+        let el = curr_el.value();
+        let tag = el.name();
+        if tag.eq_ignore_ascii_case("table") {
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("a") {
+            if let Some(id) = capture_doc_id_from_attrs(el, query_re, onclick_re) {
+                return Some(id);
+            }
+        }
+        if depth < MAX_PORTAL_DOM_DEPTH {
+            let sub: Vec<_> = curr_el.children().collect();
+            for child in sub.into_iter().rev() {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    stack.push((child_el, depth + 1));
+                }
+            }
         }
     }
     None
@@ -391,7 +511,7 @@ pub fn parse_portal_documents(
     landing_page: Option<&str>,
 ) -> Result<Vec<PortalDocument>, ConnectorError> {
     let base = validate_portal_url(landing_page.unwrap_or(&cfg.landing_url), cfg)?;
-    parse_portal_documents_unchecked_base(html, cfg, &base, true)
+    parse_portal_documents_unchecked_base(html, cfg, &base, true, true, false)
 }
 
 fn parse_portal_documents_unchecked_base(
@@ -399,6 +519,8 @@ fn parse_portal_documents_unchecked_base(
     cfg: &PortalIndexConfig,
     base_url: &str,
     strict_allowed_hosts: bool,
+    require_https: bool,
+    allow_private: bool,
 ) -> Result<Vec<PortalDocument>, ConnectorError> {
     static TR_SEL: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("tr").expect("valid tr selector"));
@@ -453,16 +575,14 @@ fn parse_portal_documents_unchecked_base(
             resolve_portal_download_url(&doc_id, cfg, Some(base_url))?
         } else {
             let clean_id = validate_portal_doc_id(&doc_id)?;
-            let encoded_id = utf8_percent_encode(&clean_id, NON_ALPHANUMERIC).to_string();
-            let base =
-                Url::parse(base_url).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
-            base.join(&format!(
-                "{}?{}={encoded_id}",
-                cfg.viewer_path.trim(),
-                cfg.doc_id_query_param.trim()
-            ))
-            .map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?
-            .to_string()
+            let joined = build_portal_viewer_url(
+                base_url,
+                &cfg.viewer_path,
+                &cfg.doc_id_query_param,
+                &clean_id,
+            )?;
+            validate_safe_http_url_opts(joined.as_str(), require_https, allow_private, 2048)
+                .map_err(ConnectorError::SsrfBlocked)?
         };
 
         documents.push(PortalDocument {
@@ -530,8 +650,15 @@ pub async fn fetch_portal_documents_from_url(
         )));
     }
 
-    let html = String::from_utf8_lossy(&fetched.bytes);
-    parse_portal_documents_unchecked_base(&html, cfg, &fetched.final_url, enforce_allowed_hosts)
+    let html = decode_text_bytes(&fetched.bytes);
+    parse_portal_documents_unchecked_base(
+        &html,
+        cfg,
+        &fetched.final_url,
+        enforce_allowed_hosts,
+        opts.require_https,
+        opts.allow_private,
+    )
 }
 
 /// Load one document from a configured portal through the fail-closed dataset loader
@@ -818,5 +945,61 @@ mod tests {
         assert_eq!(docs2.len(), 1);
         assert_eq!(docs2[0].doc_id, "abc99999");
         assert_eq!(docs2[0].title, "Valid Title 2025-26");
+    }
+
+    #[test]
+    fn portal_nested_table_deep_dom_query_params_and_calendar_dates_cp02_cp19_cp26() {
+        // CP-02: deeply nested DOM inside cell must not overflow stack
+        let mut cfg = sample_state_a_config();
+        cfg.onclick_fn_name = None;
+        let depth = 1_500usize;
+        let mut deep_html = String::from("<table><tr><td>");
+        for _ in 0..depth {
+            deep_html.push_str("<span>");
+        }
+        deep_html.push_str(
+            r#"<a href="includeWeb/fileViewer.jsp?dId=DEEP12345">Deeply Nested Audit Report</a>"#,
+        );
+        for _ in 0..depth {
+            deep_html.push_str("</span>");
+        }
+        deep_html.push_str("</td><td>15/08/2024</td><td>2024-25</td></tr></table>");
+        let _ = parse_portal_documents(&deep_html, &cfg, None).expect("deep DOM must not crash");
+
+        // CP-19a: outer layout table must NOT steal inner table doc_id or poison seen_ids
+        let nested_html = r#"<table><tr><td>Outer Wrapper
+            <table><tr>
+                <td><a href="includeWeb/fileViewer.jsp?dId=NESTED01">Actual Inner Budget 2024-25</a></td>
+                <td>15/08/2024</td>
+                <td>2024-25</td>
+            </tr></table>
+        </td></tr></table>"#;
+        let docs = parse_portal_documents(nested_html, &cfg, None).expect("parse nested");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].doc_id, "NESTED01");
+        assert_eq!(docs[0].title, "Actual Inner Budget 2024-25");
+        assert_eq!(docs[0].published_on.as_deref(), Some("2024-08-15"));
+        assert_eq!(docs[0].fiscal_year.as_deref(), Some("2024-25"));
+
+        // CP-19b: viewer_path with existing query parameter appends with `&`, never double `?`
+        let mut cfg_q = sample_state_a_config();
+        cfg_q.viewer_path = "includeWeb/fileViewer.jsp?mode=pdf".to_string();
+        let resolved = resolve_portal_download_url("DOC12345", &cfg_q, None).expect("resolve ok");
+        assert_eq!(
+            resolved,
+            "https://www.finance.kerala.gov.in/includeWeb/fileViewer.jsp?mode=pdf&dId=DOC12345"
+        );
+
+        // CP-26: impossible calendar dates rejected; slash and dot DMY accepted
+        assert_eq!(parse_portal_date("2024-99-99"), None);
+        assert_eq!(parse_portal_date("31-02-2024"), None);
+        assert_eq!(
+            parse_portal_date("15/08/2024").as_deref(),
+            Some("2024-08-15")
+        );
+        assert_eq!(
+            parse_portal_date("15.08.2024").as_deref(),
+            Some("2024-08-15")
+        );
     }
 }

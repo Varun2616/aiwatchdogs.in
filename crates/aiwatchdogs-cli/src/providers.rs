@@ -52,7 +52,7 @@ static OPENAI_REASONING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:₹|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|mn\.?|billions?|bn\.?|[lk]\b)?",
+        r"(?i)(?:₹\s*|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|mn\.?|billions?|bn\.?|[lk]\b)?",
     )
     .expect("valid CURRENCY_CLAIM_RE")
 });
@@ -64,11 +64,36 @@ static PERCENT_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
 static RAW_NUMBER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9][0-9,]*(?:\.[0-9]+)?").expect("valid RAW_NUMBER_RE"));
 
-static CODE_FENCE_START_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^```(?:json)?\s*").expect("valid CODE_FENCE_START_RE"));
+static FENCED_CODE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)```(?:json)?\s*([\s\S]*?)```").expect("valid FENCED_CODE_BLOCK_RE")
+});
 
-static CODE_FENCE_END_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*```$").expect("valid CODE_FENCE_END_RE"));
+static SECRET_API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        \bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9._-]{8,}
+        | \bAIza[0-9A-Za-z_-]{16,}
+        | \bgh[pousr]_[A-Za-z0-9]{16,}
+        | \bgithub_pat_[A-Za-z0-9_]{16,}
+        | \bawd_[A-Za-z0-9_-]{8,}
+        ",
+    )
+    .expect("valid SECRET_API_KEY_RE")
+});
+
+static SECRET_HEADER_OR_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|x-goog-api-key|x-api-key|access[_-]?token|authorization)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}["']?"#,
+    )
+    .expect("valid SECRET_HEADER_OR_BEARER_RE")
+});
+
+static SECRET_URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@").expect("valid SECRET_URL_USERINFO_RE")
+});
+
+static SAFE_FALLBACK_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_]{0,63}$").expect("valid SAFE_FALLBACK_CODE_RE"));
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
@@ -121,6 +146,48 @@ impl ProviderError {
     /// HTTP 200 body/parse error or a request timeout where the server may still have executed).
     pub fn was_potentially_billed(&self) -> bool {
         self.was_billed_http_200() || matches!(self, ProviderError::Timeout(_))
+    }
+
+    /// Return a static, secret-free diagnostic code suitable for telemetry (`agent_trace`).
+    /// Never includes raw HTTP error bodies, upstream URLs, or exception strings.
+    pub fn static_fallback_code(&self) -> String {
+        match self {
+            ProviderError::HttpStatus { status, .. } => format!("http_{status}"),
+            ProviderError::Transient {
+                status: Some(status),
+                ..
+            } => format!("http_{status}"),
+            ProviderError::Transient { status: None, .. } => "transport_error".to_string(),
+            ProviderError::Timeout(_) => "timeout".to_string(),
+            ProviderError::ResponseTooLarge(_) => "response_too_large".to_string(),
+            ProviderError::Parse(_) => "invalid_provider_json".to_string(),
+            ProviderError::MissingApiKey(_) => "missing_api_key".to_string(),
+            ProviderError::InvalidEndpoint(_) => "invalid_endpoint".to_string(),
+            ProviderError::UnknownProvider(_) => "unknown_provider".to_string(),
+            ProviderError::BudgetError(_) => "budget_error".to_string(),
+        }
+    }
+}
+
+/// Scrub echoed API keys, bearer tokens, credentialed URLs, and PII from upstream error text.
+pub fn redact_error_secrets(text: &str) -> String {
+    let s1 = SECRET_URL_USERINFO_RE.replace_all(text, "${1}[REDACTED_CREDENTIAL]@");
+    let s2 = SECRET_HEADER_OR_BEARER_RE.replace_all(&s1, "[REDACTED_CREDENTIAL]");
+    let s3 = SECRET_API_KEY_RE.replace_all(&s2, "[REDACTED_API_KEY]");
+    scrub_pii(&s3)
+}
+
+/// Restrict any fallback reason emitted into submitted `agent_trace` to a static snake_case code.
+pub fn sanitize_fallback_reason_code(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if SAFE_FALLBACK_CODE_RE.is_match(trimmed) {
+        trimmed.to_string()
+    } else if trimmed.starts_with("neutrality_violation") {
+        "neutrality_violation".to_string()
+    } else if trimmed.starts_with("numeric_contradiction") {
+        "numeric_contradiction".to_string()
+    } else {
+        "llm_fallback".to_string()
     }
 }
 
@@ -210,6 +277,17 @@ const MODEL_PRICING_USD_PER_1M: &[(&str, (f64, f64))] = &[
     ("claude-3-7-sonnet", (3.00, 15.00)),
     ("claude-3-5-sonnet", (3.00, 15.00)),
     ("claude-3-5-haiku", (0.80, 4.00)),
+    ("o1-pro", (150.00, 600.00)),
+    ("o1-mini", (1.10, 4.40)),
+    ("o1", (15.00, 60.00)),
+    ("o3-pro", (20.00, 80.00)),
+    ("o3-mini", (1.10, 4.40)),
+    ("o3", (10.00, 40.00)),
+    ("o4-mini", (1.10, 4.40)),
+    ("gpt-5-pro", (15.00, 120.00)),
+    ("gpt-5-mini", (0.25, 2.00)),
+    ("gpt-5-nano", (0.05, 0.40)),
+    ("gpt-5", (1.25, 10.00)),
     ("gpt-4o-mini", (0.15, 0.60)),
     ("gpt-4o", (2.50, 10.00)),
     ("gpt-4.1-mini", (0.40, 1.60)),
@@ -474,11 +552,20 @@ pub fn try_resolve_provider_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string())
         };
-        let eff_base = base_url
+        let raw_base = base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or(default_base);
+        // Ollama's standard OLLAMA_HOST often omits the scheme (e.g. `127.0.0.1:11434` or
+        // `localhost:11434`); normalize scheme-less Ollama hosts with `http://` before loopback
+        // detection and URL validation so local Ollama stays loopback and remote hosts still
+        // fail cleartext WAN validation.
+        let eff_base = if normalized == "ollama" && !raw_base.contains("://") {
+            format!("http://{raw_base}")
+        } else {
+            raw_base
+        };
         let chosen_model = model
             .map(str::trim)
             .filter(|s| !s.is_empty() && is_model_compatible_with_provider(&normalized, s))
@@ -566,9 +653,20 @@ pub fn resolve_provider_config(
 
 pub fn lookup_pricing_per_1m(provider_cfg: &ProviderInfo) -> (f64, f64) {
     let model_low = provider_cfg.model.trim().to_ascii_lowercase();
-    for &(prefix, rates) in MODEL_PRICING_USD_PER_1M {
-        if model_low == prefix || model_low.starts_with(prefix) {
-            return rates;
+    let tail = model_low.rsplit('/').next().unwrap_or(model_low.as_str());
+    let bare = tail.split(':').next().unwrap_or(tail);
+    for cand in [model_low.as_str(), tail, bare] {
+        for &(prefix, rates) in MODEL_PRICING_USD_PER_1M {
+            if cand == prefix
+                || cand.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.starts_with('-')
+                        || rest.starts_with('.')
+                        || rest.starts_with('_')
+                        || rest.starts_with(':')
+                })
+            {
+                return rates;
+            }
         }
     }
     provider_default_pricing(&provider_cfg.provider)
@@ -1116,6 +1214,29 @@ impl BudgetTracker {
         charged
     }
 
+    pub fn ledger_path(&self) -> Option<&Path> {
+        self.ledger_path.as_deref()
+    }
+
+    /// Rebind the persistent daily spend ledger path (e.g. after `join` falls back to a
+    /// writable temp directory or receives its registered `api_token` under `--no-save`).
+    pub fn set_ledger_path(&mut self, new_path: Option<PathBuf>) {
+        if self.ledger_path == new_path {
+            return;
+        }
+        let current_day = self.current_day_key();
+        self.ledger_path = new_path;
+        let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
+        if !g.ledger_dirty {
+            if let Some(ref lp) = self.ledger_path {
+                if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
+                    g.daily_spent_usd = g.daily_spent_usd.max(v);
+                }
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> BudgetSnapshot {
         let current_day = self.current_day_key();
         let mut g = self.inner.lock();
@@ -1139,6 +1260,93 @@ impl BudgetTracker {
             calls_blocked: g.calls_blocked,
             hard_stopped: g.hard_stopped,
             stop_reason: g.stop_reason.clone(),
+        }
+    }
+}
+
+/// RAII guard for an active paid-LLM spend reservation.
+///
+/// Guarantees that if an async LLM call is cancelled/dropped mid-await (e.g., via `tokio::select!`
+/// or SIGINT), the reservation is immediately reconciled rather than leaked for 600s or dropped
+/// unbilled. Once [`mark_dispatched`](Self::mark_dispatched) has been called, dropping without
+/// explicit reconciliation conservatively charges worst-case estimated spend (`succeeded = true`).
+pub struct SpendReservationGuard<'a> {
+    tracker: &'a BudgetTracker,
+    provider_cfg: ProviderInfo,
+    reservation_id: Option<String>,
+    estimated_cost_usd: f64,
+    dispatched: bool,
+    reconciled: bool,
+}
+
+impl<'a> SpendReservationGuard<'a> {
+    pub fn new(
+        tracker: &'a BudgetTracker,
+        provider_cfg: &ProviderInfo,
+        reservation_id: Option<String>,
+        estimated_cost_usd: f64,
+    ) -> Self {
+        Self {
+            tracker,
+            provider_cfg: provider_cfg.clone(),
+            reservation_id,
+            estimated_cost_usd,
+            dispatched: false,
+            reconciled: false,
+        }
+    }
+
+    pub fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
+    pub fn reconcile(&mut self, actual_cost_usd: Option<f64>, succeeded: bool) -> f64 {
+        if self.reconciled {
+            return 0.0;
+        }
+        self.reconciled = true;
+        if self.reservation_id.is_none() && !is_paid_provider(&self.provider_cfg) {
+            return 0.0;
+        }
+        self.tracker.reconcile_call(
+            &self.provider_cfg,
+            self.reservation_id.as_deref(),
+            self.estimated_cost_usd,
+            actual_cost_usd,
+            succeeded,
+        )
+    }
+}
+
+impl Drop for SpendReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.reconciled && self.reservation_id.is_some() {
+            self.reconciled = true;
+            if self.dispatched && is_paid_provider(&self.provider_cfg) {
+                let fallback_cost = calculate_actual_cost_usd(
+                    &self.provider_cfg,
+                    None,
+                    None,
+                    true,
+                    None,
+                    self.estimated_cost_usd,
+                );
+                let _ = self.tracker.reconcile_call(
+                    &self.provider_cfg,
+                    self.reservation_id.as_deref(),
+                    self.estimated_cost_usd,
+                    Some(fallback_cost),
+                    true,
+                );
+            } else {
+                let _ = self.tracker.reconcile_call(
+                    &self.provider_cfg,
+                    self.reservation_id.as_deref(),
+                    self.estimated_cost_usd,
+                    Some(0.0),
+                    false,
+                );
+            }
         }
     }
 }
@@ -1172,26 +1380,35 @@ pub fn wrap_untrusted_data_block(tag_name: &str, body: &str) -> (String, String)
     (wrapped, nonce)
 }
 
-/// Extract a JSON object from an LLM text response, stripping markdown fences if present.
-pub fn extract_json_object(raw_text: &str) -> Option<Map<String, Value>> {
-    let trimmed = raw_text.trim();
-    let stripped = if trimmed.starts_with("```") {
-        let s1 = CODE_FENCE_START_RE.replace(trimmed, "");
-        CODE_FENCE_END_RE.replace(&s1, "").trim().to_string()
-    } else {
-        trimmed.to_string()
-    };
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&stripped) {
-        return Some(map);
-    }
-    let start = stripped.find('{')?;
-    let end = stripped.rfind('}')?;
-    if end > start {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&stripped[start..=end]) {
+fn scan_first_valid_json_object(text: &str) -> Option<Map<String, Value>> {
+    for (idx, _) in text.match_indices('{').take(64) {
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(Value::Object(map))) = stream.next() {
             return Some(map);
         }
     }
     None
+}
+
+/// Extract a JSON object from an LLM text response, handling markdown fences anywhere in
+/// the response and prose containing unrelated `{...}` braces before or after the JSON object.
+pub fn extract_json_object(raw_text: &str) -> Option<Map<String, Value>> {
+    let trimmed = raw_text.trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        return Some(map);
+    }
+    for caps in FENCED_CODE_BLOCK_RE.captures_iter(trimmed) {
+        if let Some(inner_m) = caps.get(1) {
+            let inner = inner_m.as_str().trim();
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(inner) {
+                return Some(map);
+            }
+            if let Some(map) = scan_first_valid_json_object(inner) {
+                return Some(map);
+            }
+        }
+    }
+    scan_first_valid_json_object(trimmed)
 }
 
 // ============================================================================
@@ -1585,11 +1802,12 @@ async fn read_bounded_error_snippet(
     if collapsed.is_empty() {
         return canonical;
     }
-    if collapsed.chars().count() > max_chars {
-        let prefix: String = collapsed.chars().take(max_chars).collect();
+    let scrubbed = redact_error_secrets(&collapsed);
+    if scrubbed.chars().count() > max_chars {
+        let prefix: String = scrubbed.chars().take(max_chars).collect();
         format!("{}...", prefix.trim_end())
     } else {
-        collapsed
+        scrubbed
     }
 }
 
@@ -1794,8 +2012,19 @@ pub async fn call_llm_provider_with_usage(
             &provider,
             provider_cfg.is_local,
         )?;
-        let endpoint = if base.ends_with("/v1") || provider == "openrouter" {
+        let endpoint = if base.ends_with("/chat/completions") {
+            base.clone()
+        } else if base.ends_with("/v1") || provider == "openrouter" {
             format!("{base}/chat/completions")
+        } else if provider == "openai-compatible" {
+            let has_nonempty_path = Url::parse(&base)
+                .ok()
+                .is_some_and(|u| !u.path().trim_matches('/').is_empty());
+            if has_nonempty_path {
+                format!("{base}/chat/completions")
+            } else {
+                format!("{base}/v1/chat/completions")
+            }
         } else {
             format!("{base}/v1/chat/completions")
         };
@@ -2297,25 +2526,23 @@ pub async fn enrich_finding_summary(
     let (allowed, block_reason, reservation_id) =
         match budget_tracker.reserve_before_dispatch(cfg, est_cost) {
             Ok(res) => res,
-            Err(e) => return det_result(Some(e.to_string()), true, est_cost, 0.0, 0, 0),
+            Err(_) => return det_result(Some("budget_error".into()), true, est_cost, 0.0, 0, 0),
         };
     if !allowed {
-        return det_result(
-            Some(block_reason.unwrap_or_else(|| "budget_blocked".into())),
-            true,
-            est_cost,
-            0.0,
-            0,
-            0,
-        );
+        let safe_block = block_reason
+            .as_deref()
+            .map(sanitize_fallback_reason_code)
+            .unwrap_or_else(|| "budget_blocked".into());
+        return det_result(Some(safe_block), true, est_cost, 0.0, 0, 0);
     }
 
+    let mut res_guard = SpendReservationGuard::new(budget_tracker, cfg, reservation_id, est_cost);
     let mut actual_cost = 0.0;
-    let mut reconciled = false;
     let mut in_tok = 0u64;
     let mut out_tok = 0u64;
     let mut call_err_reason: Option<String> = None;
 
+    res_guard.mark_dispatched();
     let call_res = call_llm_provider_with_usage(
         cfg,
         &system_prompt,
@@ -2339,14 +2566,9 @@ pub async fn enrich_finding_summary(
                     usage.reported_cost_usd,
                     est_cost,
                 );
-                actual_cost = budget_tracker.reconcile_call(
-                    cfg,
-                    reservation_id.as_deref(),
-                    est_cost,
-                    Some(computed),
-                    true,
-                );
-                reconciled = true;
+                actual_cost = res_guard.reconcile(Some(computed), true);
+            } else {
+                res_guard.reconcile(Some(0.0), false);
             }
             raw
         }
@@ -2354,23 +2576,15 @@ pub async fn enrich_finding_summary(
             if err.was_potentially_billed() && is_paid_provider(cfg) {
                 let fallback_cost =
                     calculate_actual_cost_usd(cfg, None, None, true, None, est_cost);
-                actual_cost = budget_tracker.reconcile_call(
-                    cfg,
-                    reservation_id.as_deref(),
-                    est_cost,
-                    Some(fallback_cost),
-                    true,
-                );
-                reconciled = true;
+                actual_cost = res_guard.reconcile(Some(fallback_cost), true);
+            } else {
+                res_guard.reconcile(Some(0.0), false);
             }
-            call_err_reason = Some(err.to_string());
+            call_err_reason = Some(err.static_fallback_code());
             None
         }
     };
-
-    if !reconciled && reservation_id.is_some() {
-        budget_tracker.reconcile_call(cfg, reservation_id.as_deref(), est_cost, Some(0.0), false);
-    }
+    drop(res_guard);
 
     let Some(raw_text) = llm_raw else {
         return det_result(
@@ -2444,10 +2658,7 @@ pub async fn enrich_finding_summary(
     let lint_res = lint_lead_neutrality(&clean_title, &candidate_editorial, &merged_benign, None);
     if !lint_res.passed {
         return det_result(
-            Some(format!(
-                "neutrality_violation: {}",
-                lint_res.violations.join(", ")
-            )),
+            Some("neutrality_violation".into()),
             false,
             est_cost,
             actual_cost,
@@ -2469,8 +2680,9 @@ pub async fn enrich_finding_summary(
         }
     }
     if !numeric_ok {
+        let _ = mismatches;
         return det_result(
-            Some(format!("numeric_contradiction: {}", mismatches.join(", "))),
+            Some("numeric_contradiction".into()),
             false,
             est_cost,
             actual_cost,
@@ -3124,13 +3336,255 @@ mod tests {
 
         assert!(!enriched.used_llm);
         assert_eq!(enriched.actual_cost_usd, 0.0);
-        assert!(
-            enriched
-                .fallback_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("401") && r.contains("invalid_api_key")),
-            "fallback_reason must surface HTTP status and error body: {:?}",
+        assert_eq!(
+            enriched.fallback_reason.as_deref(),
+            Some("http_401"),
+            "CL-03: fallback_reason emitted into agent_trace must be a static code, never raw upstream body: {:?}",
             enriched.fallback_reason
         );
+    }
+
+    #[tokio::test]
+    async fn cl03_redact_error_secrets_and_never_leak_keys_in_fallback_reason() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let dirty = "auth failed for sk-proj-TOPSECRETKEY998877665544, Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb, key=AIzaSySecretKey12345678901234567, token awd_supersecret_token_999999";
+        let scrubbed = redact_error_secrets(dirty);
+        assert!(!scrubbed.contains("TOPSECRETKEY998877665544"));
+        assert!(!scrubbed.contains("eyJhbGciOi"));
+        assert!(!scrubbed.contains("AIzaSySecretKey"));
+        assert!(!scrubbed.contains("awd_supersecret_token"));
+
+        assert_eq!(sanitize_fallback_reason_code("http_401"), "http_401");
+        assert_eq!(
+            sanitize_fallback_reason_code("HTTP 401: invalid sk-proj-leak"),
+            "llm_fallback"
+        );
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":"Invalid API key sk-proj-LEAKED9988776655443322"}"#,
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-model".to_string(),
+            label: "Mock Secret 401".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-model".to_string()],
+        };
+        let err =
+            call_llm_provider_with_usage(&cfg, "sys", "usr", Duration::from_secs(5), 128, None)
+                .await
+                .expect_err("401");
+        assert!(
+            !err.to_string().contains("LEAKED9988776655443322"),
+            "CL-03: ProviderError must scrub echoed API keys: {err}"
+        );
+
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern",
+            "entity_name": "Dept A",
+            "summary": "Observed single bidder pattern.",
+            "monetary_exposure_inr": 10_000_000.0
+        });
+        let enriched =
+            enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None).await;
+        srv.abort();
+        assert_eq!(enriched.fallback_reason.as_deref(), Some("http_401"));
+    }
+
+    #[test]
+    fn cl07_spend_reservation_guard_reconciles_on_drop_after_dispatch_and_releases_before() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("cl07_ledger.json");
+        let tracker = BudgetTracker::new(
+            1.0,
+            Some(0.50),
+            true,
+            Some(ledger.clone()),
+            Some("2026-12-01".to_string()),
+        )
+        .expect("tracker");
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+
+        // Drop BEFORE mark_dispatched -> cleanly released, $0 spent, 0 orphaned reservations.
+        {
+            let (ok, _, rid) = tracker.reserve_before_dispatch(&paid, 0.15).expect("res1");
+            assert!(ok);
+            let _guard = SpendReservationGuard::new(&tracker, &paid, rid, 0.15);
+        }
+        let snap1 = tracker.snapshot();
+        assert_eq!(snap1.session_spent_usd, 0.0);
+        assert_eq!(snap1.daily_spent_usd, 0.0);
+        assert_eq!(snap1.calls_made, 0);
+
+        // Drop AFTER mark_dispatched (simulating cancellation mid-await) -> conservatively billed.
+        {
+            let (ok, _, rid) = tracker.reserve_before_dispatch(&paid, 0.15).expect("res2");
+            assert!(ok);
+            let mut guard = SpendReservationGuard::new(&tracker, &paid, rid, 0.15);
+            guard.mark_dispatched();
+        }
+        let snap2 = tracker.snapshot();
+        assert!(
+            (snap2.session_spent_usd - 0.15).abs() < 1e-6,
+            "CL-07: cancelled in-flight call must conservatively bill estimated spend, got {}",
+            snap2.session_spent_usd
+        );
+        assert!((snap2.daily_spent_usd - 0.15).abs() < 1e-6);
+        assert_eq!(snap2.calls_made, 1);
+
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).expect("read")).expect("json");
+        assert!(
+            raw["daily"]["2026-12-01"]["reservations"]
+                .as_object()
+                .is_some_and(|m| m.is_empty()),
+            "CL-07: reservations map must be empty after RAII drop reconciliation"
+        );
+    }
+
+    #[test]
+    fn cl10_currency_claim_regex_catches_spaced_rupee_symbol() {
+        let lead = json!({
+            "monetary_exposure_inr": 10_000_000.0,
+            "summary": "Observed exposure of INR 1.00 crore."
+        });
+        let (ok_bad, mismatches) = check_editorial_numeric_consistency(
+            "This tender shows ₹ 500 crore in contract awards.",
+            &lead,
+        );
+        assert!(
+            !ok_bad,
+            "CL-10: '₹ 500 crore' with space after ₹ must be caught as numeric contradiction"
+        );
+        assert!(
+            mismatches.iter().any(|m| m.contains("500")),
+            "expected 500 crore mismatch, got {mismatches:?}"
+        );
+
+        let (ok_good, _) = check_editorial_numeric_consistency(
+            "Observed procurement contract value of ₹ 1.00 crore.",
+            &lead,
+        );
+        assert!(ok_good, "matching ₹ 1.00 crore should pass");
+    }
+
+    #[test]
+    fn cl19_modern_model_pricing_vendor_prefix_and_json_extraction_edge_cases() {
+        let mk = |provider: &str, model: &str| ProviderInfo {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            label: "test".to_string(),
+            available: true,
+            is_local: false,
+            zero_cost: false,
+            base_url: None,
+            api_key_env: None,
+            detected_models: vec![],
+        };
+        assert_eq!(
+            lookup_pricing_per_1m(&mk("openrouter", "anthropic/claude-opus-4")),
+            (15.00, 75.00)
+        );
+        assert_eq!(lookup_pricing_per_1m(&mk("openai", "o1")), (15.00, 60.00));
+        assert_eq!(lookup_pricing_per_1m(&mk("openai", "o3")), (10.00, 40.00));
+        assert_eq!(lookup_pricing_per_1m(&mk("openai", "gpt-5")), (1.25, 10.00));
+        assert_eq!(
+            lookup_pricing_per_1m(&mk("openrouter", "openai/gpt-4o-mini:nitro")),
+            (0.15, 0.60)
+        );
+
+        // Prose containing `{placeholder}` before AND `{note}` after the actual JSON object.
+        let with_braces =
+            "Note: fields like {placeholder} are omitted.\n{\"editorial_interpretation\": \"Neutral note.\", \"benign_explanations\": [\"Routine procurement\"]}\nFooter {extra}.";
+        let extracted = extract_json_object(with_braces).expect("must extract valid JSON");
+        assert_eq!(
+            extracted
+                .get("editorial_interpretation")
+                .and_then(Value::as_str),
+            Some("Neutral note.")
+        );
+
+        // Fenced JSON block appearing mid-response after prose.
+        let mid_fence = "Here is the requested JSON:\n```json\n{\"status\": \"ok\", \"rows\": []}\n```\nHope this helps!";
+        let extracted2 = extract_json_object(mid_fence).expect("must extract mid-response fence");
+        assert_eq!(extracted2.get("status").and_then(Value::as_str), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn cl23_schemeless_ollama_host_and_openai_compatible_versioned_path() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("OLLAMA_HOST", Some("127.0.0.1:11434")),
+                ("OLLAMA_API_KEY", None),
+            ]);
+            let ollama = resolve_provider_config(Some("ollama"), Some("llama3.2"), None, false);
+            assert!(
+                ollama.is_local && ollama.zero_cost,
+                "CL-23: scheme-less OLLAMA_HOST=127.0.0.1:11434 must stay local zero-cost: {ollama:?}"
+            );
+            assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434"));
+            assert_eq!(ollama.api_key_env, None);
+        }
+
+        // OpenAI-compatible provider with non-/v1 versioned base path (/v1beta/openai) must NOT append /v1/chat/completions!
+        let app = Router::new().route(
+            "/v1beta/openai/chat/completions",
+            post(|| async {
+                axum::Json(json!({
+                    "choices": [{"message": {"content": "{\"ok\":true}"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "gemini-compat".to_string(),
+            label: "Compat Versioned Path".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: true,
+            base_url: Some(format!("http://{addr}/v1beta/openai")),
+            api_key_env: None,
+            detected_models: vec!["gemini-compat".to_string()],
+        };
+        let (text, usage) =
+            call_llm_provider_with_usage(&cfg, "sys", "usr", Duration::from_secs(5), 64, None)
+                .await
+                .expect("CL-23: /v1beta/openai must hit /v1beta/openai/chat/completions");
+        srv.abort();
+        assert_eq!(text.as_deref(), Some("{\"ok\":true}"));
+        assert!(usage.http_200);
     }
 }

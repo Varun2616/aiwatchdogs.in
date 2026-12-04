@@ -92,19 +92,30 @@ export function setMyVote(findingId: string | number, vote: VoteValue): void {
 interface RememberedVoteTally {
   tally: VoteTally;
   recordedAt: number;
+  highWaterUp: number;
+  highWaterDown: number;
 }
 
 // Totals the hub returned for votes cast on this page load. Finding lists and dossiers can be
 // served from a shared cache for up to a minute, so these temporarily win over older totals until
-// the cache window expires or strictly newer server totals arrive.
+// the cache window expires or strictly newer server totals beyond the pre-vote baseline arrive.
 const sessionTallies = new Map<string, RememberedVoteTally>();
 
 export function rememberTally(
   findingId: string | number,
   tally: VoteTally,
   nowMs: number = Date.now(),
+  baselineTally?: VoteTally,
 ): void {
-  sessionTallies.set(String(findingId), { tally, recordedAt: nowMs });
+  const key = String(findingId);
+  const existing = sessionTallies.get(key);
+  const carryForward = existing && nowMs - existing.recordedAt < VOTE_TALLY_TTL_MS ? existing : undefined;
+  sessionTallies.set(key, {
+    tally,
+    recordedAt: nowMs,
+    highWaterUp: Math.max(tally.upvotes, baselineTally?.upvotes ?? 0, carryForward?.highWaterUp ?? 0),
+    highWaterDown: Math.max(tally.downvotes, baselineTally?.downvotes ?? 0, carryForward?.highWaterDown ?? 0),
+  });
 }
 
 export function latestTally(
@@ -121,7 +132,7 @@ export function latestTally(
   }
   if (
     serverTally &&
-    (serverTally.upvotes > entry.tally.upvotes || serverTally.downvotes > entry.tally.downvotes)
+    (serverTally.upvotes > entry.highWaterUp || serverTally.downvotes > entry.highWaterDown)
   ) {
     sessionTallies.delete(key);
     return undefined;

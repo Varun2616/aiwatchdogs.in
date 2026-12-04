@@ -1182,9 +1182,23 @@ impl ParsedPage {
 }
 
 fn headers_to_map(headers: &[(String, String)]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
     for (k, v) in headers {
-        map.insert(k.trim().to_ascii_lowercase(), v.clone());
+        let key = k.trim().to_ascii_lowercase();
+        if key == "location" {
+            map.entry(key).or_insert_with(|| v.clone());
+        } else {
+            map.entry(key)
+                .and_modify(|existing| {
+                    if !existing.is_empty() && !v.is_empty() {
+                        existing.push_str(", ");
+                        existing.push_str(v);
+                    } else if existing.is_empty() {
+                        *existing = v.clone();
+                    }
+                })
+                .or_insert_with(|| v.clone());
+        }
     }
     map
 }
@@ -1268,7 +1282,7 @@ pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
             if agent == "*" {
                 is_wild = true;
             } else if !agent.is_empty()
-                && (ua_lower.contains(agent.as_str()) || product_token.starts_with(agent.as_str()))
+                && (product_token == agent.as_str() || product_token.starts_with(agent.as_str()))
             {
                 group_best = group_best.max(agent.len());
             }
@@ -1996,18 +2010,32 @@ impl LiveReader {
         let mut hdr_map: HashMap<String, String> = HashMap::new();
         for (k, v) in resp.headers() {
             if let Ok(vs) = v.to_str() {
-                hdr_map.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+                let key = k.as_str().to_ascii_lowercase();
+                if key == "location" {
+                    hdr_map.entry(key).or_insert_with(|| vs.to_string());
+                } else {
+                    hdr_map
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if !existing.is_empty() && !vs.is_empty() {
+                                existing.push_str(", ");
+                                existing.push_str(vs);
+                            } else if existing.is_empty() {
+                                *existing = vs.to_string();
+                            }
+                        })
+                        .or_insert_with(|| vs.to_string());
+                }
             }
         }
         if status != 200 {
             return Ok((status, hdr_map, String::new()));
         }
 
-        if let Some(raw_ce) = resp
-            .headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-        {
+        for raw_ce_val in resp.headers().get_all(CONTENT_ENCODING) {
+            let Ok(raw_ce) = raw_ce_val.to_str() else {
+                return Err("unsupported_page");
+            };
             let ce_tokens: Vec<String> = raw_ce
                 .split(',')
                 .map(|t| t.trim().to_ascii_lowercase())
@@ -2016,6 +2044,9 @@ impl LiveReader {
             if !ce_tokens.is_empty() && ce_tokens.iter().any(|t| t != "identity") {
                 return Err("unsupported_page");
             }
+        }
+        if has_unsupported_content_encoding(&hdr_map) {
+            return Err("unsupported_page");
         }
 
         let mut raw = Vec::new();
@@ -2872,5 +2903,36 @@ mod tests {
         );
         assert_eq!(res_links["checks"]["citizen_charter_link"], "observed");
         assert_eq!(res_links["checks"]["grievance_link"], "observed");
+    }
+
+    #[test]
+    fn ec19_cp15_duplicate_headers_comma_joined_and_robots_product_token_only() {
+        // EC-19: Duplicate Content-Encoding headers must be comma-joined so gzip + identity is still detected
+        let dup_hdrs = vec![
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("Content-Encoding".to_string(), "identity".to_string()),
+            (
+                "Location".to_string(),
+                "https://dept.gov.in/first".to_string(),
+            ),
+            (
+                "Location".to_string(),
+                "https://dept.gov.in/second".to_string(),
+            ),
+        ];
+        let map = headers_to_map(&dup_hdrs);
+        assert!(has_unsupported_content_encoding(&map));
+        assert_eq!(
+            map.get("location").map(String::as_str),
+            Some("https://dept.gov.in/first")
+        );
+
+        // CP-15: robots_has_visit_time must match product_token, NOT substring inside UA URL comment
+        let robots_comment_hit =
+            "User-agent: https\nVisit-time: 0200-0400\n\nUser-agent: *\nAllow: /\n";
+        assert!(
+            !robots_has_visit_time(robots_comment_hit, AGENT),
+            "User-agent: https must not match URL comment inside AGENT"
+        );
     }
 }

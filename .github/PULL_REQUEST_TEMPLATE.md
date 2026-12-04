@@ -26,5 +26,5 @@
 ## Verification
 
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --release` passes with offline fixtures (no live `.gov.in` dependency in CI)
-- [ ] `cd web && npm ci && npx tsc --noEmit && npm run build` passes (if `web/` touched)
+- [ ] `cd web && npm ci && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build` passes (if `web/` touched)
 - [ ] Verified `/join.sh` renders valid POSIX `sh -n` syntax (if onboarding templates touched)

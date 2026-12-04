@@ -5,6 +5,7 @@ import type {
   MissionTask,
   ProjectVisualSummary,
 } from '../../types';
+import { safeInternalPath } from '../../utils';
 
 export interface CompactProgressBarProps {
   completed: number;
@@ -156,9 +157,56 @@ export function buildDashedArcArray(
   return parts.join(' ');
 }
 
-export function formatSignedPct(val: number): string {
-  const sign = val > 0 ? '+' : '';
-  return `${sign}${val.toFixed(1)}%`;
+export function formatSignedPct(val: unknown): string {
+  if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) {
+    return '—';
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '—';
+  const sign = n > 0 ? '+' : '';
+  return `${sign}${n.toFixed(1)}%`;
+}
+
+/**
+ * Resolve a mission data-file URL (`documents.csv` or `coverage.json`),
+ * rejecting bare SPA page paths such as `/projects/<slug>` emitted by legacy hubs
+ * so download links always reach the static data API endpoint.
+ */
+export function resolveMissionDataUrl(
+  rawUrl: string | null | undefined,
+  fallbackPath: string,
+): string {
+  const clean = safeInternalPath(rawUrl);
+  if (!clean) return fallbackPath;
+  const pathOnly = clean.split(/[?#]/)[0].toLowerCase();
+  const fallbackPathOnly = fallbackPath.split(/[?#]/)[0].toLowerCase();
+  const wantExt = fallbackPathOnly.endsWith('.csv')
+    ? '.csv'
+    : fallbackPathOnly.endsWith('.json')
+      ? '.json'
+      : null;
+  if (wantExt) {
+    return pathOnly.endsWith(wantExt) ? clean : fallbackPath;
+  }
+  return pathOnly.endsWith('.csv') || pathOnly.endsWith('.json') ? clean : fallbackPath;
+}
+
+/** Finding statuses excluded from public active lead/extraction lists (WV-22). */
+export const EXCLUDED_EDITORIAL_FINDING_STATUSES: ReadonlySet<string> = new Set([
+  'quarantined',
+  'retracted',
+  'retracted_false_positive',
+  'under_editorial_review',
+  'editorial_review',
+]);
+
+export function isExcludedEditorialFinding(finding: {
+  quarantined?: boolean;
+  status?: string | null;
+}): boolean {
+  if (finding.quarantined) return true;
+  const status = safeStr(finding.status).trim().toLowerCase();
+  return EXCLUDED_EDITORIAL_FINDING_STATUSES.has(status);
 }
 
 export function formatReasonLabel(key: string): string {

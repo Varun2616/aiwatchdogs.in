@@ -5,15 +5,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use csv::ReaderBuilder;
-use lopdf::Document as PdfDocument;
+use lopdf::{
+    DecompressError as PdfDecompressError, Document as PdfDocument, Error as PdfError,
+    LoadOptions as PdfLoadOptions,
+};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use regex::Regex;
-use scraper::{ElementRef, Html, Node, Selector};
+use scraper::{ElementRef, Html, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use tempfile::NamedTempFile;
@@ -36,6 +40,26 @@ pub const DEFAULT_MAX_PDF_PAGES: usize = 1000;
 pub const DEFAULT_MAX_PDF_CHARS: usize = 50_000_000;
 /// Maximum shared strings permitted in an XLSX `sharedStrings.xml` table.
 pub const DEFAULT_MAX_SHARED_STRINGS: usize = 500_000;
+/// Maximum cumulative materialized cell string bytes across an XLSX workbook (64 MiB).
+pub const DEFAULT_MAX_XLSX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum populated columns permitted in a single XLSX row.
+const MAX_XLSX_COLS_PER_ROW: usize = 2_048;
+/// Maximum OOXML column index (`XFD` = 16,383, 0-based).
+const MAX_XLSX_COL_INDEX: usize = 16_383;
+/// Maximum bytes permitted in a single XLSX shared string entry (1 MiB).
+const MAX_XLSX_SINGLE_SHARED_STRING_BYTES: usize = 1024 * 1024;
+/// Maximum cumulative bytes permitted across all entries in `xl/sharedStrings.xml` (64 MiB).
+const MAX_XLSX_TOTAL_SHARED_STRING_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum award rows merged per single `ocid` in XLSX `tenders`+`awards` auto-join.
+const MAX_XLSX_AWARDS_PER_OCID: usize = 64;
+/// Maximum cumulative map entries across XLSX `tenders`+`awards` auto-join.
+const MAX_XLSX_JOIN_TOTAL_ENTRIES: usize = 2_000_000;
+/// Maximum cumulative stream decompression budget (bytes) across all pages in pure-Rust `lopdf`.
+const MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum DOM traversal depth for iterative HTML walkers.
+const MAX_HTML_DOM_DEPTH: usize = 256;
+/// Maximum DOM nodes visited in a single HTML walk / table extraction pass.
+const MAX_HTML_DOM_NODES: usize = 500_000;
 /// Default subprocess timeout (seconds) for `pdftotext -layout`.
 pub const DEFAULT_PDFTOTEXT_TIMEOUT_SECS: u64 = 60;
 
@@ -178,6 +202,99 @@ pub(crate) fn decode_utf8_sig_lossy(raw_bytes: &[u8]) -> String {
         .strip_prefix(&[0xef, 0xbb, 0xbf])
         .unwrap_or(raw_bytes);
     String::from_utf8_lossy(trimmed).into_owned()
+}
+
+/// Decode text bytes cleanly across UTF-8 (with optional BOM), UTF-16LE/BE (with BOM),
+/// and legacy Windows-1252 / ISO-8859-1 encodings used on government portals.
+pub(crate) fn decode_text_bytes(raw_bytes: &[u8]) -> String {
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return s.to_string();
+        }
+        return decode_windows_1252(rest);
+    }
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xff, 0xfe]) {
+        return decode_utf16_le(rest);
+    }
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xfe, 0xff]) {
+        return decode_utf16_be(rest);
+    }
+    if let Ok(s) = std::str::from_utf8(raw_bytes) {
+        return s.to_string();
+    }
+    decode_windows_1252(raw_bytes)
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Split text into line slices preserving `\r\n`, `\n`, or standalone `\r` line endings.
+fn split_lines_inclusive_any(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                out.push(&text[start..=i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    out.push(&text[start..=i + 1]);
+                    i += 2;
+                } else {
+                    out.push(&text[start..=i]);
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// Find the first byte offset of `delim` outside CSV double-quoted fields.
+fn find_unquoted_delim(line: &str, delim: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'"' {
+            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == delim {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values cleanly.
@@ -411,8 +528,7 @@ pub fn is_csv_comment_line(line: &str, next_line: Option<&str>) -> bool {
         return false;
     }
     let delim = sniff_csv_delimiter_from_sample(stripped);
-    let delim_char = delim as char;
-    let Some(first_sep) = stripped.find(delim_char) else {
+    let Some(first_sep) = find_unquoted_delim(stripped, delim) else {
         return true;
     };
     let first_cell = &stripped[..first_sep];
@@ -673,11 +789,9 @@ pub(crate) fn parse_csv_bytes_with_opts(
     max_parse_rows: usize,
     assume_currency_inr: bool,
 ) -> Result<(Vec<Map<String, Value>>, String), ConnectorError> {
-    let preview_src = decode_utf8_sig_lossy(&raw_bytes[..raw_bytes.len().min(16_384)]);
-    let preview = truncate_chars(&preview_src, 8192);
-
-    let full_text = decode_utf8_sig_lossy(raw_bytes);
-    let line_slices: Vec<&str> = full_text.split_inclusive('\n').collect();
+    let full_text = decode_text_bytes(raw_bytes);
+    let preview = truncate_chars(&full_text, 8192);
+    let line_slices: Vec<&str> = split_lines_inclusive_any(&full_text);
 
     let mut skip_lines = 0usize;
     let mut byte_offset = 0usize;
@@ -792,11 +906,15 @@ pub(crate) fn parse_csv_bytes_with_opts(
 // 3. XML safety guard (XXE & Billion-Laughs immune)
 // ============================================================================
 
-fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
+fn contains_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || needle_upper.len() > haystack.len() {
         return false;
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    haystack.windows(needle_upper.len()).any(|w| {
+        w.iter()
+            .zip(needle_upper.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_uppercase() == nb)
+    })
 }
 
 fn decode_utf16_le(bytes: &[u8]) -> String {
@@ -820,8 +938,7 @@ fn decode_utf16_be(bytes: &[u8]) -> String {
 /// Strictly reject XML payloads containing `<!DOCTYPE` or `<!ENTITY` declarations (ASCII, UTF-8,
 /// UTF-16LE, UTF-16BE) or custom entity references, and verify well-formed XML syntax.
 pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, ConnectorError> {
-    // 1. Fast raw byte inspection (case-insensitive ASCII + UTF-16LE/BE patterns)
-    let upper: Vec<u8> = xml_bytes.iter().map(u8::to_ascii_uppercase).collect();
+    // 1. Zero-copy raw byte inspection (case-insensitive ASCII + UTF-16LE/BE patterns)
     const FORBIDDEN_PATTERNS: &[&[u8]] = &[
         b"<!DOCTYPE",
         b"<!ENTITY",
@@ -831,7 +948,7 @@ pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, Con
         b"\x00<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y",
     ];
     for pat in FORBIDDEN_PATTERNS {
-        if contains_ascii_subslice(&upper, pat) {
+        if contains_ascii_ci_subslice(xml_bytes, pat) {
             return Err(ConnectorError::UnsafeXml(format!(
                 "Refused unsafe XML DTD/ENTITY declaration in '{member_name}'."
             )));
@@ -851,8 +968,9 @@ pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, Con
         decode_utf8_sig_lossy(xml_bytes)
     };
 
-    let upper_str = xml_str.to_ascii_uppercase();
-    if upper_str.contains("<!DOCTYPE") || upper_str.contains("<!ENTITY") {
+    if contains_ascii_ci_subslice(xml_str.as_bytes(), b"<!DOCTYPE")
+        || contains_ascii_ci_subslice(xml_str.as_bytes(), b"<!ENTITY")
+    {
         return Err(ConnectorError::UnsafeXml(format!(
             "Refused unsafe XML DTD/ENTITY declaration in '{member_name}'."
         )));
@@ -925,15 +1043,35 @@ pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, Con
 // 4. Pure-Rust streaming XLSX parser (`zip` + `quick-xml`)
 // ============================================================================
 
-fn col_letters_to_index(col: &str) -> usize {
+fn col_letters_to_index(col: &str) -> Result<usize, ConnectorError> {
     let mut idx = 0usize;
+    let mut saw_alpha = false;
     for b in col.bytes() {
         if b.is_ascii_alphabetic() {
+            saw_alpha = true;
             let up = b.to_ascii_uppercase();
-            idx = idx * 26 + ((up - b'A') as usize + 1);
+            let digit = (up - b'A') as usize + 1;
+            idx = idx
+                .checked_mul(26)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| {
+                    ConnectorError::Parse(format!(
+                        "XLSX column reference '{col}' overflows maximum column index."
+                    ))
+                })?;
+            if idx > MAX_XLSX_COL_INDEX + 1 {
+                return Err(ConnectorError::Parse(format!(
+                    "XLSX column reference '{col}' exceeds maximum OOXML column cap (XFD)."
+                )));
+            }
         }
     }
-    idx.saturating_sub(1)
+    if !saw_alpha {
+        return Err(ConnectorError::Parse(format!(
+            "XLSX column reference '{col}' has no alphabetic column letters."
+        )));
+    }
+    Ok(idx - 1)
 }
 
 /// Resolve an OOXML workbook relationship `Target` (including relative `../`) safely inside the ZIP.
@@ -984,9 +1122,23 @@ pub(crate) fn parse_xlsx_shared_strings(
     let xml_str = check_xml_safe(sst_xml_bytes, "xl/sharedStrings.xml")?;
     let mut reader = XmlReader::from_str(&xml_str);
     let mut shared_strings: Vec<String> = Vec::new();
+    let mut total_bytes: usize = 0;
     let mut in_si = false;
     let mut in_t = false;
+    let mut in_rph = false;
+    let mut t_preserve_space = false;
+    let mut cur_t = String::new();
     let mut cur_si = String::new();
+
+    let append_si_chunk = |cur_si: &mut String, chunk: &str| -> Result<(), ConnectorError> {
+        if cur_si.len().saturating_add(chunk.len()) > MAX_XLSX_SINGLE_SHARED_STRING_BYTES {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "XLSX sharedStrings.xml entry exceeds maximum single-string cap ({MAX_XLSX_SINGLE_SHARED_STRING_BYTES} bytes)."
+            )));
+        }
+        cur_si.push_str(chunk);
+        Ok(())
+    };
 
     loop {
         match reader.read_event() {
@@ -995,9 +1147,19 @@ pub(crate) fn parse_xlsx_shared_strings(
                 let name = local_xml_name(qname.as_ref());
                 if name == b"si" {
                     in_si = true;
+                    in_rph = false;
                     cur_si.clear();
-                } else if in_si && name == b"t" {
+                } else if in_si && name == b"rPh" {
+                    in_rph = true;
+                } else if in_si && !in_rph && name == b"t" {
                     in_t = true;
+                    cur_t.clear();
+                    t_preserve_space = e.attributes().flatten().any(|attr| {
+                        local_xml_name(attr.key.as_ref()) == b"space"
+                            && attr
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("preserve"))
+                    });
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -1012,34 +1174,62 @@ pub(crate) fn parse_xlsx_shared_strings(
                     shared_strings.push(String::new());
                 }
             }
-            Ok(Event::Text(e)) if in_si && in_t => {
+            Ok(Event::Text(e)) if in_si && !in_rph && in_t => {
                 if let Ok(txt) = e.decode() {
-                    cur_si.push_str(&txt);
+                    if cur_t.len().saturating_add(txt.len()) > MAX_XLSX_SINGLE_SHARED_STRING_BYTES {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "XLSX sharedStrings.xml entry exceeds maximum single-string cap ({MAX_XLSX_SINGLE_SHARED_STRING_BYTES} bytes)."
+                        )));
+                    }
+                    cur_t.push_str(&txt);
                 }
             }
-            Ok(Event::GeneralRef(e)) if in_si && in_t => {
+            Ok(Event::GeneralRef(e)) if in_si && !in_rph && in_t => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
-                    cur_si.push(ch);
+                    cur_t.push(ch);
                 } else if let Ok(name) = e.decode() {
                     if let Some(s) = quick_xml::escape::resolve_xml_entity(&name) {
-                        cur_si.push_str(s);
+                        cur_t.push_str(s);
                     }
                 }
             }
-            Ok(Event::CData(e)) if in_si && in_t => {
-                cur_si.push_str(&String::from_utf8_lossy(e.as_ref()));
+            Ok(Event::CData(e)) if in_si && !in_rph && in_t => {
+                let txt = String::from_utf8_lossy(e.as_ref());
+                if cur_t.len().saturating_add(txt.len()) > MAX_XLSX_SINGLE_SHARED_STRING_BYTES {
+                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                        "XLSX sharedStrings.xml entry exceeds maximum single-string cap ({MAX_XLSX_SINGLE_SHARED_STRING_BYTES} bytes)."
+                    )));
+                }
+                cur_t.push_str(&txt);
             }
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
-                if name == b"t" {
+                if name == b"rPh" {
+                    in_rph = false;
+                } else if name == b"t" && in_t {
                     in_t = false;
+                    let piece = if t_preserve_space {
+                        cur_t.as_str()
+                    } else {
+                        cur_t.trim_matches(['\r', '\n'])
+                    };
+                    append_si_chunk(&mut cur_si, piece)?;
+                    cur_t.clear();
+                    t_preserve_space = false;
                 } else if name == b"si" && in_si {
                     in_si = false;
                     in_t = false;
+                    in_rph = false;
                     if shared_strings.len() >= DEFAULT_MAX_SHARED_STRINGS {
                         return Err(ConnectorError::SizeLimitExceeded(format!(
                             "XLSX sharedStrings.xml exceeds maximum cap of {DEFAULT_MAX_SHARED_STRINGS} strings."
+                        )));
+                    }
+                    total_bytes = total_bytes.saturating_add(cur_si.len());
+                    if total_bytes > MAX_XLSX_TOTAL_SHARED_STRING_BYTES {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "XLSX sharedStrings.xml cumulative text exceeds cap of {MAX_XLSX_TOTAL_SHARED_STRING_BYTES} bytes."
                         )));
                     }
                     shared_strings.push(std::mem::take(&mut cur_si));
@@ -1254,6 +1444,8 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     max_ratio: f64,
     max_parse_rows: usize,
     budget: Option<&mut DecompressionBudget>,
+    materialized_bytes: &mut usize,
+    max_materialized_bytes: usize,
 ) -> Result<(Vec<Map<String, Value>>, usize), ConnectorError> {
     let xml_bytes =
         read_zip_member_by_name_bounded(archive, sheet_path, remaining_bytes, max_ratio, budget)?;
@@ -1262,6 +1454,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
 
     let mut reader = XmlReader::from_str(&xml_str);
     let mut headers_by_col: BTreeMap<usize, String> = BTreeMap::new();
+    let mut pending_single_banner: Option<(usize, String)> = None;
     let mut records: Vec<Map<String, Value>> = Vec::new();
 
     let mut in_row = false;
@@ -1276,6 +1469,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     let mut in_v = false;
     let mut in_is = false;
     let mut in_t = false;
+    let mut in_rph = false;
     let mut cell_v = String::new();
     let mut cell_is = String::new();
     let mut has_v = false;
@@ -1288,7 +1482,14 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                          has_v: bool,
                          cell_v: &str,
                          has_is: bool,
-                         cell_is: &str| {
+                         cell_is: &str,
+                         materialized_bytes: &mut usize|
+     -> Result<(), ConnectorError> {
+        if row_vals.len() >= MAX_XLSX_COLS_PER_ROW && !row_vals.contains_key(&cell_col_idx) {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "XLSX sheet '{sheet_path}' row exceeds maximum column cap ({MAX_XLSX_COLS_PER_ROW} columns)."
+            )));
+        }
         let mut val = if cell_type == "s" && has_v {
             cell_v
                 .trim()
@@ -1297,6 +1498,15 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 .and_then(|idx| shared_strings.get(idx))
                 .cloned()
                 .unwrap_or_else(|| cell_v.to_string())
+        } else if cell_type == "b" && has_v {
+            match cell_v.trim() {
+                "1" | "true" | "TRUE" => "true".to_string(),
+                "0" | "false" | "FALSE" => "false".to_string(),
+                other => other.to_string(),
+            }
+        } else if cell_type == "e" {
+            // Formula error cells (e.g. #DIV/0!, #N/A, #REF!) do not carry valid data values.
+            String::new()
         } else if cell_type == "inlineStr" && has_is {
             cell_is.to_string()
         } else if has_v {
@@ -1318,7 +1528,15 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 }
             }
         }
-        row_vals.insert(cell_col_idx, val.trim().to_string());
+        let trimmed = val.trim().to_string();
+        *materialized_bytes = materialized_bytes.saturating_add(trimmed.len());
+        if *materialized_bytes > max_materialized_bytes {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "XLSX sheet '{sheet_path}' materialized cell text exceeds maximum cap ({max_materialized_bytes} bytes)."
+            )));
+        }
+        row_vals.insert(cell_col_idx, trimmed);
+        Ok(())
     };
 
     loop {
@@ -1350,6 +1568,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     in_v = false;
                     in_is = false;
                     in_t = false;
+                    in_rph = false;
 
                     let mut ref_attr = String::new();
                     for attr in e.attributes().flatten() {
@@ -1384,12 +1603,17 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                         .map(|c| c.to_ascii_uppercase())
                         .collect();
                     if !col.is_empty() {
-                        let idx = col_letters_to_index(&col);
-                        next_col_idx = idx + 1;
+                        let idx = col_letters_to_index(&col)?;
+                        next_col_idx = idx.saturating_add(1);
                         cell_col_idx = idx;
                     } else {
+                        if next_col_idx > MAX_XLSX_COL_INDEX {
+                            return Err(ConnectorError::Parse(format!(
+                                "XLSX sheet '{sheet_path}' sequential column index exceeds maximum OOXML column cap."
+                            )));
+                        }
                         cell_col_idx = next_col_idx;
-                        next_col_idx += 1;
+                        next_col_idx = next_col_idx.saturating_add(1);
                     }
                 } else if in_cell && name == b"v" {
                     in_v = true;
@@ -1397,7 +1621,9 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 } else if in_cell && name == b"is" {
                     in_is = true;
                     has_is = true;
-                } else if in_cell && in_is && name == b"t" {
+                } else if in_cell && in_is && name == b"rPh" {
+                    in_rph = true;
+                } else if in_cell && in_is && !in_rph && name == b"t" {
                     in_t = true;
                 }
             }
@@ -1420,14 +1646,26 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                         .map(|c| c.to_ascii_uppercase())
                         .collect();
                     let assigned_idx = if !col.is_empty() {
-                        let idx = col_letters_to_index(&col);
-                        next_col_idx = idx + 1;
+                        let idx = col_letters_to_index(&col)?;
+                        next_col_idx = idx.saturating_add(1);
                         idx
                     } else {
+                        if next_col_idx > MAX_XLSX_COL_INDEX {
+                            return Err(ConnectorError::Parse(format!(
+                                "XLSX sheet '{sheet_path}' sequential column index exceeds maximum OOXML column cap."
+                            )));
+                        }
                         let idx = next_col_idx;
-                        next_col_idx += 1;
+                        next_col_idx = next_col_idx.saturating_add(1);
                         idx
                     };
+                    if row_vals.len() >= MAX_XLSX_COLS_PER_ROW
+                        && !row_vals.contains_key(&assigned_idx)
+                    {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "XLSX sheet '{sheet_path}' row exceeds maximum column cap ({MAX_XLSX_COLS_PER_ROW} columns)."
+                        )));
+                    }
                     row_vals.insert(assigned_idx, String::new());
                 }
             }
@@ -1435,7 +1673,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 if let Ok(txt) = e.decode() {
                     if in_v {
                         cell_v.push_str(&txt);
-                    } else if in_is && in_t {
+                    } else if in_is && !in_rph && in_t {
                         cell_is.push_str(&txt);
                     }
                 }
@@ -1444,7 +1682,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 let mut push_s = |s: &str| {
                     if in_v {
                         cell_v.push_str(s);
-                    } else if in_is && in_t {
+                    } else if in_is && !in_rph && in_t {
                         cell_is.push_str(s);
                     }
                 };
@@ -1461,18 +1699,21 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 let txt = String::from_utf8_lossy(e.as_ref());
                 if in_v {
                     cell_v.push_str(&txt);
-                } else if in_is && in_t {
+                } else if in_is && !in_rph && in_t {
                     cell_is.push_str(&txt);
                 }
             }
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
-                if name == b"t" {
+                if name == b"rPh" {
+                    in_rph = false;
+                } else if name == b"t" {
                     in_t = false;
                 } else if name == b"is" {
                     in_is = false;
                     in_t = false;
+                    in_rph = false;
                 } else if name == b"v" {
                     in_v = false;
                 } else if name == b"c" && in_cell {
@@ -1485,25 +1726,68 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                         &cell_v,
                         has_is,
                         &cell_is,
-                    );
+                        materialized_bytes,
+                    )?;
                     in_cell = false;
                 } else if name == b"row" && in_row {
                     in_row = false;
+                    let non_empty: Vec<(usize, String)> = row_vals
+                        .iter()
+                        .filter(|(_, v)| !v.is_empty())
+                        .map(|(&col, v)| (col, v.clone()))
+                        .collect();
                     if headers_by_col.is_empty() {
-                        if row_vals.values().any(|v| !v.is_empty()) {
-                            let ordered: Vec<(usize, String)> = row_vals
-                                .iter()
-                                .filter(|(_, hdr)| !hdr.is_empty())
-                                .map(|(&col, hdr)| (col, hdr.clone()))
-                                .collect();
-                            let raw_names: Vec<String> =
-                                ordered.iter().map(|(_, h)| h.clone()).collect();
-                            let deduped = deduplicate_headers(&raw_names);
-                            headers_by_col = ordered
-                                .into_iter()
-                                .zip(deduped)
-                                .map(|((col, _), h)| (col, h))
-                                .collect();
+                        if !non_empty.is_empty() {
+                            if non_empty.len() == 1 && pending_single_banner.is_none() {
+                                // Hold a single-cell first row (often a sheet title banner in A1)
+                                // until we inspect the next non-empty row.
+                                pending_single_banner = Some(non_empty[0].clone());
+                            } else if non_empty.len() >= 2 {
+                                // Multi-column header row supersedes any single-cell title banner.
+                                pending_single_banner = None;
+                                let raw_names: Vec<String> =
+                                    non_empty.iter().map(|(_, h)| h.clone()).collect();
+                                let deduped = deduplicate_headers(&raw_names);
+                                headers_by_col = non_empty
+                                    .into_iter()
+                                    .zip(deduped)
+                                    .map(|((col, _), h)| (col, h))
+                                    .collect();
+                            } else if let Some((bcol, bhdr)) = pending_single_banner.take() {
+                                // Genuine single-column sheet: promote prior row as header and
+                                // emit the current row as data row 1.
+                                headers_by_col.insert(bcol, bhdr);
+                                if records.len() >= max_parse_rows {
+                                    return Err(ConnectorError::RowLimitExceeded(format!(
+                                        "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
+                                    )));
+                                }
+                                let mut rec = Map::new();
+                                let mut any_val = false;
+                                for (col_idx, hdr) in &headers_by_col {
+                                    let val = row_vals.get(col_idx).cloned().unwrap_or_default();
+                                    if !val.is_empty() {
+                                        any_val = true;
+                                    }
+                                    *materialized_bytes = materialized_bytes
+                                        .saturating_add(hdr.len())
+                                        .saturating_add(val.len());
+                                    if *materialized_bytes > max_materialized_bytes {
+                                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                                            "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                                        )));
+                                    }
+                                    rec.insert(hdr.clone(), Value::String(val));
+                                }
+                                if any_val {
+                                    let row_num = excel_row_num.unwrap_or(records.len() + 2);
+                                    rec.insert(
+                                        "source_row_index".into(),
+                                        Value::Number((row_num as u64).into()),
+                                    );
+                                    records.push(rec);
+                                }
+                            }
                         }
                     } else {
                         if records.len() >= max_parse_rows {
@@ -1517,6 +1801,14 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                             let val = row_vals.get(col_idx).cloned().unwrap_or_default();
                             if !val.is_empty() {
                                 any_val = true;
+                            }
+                            *materialized_bytes = materialized_bytes
+                                .saturating_add(hdr.len())
+                                .saturating_add(val.len());
+                            if *materialized_bytes > max_materialized_bytes {
+                                return Err(ConnectorError::SizeLimitExceeded(format!(
+                                    "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                                )));
                             }
                             rec.insert(hdr.clone(), Value::String(val));
                         }
@@ -1545,7 +1837,9 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     Ok((records, used_bytes))
 }
 
-fn parse_xlsx_rels(rels_bytes: &[u8]) -> Result<HashMap<String, String>, ConnectorError> {
+pub(crate) fn parse_xlsx_rels(
+    rels_bytes: &[u8],
+) -> Result<HashMap<String, String>, ConnectorError> {
     let xml_str = check_xml_safe(rels_bytes, "xl/_rels/workbook.xml.rels")?;
     let mut reader = XmlReader::from_str(&xml_str);
     let mut rid_to_target = HashMap::new();
@@ -1594,7 +1888,7 @@ fn parse_xlsx_rels(rels_bytes: &[u8]) -> Result<HashMap<String, String>, Connect
     Ok(rid_to_target)
 }
 
-fn parse_xlsx_workbook_sheets(
+pub(crate) fn parse_xlsx_workbook_sheets(
     wb_bytes: &[u8],
     rid_to_target: &HashMap<String, String>,
     member_names: &HashSet<String>,
@@ -1667,12 +1961,32 @@ fn split_flat_award_key(k: &str) -> Option<(usize, &str)> {
     Some((idx, suffix))
 }
 
-fn merge_award_rows_into_base(base: &mut Map<String, Value>, aw_rows: &[&Map<String, Value>]) {
+fn merge_award_rows_into_base(
+    base: &mut Map<String, Value>,
+    aw_rows: &[&Map<String, Value>],
+    total_join_entries: &mut usize,
+) -> Result<(), ConnectorError> {
+    if aw_rows.len() > MAX_XLSX_AWARDS_PER_OCID {
+        return Err(ConnectorError::SizeLimitExceeded(format!(
+            "XLSX tenders+awards join exceeded maximum of {MAX_XLSX_AWARDS_PER_OCID} awards per single ocid (got {}).",
+            aw_rows.len()
+        )));
+    }
     let mut next_slot = base
         .keys()
         .filter_map(|k| split_flat_award_key(k).map(|(idx, _)| idx + 1))
         .max()
         .unwrap_or(0);
+
+    let mut charge_entry = || -> Result<(), ConnectorError> {
+        *total_join_entries = total_join_entries.saturating_add(1);
+        if *total_join_entries > MAX_XLSX_JOIN_TOTAL_ENTRIES {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "XLSX tenders+awards join exceeded maximum total map entries cap ({MAX_XLSX_JOIN_TOTAL_ENTRIES})."
+            )));
+        }
+        Ok(())
+    };
 
     for aw in aw_rows {
         let mut sub_indices: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1702,11 +2016,13 @@ fn merge_award_rows_into_base(base: &mut Map<String, Value>, aw_rows: &[&Map<Str
             }
             if let Some((orig_idx, suffix)) = split_flat_award_key(k) {
                 let slot = sub_indices[&orig_idx];
+                charge_entry()?;
                 base.insert(format!("awards/{slot}/{suffix}"), v.clone());
                 continue;
             }
             if k == "award/date" {
                 if let Some(slot) = fallback_slot {
+                    charge_entry()?;
                     base.entry(format!("awards/{slot}/date"))
                         .or_insert_with(|| v.clone());
                 }
@@ -1714,6 +2030,7 @@ fn merge_award_rows_into_base(base: &mut Map<String, Value>, aw_rows: &[&Map<Str
             }
             if k == "award/status" || k == "award_status" {
                 if let Some(slot) = fallback_slot {
+                    charge_entry()?;
                     base.entry(format!("awards/{slot}/status"))
                         .or_insert_with(|| v.clone());
                 }
@@ -1727,10 +2044,12 @@ fn merge_award_rows_into_base(base: &mut Map<String, Value>, aw_rows: &[&Map<Str
                 if k.starts_with("parties/") && !base_empty {
                     continue;
                 }
+                charge_entry()?;
                 base.insert(k.clone(), v.clone());
             }
         }
     }
+    Ok(())
 }
 
 /// Pure-Rust streaming `.xlsx` reader with bounded decompression, DTD/XXE safety, missing-`r`
@@ -1845,6 +2164,9 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
         .map(|(n, p)| (n.trim().to_ascii_lowercase(), p.clone()))
         .collect();
 
+    let mut materialized_bytes: usize = 0;
+    let max_materialized_bytes = DEFAULT_MAX_XLSX_MATERIALIZED_BYTES;
+
     // Auto-join tenders + awards sheets on ocid (one record per tender, grouped awards[])
     if let (Some(tenders_path), Some(awards_path)) =
         (sheet_map.get("tenders"), sheet_map.get("awards"))
@@ -1858,6 +2180,8 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             max_compression_ratio,
             max_parse_rows,
             budget.as_deref_mut(),
+            &mut materialized_bytes,
+            max_materialized_bytes,
         )?;
         remaining = remaining.saturating_sub(used_t);
 
@@ -1870,6 +2194,8 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             max_compression_ratio,
             max_parse_rows,
             budget.as_deref_mut(),
+            &mut materialized_bytes,
+            max_materialized_bytes,
         )?;
 
         let mut tender_ocids: HashSet<String> = HashSet::new();
@@ -1899,13 +2225,20 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             }
         }
 
+        let mut total_join_entries: usize = 0;
         let mut joined: Vec<Map<String, Value>> = Vec::with_capacity(tenders.len());
         for (i, t) in tenders.iter().enumerate() {
             let ocid = val_to_str(t.get("ocid"));
             let mut base = t.clone();
+            total_join_entries = total_join_entries.saturating_add(base.len());
+            if total_join_entries > MAX_XLSX_JOIN_TOTAL_ENTRIES {
+                return Err(ConnectorError::SizeLimitExceeded(format!(
+                    "XLSX tenders+awards join exceeded maximum total map entries cap ({MAX_XLSX_JOIN_TOTAL_ENTRIES})."
+                )));
+            }
             if !ocid.is_empty() {
                 if let Some(matching) = awards_by_ocid.get(&ocid) {
-                    merge_award_rows_into_base(&mut base, matching);
+                    merge_award_rows_into_base(&mut base, matching, &mut total_join_entries)?;
                 }
             }
             if assume_currency_inr {
@@ -1921,7 +2254,7 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
         for ocid in orphan_ocid_order {
             if let Some(aws) = orphan_awards_by_ocid.get(&ocid) {
                 let mut base = Map::new();
-                merge_award_rows_into_base(&mut base, aws);
+                merge_award_rows_into_base(&mut base, aws, &mut total_join_entries)?;
                 if assume_currency_inr {
                     base.entry("assume_currency_inr".to_string())
                         .or_insert(Value::Bool(true));
@@ -1973,6 +2306,8 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             max_compression_ratio,
             max_parse_rows,
             budget.as_deref_mut(),
+            &mut materialized_bytes,
+            max_materialized_bytes,
         )?;
         remaining = remaining.saturating_sub(used_s);
         if !rows.is_empty() {
@@ -3071,31 +3406,38 @@ fn is_break_html_tag(tag: &str) -> bool {
     )
 }
 
-fn walk_visible_element(el_ref: ElementRef<'_>, out: &mut String, max_chars: usize) {
-    if out.len() >= max_chars {
-        return;
+fn walk_visible_element(root: ElementRef<'_>, out: &mut String, max_chars: usize) {
+    enum WalkEvent<'a> {
+        Enter(ElementRef<'a>, usize),
+        Text(&'a str),
+        ExitBreak,
+        ExitCell,
     }
-    let tag = el_ref.value().name().to_ascii_lowercase();
-    if is_skip_html_tag(&tag) {
-        return;
-    }
-    if is_break_html_tag(&tag) && out.len() < max_chars {
-        out.push('\n');
-    }
-    for child in el_ref.children() {
-        if out.len() >= max_chars {
-            return;
+
+    let mut stack: Vec<WalkEvent<'_>> = Vec::with_capacity(64);
+    stack.push(WalkEvent::Enter(root, 0));
+    let mut visited = 0usize;
+
+    while let Some(ev) = stack.pop() {
+        if out.len() >= max_chars || visited >= MAX_HTML_DOM_NODES {
+            break;
         }
-        match child.value() {
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    walk_visible_element(child_el, out, max_chars);
+        match ev {
+            WalkEvent::ExitBreak => {
+                if out.len() < max_chars {
+                    out.push('\n');
                 }
             }
-            Node::Text(txt) => {
+            WalkEvent::ExitCell => {
+                if out.len() < max_chars {
+                    let rem = max_chars - out.len();
+                    out.push_str(&" | "[..rem.min(3)]);
+                }
+            }
+            WalkEvent::Text(s) => {
+                visited += 1;
                 let rem = max_chars.saturating_sub(out.len());
                 if rem > 0 {
-                    let s: &str = txt;
                     if s.len() <= rem {
                         out.push_str(s);
                     } else {
@@ -3108,14 +3450,38 @@ fn walk_visible_element(el_ref: ElementRef<'_>, out: &mut String, max_chars: usi
                     }
                 }
             }
-            _ => {}
-        }
-    }
-    if out.len() < max_chars {
-        if is_break_html_tag(&tag) {
-            out.push('\n');
-        } else if matches!(tag.as_str(), "td" | "th") {
-            out.push_str(" | ");
+            WalkEvent::Enter(el_ref, depth) => {
+                visited += 1;
+                if depth > MAX_HTML_DOM_DEPTH {
+                    continue;
+                }
+                let tag = el_ref.value().name().to_ascii_lowercase();
+                if is_skip_html_tag(&tag) {
+                    continue;
+                }
+                if is_break_html_tag(&tag) {
+                    if out.len() < max_chars {
+                        out.push('\n');
+                    }
+                    stack.push(WalkEvent::ExitBreak);
+                } else if matches!(tag.as_str(), "td" | "th") {
+                    stack.push(WalkEvent::ExitCell);
+                }
+                let children: Vec<_> = el_ref.children().collect();
+                for child in children.into_iter().rev() {
+                    match child.value() {
+                        Node::Element(_) => {
+                            if let Some(child_el) = ElementRef::wrap(child) {
+                                stack.push(WalkEvent::Enter(child_el, depth + 1));
+                            }
+                        }
+                        Node::Text(txt) => {
+                            stack.push(WalkEvent::Text(txt.as_ref()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 }
@@ -3201,76 +3567,251 @@ fn is_html_table_header_row(row: &HtmlTableRow) -> bool {
     }
 }
 
+/// Collect visible text inside an HTML table cell iteratively without descending into nested
+/// `<table>` elements (preventing stack overflow and nested-table text pollution).
+fn extract_table_cell_text(cell_el: ElementRef<'_>, max_chars: usize) -> String {
+    enum CellItem<'a> {
+        El(ElementRef<'a>, usize),
+        Txt(&'a str),
+    }
+    let mut raw = String::new();
+    let mut work: Vec<CellItem<'_>> = Vec::with_capacity(32);
+    let children: Vec<_> = cell_el.children().collect();
+    for ch in children.into_iter().rev() {
+        match ch.value() {
+            Node::Text(t) => work.push(CellItem::Txt(t.as_ref())),
+            Node::Element(_) => {
+                if let Some(el) = ElementRef::wrap(ch) {
+                    work.push(CellItem::El(el, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(item) = work.pop() {
+        if raw.len() >= max_chars || visited >= 32_768 {
+            break;
+        }
+        match item {
+            CellItem::Txt(s) => {
+                visited += 1;
+                let rem = max_chars.saturating_sub(raw.len());
+                if s.len() <= rem {
+                    raw.push_str(s);
+                } else {
+                    for ch in s.chars() {
+                        if raw.len() + ch.len_utf8() > max_chars {
+                            break;
+                        }
+                        raw.push(ch);
+                    }
+                }
+            }
+            CellItem::El(el, depth) => {
+                visited += 1;
+                let tag = el.value().name();
+                if tag.eq_ignore_ascii_case("table")
+                    || tag.eq_ignore_ascii_case("script")
+                    || tag.eq_ignore_ascii_case("style")
+                    || depth > MAX_HTML_DOM_DEPTH
+                {
+                    continue;
+                }
+                let sub: Vec<_> = el.children().collect();
+                for ch in sub.into_iter().rev() {
+                    match ch.value() {
+                        Node::Text(t) => work.push(CellItem::Txt(t.as_ref())),
+                        Node::Element(_) => {
+                            if let Some(sub_el) = ElementRef::wrap(ch) {
+                                work.push(CellItem::El(sub_el, depth + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    collapse_ws(&raw)
+}
+
+fn parse_html_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
+    el.attr(attr)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(64)
+}
+
 fn extract_tables_scraper(
     html_str: &str,
     max_rows: usize,
     source_ref: &str,
 ) -> Result<Vec<Vec<HtmlTableRow>>, ConnectorError> {
-    static TABLE_SEL: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("table").expect("valid table selector"));
-    static TR_SEL: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("tr").expect("valid tr selector"));
+    const MAX_CELL_CHARS: usize = 8192;
+    const MAX_TABLE_COLS: usize = 512;
+
+    struct TableAcc {
+        rows: Vec<HtmlTableRow>,
+        /// Active rowspans occupying column index -> `(remaining_rows, cell_text, is_th)`.
+        active_rowspans: HashMap<usize, (usize, String, bool)>,
+    }
+
+    enum DomItem<'a> {
+        Enter(ElementRef<'a>, usize),
+        ExitTable,
+    }
 
     let doc = Html::parse_document(html_str);
     let mut tables: Vec<Vec<HtmlTableRow>> = Vec::new();
+    let mut table_stack: Vec<TableAcc> = Vec::new();
     let mut total_rows: usize = 0;
-    const MAX_CELL_CHARS: usize = 8192;
+    let mut total_tr_visited: usize = 0;
+    let max_tr_visits = max_rows.saturating_mul(4).max(10_000);
+    let mut visited_nodes: usize = 0;
 
-    for table in doc.select(&TABLE_SEL) {
-        let table_id = table.id();
-        let mut table_rows: Vec<HtmlTableRow> = Vec::new();
-        for tr in table.select(&TR_SEL) {
-            // Only collect <tr> elements whose nearest enclosing <table> is this table.
-            let owner_table_id = tr
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .find(|anc| anc.value().name().eq_ignore_ascii_case("table"))
-                .map(|anc| anc.id());
-            if owner_table_id != Some(table_id) {
-                continue;
-            }
-            let in_thead = tr
-                .parent()
-                .and_then(ElementRef::wrap)
-                .is_some_and(|p| p.value().name().eq_ignore_ascii_case("thead"));
+    let mut work: Vec<DomItem<'_>> = Vec::with_capacity(128);
+    work.push(DomItem::Enter(doc.root_element(), 0));
 
-            let mut cells: Vec<String> = Vec::new();
-            let mut th_count: usize = 0;
-            // Collect direct td/th children (avoiding nested-table cell duplication)
-            for child in tr.children() {
-                if let Some(el) = ElementRef::wrap(child) {
-                    let tag = el.value().name();
-                    let is_th = tag.eq_ignore_ascii_case("th");
-                    let is_td = tag.eq_ignore_ascii_case("td");
-                    if is_td || is_th {
-                        if is_th {
-                            th_count += 1;
-                        }
-                        let raw_text: String = el.text().collect();
-                        let bounded = truncate_chars(&raw_text, MAX_CELL_CHARS);
-                        cells.push(collapse_ws(&bounded));
+    while let Some(item) = work.pop() {
+        if visited_nodes >= MAX_HTML_DOM_NODES {
+            break;
+        }
+        match item {
+            DomItem::ExitTable => {
+                if let Some(acc) = table_stack.pop() {
+                    if !acc.rows.is_empty() {
+                        tables.push(acc.rows);
                     }
                 }
             }
-            if cells.iter().any(|c| !c.is_empty()) {
-                if total_rows >= max_rows {
-                    return Err(ConnectorError::RowLimitExceeded(format!(
-                        "HTML table in {source_ref} exceeds maximum row cap ({max_rows})."
-                    )));
+            DomItem::Enter(el_ref, depth) => {
+                visited_nodes += 1;
+                if depth > MAX_HTML_DOM_DEPTH {
+                    continue;
                 }
-                total_rows += 1;
-                let all_th = !cells.is_empty() && th_count == cells.len();
-                table_rows.push(HtmlTableRow {
-                    cells,
-                    all_th,
-                    in_thead,
-                });
+                let tag = el_ref.value().name();
+                if tag.eq_ignore_ascii_case("script")
+                    || tag.eq_ignore_ascii_case("style")
+                    || tag.eq_ignore_ascii_case("svg")
+                {
+                    continue;
+                }
+                if tag.eq_ignore_ascii_case("table") {
+                    table_stack.push(TableAcc {
+                        rows: Vec::new(),
+                        active_rowspans: HashMap::new(),
+                    });
+                    work.push(DomItem::ExitTable);
+                } else if tag.eq_ignore_ascii_case("tr") {
+                    total_tr_visited += 1;
+                    if total_tr_visited > max_tr_visits {
+                        return Err(ConnectorError::RowLimitExceeded(format!(
+                            "HTML document in {source_ref} exceeds maximum <tr> inspection cap ({max_tr_visits})."
+                        )));
+                    }
+                    if let Some(acc) = table_stack.last_mut() {
+                        let in_thead = el_ref
+                            .parent()
+                            .and_then(ElementRef::wrap)
+                            .is_some_and(|p| p.value().name().eq_ignore_ascii_case("thead"));
+
+                        let mut row_cells: BTreeMap<usize, (String, bool)> = BTreeMap::new();
+                        let mut next_active: HashMap<usize, (usize, String, bool)> = HashMap::new();
+                        for (col_idx, (rem, text, is_th)) in acc.active_rowspans.drain() {
+                            row_cells.insert(col_idx, (text.clone(), is_th));
+                            if rem > 1 {
+                                next_active.insert(col_idx, (rem - 1, text, is_th));
+                            }
+                        }
+
+                        let mut col_cursor = 0usize;
+                        for child in el_ref.children() {
+                            let Some(cell_el) = ElementRef::wrap(child) else {
+                                continue;
+                            };
+                            let ctag = cell_el.value().name();
+                            let is_th = ctag.eq_ignore_ascii_case("th");
+                            let is_td = ctag.eq_ignore_ascii_case("td");
+                            if !is_td && !is_th {
+                                continue;
+                            }
+                            while row_cells.contains_key(&col_cursor) && col_cursor < MAX_TABLE_COLS
+                            {
+                                col_cursor += 1;
+                            }
+                            if col_cursor >= MAX_TABLE_COLS {
+                                break;
+                            }
+                            let colspan = parse_html_span_attr(cell_el.value(), "colspan");
+                            let rowspan = parse_html_span_attr(cell_el.value(), "rowspan");
+                            let text = extract_table_cell_text(cell_el, MAX_CELL_CHARS);
+                            for offset in 0..colspan {
+                                let target_col = col_cursor + offset;
+                                if target_col >= MAX_TABLE_COLS {
+                                    break;
+                                }
+                                // Put text in the first column of a colspan and repeat only for
+                                // header rows or keep subsequent spanned slots aligned.
+                                let slot_text = if offset == 0 || is_th || in_thead {
+                                    text.clone()
+                                } else {
+                                    String::new()
+                                };
+                                row_cells.insert(target_col, (slot_text.clone(), is_th));
+                                if rowspan > 1 {
+                                    next_active.insert(target_col, (rowspan - 1, slot_text, is_th));
+                                }
+                            }
+                            col_cursor = col_cursor.saturating_add(colspan);
+                        }
+                        acc.active_rowspans = next_active;
+
+                        let max_col = row_cells.keys().next_back().copied();
+                        let mut cells: Vec<String> = Vec::new();
+                        let mut th_count = 0usize;
+                        if let Some(last_col) = max_col {
+                            for c in 0..=last_col {
+                                if let Some((txt, is_th)) = row_cells.remove(&c) {
+                                    if is_th {
+                                        th_count += 1;
+                                    }
+                                    cells.push(txt);
+                                } else {
+                                    cells.push(String::new());
+                                }
+                            }
+                        }
+
+                        if cells.iter().any(|c| !c.is_empty()) {
+                            if total_rows >= max_rows {
+                                return Err(ConnectorError::RowLimitExceeded(format!(
+                                    "HTML table in {source_ref} exceeds maximum row cap ({max_rows})."
+                                )));
+                            }
+                            total_rows += 1;
+                            let all_th = !cells.is_empty() && th_count == cells.len();
+                            acc.rows.push(HtmlTableRow {
+                                cells,
+                                all_th,
+                                in_thead,
+                            });
+                        }
+                    }
+                }
+
+                // Push element children in reverse order to visit in document order.
+                let children: Vec<_> = el_ref.children().collect();
+                for child in children.into_iter().rev() {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        work.push(DomItem::Enter(child_el, depth + 1));
+                    }
+                }
             }
         }
-        if !table_rows.is_empty() {
-            tables.push(table_rows);
-        }
     }
+
     Ok(tables)
 }
 
@@ -3538,15 +4079,42 @@ pub fn parse_html_bytes(
 // 7. PDF text extraction (pure Rust `lopdf` + optional `pdftotext` fallback)
 // ============================================================================
 
-/// Pure-Rust page-by-page PDF text extractor using `lopdf`.
+/// Pure-Rust page-by-page PDF text extractor using `lopdf` with cumulative decompression cap
+/// and explicit error propagation.
 pub fn extract_pdf_pages_pure_rust(
     raw_bytes: &[u8],
     source_ref: &str,
     max_pdf_pages: usize,
     max_pdf_chars: usize,
 ) -> Result<Vec<PdfPage>, ConnectorError> {
-    let doc = PdfDocument::load_mem(raw_bytes)
-        .map_err(|e| ConnectorError::Parse(format!("Failed to parse PDF {source_ref}: {e}")))?;
+    extract_pdf_pages_pure_rust_with_decompress_cap(
+        raw_bytes,
+        source_ref,
+        max_pdf_pages,
+        max_pdf_chars,
+        MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
+    )
+}
+
+fn extract_pdf_pages_pure_rust_with_decompress_cap(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    max_decompress_bytes: usize,
+) -> Result<Vec<PdfPage>, ConnectorError> {
+    let doc = PdfDocument::load_mem_with_options(
+        raw_bytes,
+        PdfLoadOptions::with_max_decompressed_size(max_decompress_bytes),
+    )
+    .map_err(|e| match e {
+        PdfError::Decompress(PdfDecompressError::MemoryLimitExceeded { limit }) => {
+            ConnectorError::PdfLimitExceeded(format!(
+                "PDF document {source_ref} stream exceeded decompression cap of {limit} bytes."
+            ))
+        }
+        other => ConnectorError::Parse(format!("Failed to parse PDF {source_ref}: {other}")),
+    })?;
 
     let pages_map = doc.get_pages();
     let num_pages = pages_map.len();
@@ -3558,12 +4126,41 @@ pub fn extract_pdf_pages_pure_rust(
 
     let mut out = Vec::with_capacity(num_pages);
     let mut total_chars = 0usize;
-    for (idx, (&page_num, _)) in pages_map.iter().enumerate() {
+    let mut remaining_decompress = max_decompress_bytes;
+    for (idx, (&page_num, &page_id)) in pages_map.iter().enumerate() {
+        let page_content = doc
+            .get_page_content_with_limit(page_id, remaining_decompress)
+            .map_err(|e| match e {
+                PdfError::Decompress(PdfDecompressError::MemoryLimitExceeded { .. }) => {
+                    ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes at page {page_num}."
+                    ))
+                }
+                other => ConnectorError::Parse(format!(
+                    "Failed decoding PDF content stream in {source_ref} page {page_num}: {other}"
+                )),
+            })?;
+        let page_content_len = page_content.len();
+        if page_content_len > remaining_decompress {
+            return Err(ConnectorError::PdfLimitExceeded(format!(
+                "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes at page {page_num}."
+            )));
+        }
         let page_text = doc
-            .extract_text(&[page_num])
-            .unwrap_or_default()
+            .extract_text_with_limit(&[page_num], remaining_decompress)
+            .map_err(|e| match e {
+                PdfError::Decompress(PdfDecompressError::MemoryLimitExceeded { .. }) => {
+                    ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes at page {page_num}."
+                    ))
+                }
+                other => ConnectorError::Parse(format!(
+                    "Failed extracting PDF text in {source_ref} page {page_num}: {other}"
+                )),
+            })?
             .trim()
             .to_string();
+        remaining_decompress = remaining_decompress.saturating_sub(page_content_len);
         total_chars = total_chars.saturating_add(page_text.chars().count());
         if total_chars > max_pdf_chars {
             return Err(ConnectorError::PdfLimitExceeded(format!(
@@ -3622,11 +4219,17 @@ fn run_pdftotext_fallback(
     tmp.write_all(raw_bytes)?;
     tmp.flush()?;
 
-    // Safe direct exec with no shell interpolation; `--` guards filename parsing.
+    let last_page_arg = max_pdf_pages.saturating_add(1).to_string();
+    // Safe direct exec with no shell interpolation; `-f 1 -l <cap+1>` bounds extraction
+    // up-front and `--` guards filename parsing.
     let mut child = Command::new("pdftotext")
         .arg("-layout")
         .arg("-enc")
         .arg("UTF-8")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg(&last_page_arg)
         .arg("--")
         .arg(tmp.path())
         .arg("-")
@@ -3636,16 +4239,33 @@ fn run_pdftotext_fallback(
         .spawn()?;
 
     let max_stdout_bytes = (max_pdf_chars.saturating_mul(4)).saturating_add(4096) as u64;
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded_worker = Arc::clone(&stdout_exceeded);
     let reader_handle = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let res = stdout.take(max_stdout_bytes).read_to_end(&mut buf);
+            let res = stdout
+                .take(max_stdout_bytes.saturating_add(1))
+                .read_to_end(&mut buf);
+            if buf.len() as u64 > max_stdout_bytes {
+                stdout_exceeded_worker.store(true, Ordering::SeqCst);
+            }
             res.map(|_| buf)
         })
     });
 
     let deadline = Instant::now() + pdftotext_timeout();
     let status = loop {
+        if stdout_exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = reader_handle {
+                let _ = h.join();
+            }
+            return Err(ConnectorError::PdfLimitExceeded(format!(
+                "PDF document {source_ref} pdftotext output exceeded stdout cap ({max_stdout_bytes} bytes)."
+            )));
+        }
         match child.try_wait()? {
             Some(st) => break st,
             None => {
@@ -3655,7 +4275,7 @@ fn run_pdftotext_fallback(
                     if let Some(h) = reader_handle {
                         let _ = h.join();
                     }
-                    return Err(ConnectorError::Parse(format!(
+                    return Err(ConnectorError::Timeout(format!(
                         "pdftotext timed out on {source_ref}"
                     )));
                 }
@@ -3676,6 +4296,12 @@ fn run_pdftotext_fallback(
         },
         None => Vec::new(),
     };
+
+    if stdout_exceeded.load(Ordering::SeqCst) || stdout_buf.len() as u64 > max_stdout_bytes {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} pdftotext output exceeded stdout cap ({max_stdout_bytes} bytes)."
+        )));
+    }
 
     if !status.success() {
         return Err(ConnectorError::Parse(format!(
@@ -3736,6 +4362,9 @@ pub fn extract_pdf_pages_with_extractor(
             }
             Err(ConnectorError::PdfLimitExceeded(msg)) => {
                 return Err(ConnectorError::PdfLimitExceeded(msg));
+            }
+            Err(ConnectorError::Timeout(msg)) => {
+                return Err(ConnectorError::Timeout(msg));
             }
             Ok(_) => {
                 if require_pdftotext {
@@ -4688,5 +5317,280 @@ mod tests {
             parsed_pkg.records[1].get("ocid"),
             Some(&json!("ocds-rec-2"))
         );
+    }
+
+    #[test]
+    fn xlsx_materialized_cap_column_overflow_booleans_and_banner_cp01_cp12_cp14_cp22() {
+        // CP-14: checked column-index arithmetic and Excel max-column bound (XFD = 16383)
+        assert_eq!(col_letters_to_index("A").unwrap(), 0);
+        assert_eq!(col_letters_to_index("XFD").unwrap(), 16_383);
+        assert!(matches!(
+            col_letters_to_index("XFE"),
+            Err(ConnectorError::Parse(_))
+        ));
+        assert!(matches!(
+            col_letters_to_index("AAAAAAAAAAAAAAAAAAAA"),
+            Err(ConnectorError::Parse(_))
+        ));
+
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        // CP-14 + CP-22: boolean & error cells, <rPh> phonetic skip, xml:space="preserve",
+        // and single-cell row-1 title banner preserving multi-column row-2 header.
+        let sst = format!(
+            r#"<?xml version="1.0"?><sst xmlns="{ns}" count="2" uniqueCount="2">
+                <si><t xml:space="preserve">  Title Banner  </t><rPh sb="0" eb="5"><t>PHONETIC</t></rPh></si>
+                <si><r><t>Health</t></r><rPh sb="0" eb="6"><t>SKIPME</t></rPh></si>
+            </sst>"#
+        );
+        let sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+                <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+                <row r="2">
+                    <c r="A2" t="inlineStr"><is><t>Dept</t></is></c>
+                    <c r="B2" t="inlineStr"><is><t>Active</t></is></c>
+                    <c r="C2" t="inlineStr"><is><t>Closed</t></is></c>
+                    <c r="D2" t="inlineStr"><is><t>ErrCol</t></is></c>
+                </row>
+                <row r="3">
+                    <c r="A3" t="s"><v>1</v></c>
+                    <c r="B3" t="b"><v>1</v></c>
+                    <c r="C3" t="b"><v>0</v></c>
+                    <c r="D3" t="e"><v>#DIV/0!</v></c>
+                </row>
+            </sheetData></worksheet>"#
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(sst.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let parsed = parse_xlsx_bytes(
+            &cursor.into_inner(),
+            "banner.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse banner xlsx");
+        assert_eq!(parsed.records.len(), 1);
+        let row = &parsed.records[0];
+        assert_eq!(row.get("Dept"), Some(&json!("Health")));
+        assert_eq!(row.get("Active"), Some(&json!("true")));
+        assert_eq!(row.get("Closed"), Some(&json!("false")));
+        assert_eq!(row.get("ErrCol"), Some(&json!("")));
+
+        // CP-01: shared-string heap amplification fails closed with SizeLimitExceeded
+        let big_str = "X".repeat(512 * 1024);
+        let amp_sst = format!(
+            r#"<?xml version="1.0"?><sst xmlns="{ns}" count="1" uniqueCount="1"><si><t>{big_str}</t></si></sst>"#
+        );
+        let mut amp_rows = String::from(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>C1</t></is></c><c r="B1" t="inlineStr"><is><t>C2</t></is></c></row>"#,
+        );
+        for r in 2..=80 {
+            amp_rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c><c r="B{r}" t="s"><v>0</v></c></row>"#
+            ));
+        }
+        let amp_sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>{amp_rows}</sheetData></worksheet>"#
+        );
+        let mut amp_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut amp_cur);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(amp_sst.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(amp_sheet.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let amp_err = parse_xlsx_bytes(
+            &amp_cur.into_inner(),
+            "amp.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect_err("shared-string amplification must fail closed");
+        assert!(matches!(amp_err, ConnectorError::SizeLimitExceeded(_)));
+
+        // CP-12: OCDS awards join fan-out > MAX_XLSX_AWARDS_PER_OCID fails closed
+        let tenders = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+                <row r="1"><c r="A1" t="inlineStr"><is><t>ocid</t></is></c><c r="B1" t="inlineStr"><is><t>tender/id</t></is></c></row>
+                <row r="2"><c r="A2" t="inlineStr"><is><t>ocds-fanout</t></is></c><c r="B2" t="inlineStr"><is><t>T1</t></is></c></row>
+            </sheetData></worksheet>"#
+        );
+        let mut award_rows = String::from(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>ocid</t></is></c><c r="B1" t="inlineStr"><is><t>awards/0/id</t></is></c></row>"#,
+        );
+        for i in 0..70 {
+            let r = i + 2;
+            award_rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>ocds-fanout</t></is></c><c r="B{r}" t="inlineStr"><is><t>AW-{i}</t></is></c></row>"#
+            ));
+        }
+        let awards = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>{award_rows}</sheetData></worksheet>"#
+        );
+        let fanout_xlsx = make_xlsx(&[("tenders", &tenders), ("awards", &awards)], "worksheets/");
+        let fanout_err = parse_xlsx_bytes(
+            &fanout_xlsx,
+            "https://eprocure.gov.in/fanout.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect_err("excessive awards per ocid must fail closed");
+        assert!(matches!(fanout_err, ConnectorError::SizeLimitExceeded(_)));
+    }
+
+    #[test]
+    fn html_deep_dom_colspan_rowspan_csv_encoding_xml_and_pdf_cp02_cp08_cp13_cp23_cp24() {
+        // CP-02a: deeply nested HTML does not stack overflow
+        let mut deep_html = String::new();
+        for _ in 0..1_200 {
+            deep_html.push_str("<div><span>");
+        }
+        deep_html.push_str("Budget Total 42");
+        for _ in 0..1_200 {
+            deep_html.push_str("</span></div>");
+        }
+        let vis = extract_html_visible_text(deep_html.as_bytes(), 4096);
+        assert!(vis.len() <= 4096);
+
+        // CP-13: colspan/rowspan alignment + nested table isolation
+        let span_html = b"<table>
+            <tr><th>Dept</th><th>Q1</th><th>Q2</th><th>Q3</th></tr>
+            <tr><td rowspan=\"2\">PWD</td><td colspan=\"2\">100</td><td>999</td></tr>
+            <tr><td>200</td><td>300<table><tr><td>INNER</td></tr></table></td><td>400</td></tr>
+        </table>";
+        let (rows, _, _) = parse_html_bytes(span_html, "span.html", 50).expect("parse span html");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("Dept"), Some(&json!("PWD")));
+        assert_eq!(rows[0].get("Q1"), Some(&json!("100")));
+        assert_eq!(rows[0].get("Q2"), Some(&json!("")));
+        assert_eq!(rows[0].get("Q3"), Some(&json!("999")));
+        assert_eq!(rows[1].get("Dept"), Some(&json!("PWD")));
+        assert_eq!(rows[1].get("Q1"), Some(&json!("200")));
+        assert_eq!(rows[1].get("Q2"), Some(&json!("300")));
+        assert_eq!(rows[1].get("Q3"), Some(&json!("400")));
+
+        // CP-23: CR-only CSV lines, quote-aware '#' headers, UTF-16LE & Windows-1252 decoding
+        let cr_csv = b"# Exported report\rDept,Amount\rHealth,500\rEdu,700\r";
+        let (cr_rows, _) = parse_csv_bytes(cr_csv, "cr.csv", 10).expect("parse cr csv");
+        assert_eq!(cr_rows.len(), 2);
+        assert_eq!(cr_rows[0].get("Dept"), Some(&json!("Health")));
+        assert_eq!(cr_rows[1].get("Amount"), Some(&json!("700")));
+
+        let quoted_hash_csv = b"\"# Dept,Name\",Amount\nPWD,400\n";
+        let (qh_rows, _) = parse_csv_bytes(quoted_hash_csv, "qh.csv", 10).expect("quoted hash csv");
+        assert_eq!(qh_rows.len(), 1);
+        assert_eq!(qh_rows[0].get("# Dept,Name"), Some(&json!("PWD")));
+        assert_eq!(qh_rows[0].get("Amount"), Some(&json!("400")));
+
+        let mut utf16le_csv = vec![0xFF, 0xFE];
+        for u in "Dept,Amount\nRail,900\n".encode_utf16() {
+            utf16le_csv.extend_from_slice(&u.to_le_bytes());
+        }
+        let (u16_rows, _) = parse_csv_bytes(&utf16le_csv, "u16.csv", 10).expect("utf16le csv");
+        assert_eq!(u16_rows.len(), 1);
+        assert_eq!(u16_rows[0].get("Dept"), Some(&json!("Rail")));
+
+        let cp1252_bytes = b"Dept,Label\nRoads,NH\x9644 Caf\xe9\n";
+        let decoded = decode_text_bytes(cp1252_bytes);
+        assert!(decoded.contains("NH\u{2013}44 Caf\u{00e9}"));
+
+        // CP-24b: zero-copy case-insensitive XML DTD/ENTITY rejection
+        assert!(matches!(
+            check_xml_safe(b"<?xml version=\"1.0\"?><!doctype a><root/>", "lc.xml"),
+            Err(ConnectorError::UnsafeXml(_))
+        ));
+        assert!(matches!(
+            check_xml_safe(b"<?xml version=\"1.0\"?><!EnTiTy a \"b\"><root/>", "mc.xml"),
+            Err(ConnectorError::UnsafeXml(_))
+        ));
+
+        // CP-08a: FlateDecode PDF bomb exceeding cumulative decompression cap returns PdfLimitExceeded
+        {
+            use flate2::write::ZlibEncoder;
+            use flate2::Compression;
+            use lopdf::{dictionary, Object, Stream};
+
+            let mut doc = PdfDocument::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let raw_stream = format!("BT ({}) Tj ET", "A".repeat(128 * 1024));
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw_stream.as_bytes()).unwrap();
+            let compressed = enc.finish().unwrap();
+            let bomb_stream = Stream::new(dictionary! { "Filter" => "FlateDecode" }, compressed);
+            let content_id = doc.add_object(bomb_stream);
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bomb_pdf = Vec::new();
+            doc.save_to(&mut bomb_pdf).unwrap();
+            let err = extract_pdf_pages_pure_rust_with_decompress_cap(
+                &bomb_pdf,
+                "bomb.pdf",
+                10,
+                500_000,
+                32 * 1024,
+            )
+            .expect_err("PDF FlateDecode bomb must return PdfLimitExceeded");
+            assert!(matches!(err, ConnectorError::PdfLimitExceeded(_)));
+        }
     }
 }

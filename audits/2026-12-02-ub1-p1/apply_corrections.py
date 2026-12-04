@@ -34,6 +34,23 @@ LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 SHORTFALL_PCT_TITLE_RE = re.compile(r"was\s+\d+(?:\.\d+)?%\s+below\s+the\s+budget\s+estimate")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all 3xx redirects so Authorization headers can never leak across hosts/schemes
+    and POST requests are never silently downgraded to GET."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP {code} redirect to '{newurl}' (redirects disabled to protect admin credentials)",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def validate_hub_url(hub_url: str, allow_insecure_http: bool = False) -> str:
     parsed = urllib.parse.urlparse(hub_url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -204,6 +221,9 @@ def build_payload(
         }
 
     if action == "below_threshold":
+        _parse_finite_float(v2_be, "v2_budget_estimate_crore", fid)
+        _parse_finite_float(v2_re, "v2_revised_estimate_crore", fid)
+        _parse_finite_float(v2_act, "v2_actual_crore", fid)
         _parse_finite_float(v2_gap, "v2_gap_crore", fid)
         _parse_finite_float(v2_pct, "v2_gap_pct", fid)
         return {
@@ -303,20 +323,52 @@ def build_payload(
 
 
 def finding_matches_payload(data: dict[str, object], expected_payload: dict[str, object] | None) -> bool:
-    has_marker = False
-    for cor in data.get("corrections") or []:
-        if isinstance(cor, dict) and (
-            MARKER in str(cor.get("summary") or "") or MARKER in str(cor.get("details") or "")
-        ):
-            has_marker = True
-            break
-    if not has_marker:
+    matching_cors = [
+        cor
+        for cor in (data.get("corrections") or [])
+        if isinstance(cor, dict)
+        and (MARKER in str(cor.get("summary") or "") or MARKER in str(cor.get("details") or ""))
+    ]
+    if not matching_cors:
         return False
     if not expected_payload:
         return True
 
-    if str(data.get("status") or "") != str(expected_payload.get("new_status") or ""):
+    expected_status = str(expected_payload.get("new_status") or "")
+    if str(data.get("status") or "") != expected_status:
         return False
+
+    # Verify all expected evidence URLs (including secondary evidence URLs from F121) are recorded
+    # on a matching Issue #47 correction so pre-F121 single-URL records are not skipped as converged.
+    exp_raw_list = expected_payload.get("evidence_urls")
+    exp_urls = _normalize_evidence_urls(
+        [
+            expected_payload.get("source_evidence_url"),
+            expected_payload.get("secondary_evidence_url"),
+        ],
+        exp_raw_list if isinstance(exp_raw_list, list) else None,
+    )
+    if exp_urls:
+        url_converged = False
+        for cor in matching_cors:
+            cor_raw_list = cor.get("evidence_urls")
+            cor_urls = set(
+                _normalize_evidence_urls(
+                    [cor.get("source_evidence_url"), cor.get("secondary_evidence_url")],
+                    cor_raw_list if isinstance(cor_raw_list, list) else None,
+                )
+            )
+            if all(u in cor_urls for u in exp_urls):
+                url_converged = True
+                break
+        if not url_converged:
+            return False
+
+    # For retractions, verify any attached RTI draft has converged to editorial_hold.
+    if expected_status in ("retracted", "retracted_false_positive"):
+        rti = data.get("rti_draft")
+        if isinstance(rti, dict) and str(rti.get("status") or "") != "editorial_hold":
+            return False
 
     # For figure revisions, also confirm title, summary, canonical UB1 metrics, exposure, and
     # RTI draft state have actually converged (A-U1 / D-4) instead of skipping stale pre-fix rows.
@@ -378,7 +430,7 @@ def already_corrected(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         # Quarantined/withheld findings may return 403/404 on the public endpoint; let the
@@ -403,7 +455,7 @@ def post_correction(hub_url: str, secret: str, finding_id: str, payload: dict[st
             "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _NO_REDIRECT_OPENER.open(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

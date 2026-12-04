@@ -197,6 +197,77 @@ impl DeskService {
         Ok(count)
     }
 
+    /// Reclaim ALL expired leases held specifically by `agent_id` inside the current transaction
+    /// (no 100-row global cap) so expired-lease backlogs can never collide on `uq_tasks_claim_request`
+    /// or `uq_tasks_active_claim_finding` (HD-18).
+    pub(super) async fn reclaim_expired_for_agent_on_tx(
+        tx: &mut DbTx<'_>,
+        agent_id: &str,
+        now: &str,
+    ) -> Result<usize, DbError> {
+        let now_dt = parse_iso_utc(now).unwrap_or_else(Utc::now);
+        let lock_clause = if tx.is_postgres() {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        };
+        let expired = tx
+            .query_all(
+                &format!(
+                    "SELECT id, lease_id, lease_expires_at FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND status = 'claimed' \
+                     AND lease_expires_at IS NOT NULL \
+                     AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
+                     ORDER BY lease_expires_at ASC, id ASC{lock_clause}"
+                ),
+                &[DbValue::from(agent_id), DbValue::from(now)],
+            )
+            .await?;
+        let mut count = 0usize;
+        for row in expired {
+            if let Some(exp) = row.get_opt_str("lease_expires_at") {
+                if !is_timestamp_expired(&exp, now_dt) {
+                    continue;
+                }
+            }
+            let tid = row.get_str("id");
+            let lid = row.get_opt_str("lease_id");
+            let affected = if let Some(ref l) = lid {
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                     lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
+                     retry_count = retry_count + 1, updated_at = ? \
+                     WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                    &[DbValue::from(now), DbValue::from(tid.as_str()), DbValue::from(l.as_str())],
+                )
+                .await?
+            } else {
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                     lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
+                     retry_count = retry_count + 1, updated_at = ? \
+                     WHERE id = ? AND status = 'claimed' AND lease_id IS NULL",
+                    &[DbValue::from(now), DbValue::from(tid.as_str())],
+                )
+                .await?
+            };
+            if affected == 0 {
+                continue;
+            }
+            count += 1;
+            if let Some(ref l) = lid {
+                tx.execute(
+                    "DELETE FROM lease_attributions WHERE lease_id = ?",
+                    &[DbValue::from(l.as_str())],
+                )
+                .await?;
+            }
+            Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
+            Self::repoint_agent_current_task(tx, agent_id, &tid).await?;
+        }
+        Ok(count)
+    }
+
     pub(super) async fn repoint_agent_current_task(
         tx: &mut DbTx<'_>,
         agent_id: &str,
@@ -243,10 +314,14 @@ impl DeskService {
                     .iter()
                     .map(|s| s.trim().to_ascii_uppercase())
                     .collect();
-                ai_methods
-                    .into_iter()
-                    .filter(|m| user_set.contains(m))
-                    .collect()
+                if user_set.contains("*") {
+                    ai_methods
+                } else {
+                    ai_methods
+                        .into_iter()
+                        .filter(|m| user_set.contains(m))
+                        .collect()
+                }
             }
             _ => ai_methods,
         });
@@ -254,15 +329,14 @@ impl DeskService {
         if let Some(ref pm) = ai_opts.primary_methodologies {
             let mut filtered: HashSet<String> = pm
                 .iter()
+                .map(|m| m.trim().to_ascii_uppercase())
                 .filter(|m| matches!(m.as_str(), "S1" | "R1" | "X1"))
-                .cloned()
                 .collect();
             for m in ["S1", "R1", "X1"] {
-                if params
-                    .supported_methodologies
-                    .as_ref()
-                    .is_none_or(|v| v.iter().any(|x| x.eq_ignore_ascii_case(m)))
-                {
+                if params.supported_methodologies.as_ref().is_none_or(|v| {
+                    v.iter()
+                        .any(|x| x.trim() == "*" || x.trim().eq_ignore_ascii_case(m))
+                }) {
                     filtered.insert(m.to_string());
                 }
             }
@@ -389,7 +463,7 @@ impl DeskService {
             || params
                 .methodology_rulesets
                 .as_ref()
-                .and_then(|m| m.get("*"))
+                .and_then(|m| lookup_methodology_ruleset(m, "*"))
                 .is_some_and(|v| v.eq_ignore_ascii_case("allow_legacy"));
 
         let phase_order: Vec<&str> = match mode.as_str() {
@@ -476,12 +550,22 @@ impl DeskService {
                 if methods.is_empty() {
                     continue;
                 }
-                let mut sorted_methods: Vec<&String> = methods.iter().collect();
-                sorted_methods.sort();
-                let ph = vec!["?"; sorted_methods.len()].join(", ");
-                sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({ph})"));
-                for m in sorted_methods {
-                    base_params.push(DbValue::from(m.as_str()));
+                if !methods.iter().any(|m| m.trim() == "*") {
+                    let mut sorted_methods: Vec<String> = methods
+                        .iter()
+                        .map(|m| m.trim().to_ascii_uppercase())
+                        .filter(|m| !m.is_empty())
+                        .collect();
+                    sorted_methods.sort();
+                    sorted_methods.dedup();
+                    if sorted_methods.is_empty() {
+                        continue;
+                    }
+                    let ph = vec!["?"; sorted_methods.len()].join(", ");
+                    sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({ph})"));
+                    for m in sorted_methods {
+                        base_params.push(DbValue::from(m));
+                    }
                 }
             }
 
@@ -561,7 +645,9 @@ impl DeskService {
                         if let Some(fid) = row.get_opt_str("target_finding_id") {
                             if !allow_legacy_ruleset {
                                 if let Some(rulesets) = &params.methodology_rulesets {
-                                    if let Some(expected_rs) = rulesets.get(&method) {
+                                    if let Some(expected_rs) =
+                                        lookup_methodology_ruleset(rulesets, &method)
+                                    {
                                         if let Ok(Some(frow)) = read
                                             .query_opt(
                                                 "SELECT ruleset_version FROM findings WHERE id = ?",
@@ -572,7 +658,7 @@ impl DeskService {
                                             let f_rs = frow.get_str("ruleset_version");
                                             if !f_rs.is_empty()
                                                 && !expected_rs.is_empty()
-                                                && f_rs != *expected_rs
+                                                && f_rs != expected_rs
                                             {
                                                 continue;
                                             }
@@ -908,12 +994,16 @@ impl DeskService {
             .await?;
         let require_gh = require_github_verified_quorum();
         for r in pv_rows {
+            let c_id = r.get_str("contributor_id");
+            let vh = r.get_str("verifier_handle");
+            let marker_handle = if !c_id.is_empty() {
+                c_id.clone()
+            } else {
+                vh.clone()
+            };
             if r.get_bool("is_stale") {
-                // Stale pre-correction votes do not restrict post-correction harness/model diversity,
-                // EXCEPT the exact prior contributor cannot reclaim/re-insert due to UNIQUE(finding_id, contributor_id).
-                let c_id = r.get_str("contributor_id");
-                let vh = r.get_str("verifier_handle");
-                let marker_handle = if !c_id.is_empty() { c_id } else { vh };
+                // Stale pre-correction votes enforce handle-only uniqueness (quorum.rs skips
+                // pairwise IP/GitHub/harness/model checks for `stale_peer_verification` — HD-01/HC-01).
                 if !marker_handle.is_empty() {
                     existing.push(ParticipantIdentity {
                         source_label: "stale_peer_verification".to_string(),
@@ -927,24 +1017,28 @@ impl DeskService {
                 }
                 continue;
             }
-            if is_unsupported_engine_note(&r.get_str("notes")) {
-                continue;
-            }
-            // Votes excluded from quorum due to missing GitHub verification must not block
-            // replacement reviewers' harness/model diversity (D-61).
-            if require_gh && !r.get_bool("github_verified") {
+            if is_unsupported_engine_note(&r.get_str("notes"))
+                || (require_gh && !r.get_bool("github_verified"))
+            {
+                // Votes excluded from quorum (unsupported engine / unverified GitHub) must not block
+                // replacement reviewers' harness/model/IP diversity (D-61), EXCEPT the exact prior
+                // contributor handle cannot re-claim/re-insert due to UNIQUE(finding_id, contributor_id) (HD-12).
+                if !marker_handle.is_empty() {
+                    existing.push(ParticipantIdentity {
+                        source_label: "excluded_peer_verification".to_string(),
+                        handle: marker_handle,
+                        coding_agent: String::new(),
+                        coding_agent_model: String::new(),
+                        github_verified: false,
+                        github_user_id: String::new(),
+                        registered_ip_hash: String::new(),
+                    });
+                }
                 continue;
             }
             existing.push(ParticipantIdentity {
                 source_label: "peer_verification".to_string(),
-                handle: {
-                    let c = r.get_str("contributor_id");
-                    if c.is_empty() {
-                        r.get_str("verifier_handle")
-                    } else {
-                        c
-                    }
-                },
+                handle: marker_handle,
                 coding_agent: r.get_str("coding_agent"),
                 coding_agent_model: r.get_str("coding_agent_model"),
                 github_verified: r.get_bool("github_verified"),
@@ -1195,23 +1289,11 @@ impl DeskService {
         params: ClaimParams,
         opts: ClaimFilterOptions,
     ) -> Result<Option<Value>, HubError> {
-        let agent = self
+        let agent_pre = self
             .authenticate_agent(params.token.as_deref(), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
-        let aid = agent.get_str("id");
-        let handle = agent.get_str("handle");
-        let coding_agent = agent.get_str("coding_agent");
-        let coding_agent_model = agent.get_str("coding_agent_model");
-        let candidate_id = ParticipantIdentity {
-            source_label: "candidate".into(),
-            handle: handle.clone(),
-            coding_agent: coding_agent.clone(),
-            coding_agent_model: coding_agent_model.clone(),
-            github_verified: agent.get_bool("github_verified"),
-            github_user_id: agent.get_str("github_user_id"),
-            registered_ip_hash: agent.get_str("registered_ip_hash"),
-        };
+        let aid = agent_pre.get_str("id");
 
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
@@ -1259,25 +1341,50 @@ impl DeskService {
             || params
                 .methodology_rulesets
                 .as_ref()
-                .and_then(|m| m.get("*"))
+                .and_then(|m| lookup_methodology_ruleset(m, "*"))
                 .is_some_and(|v| v.eq_ignore_ascii_case("allow_legacy"));
 
         // Open with bump_generation=false and mark_mutated() ONLY if leases are reclaimed or claimed (D-101).
         let mut tx = self.db.tx_no_bump().await?;
-        let reclaimed = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
-        if reclaimed > 0 {
+        let reclaimed_global = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
+        if reclaimed_global > 0 {
             tx.mark_mutated();
         }
 
-        // Serialize concurrent claims (including idempotent request_id retries) by the same agent
-        // on PostgreSQL BEFORE checking claim_request_id so concurrent retries always replay cleanly (D-62).
-        if tx.is_postgres() {
-            let _ = tx
-                .query_opt(
-                    "SELECT id FROM agents WHERE id = ? FOR UPDATE",
-                    &[DbValue::from(aid.as_str())],
-                )
-                .await?;
+        // HD-06: Lock and re-fetch agent row INSIDE tx (`agents -> findings -> tasks` lock order)
+        // so concurrently revoked agents are never resurrected and concurrent attribution updates
+        // are serialized cleanly before eligibility and lease_attributions snapshotting.
+        let agent_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(agent) = tx
+            .query_opt(
+                &format!("SELECT * FROM agents WHERE id = ?{agent_lock}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        let handle = agent.get_str("handle");
+        let coding_agent = agent.get_str("coding_agent");
+        let coding_agent_model = agent.get_str("coding_agent_model");
+        let candidate_id = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: handle.clone(),
+            coding_agent: coding_agent.clone(),
+            coding_agent_model: coding_agent_model.clone(),
+            github_verified: agent.get_bool("github_verified"),
+            github_user_id: agent.get_str("github_user_id"),
+            registered_ip_hash: agent.get_str("registered_ip_hash"),
+        };
+
+        // HD-18: Unconditionally reclaim ALL expired leases belonging to this agent so an expired
+        // backlog > 100 globally cannot trigger 500 unique-index violations on uq_tasks_*.
+        let reclaimed_self = Self::reclaim_expired_for_agent_on_tx(&mut tx, &aid, &now).await?;
+        if reclaimed_self > 0 {
+            tx.mark_mutated();
         }
 
         // 1. Idempotent claim replay via request_id (only if lease is still unexpired)
@@ -1342,13 +1449,14 @@ impl DeskService {
         if let Some(ref raw_tid) = params.task_id {
             let clean_tid = raw_tid.trim();
             let prefixed = project_task_id(clean_tid);
-            let cand = tx
+            // HD-05: Peek unlocked first so we lock `findings` BEFORE `tasks` (`agents -> findings -> tasks`).
+            let peek = tx
                 .query_opt(
                     &format!(
-                        "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                        "SELECT t.id, t.task_type, t.target_finding_id FROM tasks t JOIN missions m ON m.id = t.mission_id \
                          WHERE (t.id = ? OR t.id = ?) AND t.status = 'queued' AND m.status = 'active' \
                          AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
-                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
+                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
                     ),
                     &[
                         DbValue::from(clean_tid),
@@ -1357,59 +1465,87 @@ impl DeskService {
                     ],
                 )
                 .await?;
-            if let Some(row) = cand {
-                // Enforce preferred_mission, max_estimated_tokens, and mode on explicit task_id claims (D-60).
-                if let Some(ref slug) = preferred_slug {
-                    if row.get_str("mission_slug") != *slug {
-                        return Err(HubError::conflict(format!(
-                            "Task '{}' belongs to project '{}', which does not match requested project '{slug}'.",
-                            row.get_str("id"),
-                            row.get_str("mission_slug")
-                        )));
+            if let Some(p_row) = peek {
+                let p_tid = p_row.get_str("id");
+                if tx.is_postgres()
+                    && p_row
+                        .get_str("task_type")
+                        .eq_ignore_ascii_case("peer_verify")
+                {
+                    if let Some(fid) = p_row.get_opt_str("target_finding_id") {
+                        let _ = tx
+                            .query_opt(
+                                "SELECT id FROM findings WHERE id = ? FOR UPDATE",
+                                &[DbValue::from(fid.as_str())],
+                            )
+                            .await?;
                     }
                 }
-                if let Some(max_tok) = params.max_estimated_tokens {
-                    if let Some(est) = row.get_opt_i64("estimated_tokens") {
-                        if est > max_tok {
+                let cand = tx
+                    .query_opt(
+                        &format!(
+                            "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                             WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
+                             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
+                        ),
+                        &[DbValue::from(p_tid.as_str()), DbValue::from(now.as_str())],
+                    )
+                    .await?;
+                if let Some(row) = cand {
+                    // Enforce preferred_mission, max_estimated_tokens, and mode on explicit task_id claims (D-60).
+                    if let Some(ref slug) = preferred_slug {
+                        if row.get_str("mission_slug") != *slug {
                             return Err(HubError::conflict(format!(
-                                "Task '{}' estimated_tokens ({est}) exceeds requested max_estimated_tokens ({max_tok}).",
-                                row.get_str("id")
+                                "Task '{}' belongs to project '{}', which does not match requested project '{slug}'.",
+                                row.get_str("id"),
+                                row.get_str("mission_slug")
                             )));
                         }
                     }
-                }
-                let row_ttype = row.get_str("task_type").to_ascii_lowercase();
-                if mode == "verify" && row_ttype != "peer_verify" {
-                    return Err(HubError::conflict(format!(
-                        "Task '{}' is not a peer_verify task (requested mode='verify').",
-                        row.get_str("id")
-                    )));
-                }
-                if mode == "investigate" && row_ttype == "peer_verify" {
-                    return Err(HubError::conflict(format!(
-                        "Task '{}' is a peer_verify task (requested mode='investigate').",
-                        row.get_str("id")
-                    )));
-                }
-                if Self::task_eligible_for_claim(
-                    &mut tx,
-                    &row,
-                    &candidate_id,
-                    &params,
-                    allowed_methods.as_ref(),
-                    allowed_types.as_ref(),
-                    review_filter.as_deref(),
-                    &opts,
-                    allow_legacy_ruleset,
-                )
-                .await?
-                {
-                    chosen = Some(row);
-                } else {
-                    return Err(HubError::conflict(format!(
-                        "Agent '{handle}' is not eligible to claim task '{}' (independence, capability, or ruleset constraint).",
-                        row.get_str("id")
-                    )));
+                    if let Some(max_tok) = params.max_estimated_tokens {
+                        if let Some(est) = row.get_opt_i64("estimated_tokens") {
+                            if est > max_tok {
+                                return Err(HubError::conflict(format!(
+                                    "Task '{}' estimated_tokens ({est}) exceeds requested max_estimated_tokens ({max_tok}).",
+                                    row.get_str("id")
+                                )));
+                            }
+                        }
+                    }
+                    let row_ttype = row.get_str("task_type").to_ascii_lowercase();
+                    if mode == "verify" && row_ttype != "peer_verify" {
+                        return Err(HubError::conflict(format!(
+                            "Task '{}' is not a peer_verify task (requested mode='verify').",
+                            row.get_str("id")
+                        )));
+                    }
+                    if mode == "investigate" && row_ttype == "peer_verify" {
+                        return Err(HubError::conflict(format!(
+                            "Task '{}' is a peer_verify task (requested mode='investigate').",
+                            row.get_str("id")
+                        )));
+                    }
+                    if Self::task_eligible_for_claim(
+                        &mut tx,
+                        &row,
+                        &candidate_id,
+                        &params,
+                        allowed_methods.as_ref(),
+                        allowed_types.as_ref(),
+                        review_filter.as_deref(),
+                        &opts,
+                        allow_legacy_ruleset,
+                    )
+                    .await?
+                    {
+                        chosen = Some(row);
+                    } else {
+                        return Err(HubError::conflict(format!(
+                            "Agent '{handle}' is not eligible to claim task '{}' (independence, capability, or ruleset constraint).",
+                            row.get_str("id")
+                        )));
+                    }
                 }
             }
         } else {
@@ -1488,16 +1624,29 @@ impl DeskService {
                     if methods.is_empty() {
                         continue 'phases;
                     }
-                    let mut sorted_methods: Vec<&String> = methods.iter().collect();
-                    sorted_methods.sort();
-                    let ph = vec!["?"; sorted_methods.len()].join(", ");
-                    base_sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({ph})"));
-                    for m in sorted_methods {
-                        base_params.push(DbValue::from(m.as_str()));
+                    if !methods.iter().any(|m| m.trim() == "*") {
+                        let mut sorted_methods: Vec<String> = methods
+                            .iter()
+                            .map(|m| m.trim().to_ascii_uppercase())
+                            .filter(|m| !m.is_empty())
+                            .collect();
+                        sorted_methods.sort();
+                        sorted_methods.dedup();
+                        if sorted_methods.is_empty() {
+                            continue 'phases;
+                        }
+                        let ph = vec!["?"; sorted_methods.len()].join(", ");
+                        base_sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({ph})"));
+                        for m in sorted_methods {
+                            base_params.push(DbValue::from(m));
+                        }
                     }
                 }
 
                 // Keyset cursor pagination past ineligible candidates without quadratic OFFSET scans (F130).
+                // HD-05: Scan candidate batches UNLOCKED so rejected/unchosen rows never hold PostgreSQL
+                // row locks (preventing 204 starvation) and lock `findings` BEFORE locking only the single
+                // chosen `tasks` row (`agents -> findings -> tasks` lock order, eliminating 40P01 deadlocks).
                 let mut cursor: Option<(i64, String, String, String)> = None;
                 for _ in 0..MAX_CLAIM_SCAN_BATCHES {
                     let mut qparams = base_params.clone();
@@ -1520,20 +1669,22 @@ impl DeskService {
                     };
                     qparams.push(DbValue::Int(CLAIM_BATCH_SIZE as i64));
                     let sql = format!(
-                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ?{lock_clause}"
+                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ?"
                     );
 
                     let candidates = tx.query_all(&sql, &qparams).await?;
                     let fetched_len = candidates.len();
                     let mut next_cursor: Option<(i64, String, String, String)> = None;
                     for row in candidates {
+                        let cand_tid = row.get_str("id");
                         next_cursor = Some((
                             row.get_i64("_claim_sort_prio"),
                             row.get_str("_claim_sort_avail"),
                             row.get_str("created_at"),
-                            row.get_str("id"),
+                            cand_tid.clone(),
                         ));
-                        if Self::task_eligible_for_claim(
+                        // Fast unlocked pre-check
+                        if !Self::task_eligible_for_claim(
                             &mut tx,
                             &row,
                             &candidate_id,
@@ -1546,6 +1697,52 @@ impl DeskService {
                         )
                         .await?
                         {
+                            continue;
+                        }
+                        if tx.is_postgres() {
+                            // Lock `findings` FIRST (if peer_verify), THEN lock ONLY this single task row.
+                            if row.get_str("task_type").eq_ignore_ascii_case("peer_verify") {
+                                if let Some(fid) = row.get_opt_str("target_finding_id") {
+                                    let _ = tx
+                                        .query_opt(
+                                            "SELECT id FROM findings WHERE id = ? FOR UPDATE",
+                                            &[DbValue::from(fid.as_str())],
+                                        )
+                                        .await?;
+                                }
+                            }
+                            let locked_opt = tx
+                                .query_opt(
+                                    &format!(
+                                        "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                                         WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
+                                         AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
+                                    ),
+                                    &[DbValue::from(cand_tid.as_str()), DbValue::from(now.as_str())],
+                                )
+                                .await?;
+                            let Some(locked_row) = locked_opt else {
+                                continue;
+                            };
+                            // Re-verify eligibility under the acquired locks before claiming.
+                            if Self::task_eligible_for_claim(
+                                &mut tx,
+                                &locked_row,
+                                &candidate_id,
+                                &params,
+                                allowed_methods.as_ref(),
+                                allowed_types.as_ref(),
+                                review_filter.as_deref(),
+                                &opts,
+                                allow_legacy_ruleset,
+                            )
+                            .await?
+                            {
+                                chosen = Some(locked_row);
+                                break 'phases;
+                            }
+                        } else {
                             chosen = Some(row);
                             break 'phases;
                         }
@@ -1609,15 +1806,20 @@ impl DeskService {
         )
         .await?;
 
-        tx.execute(
-            "UPDATE agents SET status = 'active', current_task_id = ?, last_heartbeat_at = ? WHERE id = ?",
-            &[
-                DbValue::from(tid.as_str()),
-                DbValue::from(now.as_str()),
-                DbValue::from(aid.as_str()),
-            ],
-        )
-        .await?;
+        let agent_updated = tx
+            .execute(
+                "UPDATE agents SET status = 'active', current_task_id = ?, last_heartbeat_at = ? \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                &[
+                    DbValue::from(tid.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        if agent_updated == 0 {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
 
         let (fdet, parent_payload) = if let Some(fid) = task_row.get_opt_str("target_finding_id") {
             Self::fetch_finding_and_parent_payload_on_tx(&mut tx, &fid).await?
@@ -1693,7 +1895,10 @@ impl DeskService {
             opts.primary_methodologies.as_ref().or(allowed_methods)
         };
         if let Some(methods) = eff_methods {
-            if !methods.contains(&method) {
+            if !methods.iter().any(|m| {
+                let t = m.trim();
+                t == "*" || t.eq_ignore_ascii_case(&method)
+            }) {
                 return Ok(false);
             }
         }
@@ -1754,19 +1959,9 @@ impl DeskService {
                 }
             }
             if let Some(fid) = row.get_opt_str("target_finding_id") {
-                // Serialize concurrent peer_verify claims targeting the same finding so two same-harness
-                // agents cannot both pass pairwise independence simultaneously on PostgreSQL (M-N1).
-                if tx.is_postgres() {
-                    let _ = tx
-                        .query_opt(
-                            "SELECT id FROM findings WHERE id = ? FOR UPDATE",
-                            &[DbValue::from(fid.as_str())],
-                        )
-                        .await?;
-                }
                 if !allow_legacy_ruleset {
                     if let Some(rulesets) = &params.methodology_rulesets {
-                        if let Some(expected_rs) = rulesets.get(&method) {
+                        if let Some(expected_rs) = lookup_methodology_ruleset(rulesets, &method) {
                             if let Some(frow) = tx
                                 .query_opt(
                                     "SELECT ruleset_version FROM findings WHERE id = ?",
@@ -1777,7 +1972,7 @@ impl DeskService {
                                 let f_rs = frow.get_str("ruleset_version");
                                 if !f_rs.is_empty()
                                     && !expected_rs.is_empty()
-                                    && f_rs != *expected_rs
+                                    && f_rs != expected_rs
                                 {
                                     return Ok(false);
                                 }
@@ -2111,6 +2306,21 @@ impl DeskService {
         let mut tx = self.db.tx_with_bump(should_bump).await?;
 
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        // HD-06: Lock `agents` FIRST (`agents -> tasks`) and reject concurrently revoked agents.
+        let Some(fresh_agent) = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fresh_agent.get_str("status") == "revoked"
+            || fresh_agent.get_opt_str("revoked_at").is_some()
+        {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
         let Some(task) = tx
             .query_opt(
                 &format!("SELECT * FROM tasks WHERE lease_id = ? LIMIT 1{lock_clause}"),
@@ -2166,11 +2376,16 @@ impl DeskService {
                 "Lease '{lease_id}' is no longer active."
             )));
         }
-        tx.execute(
-            "UPDATE agents SET status = 'active', last_heartbeat_at = ? WHERE id = ?",
-            &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
-        )
-        .await?;
+        let agent_hb_updated = tx
+            .execute(
+                "UPDATE agents SET status = 'active', last_heartbeat_at = ? \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+            )
+            .await?;
+        if agent_hb_updated == 0 {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
 
         if !clean_whisper.is_empty() {
             let wid = format!("wh-{}", rand_hex(6));
@@ -2247,6 +2462,21 @@ impl DeskService {
 
         let mut tx = self.db.tx().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        // HD-06: Lock `agents` FIRST (`agents -> tasks`) and reject concurrently revoked agents.
+        let Some(fresh_agent) = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fresh_agent.get_str("status") == "revoked"
+            || fresh_agent.get_opt_str("revoked_at").is_some()
+        {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
         let Some(task) = tx
             .query_opt(
                 &format!("SELECT * FROM tasks WHERE lease_id = ? LIMIT 1{lock_clause}"),

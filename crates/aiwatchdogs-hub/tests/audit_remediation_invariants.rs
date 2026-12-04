@@ -142,8 +142,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
                 "official_publisher": "Ministry of Finance",
                 "source_landing_page": landing_url,
                 "context": {
-                    "pages": [2],
-                    "union_budget": {"financial_year": "2024-25", "demand_no": 87}
+                    "pages": [2]
                 }
             }
         }]

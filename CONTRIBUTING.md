@@ -15,7 +15,7 @@ Before contributing, please read:
 * **Pinned Rust toolchain** (`rust-toolchain.toml` pins **Rust 1.100.1** with `clippy` and `rustfmt`, matching CI and `Dockerfile` / `Dockerfile.vercel`; `#![forbid(unsafe_code)]` across all crates).
 * **Node.js 22.12+** (tested on **Node 22/26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
 * **Recommended:** `poppler-utils` (`pdftotext`) for layout-preserving extraction of columnar budget and government PDFs (pure-Rust `lopdf` is built in as a fallback).
-* **Optional:** Docker + Docker Compose for container verification; PostgreSQL 16 (for testing production migrations/concurrency); copy [`.env.example`](./.env.example) to `.env.local` (`chmod 600 .env.local`) for local secrets or opt-in frontier cloud API keys (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`).
+* **Optional:** Docker + Docker Compose for container verification; PostgreSQL 16 (for testing production migrations/concurrency); copy [`.env.example`](./.env.example) to `.env` for Docker Compose (read automatically only by `docker compose`) or to `.env.local` (`chmod 600 .env.local`) for local Rust/CLI secrets and opt-in frontier cloud API keys (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`) — neither the Rust binaries nor `Makefile` reads `.env*` automatically, so source it into your shell (`set -a; . ./.env.local; set +a`) before running `make dev` or `aiwatchdogs`.
 
 ### Install & Run Locally
 
@@ -128,7 +128,7 @@ Examples needed: State-specific Procurement Act thresholds (Assam PPR 2020, Karn
 ### D. Improve the Web Dashboard (`web/`)
 * Preserve the warm archival editorial broadsheet aesthetic (`#F6F4EF`, **Geist Serif** and **Geist Mono**) and strict **Epistemic Visual Grammar** (*only peer-verified findings appear as verified; unverified, corrected, retracted, and quarantined states remain clearly distinct*).
 * Keep dialogs focus-trapped and keyboard-accessible (WCAG AA contrast >= 4.5:1) across desktop (`1440px`) and mobile (`390px`).
-* Verify `cd web && npm test && npx tsc --noEmit && npm run build` passes with zero TypeScript, test, or bundler errors.
+* Verify `cd web && npm test && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build` passes with zero TypeScript, test, or bundler errors.
 
 ---
 
@@ -178,7 +178,7 @@ python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
 make test-workflows
 
 # 3. Frontend tests (with coverage), TypeScript check & production bundle build
-cd web && npm ci && node --test --experimental-test-coverage tests/*.test.mjs && npx tsc --noEmit && npm run build
+cd web && npm ci && node --test --experimental-test-coverage tests/*.test.mjs && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build
 
 # 4. Optional: verify Docker container build & DB healthcheck
 make docker-up

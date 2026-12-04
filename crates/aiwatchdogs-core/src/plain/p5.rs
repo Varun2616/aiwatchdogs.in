@@ -135,7 +135,15 @@ fn signals(finding: &Value) -> HashSet<&'static str> {
             .to_ascii_uppercase()
             .as_str()
         {
-            "P5-CONCENTRATION-OVERCROWDING" | "P5-HIGH-CONCENTRATION" => {
+            "P5-CONCENTRATION-OVERCROWDING" => {
+                out.insert(SHARE);
+                out.insert(CROWDED);
+            }
+            "P5-CONCENTRATION-UNDERSTAFFING" => {
+                out.insert(SHARE);
+                out.insert(GOV);
+            }
+            "P5-HIGH-CONCENTRATION" => {
                 out.insert(SHARE);
             }
             "P5-SEVERE-OVERCROWDING" => {

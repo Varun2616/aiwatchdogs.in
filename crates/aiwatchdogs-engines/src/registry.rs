@@ -12,10 +12,10 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use aiwatchdogs_core::models::{AuditLead, Citation, EngineRunResult};
+use aiwatchdogs_core::models::{AuditLead, Citation, EngineRunResult, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
-    compute_sha256, lint_lead_neutrality, scrub_pii, scrub_pii_in_value,
+    compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii, scrub_pii_in_value,
 };
 
 use crate::{
@@ -55,12 +55,13 @@ const NON_RULE_CONTEXT_KEYS: &[&str] = &[
     "official_publisher",
     "source_landing_page",
     "mirror_name",
+    "mirror_catalog_url",
     "retrieval_url",
     "allow_local_files",
     "as_of_date",
 ];
 
-const CITATION_SECONDARY_URL_METHODS: &[&str] = &["UB1", "P6", "P7", "P8", "P9", "P10"];
+const CITATION_SECONDARY_URL_METHODS: &[&str] = &["P1", "UB1", "P6", "P7", "P8", "P9", "P10"];
 
 const STRIPPED_ENGINE_CTX_KEYS: &[&str] = &[
     "allow_local_files",
@@ -452,6 +453,105 @@ pub fn get_engine_fingerprint(
     Ok(Value::Object(core_map))
 }
 
+/// Build the canonical task fingerprint/execution context from a task `payload` object.
+///
+/// Mirrors `aiwatchdogs_cli::runner::build_task_context` for rule-affecting keys so
+/// `reproduce_suite`, `get_engine_script_hash`, and live CLI `run_engine` compute identical
+/// `script_hash` values across every manifest task:
+/// 1. Starts from `payload.context` (excluding runner-stripped non-rule transport/limit keys).
+/// 2. Promotes non-null top-level `AUDIT_CONTEXT_FIELDS` from `payload.audit_context_fields`
+///    (or `payload` directly) when absent from `payload.context`.
+/// 3. Clamps `max_rows` (`1..=50_000`) and `max_leads` (`1..=50`) identically to `runner`.
+pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value> {
+    let mut ctx = Map::new();
+    let Some(payload_obj) = payload.as_object() else {
+        return ctx;
+    };
+
+    if let Some(nested) = payload_obj.get("context").and_then(Value::as_object) {
+        for (k, v) in nested {
+            if !STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
+                && !NON_RULE_CONTEXT_KEYS.contains(&k.as_str())
+            {
+                ctx.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let inputs = payload_obj
+        .get("audit_context_fields")
+        .and_then(Value::as_object)
+        .unwrap_or(payload_obj);
+    for &key in AUDIT_CONTEXT_FIELDS {
+        if STRIPPED_ENGINE_CTX_KEYS.contains(&key) || NON_RULE_CONTEXT_KEYS.contains(&key) {
+            continue;
+        }
+        if let Some(v) = inputs.get(key).filter(|val| !val.is_null()) {
+            if !ctx.contains_key(key) {
+                ctx.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+
+    if let Some(raw_rows) = ctx.get("max_rows").cloned() {
+        let parsed = match raw_rows {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_rows".to_string(), Value::from(n.clamp(1, 50_000)));
+        } else {
+            ctx.remove("max_rows");
+        }
+    }
+    if let Some(raw_leads) = ctx.get("max_leads").cloned() {
+        let parsed = match raw_leads {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_leads".to_string(), Value::from(n.clamp(1, 50)));
+        } else {
+            ctx.remove("max_leads");
+        }
+    }
+
+    ctx
+}
+
+fn scan_value_forbidden_terms(val: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                for term in scan_forbidden_terms(s) {
+                    out.push(format!("{path}: forbidden term '{term}'"));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                scan_value_forbidden_terms(item, &format!("{path}[{idx}]"), depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !k.trim().is_empty() {
+                    for term in scan_forbidden_terms(k) {
+                        out.push(format!("{path}.{k}: forbidden key term '{term}'"));
+                    }
+                }
+                scan_value_forbidden_terms(v, &format!("{path}.{k}"), depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Compute the deterministic combined SHA-256 script/config fingerprint for a methodology engine.
 pub fn get_engine_script_hash(code: &str, ctx: &Context) -> Result<String, EngineError> {
     let manifest = get_engine_fingerprint(code, ctx, None)?;
@@ -512,7 +612,16 @@ fn sanitize_and_lint_lead(
     let mut extra_fields: Vec<(&str, &str)> = vec![
         ("entity_name", lead.entity_name.as_str()),
         ("suggested_authority", lead.suggested_authority.as_str()),
+        ("rule_triggered", lead.rule_triggered.as_str()),
     ];
+    if let Some(ed) = lead
+        .editorial_interpretation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("editorial_interpretation", ed));
+    }
     if !citation_excerpts.trim().is_empty() {
         extra_fields.push(("citations.excerpt", citation_excerpts.as_str()));
     }
@@ -523,10 +632,17 @@ fn sanitize_and_lint_lead(
         &lead.benign_explanations,
         Some(&extra_fields),
     );
-    if !lint.passed {
+    let mut violations = lint.violations;
+    scan_value_forbidden_terms(
+        &Value::Object(lead.anomaly_metrics.clone()),
+        "anomaly_metrics",
+        0,
+        &mut violations,
+    );
+    if !violations.is_empty() {
         return Err(EngineError::InvalidContext(format!(
             "Engine {} emitted lead failing neutrality lint: {:?}",
-            lead.methodology_code, lint.violations
+            lead.methodology_code, violations
         )));
     }
 
@@ -761,5 +877,150 @@ mod tests {
         assert_eq!(conn_sha, aiwatchdogs_connectors::source_fingerprint());
         assert_eq!(core_sha.len(), 64);
         assert_eq!(conn_sha.len(), 64);
+    }
+
+    #[test]
+    fn ec04_sanitize_and_lint_lead_blocks_rule_editorial_and_metrics_forbidden_terms() {
+        let base = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            ..Default::default()
+        };
+
+        let mut bad_rule = base.clone();
+        bad_rule.rule_triggered = "CCI Bid-Rigging Indicators".into();
+        assert!(
+            sanitize_and_lint_lead(bad_rule, "M3-2026.12-v4").is_err(),
+            "rule_triggered with forbidden term must fail lint"
+        );
+
+        let mut bad_ed = base.clone();
+        bad_ed.editorial_interpretation = Some("Indicates a corrupt scheme".into());
+        assert!(
+            sanitize_and_lint_lead(bad_ed, "M3-2026.12-v4").is_err(),
+            "editorial_interpretation with forbidden term must fail lint"
+        );
+
+        let mut bad_metric_val = base.clone();
+        bad_metric_val
+            .anomaly_metrics
+            .insert("note".into(), json!({"nested": ["siphoned funds"]}));
+        assert!(
+            sanitize_and_lint_lead(bad_metric_val, "M3-2026.12-v4").is_err(),
+            "nested anomaly_metrics string with forbidden term must fail lint"
+        );
+
+        let mut bad_metric_key = base;
+        bad_metric_key
+            .anomaly_metrics
+            .insert("bribe_indicator".into(), json!(1.0));
+        assert!(
+            sanitize_and_lint_lead(bad_metric_key, "M3-2026.12-v4").is_err(),
+            "anomaly_metrics key with forbidden term must fail lint"
+        );
+    }
+
+    #[test]
+    fn ec10_ve01_build_canonical_fingerprint_context_matches_runner_rules() {
+        let payload = json!({
+            "fiscal_year": "FY2024-25",
+            "jurisdiction": "Union of India",
+            "max_rows": 999_999,
+            "context": {
+                "expected_sha256": "a".repeat(64),
+                "dataset_url": "https://data.gov.in/x.csv",
+                "mirror_catalog_url": "https://raw.githubusercontent.com/org/repo/sha/cat.json",
+                "as_of_date": "2026-12-01",
+                "secondary_path": "/tmp/evil",
+                "max_leads": 0,
+                "threshold_pct": 15.0
+            }
+        });
+        let ctx = build_canonical_fingerprint_context(&payload);
+        assert_eq!(ctx.get("fiscal_year"), Some(&json!("FY2024-25")));
+        assert_eq!(ctx.get("jurisdiction"), Some(&json!("Union of India")));
+        assert_eq!(ctx.get("threshold_pct"), Some(&json!(15.0)));
+        assert_eq!(ctx.get("max_rows"), Some(&json!(50_000)));
+        assert_eq!(ctx.get("max_leads"), Some(&json!(1)));
+        for stripped in [
+            "expected_sha256",
+            "dataset_url",
+            "mirror_catalog_url",
+            "as_of_date",
+            "secondary_path",
+        ] {
+            assert!(
+                !ctx.contains_key(stripped),
+                "context key '{stripped}' must be stripped"
+            );
+        }
+
+        // Snapshot audit_context_fields takes precedence over top-level payload
+        let snap_payload = json!({
+            "fiscal_year": "FY2020-21",
+            "audit_context_fields": {
+                "fiscal_year": "FY2025-26",
+                "filter_buyer": "PWD",
+                "jurisdiction": null
+            }
+        });
+        let snap_ctx = build_canonical_fingerprint_context(&snap_payload);
+        assert_eq!(snap_ctx.get("fiscal_year"), Some(&json!("FY2025-26")));
+        assert_eq!(snap_ctx.get("filter_buyer"), Some(&json!("PWD")));
+        assert!(!snap_ctx.contains_key("jurisdiction"));
+    }
+
+    #[test]
+    fn ec17_ve04_p1_preserves_secondary_citation_url() {
+        let pri_sha = "a".repeat(64);
+        let sec_sha = "b".repeat(64);
+        let records: Vec<Record> = serde_json::from_value(json!([
+            {
+                "document": "primary",
+                "page": 1,
+                "raw_text": "MH 2055 State Police 100.00"
+            },
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "MH 2055 State Police 150.00",
+                "source_url": "https://police.gov.in/secondary.pdf",
+                "sha256": sec_sha
+            }
+        ]))
+        .expect("records");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://police.gov.in/primary.pdf",
+            "expected_sha256": pri_sha,
+            "secondary_url": "https://police.gov.in/secondary.pdf",
+            "secondary_expected_sha256": sec_sha,
+            "budget_lines": [{
+                "key": "p1_sec_url",
+                "entity": "State Police",
+                "label": "MH 2055",
+                "unit": "crore",
+                "parts": [
+                    {"document": "primary", "page": 1, "pattern": r"MH 2055 State Police", "values": {"be": 1}},
+                    {"document": "secondary", "page": 1, "pattern": r"MH 2055 State Police", "values": {"re": 1}}
+                ]
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .expect("ctx");
+        let res = run_engine("P1", &records, &ctx).expect("run_engine P1");
+        assert_eq!(res.leads.len(), 1);
+        assert!(
+            res.leads[0]
+                .citations
+                .iter()
+                .any(|c| c.source_url.as_deref() == Some("https://police.gov.in/secondary.pdf")),
+            "P1 citations must preserve secondary_url through registry provenance enforcement: {:?}",
+            res.leads[0].citations
+        );
     }
 }

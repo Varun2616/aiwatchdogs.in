@@ -509,6 +509,76 @@ const CENTRAL_AUTHORITY_CUES: &[&str] = &[
     "delhi development authority",
     "krishna river management board",
     "krishna water disputes tribunal",
+    // Major Union constitutional, judicial, statutory, regulatory, and research bodies
+    "supreme court of india",
+    "supreme court",
+    "central board of secondary education",
+    "cbse",
+    "national human rights commission",
+    "nhrc",
+    "university grants commission",
+    "ugc",
+    "all india council for technical education",
+    "aicte",
+    "all india institute of medical sciences",
+    "aiims",
+    "central bureau of investigation",
+    "cbi",
+    "enforcement directorate",
+    "directorate of enforcement",
+    "central vigilance commission",
+    "cvc",
+    "niti aayog",
+    "unique identification authority",
+    "uidai",
+    "employees' provident fund",
+    "employees provident fund",
+    "epfo",
+    "telecom regulatory authority of india",
+    "trai",
+    "indian council of medical research",
+    "icmr",
+    "indian space research organisation",
+    "indian space research organization",
+    "isro",
+    "defence research and development organisation",
+    "defence research and development organization",
+    "drdo",
+    "central board of direct taxes",
+    "cbdt",
+    "central board of indirect taxes",
+    "cbic",
+    "central information commission",
+    "competition commission of india",
+    "insolvency and bankruptcy board",
+    "ibbi",
+    "insurance regulatory and development authority",
+    "irdai",
+    "pension fund regulatory and development authority",
+    "pfrda",
+    "central pollution control board",
+    "cpcb",
+    "national green tribunal",
+    "ngt",
+    "national commission for women",
+    "national commission for scheduled castes",
+    "national commission for scheduled tribes",
+    "national commission for protection of child rights",
+    "national highways and infrastructure development",
+    "nhidcl",
+    "indian railways",
+    "railway board",
+    "national medical commission",
+    "indian institute of technology",
+    "indian institute of management",
+    "national institute of technology",
+    "central university of ",
+    "bureau of indian standards",
+    "food safety and standards authority",
+    "fssai",
+    "national investigation agency",
+    "central electricity authority",
+    "central water commission",
 ];
 
 const EXPLICIT_UNION_JURISDICTION_VALUES: &[&str] =
@@ -573,7 +643,17 @@ fn govt_of_re() -> &'static Regex {
 
 fn ctrl_chars_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\x00-\x1f\x7f]+").expect("valid ctrl_chars_re"))
+    RE.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}]+").expect("valid ctrl_chars_re"))
+}
+
+fn trailing_new_delhi_hq_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:,\s*new\s+delhi(?:\s*[-–]?\s*\d{6})?|\(\s*new\s+delhi(?:\s*[-–]?\s*\d{6})?\s*\))\s*\z",
+        )
+        .expect("valid trailing_new_delhi_hq_re")
+    })
 }
 
 fn ws_re() -> &'static Regex {
@@ -665,7 +745,7 @@ fn format_commas_u64(n: u64) -> String {
 /// Format an INR amount, rounding BEFORE unit-boundary selection so `9_999_999.99`
 /// renders as `"INR 1.00 crore"` (never `"INR 100.00 lakh"`).
 pub fn format_inr(amount: f64) -> String {
-    if !amount.is_finite() || amount <= 0.0 {
+    if !amount.is_finite() || amount < 0.5 {
         return "recorded public outlay".to_string();
     }
     let lakh_rounded_2 = ((amount / 100_000.0) * 100.0).round() / 100.0;
@@ -710,6 +790,25 @@ enum MatchedRegion {
     Unknown(String),
 }
 
+fn strip_new_delhi_hq_suffix(lower: &str) -> String {
+    if lower.contains("nct of delhi")
+        || lower.contains("gnctd")
+        || lower.contains("government of delhi")
+        || lower.contains("govt. of delhi")
+        || lower.contains("govt of delhi")
+        || lower.contains("delhi government")
+    {
+        return lower.to_string();
+    }
+    let stripped = trailing_new_delhi_hq_re().replace(lower, "");
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        lower.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn match_region(text: &str) -> Option<MatchedRegion> {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -724,8 +823,9 @@ fn match_region(text: &str) -> Option<MatchedRegion> {
             return Some(MatchedRegion::Known(info));
         }
     }
+    let effective = strip_new_delhi_hq_suffix(&lower);
     for (alias, idx) in sorted_aliases() {
-        if contains_letter_bounded(&lower, alias) {
+        if contains_letter_bounded(&effective, alias) {
             return Some(MatchedRegion::Known(&STATE_RTI_REGISTRY[*idx]));
         }
     }
@@ -761,7 +861,13 @@ fn match_region(text: &str) -> Option<MatchedRegion> {
 
 fn is_central_authority_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    CENTRAL_AUTHORITY_CUES.iter().any(|cue| lower.contains(cue))
+    CENTRAL_AUTHORITY_CUES.iter().any(|&cue| {
+        if cue.ends_with(' ') {
+            lower.contains(cue)
+        } else {
+            contains_letter_bounded(&lower, cue)
+        }
+    })
 }
 
 fn is_local_or_state_authority_text(text: &str) -> bool {
@@ -878,8 +984,12 @@ pub fn resolve_rti_jurisdiction_with_authority(
     // 2. Check finding jurisdiction and authority/entity cues if not resolved by override.
     if !explicit_central && region.is_none() {
         let jur_lower = raw_jurisdiction.to_ascii_lowercase();
+        let explicit_central_authority = (!suggested_text.is_empty()
+            && is_central_authority_text(suggested_text))
+            || (suggested_text.is_empty() && is_central_authority_text(entity_text));
         if EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
             || jur_lower.starts_with("union of india (")
+            || explicit_central_authority
         {
             explicit_central = true;
         } else if (jur_lower.starts_with("state:") || jur_lower.starts_with("ut:"))
@@ -1129,7 +1239,112 @@ fn methodology_records(code: &str) -> Vec<String> {
 }
 
 fn contains_any_cue(haystack: &str, cues: &[&str]) -> bool {
-    cues.iter().any(|c| haystack.contains(c))
+    cues.iter().any(|c| contains_letter_bounded(haystack, c))
+}
+
+const JUDICIAL_RECORDS: &[&str] = &[
+    "Certified copies of the latest sanctioned strength, working strength, and vacancy statements (court-wise / cadre-wise) for the referenced judicial posts and reporting period.",
+    "Certified copies of pending recruitment, appointment recommendation status abstracts, and court infrastructure / eCourts fund-utilization progress statements held on record (excluding personal data exempt under Section 8(1)(j)).",
+    "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 regarding judicial vacancies, case pendency, and court infrastructure timelines.",
+];
+
+const HIGHER_ED_RECORDS: &[&str] = &[
+    "Certified copies of sanctioned versus filled faculty and teaching staff strength statements (department-wise and category-wise) along with recruitment advertisement status for the referenced institution(s).",
+    "Certified copies of scholarship or fellowship fund-release statements, pending disbursement counts, and recorded administrative reasons for delays for the referenced academic year.",
+    "Certified copies of statutory proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced educational institution or scholarship scheme.",
+];
+
+const HEALTH_RECORDS: &[&str] = &[
+    "Certified copies of sanctioned versus in-position staffing statements for doctors, specialists, and paramedical personnel at the referenced public health facilities or districts.",
+    "Certified copies of National Health Mission (NHM) / health programme fund releases, expenditure statements, and unspent balance reconciliations for the referenced fiscal year.",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding public health staffing and recruitment drives.",
+];
+
+const RTI_COMMISSION_RECORDS: &[&str] = &[
+    "Certified copies of annual RTI statistical returns showing applications received, section-wise rejections, pending first and second appeals, and penalties imposed or recovered under Section 20 for the referenced period.",
+    "Certified copies of Section 4(1)(b) proactive disclosure audit reports and compliance action-taken notes for the referenced public authority.",
+    "Certified copies of published official URLs or archival documents corresponding to the referenced public disclosure records.",
+];
+
+const RAILWAY_RECORDS: &[&str] = &[
+    "Certified copies of sanctioned versus working strength and vacancy statements for safety-category posts across the referenced Railway zone(s) or division(s).",
+    "Certified copies of Rashtriya Rail Sanraksha Kosh (RRSK) / railway safety budget allocations, actual expenditure statements, and unspent balance notes for the referenced fiscal year.",
+    "Certified copies of Commissioner of Railway Safety (CRS) / CAG safety audit Action Taken Notes (ATNs) and safety compliance circulars published under Section 4(1)(b) of the RTI Act, 2005.",
+];
+
+const INFRA_RECORDS: &[&str] = &[
+    "Certified copies of the official project / blackspot inventory, baseline schedule, and latest physical milestone or rectification status report for the referenced corridor or stretch.",
+    "Certified copies of safety audit inspection reports, independent engineer progress abstracts, and revised completion timeline approvals on record.",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 showing sanctioned outlay, releases, and physical progress for the referenced infrastructure works.",
+];
+
+const POLLUTION_RECORDS: &[&str] = &[
+    "Certified copies of environmental compensation / penalty demand registers showing amounts imposed, collected, and pending recovery pursuant to NGT, CPCB, or SPCB directions.",
+    "Certified copies of compliance affidavits, inspection monitoring reports, and enforcement action-taken status filed for the referenced pollution orders.",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding environmental penalty recovery and remediation fund utilization.",
+];
+
+const WRITEOFF_RECORDS: &[&str] = &[
+    "Certified copies of aggregate (institution-level, non-personal) statements of loan write-offs, recoveries against written-off accounts, and IBC resolution realization percentages for the referenced reporting period (excluding third-party borrower data exempt under Section 8(1)(d)/(j)).",
+    "Certified copies of published RBI / IBBI statistical abstracts or parliamentary reply backup tables underlying the referenced aggregate figures.",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding aggregate recovery performance.",
+];
+
+const SEWER_RECORDS: &[&str] = &[
+    "Certified copies of official district/state survey counts of manual scavengers and recorded hazardous sewer/septic-tank cleaning fatalities for the referenced period.",
+    "Certified copies of statutory compensation disbursement status statements and rehabilitation/mechanization scheme expenditure records pursuant to the 2013 Act and Supreme Court directions (with personal PII redacted under Section 8(1)(j)).",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding monitoring committee meetings and compliance reports.",
+];
+
+const SCHEME_CESS_RECORDS: &[&str] = &[
+    "Certified copies of statutory cess, grant, or scheme-wise receipts, transfers, actual beneficiary/project expenditure, and closing unspent balance statements for the referenced period.",
+    "Certified copies of physical progress dashboards, project completion status sheets, and official review meeting minutes explaining delays or under-utilization.",
+    "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced public welfare or urban scheme.",
+];
+
+const CAG_AUDIT_RECORDS: &[&str] = &[
+    "Certified copy of the latest Action Taken Note (ATN) submitted to the Audit Office / APMS addressing the referenced CAG Audit Report paragraph.",
+    "Certified copies of recovery status statements, reconciliation abstracts, or PAC Action Taken Replies (ATRs) held on file for the referenced audit observation.",
+    "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 relating to settlement of the referenced audit paragraph.",
+];
+
+const PROCUREMENT_RECORDS: &[&str] = &[
+    "Certified copies of the tender notice, bid comparative statement, and competent authority sanction or award order for the referenced procurement record.",
+    "Certified copies of Evaluation Committee minutes, audit observations (if any), and payment/reconciliation abstracts on record.",
+    "Certified copies of proactive procurement disclosures published under Section 4(1)(b) of the RTI Act, 2005.",
+];
+
+fn records_for_known_slug(slug: &str) -> Option<&'static [&'static str]> {
+    if slug.is_empty() {
+        return None;
+    }
+    if slug.contains("bench") {
+        Some(JUDICIAL_RECORDS)
+    } else if slug.contains("lecture-hall") {
+        Some(HIGHER_ED_RECORDS)
+    } else if slug.contains("doctor") {
+        Some(HEALTH_RECORDS)
+    } else if slug.contains("right-to-wait") {
+        Some(RTI_COMMISSION_RECORDS)
+    } else if slug.contains("off-the-tracks") {
+        Some(RAILWAY_RECORDS)
+    } else if slug.contains("highway") || slug.contains("black-spot") || slug.contains("metro") {
+        Some(INFRA_RECORDS)
+    } else if slug.contains("fined-on-paper") {
+        Some(POLLUTION_RECORDS)
+    } else if slug.contains("written-off") {
+        Some(WRITEOFF_RECORDS)
+    } else if slug.contains("sewer-death") {
+        Some(SEWER_RECORDS)
+    } else if slug.contains("cess-without-benefit") || slug.contains("smart-on-paper") {
+        Some(SCHEME_CESS_RECORDS)
+    } else if slug.contains("flagged-and-forgotten") {
+        Some(CAG_AUDIT_RECORDS)
+    } else if slug.contains("procurement") {
+        Some(PROCUREMENT_RECORDS)
+    } else {
+        None
+    }
 }
 
 fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<String> {
@@ -1142,6 +1357,10 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         .or_else(|| val_str(finding, "project_slug"))
         .unwrap_or("")
         .to_ascii_lowercase();
+    if let Some(slug_slice) = records_for_known_slug(&slug) {
+        return slug_slice.iter().map(|s| (*s).to_string()).collect();
+    }
+
     let pillar = val_str(finding, "pillar")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -1160,8 +1379,7 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         .to_ascii_lowercase();
     let combined = format!("{slug} {pillar} {title} {summary} {entity} {authority} {rule}");
 
-    let slice: &[&str] = if slug.contains("bench")
-        || pillar == "justice"
+    let slice: &[&str] = if pillar == "justice"
         || contains_any_cue(
             &combined,
             &[
@@ -1177,221 +1395,207 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "ecourts",
                 "collegium",
                 "tribunal",
+                "tribunals",
             ],
         ) {
+        JUDICIAL_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of the latest sanctioned strength, working strength, and vacancy statements (court-wise / cadre-wise) for the referenced judicial posts and reporting period.",
-            "Certified copies of pending recruitment, appointment recommendation status abstracts, and court infrastructure / eCourts fund-utilization progress statements held on record (excluding personal data exempt under Section 8(1)(j)).",
-            "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 regarding judicial vacancies, case pendency, and court infrastructure timelines.",
-        ]
-    } else if slug.contains("lecture-hall")
-        || contains_any_cue(
-            &combined,
-            &[
-                "faculty",
-                "university",
-                "universities",
-                "scholarship",
-                "fellowship",
-                "iit",
-                "nit",
-                "iim",
-                "higher education",
-                "academic",
-            ],
-        )
-    {
+            "faculty",
+            "university",
+            "universities",
+            "scholarship",
+            "scholarships",
+            "fellowship",
+            "fellowships",
+            "iit",
+            "iits",
+            "nit",
+            "nits",
+            "iim",
+            "iims",
+            "higher education",
+            "academic",
+        ],
+    ) {
+        HIGHER_ED_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of sanctioned versus filled faculty and teaching staff strength statements (department-wise and category-wise) along with recruitment advertisement status for the referenced institution(s).",
-            "Certified copies of scholarship or fellowship fund-release statements, pending disbursement counts, and recorded administrative reasons for delays for the referenced academic year.",
-            "Certified copies of statutory proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced educational institution or scholarship scheme.",
-        ]
-    } else if slug.contains("doctor")
-        || contains_any_cue(
-            &combined,
-            &[
-                "doctor",
-                "specialist",
-                "nhm",
-                "national health mission",
-                "hospital",
-                "primary health",
-                "community health",
-                "medical officer",
-                "rural health statistics",
-            ],
-        )
-    {
+            "doctor",
+            "doctors",
+            "specialist",
+            "specialists",
+            "nhm",
+            "national health mission",
+            "hospital",
+            "hospitals",
+            "primary health",
+            "community health",
+            "medical officer",
+            "medical officers",
+            "rural health statistics",
+        ],
+    ) {
+        HEALTH_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of sanctioned versus in-position staffing statements for doctors, specialists, and paramedical personnel at the referenced public health facilities or districts.",
-            "Certified copies of National Health Mission (NHM) / health programme fund releases, expenditure statements, and unspent balance reconciliations for the referenced fiscal year.",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding public health staffing and recruitment drives.",
-        ]
-    } else if slug.contains("right-to-wait")
-        || contains_any_cue(
-            &combined,
-            &[
-                "rti rejection",
-                "information commission",
-                "pending appeal",
-                "second appeal",
-                "section 20",
-                "section 4(1)(b)",
-            ],
-        )
-    {
+            "rti rejection",
+            "rti rejections",
+            "information commission",
+            "pending appeal",
+            "pending appeals",
+            "second appeal",
+            "second appeals",
+            "section 20",
+            "section 4(1)(b)",
+        ],
+    ) {
+        RTI_COMMISSION_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of annual RTI statistical returns showing applications received, section-wise rejections, pending first and second appeals, and penalties imposed or recovered under Section 20 for the referenced period.",
-            "Certified copies of Section 4(1)(b) proactive disclosure audit reports and compliance action-taken notes for the referenced public authority.",
-            "Certified copies of published official URLs or archival documents corresponding to the referenced public disclosure records.",
-        ]
-    } else if slug.contains("off-the-tracks")
-        || contains_any_cue(
-            &combined,
-            &[
-                "railway",
-                "rrsk",
-                "rashtriya rail sanraksha",
-                "derailment",
-                "loco pilot",
-                "zonal railway",
-            ],
-        )
-    {
-        &[
-            "Certified copies of sanctioned versus working strength and vacancy statements for safety-category posts across the referenced Railway zone(s) or division(s).",
-            "Certified copies of Rashtriya Rail Sanraksha Kosh (RRSK) / railway safety budget allocations, actual expenditure statements, and unspent balance notes for the referenced fiscal year.",
-            "Certified copies of Commissioner of Railway Safety (CRS) / CAG safety audit Action Taken Notes (ATNs) and safety compliance circulars published under Section 4(1)(b) of the RTI Act, 2005.",
-        ]
-    } else if slug.contains("highway")
-        || slug.contains("black-spot")
-        || slug.contains("metro")
-        || pillar == "infra"
+            "railway",
+            "railways",
+            "rrsk",
+            "rashtriya rail sanraksha",
+            "derailment",
+            "derailments",
+            "loco pilot",
+            "loco pilots",
+            "zonal railway",
+            "zonal railways",
+        ],
+    ) {
+        RAILWAY_RECORDS
+    } else if pillar == "infra"
         || contains_any_cue(
             &combined,
             &[
                 "highway",
+                "highways",
                 "blackspot",
+                "blackspots",
                 "black spot",
+                "black spots",
                 "road crash",
+                "road crashes",
                 "accident",
+                "accidents",
                 "metro rail",
                 "corridor",
+                "corridors",
                 "expressway",
+                "expressways",
             ],
         )
     {
+        INFRA_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of the official project / blackspot inventory, baseline schedule, and latest physical milestone or rectification status report for the referenced corridor or stretch.",
-            "Certified copies of safety audit inspection reports, independent engineer progress abstracts, and revised completion timeline approvals on record.",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 showing sanctioned outlay, releases, and physical progress for the referenced infrastructure works.",
-        ]
-    } else if slug.contains("fined-on-paper")
-        || contains_any_cue(
-            &combined,
-            &[
-                "ngt",
-                "national green tribunal",
-                "pollution",
-                "environmental compensation",
-                "cpcb",
-                "spcb",
-                "effluent",
-                "air quality",
-            ],
-        )
-    {
+            "ngt",
+            "national green tribunal",
+            "pollution",
+            "environmental compensation",
+            "cpcb",
+            "spcb",
+            "effluent",
+            "effluents",
+            "air quality",
+        ],
+    ) {
+        POLLUTION_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of environmental compensation / penalty demand registers showing amounts imposed, collected, and pending recovery pursuant to NGT, CPCB, or SPCB directions.",
-            "Certified copies of compliance affidavits, inspection monitoring reports, and enforcement action-taken status filed for the referenced pollution orders.",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding environmental penalty recovery and remediation fund utilization.",
-        ]
-    } else if slug.contains("written-off")
-        || contains_any_cue(
-            &combined,
-            &[
-                "write-off",
-                "written off",
-                "ibc",
-                "haircut",
-                "insolvency",
-                "npa",
-                "scheduled commercial bank",
-            ],
-        )
-    {
+            "write-off",
+            "write-offs",
+            "written off",
+            "ibc",
+            "haircut",
+            "haircuts",
+            "insolvency",
+            "npa",
+            "npas",
+            "scheduled commercial bank",
+            "scheduled commercial banks",
+        ],
+    ) {
+        WRITEOFF_RECORDS
+    } else if contains_any_cue(
+        &combined,
         &[
-            "Certified copies of aggregate (institution-level, non-personal) statements of loan write-offs, recoveries against written-off accounts, and IBC resolution realization percentages for the referenced reporting period (excluding third-party borrower data exempt under Section 8(1)(d)/(j)).",
-            "Certified copies of published RBI / IBBI statistical abstracts or parliamentary reply backup tables underlying the referenced aggregate figures.",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding aggregate recovery performance.",
-        ]
-    } else if slug.contains("sewer-death")
-        || contains_any_cue(
-            &combined,
-            &[
-                "sewer",
-                "manual scavenging",
-                "septic tank",
-                "safai karamchari",
-                "namaste scheme",
-            ],
-        )
-    {
-        &[
-            "Certified copies of official district/state survey counts of manual scavengers and recorded hazardous sewer/septic-tank cleaning fatalities for the referenced period.",
-            "Certified copies of statutory compensation disbursement status statements and rehabilitation/mechanization scheme expenditure records pursuant to the 2013 Act and Supreme Court directions (with personal PII redacted under Section 8(1)(j)).",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding monitoring committee meetings and compliance reports.",
-        ]
-    } else if slug.contains("cess-without-benefit")
-        || slug.contains("smart-on-paper")
-        || pillar == "scheme"
+            "sewer",
+            "sewers",
+            "manual scavenging",
+            "septic tank",
+            "septic tanks",
+            "safai karamchari",
+            "safai karamcharis",
+            "namaste scheme",
+        ],
+    ) {
+        SEWER_RECORDS
+    } else if pillar == "scheme"
         || contains_any_cue(
             &combined,
             &[
                 "bocw",
                 "construction worker",
+                "construction workers",
                 "district mineral",
                 "dmf",
-                "smart cit",
+                "smart city",
+                "smart cities",
                 "amrut",
                 "cess",
+                "cesses",
             ],
         )
     {
-        &[
-            "Certified copies of statutory cess, grant, or scheme-wise receipts, transfers, actual beneficiary/project expenditure, and closing unspent balance statements for the referenced period.",
-            "Certified copies of physical progress dashboards, project completion status sheets, and official review meeting minutes explaining delays or under-utilization.",
-            "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced public welfare or urban scheme.",
-        ]
-    } else if slug.contains("flagged-and-forgotten")
-        || (pillar == "audit"
-            && contains_any_cue(&combined, &["cag", "audit para", "audit report", "atn"]))
-    {
-        &[
-            "Certified copy of the latest Action Taken Note (ATN) submitted to the Audit Office / APMS addressing the referenced CAG Audit Report paragraph.",
-            "Certified copies of recovery status statements, reconciliation abstracts, or PAC Action Taken Replies (ATRs) held on file for the referenced audit observation.",
-            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 relating to settlement of the referenced audit paragraph.",
-        ]
-    } else if pillar == "procurement"
-        || slug.contains("procurement")
-        || contains_any_cue(
+        SCHEME_CESS_RECORDS
+    } else if pillar == "audit"
+        && contains_any_cue(
             &combined,
-            &["tender", "procurement", "bidder", "award of contract"],
+            &[
+                "cag",
+                "audit para",
+                "audit paras",
+                "audit report",
+                "audit reports",
+                "atn",
+                "atns",
+            ],
         )
     {
-        &[
-            "Certified copies of the tender notice, bid comparative statement, and competent authority sanction or award order for the referenced procurement record.",
-            "Certified copies of Evaluation Committee minutes, audit observations (if any), and payment/reconciliation abstracts on record.",
-            "Certified copies of proactive procurement disclosures published under Section 4(1)(b) of the RTI Act, 2005.",
-        ]
+        CAG_AUDIT_RECORDS
+    } else if pillar == "procurement"
+        || contains_any_cue(
+            &combined,
+            &[
+                "tender",
+                "tenders",
+                "procurement",
+                "bidder",
+                "bidders",
+                "award of contract",
+            ],
+        )
+    {
+        PROCUREMENT_RECORDS
     } else if pillar == "budget"
         || contains_any_cue(
             &combined,
             &[
                 "budget",
+                "budgets",
                 "subsidy",
                 "subsidies",
                 "appropriation",
+                "appropriations",
                 "expenditure",
             ],
         )
@@ -1624,7 +1828,7 @@ pub fn generate_rti_draft(
     let requested_records = requested_records_for_finding(&method_code, finding);
     let ref_ids = extract_reference_ids(finding);
     let exposure_str = format_inr(exposure_inr);
-    let exposure_clause = if exposure_inr > 0.0 {
+    let exposure_clause = if exposure_inr >= 0.5 {
         format!("; noted record figure approx. {exposure_str}")
     } else {
         String::new()
@@ -2168,5 +2372,118 @@ mod tests {
         // Uses default notice when empty
         let fallback = apply_editorial_hold_notice("To,\nThe CPIO", Some("   "));
         assert!(fallback.contains(DEFAULT_EDITORIAL_HOLD_NOTICE));
+    }
+
+    #[test]
+    fn co10_co15_co22_rti_slug_precedence_central_bodies_and_subrupee_bidi() {
+        // CO-10: mission_slug takes precedence over incidental cues like "Supreme Court",
+        // and word-bounded cues never falsely trigger on "audit"/"necessary"/"committee".
+        let sewer_with_sc = generate_rti_draft(
+            &json!({
+                "mission_slug": "sewer-deaths-vs-manual-scavenging-count",
+                "methodology_code": "S1",
+                "title": "Compensation compliance pursuant to Supreme Court directions",
+                "entity_name": "Ministry of Social Justice and Empowerment",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26",
+            }),
+            None,
+        )
+        .expect("sewer draft");
+        assert!(
+            sewer_with_sc.body_text.contains("manual scavengers"),
+            "CO-10 misclassified sewer-deaths as judicial:\n{}",
+            sewer_with_sc.body_text
+        );
+        assert!(!sewer_with_sc.body_text.contains("judicial vacancies"));
+
+        let no_substr_fp = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "title": "Committee audit confirms necessary process checks completed",
+                "entity_name": "Department of Administrative Reforms",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26",
+            }),
+            None,
+        )
+        .expect("generic S1 draft");
+        assert!(
+            !no_substr_fp
+                .body_text
+                .contains("faculty and teaching staff"),
+            "CO-10 false matched 'audit'/'committee' on iit/nit"
+        );
+        assert!(
+            !no_substr_fp.body_text.contains("statutory cess"),
+            "CO-10 false matched 'necessary'/'process' on cess"
+        );
+
+        // CO-15: major Union statutory/judicial bodies, New Delhi HQ suffix, and State: override
+        for auth in [
+            "Supreme Court of India",
+            "Central Board of Secondary Education (CBSE), New Delhi",
+            "National Human Rights Commission, New Delhi",
+            "University Grants Commission (UGC)",
+            "All India Institute of Medical Sciences, New Delhi",
+            "Central Vigilance Commission, New Delhi",
+            "Unique Identification Authority of India (UIDAI)",
+            "Employees' Provident Fund Organisation (EPFO)",
+        ] {
+            let res = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": "",
+                "suggested_authority": auth,
+                "entity_name": auth,
+            }));
+            assert_eq!(res.jurisdiction_level, "union", "CO-15 auth={auth}");
+            assert_eq!(res.portal_url, CENTRAL_RTI_PORTAL_URL, "CO-15 auth={auth}");
+        }
+
+        // Trailing ", New Delhi" HQ address must NOT misroute an unlisted body to GNCTD UT portal
+        let hq = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "",
+            "entity_name": "National Statistical Office, New Delhi",
+        }));
+        assert_ne!(
+            hq.jurisdiction_level, "ut",
+            "CO-15 New Delhi HQ misrouted to UT"
+        );
+
+        // Explicit Union Ministry in suggested_authority beats geographic State: tag
+        let union_in_state = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "State:Maharashtra",
+            "suggested_authority": "Ministry of Railways, Government of India",
+            "entity_name": "Central Railway Zone",
+        }));
+        assert_eq!(union_in_state.jurisdiction_level, "union");
+        assert_eq!(union_in_state.portal_url, CENTRAL_RTI_PORTAL_URL);
+
+        // CO-22: sub-rupee exposure never prints "INR 0", and Bidi/format chars are stripped
+        assert_eq!(format_inr(0.4), "recorded public outlay");
+        let sub_rupee = generate_rti_draft(
+            &json!({
+                "methodology_code": "UB1",
+                "entity_name": "Ministry\u{202e} of \u{200b}Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 0.4,
+            }),
+            None,
+        )
+        .expect("sub-rupee draft");
+        assert!(
+            !sub_rupee.body_text.contains("INR 0"),
+            "{}",
+            sub_rupee.body_text
+        );
+        assert!(
+            !sub_rupee
+                .body_text
+                .contains("approx. recorded public outlay"),
+            "{}",
+            sub_rupee.body_text
+        );
+        assert!(!sub_rupee.subject.contains('\u{202e}'));
+        assert!(!sub_rupee.body_text.contains('\u{200b}'));
     }
 }

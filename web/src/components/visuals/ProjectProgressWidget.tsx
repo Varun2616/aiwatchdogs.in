@@ -29,15 +29,39 @@ export function ProjectProgressWidget({
   tasks,
   onCopyTaskPrompt,
 }: ProjectProgressWidgetProps) {
-  const [activeBucket, setActiveBucket] = useState<StatusBucket | null>(null);
+  const [bucketState, setBucketState] = useState<{
+    pinned: StatusBucket | null;
+    hovered: StatusBucket | null;
+  }>({ pinned: null, hovered: null });
+  const pinnedBucket = bucketState.pinned;
+  const activeBucket = bucketState.pinned ?? bucketState.hovered;
   const [hoveredTileIdx, setHoveredTileIdx] = useState<number | null>(null);
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const [mosaicPage, setMosaicPage] = useState(0);
   const copyTimerRef = useRef<number | null>(null);
 
+  const setHoveredBucket = (key: StatusBucket | null) => {
+    setBucketState((prev) => (prev.hovered === key ? prev : { ...prev, hovered: key }));
+  };
+
+  const clearBucketSelection = () => {
+    setBucketState((prev) =>
+      prev.pinned === null && prev.hovered === null ? prev : { pinned: null, hovered: null },
+    );
+  };
+
+  const togglePinnedBucket = (key: StatusBucket) => {
+    setBucketState((prev) =>
+      prev.pinned === key
+        ? { pinned: null, hovered: null }
+        : { ...prev, pinned: key },
+    );
+  };
+
   useEffect(() => {
     setMosaicPage(0);
     setHoveredTileIdx(null);
+    setBucketState({ pinned: null, hovered: null });
   }, [mission.slug]);
 
   useEffect(() => {
@@ -53,14 +77,17 @@ export function ProjectProgressWidget({
   const truncated = Boolean(mission.tasks_truncated);
 
   // Primary audit tasks for the mosaic grid (excluding peer_verify/verify_lead unless only peer checks exist)
-  const mosaicTasks = useMemo(() => {
+  const { mosaicTasks, showingOpenOnly } = useMemo(() => {
     const primary = tasks.filter(
       (t) => t.task_type !== 'peer_verify' && t.task_type !== 'verify_lead',
     );
     const pool = primary.length > 0 ? primary : tasks;
-    if (!truncated) return pool;
+    if (!truncated) return { mosaicTasks: pool, showingOpenOnly: false };
     const open = pool.filter((t) => t.status === 'queued');
-    return (open.length > 0 ? open : pool).slice(0, MOSAIC_PAGE_SIZE * 2);
+    if (open.length > 0) {
+      return { mosaicTasks: open.slice(0, MOSAIC_PAGE_SIZE * 2), showingOpenOnly: true };
+    }
+    return { mosaicTasks: pool.slice(0, MOSAIC_PAGE_SIZE * 2), showingOpenOnly: false };
   }, [tasks, truncated]);
 
   const counts = useMemo(() => {
@@ -80,18 +107,32 @@ export function ProjectProgressWidget({
     };
 
     if (sc && sc.total > 0) {
+      const checksOpen =
+        mission.peer_checks_open ?? Math.max(0, sc.checks_total - sc.checks_done);
+      const primaryRemainder = Math.max(
+        0,
+        sc.total - sc.completed - sc.claimed - sc.queued,
+      );
+      const rawWaiting = Math.max(0, sc.waiting || 0);
+      const isPeerVerifyWaitingLeak =
+        rawWaiting > 0 &&
+        rawWaiting > primaryRemainder &&
+        (checksOpen > 0 || (sc.reviews_remaining ?? mission.reviews_remaining ?? 0) > 0);
+      const primaryWaiting = isPeerVerifyWaitingLeak
+        ? 0
+        : Math.min(rawWaiting, primaryRemainder);
       base = {
         completed: sc.completed,
         claimed: sc.claimed,
         queued: sc.queued,
-        waiting: sc.waiting,
+        waiting: primaryWaiting,
         planned: sc.planned,
         total: sc.total,
         auditsDone: sc.audits_done,
         auditsTotal: sc.audits_total,
         checksDone: sc.checks_done,
         checksTotal: sc.checks_total,
-        checksOpen: mission.peer_checks_open ?? Math.max(0, sc.checks_total - sc.checks_done),
+        checksOpen,
       };
     } else if (!truncated && mosaicTasks.length > 0) {
       let completedCount = 0;
@@ -269,7 +310,7 @@ export function ProjectProgressWidget({
 
           <div
             className="pv-donut-stage"
-            onMouseLeave={() => setActiveBucket(null)}
+            onMouseLeave={() => setHoveredBucket(null)}
           >
             {activeSeg ? (
               <div className="pv-tooltip pv-tooltip--donut" role="tooltip">
@@ -325,17 +366,26 @@ export function ProjectProgressWidget({
                       className={`pv-donut-arc${isActive ? ' is-active' : ''}${isDimmed ? ' is-dimmed' : ''}`}
                       tabIndex={0}
                       role="button"
+                      aria-pressed={pinnedBucket === seg.key}
                       aria-label={
                         seg.key === 'review'
                           ? `${seg.label}: ${counts.progress.reviewsRemaining} of ${counts.progress.reviewsRequired} independent reviews remaining (${fmtPct(seg.pct)})`
                           : `${seg.label}: ${seg.count} of ${counts.total} (${fmtPct(seg.pct)})`
                       }
                       onPointerEnter={(e) => {
-                        if (e.pointerType === 'mouse') setActiveBucket(seg.key);
+                        if (e.pointerType === 'mouse') setHoveredBucket(seg.key);
                       }}
-                      onClick={() => setActiveBucket((prev) => (prev === seg.key ? null : seg.key))}
-                      onFocus={() => setActiveBucket(seg.key)}
-                      onBlur={() => setActiveBucket(null)}
+                      onClick={() => togglePinnedBucket(seg.key)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          togglePinnedBucket(seg.key);
+                        } else if (e.key === 'Escape') {
+                          clearBucketSelection();
+                        }
+                      }}
+                      onFocus={() => setHoveredBucket(seg.key)}
+                      onBlur={() => setHoveredBucket(null)}
                     />
                   );
                 })}
@@ -382,17 +432,22 @@ export function ProjectProgressWidget({
                   <button
                     key={seg.key}
                     type="button"
-                    aria-pressed={isActive}
+                    aria-pressed={pinnedBucket === seg.key}
                     className={`pv-legend-item${isActive ? ' is-active' : ''}`}
                     onPointerEnter={(e) => {
-                      if (e.pointerType === 'mouse') setActiveBucket(seg.key);
+                      if (e.pointerType === 'mouse') setHoveredBucket(seg.key);
                     }}
                     onPointerLeave={(e) => {
-                      if (e.pointerType === 'mouse') setActiveBucket(null);
+                      if (e.pointerType === 'mouse') setHoveredBucket(null);
                     }}
-                    onClick={() => setActiveBucket((prev) => (prev === seg.key ? null : seg.key))}
-                    onFocus={() => setActiveBucket(seg.key)}
-                    onBlur={() => setActiveBucket(null)}
+                    onClick={() => togglePinnedBucket(seg.key)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        clearBucketSelection();
+                      }
+                    }}
+                    onFocus={() => setHoveredBucket(seg.key)}
+                    onBlur={() => setHoveredBucket(null)}
                   >
                     <span
                       className={`pv-swatch pv-swatch--${seg.key}`}
@@ -425,7 +480,9 @@ export function ProjectProgressWidget({
             <div>
               <span className="kicker">
                 {truncated
-                  ? `Task mosaic · first ${mosaicTasks.length.toLocaleString('en-IN')} open tasks`
+                  ? showingOpenOnly
+                    ? `Task mosaic · first ${mosaicTasks.length.toLocaleString('en-IN')} open tasks`
+                    : `Task mosaic · first ${mosaicTasks.length.toLocaleString('en-IN')} tasks`
                   : 'Task progress mosaic'}
               </span>
               <p className="pv-mosaic-hint">
@@ -464,7 +521,7 @@ export function ProjectProgressWidget({
               {mosaicTasks.length > 120 ? (
                 <div className="pv-mosaic-pager" role="navigation" aria-label="Task mosaic blocks">
                   <span className="pv-mosaic-pager-label tabular">
-                    {truncated ? 'Open tasks' : 'Tasks'} {(mosaicStart + 1).toLocaleString('en-IN')}–
+                    {showingOpenOnly ? 'Open tasks' : 'Tasks'} {(mosaicStart + 1).toLocaleString('en-IN')}–
                     {mosaicEnd.toLocaleString('en-IN')} of{' '}
                     {mosaicTasks.length.toLocaleString('en-IN')}
                     {truncated ? ' shown' : ''}
@@ -498,7 +555,9 @@ export function ProjectProgressWidget({
                 role="group"
                 aria-label={
                   truncated
-                    ? `First ${mosaicTasks.length} open tasks of ${counts.total}`
+                    ? showingOpenOnly
+                      ? `First ${mosaicTasks.length} open tasks of ${counts.total}`
+                      : `First ${mosaicTasks.length} tasks of ${counts.total}`
                     : `${mosaicTasks.length} project tasks`
                 }
               >
@@ -599,7 +658,7 @@ export function ProjectProgressWidget({
                     <span aria-hidden="true">·</span>
                     <span>
                       <strong>{counts.completed.toLocaleString('en-IN')}</strong> {TASK_TAGS.done.label} (
-                      {fmtPct(counts.pctComplete)})
+                      {fmtPct(counts.progress.taskPctComplete)})
                     </span>
                     {counts.claimed > 0 ? (
                       <>

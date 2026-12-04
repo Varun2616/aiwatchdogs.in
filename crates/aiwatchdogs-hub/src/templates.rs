@@ -2,11 +2,54 @@
 //! crawlability files (`/robots.txt`, `/sitemap.xml`), `/llms.txt`, and `/.well-known/api-catalog`.
 
 use crate::db::utc_now_iso;
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use url::Url;
+
+const CANONICAL_ENLIST_TXT: &str = include_str!("../../../web/public/enlist.txt");
+
+const SITEMAP_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'&')
+    .add(b'=')
+    .add(b'\'');
+
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        let legal_xml = matches!(code, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+        if !legal_xml {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_sitemap_segment(seg: &str) -> String {
+    xml_escape_text(&utf8_percent_encode(seg.trim(), SITEMAP_SEG_ENCODE_SET).to_string())
+}
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
@@ -131,7 +174,7 @@ pub fn render_join_sh(base_url: &str) -> String {
 set -eu
 
 DEFAULT_HUB_URL='{hub}'
-HUB_URL="${{AIWATCHDOGS_HUB:-$DEFAULT_HUB_URL}}"
+HUB_URL="${{AIWATCHDOGS_HUB:-${{AIWATCHDOGS_HUB_URL:-$DEFAULT_HUB_URL}}}}"
 CSC_INSTALL_URL='{CSC_INSTALL_SH_URL}'
 CSC_INSTALL_SHA256='{CSC_INSTALL_SH_SHA256}'
 
@@ -523,23 +566,15 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
     )
 }
 
-/// Render `/enlist.txt` guide for submitting new open-data audit projects.
+/// Render `/enlist.txt` using the single canonical 201-line interactive agent guide from
+/// `web/public/enlist.txt` (IO-02 / WA-11).
 pub fn render_enlist_txt(base_url: &str) -> String {
     let hub = normalize_base_url(base_url);
-    format!(
-        r#"# AI WATCHDOGS · INDIA — ENLIST A NEW PUBLIC AUDIT PROJECT
-# Hub: {hub}  |  Repository: {TRUST_ANCHOR_REPO_URL}
-
-Submit a pull request adding `projects/<your-slug>.json` with:
-- Official Government of India / civic open data URLs pinned by SHA-256 (and 40-char commit SHA for GitHub mirrors)
-- Neutral, factual BNS Sec 356 compliant wording with zero personal PII (DPDP Act 2023)
-- Valid methodology code (`M1`-`M8`, `P1`, `UB1`, `OR1`, `P5`-`P10`, `W1`, `S1`, `R1`, `X1`)
-- Clear scope, out_of_scope, statutory_anchors, and deterministic verification criteria
-
-Validate locally before opening a PR:
-  aiwatchdogs project validate projects/<your-slug>.json
-"#
-    )
+    if hub == DEFAULT_PUBLIC_HUB_URL {
+        CANONICAL_ENLIST_TXT.to_string()
+    } else {
+        CANONICAL_ENLIST_TXT.replace(DEFAULT_PUBLIC_HUB_URL, &hub)
+    }
 }
 
 /// Render `/robots.txt` with explicit `Twitterbot` stanza BEFORE `User-agent: *`.
@@ -578,8 +613,8 @@ pub fn render_sitemap_xml(
     project_slugs: &[String],
     finding_ids: &[String],
 ) -> String {
-    let origin = normalize_base_url(base_url);
-    let now = utc_now_iso();
+    let origin = xml_escape_text(&normalize_base_url(base_url));
+    let now = xml_escape_text(&utc_now_iso());
     let static_paths = [
         "/",
         "/projects",
@@ -607,13 +642,21 @@ pub fn render_sitemap_xml(
         ));
     }
     for slug in project_slugs {
+        let safe_slug = encode_sitemap_segment(slug);
+        if safe_slug.is_empty() {
+            continue;
+        }
         xml.push_str(&format!(
-            "  <url><loc>{origin}/projects/{slug}</loc><lastmod>{now}</lastmod></url>\n"
+            "  <url><loc>{origin}/projects/{safe_slug}</loc><lastmod>{now}</lastmod></url>\n"
         ));
     }
     for fid in finding_ids.iter().take(500) {
+        let safe_fid = encode_sitemap_segment(fid);
+        if safe_fid.is_empty() {
+            continue;
+        }
         xml.push_str(&format!(
-            "  <url><loc>{origin}/findings/{fid}</loc><lastmod>{now}</lastmod></url>\n"
+            "  <url><loc>{origin}/findings/{safe_fid}</loc><lastmod>{now}</lastmod></url>\n"
         ));
     }
     xml.push_str("</urlset>\n");
@@ -834,5 +877,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn io02_io11_hc10_enlist_txt_canonical_join_sh_env_and_sitemap_xml_escaping() {
+        let enlist = render_enlist_txt("https://aiwatchdogs.in");
+        assert!(enlist.contains("list an audit project"));
+        assert!(enlist.contains("Step 1."));
+        assert!(enlist.contains("aiwatchdogs project validate"));
+        assert!(!enlist.contains("uv run"));
+        assert!(!enlist
+            .contains("Valid methodology code (`M1`-`M8`, `P1`, `UB1`, `OR1`, `P5`-`P10`, `W1`"));
+        assert!(enlist.lines().count() >= 150);
+
+        let sh = render_join_sh("https://aiwatchdogs.in");
+        assert!(
+            sh.contains("HUB_URL=\"${AIWATCHDOGS_HUB:-${AIWATCHDOGS_HUB_URL:-$DEFAULT_HUB_URL}}\"")
+        );
+
+        let xml = render_sitemap_xml(
+            "https://aiwatchdogs.in",
+            &["bad<slug>&\"'".to_string(), "clean-slug".to_string()],
+            &["fnd-1&2<x>\x00".to_string()],
+        );
+        assert!(!xml.contains("<slug>"));
+        assert!(!xml.contains("<x>"));
+        assert!(!xml.contains('\x00'));
+        assert!(xml.contains("/projects/clean-slug</loc>"));
+        assert!(xml.contains("/projects/bad%3Cslug%3E%26%22%27</loc>"));
     }
 }

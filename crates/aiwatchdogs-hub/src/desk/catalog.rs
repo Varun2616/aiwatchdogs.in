@@ -13,9 +13,14 @@ impl DeskService {
         if !projects_dir.is_dir() {
             return 0;
         }
-        let headers = list_active_project_headers(projects_dir);
+        // VE-08(1): Load ALL non-archived project headers (`active`, `paused`, `needs_data`)
+        // and preserve canonical project code defaults so fast-path hydration never drops aliases/codes.
+        let headers = list_project_headers(projects_dir);
         let mut new_aliases = HashMap::new();
-        let mut new_codes = HashMap::new();
+        let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
+            .iter()
+            .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
+            .collect();
         for h in &headers {
             if let Some(ref code) = h.project_code {
                 new_codes.insert(h.slug.clone(), code.clone());
@@ -92,10 +97,13 @@ impl DeskService {
         };
 
         if already_synced {
-            let headers = list_active_project_headers(projects_dir);
+            let headers = list_project_headers(projects_dir);
             {
                 let mut new_aliases = HashMap::new();
-                let mut new_codes = HashMap::new();
+                let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
+                    .iter()
+                    .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
+                    .collect();
                 for h in &headers {
                     if let Some(ref code) = h.project_code {
                         new_codes.insert(h.slug.clone(), code.clone());
@@ -234,6 +242,21 @@ impl DeskService {
                 .map(|r| r.get_bool("locked"))
                 .unwrap_or(true);
             if !locked {
+                // HD-19: Initialize catalog_health on lock-busy cold start so health diagnostics
+                // don't stay permanently `{attempted: false, ok: false}` on this instance.
+                let mut ch = self.catalog_health.write();
+                ch.attempted = true;
+                ch.synced = loaded.valid.len();
+                ch.invalid = loaded.invalid.len();
+                ch.ok = !loaded.valid.is_empty();
+                ch.last_error = if loaded.invalid.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "{} invalid project manifest(s) skipped during concurrent sync.",
+                        loaded.invalid.len()
+                    ))
+                };
                 return Ok(json!({
                     "synced": loaded.valid.len(),
                     "invalid": loaded.invalid.len(),
@@ -326,48 +349,55 @@ impl DeskService {
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            // Handle slug renames cleanly (adopt former slug mission row if present)
+            // Handle slug renames cleanly, including chained renames (`a -> b -> c`) where
+            // `missions.id` stayed `project-a` while `missions.slug` became `b` (HD-19).
             for old_slug in former_slugs(&pf.data) {
                 let old_mid = project_mission_id(&old_slug);
-                if old_mid != mid {
-                    let old_exists = tx
+                if old_mid != mid || old_slug != slug {
+                    let old_row = tx
                         .query_opt(
-                            "SELECT id FROM missions WHERE id = ?",
-                            &[DbValue::from(old_mid.as_str())],
+                            "SELECT id FROM missions WHERE id = ? OR slug = ? LIMIT 1",
+                            &[
+                                DbValue::from(old_mid.as_str()),
+                                DbValue::from(old_slug.as_str()),
+                            ],
                         )
                         .await?;
                     let new_exists = tx
                         .query_opt(
-                            "SELECT id FROM missions WHERE id = ?",
-                            &[DbValue::from(mid.as_str())],
+                            "SELECT id FROM missions WHERE id = ? OR slug = ? LIMIT 1",
+                            &[DbValue::from(mid.as_str()), DbValue::from(slug.as_str())],
                         )
                         .await?;
-                    if old_exists.is_some() && new_exists.is_none() {
-                        // Rename slug in place before upsert, updating tasks.mission_slug and findings.mission_slug
-                        tx.execute(
-                            "UPDATE missions SET slug = ? WHERE id = ?",
-                            &[
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(old_mid.as_str()),
-                            ],
-                        )
-                        .await?;
-                        tx.execute(
-                            "UPDATE tasks SET mission_slug = ? WHERE mission_id = ?",
-                            &[
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(old_mid.as_str()),
-                            ],
-                        )
-                        .await?;
-                        tx.execute(
-                            "UPDATE findings SET mission_slug = ? WHERE mission_id = ?",
-                            &[
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(old_mid.as_str()),
-                            ],
-                        )
-                        .await?;
+                    if let Some(found_old) = old_row {
+                        if new_exists.is_none() {
+                            let adopted_id = found_old.get_str("id");
+                            // Rename slug in place before upsert, updating tasks.mission_slug and findings.mission_slug
+                            tx.execute(
+                                "UPDATE missions SET slug = ? WHERE id = ?",
+                                &[
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(adopted_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            tx.execute(
+                                "UPDATE tasks SET mission_slug = ? WHERE mission_id = ?",
+                                &[
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(adopted_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            tx.execute(
+                                "UPDATE findings SET mission_slug = ? WHERE mission_id = ?",
+                                &[
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(adopted_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
                     }
                 }
             }
@@ -435,10 +465,12 @@ impl DeskService {
                 .unwrap_or_else(|| mid.clone());
             synced_mission_ids.insert(actual_mid.clone());
 
-            // D-59: Upsert manifest official sources into `public_sources` so fresh installs
-            // immediately populate GET /api/sources with all project manifest sources!
+            // D-59 + HD-07: Upsert manifest official sources into `public_sources` with
+            // position-independent `slug` & `ON CONFLICT(id) DO UPDATE`, then prune removed sources
+            // so reordering/removing manifest `sources` never crashes sync with a PK violation.
+            let mut kept_src_ids: Vec<String> = Vec::new();
             if let Some(src_arr) = sources.as_array() {
-                for (sidx, src_item) in src_arr.iter().enumerate() {
+                for src_item in src_arr {
                     let s_name = src_item
                         .get("name")
                         .and_then(Value::as_str)
@@ -462,8 +494,9 @@ impl DeskService {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(authority);
                     let src_hash = compute_sha256(format!("{slug}|{s_url}|{s_name}").as_bytes());
-                    let src_slug = format!("{slug}-src-{}-{}", sidx + 1, &src_hash[..8]);
+                    let src_slug = format!("{slug}-src-{}", &src_hash[..12]);
                     let src_id = format!("src-{}", &src_hash[..12]);
+                    kept_src_ids.push(src_id.clone());
                     let s_notes =
                         format!("Official source declared in project '{title}' ({slug}).");
                     tx.execute(
@@ -472,7 +505,8 @@ impl DeskService {
                             official_publisher, source_landing_page, retrieval_url, \
                             ingestion_tier, connector_type, data_contents, robots_policy, last_synced_at\
                          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'http', ?, 'strict-polite', ?) \
-                         ON CONFLICT(slug) DO UPDATE SET \
+                         ON CONFLICT(id) DO UPDATE SET \
+                            slug = excluded.slug, \
                             name = excluded.name, \
                             pillar = excluded.pillar, \
                             authority = excluded.authority, \
@@ -498,6 +532,28 @@ impl DeskService {
                     )
                     .await?;
                 }
+            }
+            // Prune removed manifest sources belonging to this project slug.
+            let src_slug_prefix = format!("{}-src-%", escape_like(&slug));
+            if kept_src_ids.is_empty() {
+                tx.execute(
+                    "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
+                    &[DbValue::from(src_slug_prefix.as_str())],
+                )
+                .await?;
+            } else {
+                let ph = vec!["?"; kept_src_ids.len()].join(", ");
+                let mut del_params = vec![DbValue::from(src_slug_prefix.as_str())];
+                for kid in &kept_src_ids {
+                    del_params.push(DbValue::from(kid.as_str()));
+                }
+                tx.execute(
+                    &format!(
+                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph})"
+                    ),
+                    &del_params,
+                )
+                .await?;
             }
 
             // Collect completed UB1 stage-aware keys so priority updates preserve completed work

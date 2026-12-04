@@ -17,7 +17,7 @@ pub const ID_BASE: &str = "https://aiwatchdogs.in";
 pub const EPOCH: &str = "1970-01-01T00:00:00Z";
 
 const PUBLISHED_SQL: &str =
-    "('verified', 'rti_filed', 'corrected', 'cleared', 'resolved_explained')";
+    "('verified', 'rti_filed', 'corrected', 'official_response_logged', 'cleared', 'resolved_explained')";
 const VISIBLE_SQL: &str =
     "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
 const GRAVEYARD_SQL: &str =
@@ -112,7 +112,8 @@ pub async fn feed_entries(
         }
     };
 
-    // 1. Published findings (verified, rti_filed, cleared, resolved_explained)
+    // 1. Published findings (verified, rti_filed, corrected, official_response_logged, cleared, resolved_explained)
+    // HC-11: Never syndicate findings currently under editorial hold/retraction/quarantine as "Verified".
     let (where_f, params_f) = build_scope("f.mission_slug");
     let sql_findings = format!(
         "SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, \
@@ -123,14 +124,21 @@ pub async fn feed_entries(
           AND COALESCE(pv.stale, 0) = 0) AS peer_confirm_count, \
          COALESCE(f.verified_at, f.created_at) AS at \
          FROM findings f \
-         WHERE f.status IN {PUBLISHED_SQL} AND {VISIBLE_SQL}{where_f} \
+         WHERE f.status IN {PUBLISHED_SQL} \
+         AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
+         AND {VISIBLE_SQL}{where_f} \
          ORDER BY at DESC LIMIT ?"
     );
     for r in read.query_all(&sql_findings, &params_f).await? {
         let fid = r.get_str("id");
         let status = r.get_str("status");
-        let verified = matches!(status.as_str(), "verified" | "rti_filed" | "corrected");
-        let verif_note = if verified {
+        let verified = matches!(
+            status.as_str(),
+            "verified" | "rti_filed" | "corrected" | "official_response_logged"
+        );
+        let verif_note = if status == "official_response_logged" {
+            "Official response logged. A statistical lead, not a legal determination.".to_string()
+        } else if verified {
             let confirm_cnt = r.get_i64("confirm_count").max(0);
             let peer_cnt = r.get_i64("peer_confirm_count").max(0);
             let req_q = r.get_i64("required_quorum").max(3);
@@ -148,6 +156,8 @@ pub async fn feed_entries(
         };
         let label = if status == "corrected" {
             "Corrected"
+        } else if status == "official_response_logged" {
+            "Official response"
         } else if verified {
             "Verified"
         } else {
@@ -479,5 +489,44 @@ mod tests {
         assert!(!xml.contains('\x07'));
         assert!(xml.contains("finding_verified"));
         assert!(xml.contains("Budget Report"));
+    }
+
+    #[tokio::test]
+    async fn hc11_editorial_hold_excluded_and_official_response_included_in_feed() {
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('m-f11', 'm-f11', 'Feed Test', 'desc', 'budget', 'M1', 'Union', 'Min', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, created_at) \
+                 VALUES ('fnd-held', 'm-f11', 'm-f11', 'budget', 'M1', 'Held Finding', 'S', 'E', 'Union', '2024-25', 0.0, 'high', 'M1', 'https://cag.gov.in', 'alice', 'verified', 'under_review', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("held");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, created_at) \
+                 VALUES ('fnd-resp', 'm-f11', 'm-f11', 'budget', 'M1', 'Official Reply Logged', 'S', 'E', 'Union', '2024-25', 0.0, 'medium', 'M1', 'https://cag.gov.in', 'alice', 'official_response_logged', 'none', '2026-12-02T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("resp");
+            tx.commit().await.expect("commit");
+        }
+        let entries = feed_entries(&db, None, 20).await.expect("feed_entries");
+        assert!(
+            !entries.iter().any(|e| e.key.contains("fnd-held")),
+            "editorial_status=under_review must not be syndicated as Verified"
+        );
+        assert!(
+            entries.iter().any(|e| e.key.contains("fnd-resp")),
+            "official_response_logged must be included in published feed"
+        );
     }
 }

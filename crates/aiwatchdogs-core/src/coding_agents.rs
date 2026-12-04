@@ -136,10 +136,51 @@ fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> Stri
     ws_re().replace_all(&out, " ").trim().to_string()
 }
 
+fn email_preserving_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[^A-Za-z0-9._\-\s/@+%\[\]]+").expect("valid email_preserving_strip_re")
+    })
+}
+
+fn strip_preserving_redactions(text: &str, re: &Regex) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for m in redaction_token_re().find_iter(text) {
+        let seg = &text[last..m.start()];
+        out.push_str(&re.replace_all(seg, ""));
+        out.push_str(m.as_str());
+        last = m.end();
+    }
+    out.push_str(&re.replace_all(&text[last..], ""));
+    out
+}
+
+fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: bool) -> String {
+    let mut cur = scrub_pii(trimmed);
+    if cur.contains('@') {
+        let email_pre = strip_preserving_redactions(&cur, email_preserving_strip_re());
+        if email_pre != cur {
+            cur = scrub_pii(&email_pre);
+        }
+    }
+    cur = clean_preserving_redactions(&cur, underscores_to_hyphens);
+    for _ in 0..2 {
+        let resc = scrub_pii(&cur);
+        let next = clean_preserving_redactions(&resc, underscores_to_hyphens);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 /// Map common coding-agent spellings to canonical product names; preserve other names
 /// PII-scrubbed, separator/punctuation-invariant, short (`<= 40` chars), and strictly idempotent.
 ///
-/// Runs `scrub_pii` BEFORE stripping `@` so emails never leak as `rahul.sharmagmail.com`.
+/// Runs `scrub_pii` both before and after punctuation stripping (including an `@`-preserving
+/// pass) so obfuscated emails, phones, Aadhaar, and PANs can never reassemble after stripping.
 pub fn normalize_coding_agent(raw: &str) -> String {
     let nfkc: String = raw.nfkc().collect();
     let trimmed: String = nfkc.trim().chars().take(256).collect();
@@ -157,8 +198,7 @@ pub fn normalize_coding_agent(raw: &str) -> String {
         return canon.to_string();
     }
 
-    let scrubbed = scrub_pii(&trimmed);
-    let mut cleaned = clean_preserving_redactions(&scrubbed, false);
+    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, false);
     if !redaction_token_re().is_match(&cleaned) {
         cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
     } else {
@@ -180,8 +220,8 @@ pub fn normalize_coding_agent(raw: &str) -> String {
     out
 }
 
-/// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed BEFORE
-/// stripping `@`, short (`<= 60` chars), and strictly idempotent.
+/// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed before
+/// and after character stripping, short (`<= 60` chars), and strictly idempotent.
 pub fn normalize_coding_agent_model(raw: &str) -> String {
     let nfkc: String = raw.nfkc().collect();
     let trimmed: String = nfkc.trim().chars().take(256).collect();
@@ -196,8 +236,7 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
         return String::new();
     }
 
-    let scrubbed = scrub_pii(&trimmed);
-    let mut cleaned = clean_preserving_redactions(&scrubbed, true);
+    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, true);
     if !redaction_token_re().is_match(&cleaned) {
         cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
     } else {
@@ -500,5 +539,34 @@ mod tests {
             detect_coding_agent_model_with_lookup(None, "", &explicit_env),
             "custom-model-v2"
         );
+    }
+
+    #[test]
+    fn co07_pii_cannot_reassemble_after_punctuation_stripping() {
+        for raw in [
+            "2345*6789*0124",
+            "98765!43210",
+            "ABCDE#1234F",
+            "rahul.sharma*@gmail.com",
+        ] {
+            let a = normalize_coding_agent(raw);
+            let m = normalize_coding_agent_model(raw);
+            for (kind, out) in [("agent", &a), ("model", &m)] {
+                assert!(
+                    out.contains("[REDACTED_"),
+                    "CO-07 {kind} leaked PII on {raw:?} -> {out:?}"
+                );
+                assert!(!out.contains("234567890124"), "{out:?}");
+                assert!(!out.contains("9876543210"), "{out:?}");
+                assert!(!out.contains("ABCDE1234F"), "{out:?}");
+                assert!(!out.contains("gmail"), "{out:?}");
+            }
+            assert_eq!(normalize_coding_agent(&a), a, "agent not idempotent: {a:?}");
+            assert_eq!(
+                normalize_coding_agent_model(&m),
+                m,
+                "model not idempotent: {m:?}"
+            );
+        }
     }
 }

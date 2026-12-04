@@ -1,6 +1,6 @@
 # P4 · One Road, Two Bills: Union Government duplicate billing & dual-agency claims
 
-This project audits official **Union Government Audit Reports** published by the Comptroller and Auditor General (CAG) of India over the past two years (`2024–2026`, tabled on or after `2024-11-27`).
+This project audits official **Union Government Audit Reports** published by the Comptroller and Auditor General (CAG) of India over the **past 3 years (`2024`, `2025`, `2026`, tabled on or after `2024-11-27`)**.
 
 ## Why CAG Union Audit Reports
 

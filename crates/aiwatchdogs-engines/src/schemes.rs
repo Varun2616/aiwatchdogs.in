@@ -10,6 +10,7 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -19,20 +20,11 @@ use crate::{Context, EngineError, EngineOutput, Record};
 const INR_CRORE: f64 = 10_000_000.0;
 const INR_LAKH: f64 = 100_000.0;
 
-static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
-    )
-    .expect("valid static regex")
-});
-
 static STATUS_SEP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\s\-]+").expect("valid static regex"));
 
 fn neutralize_text(text: &str) -> String {
-    NEUTRAL_REPLACE_RE
-        .replace_all(text, "compliance-review")
-        .into_owned()
+    sanitize_external_neutrality_text(text)
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -389,7 +381,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     }
 
     if triggers.is_empty() {
-        let unevaluable = !physical_progress_observed && sanctioned_km.is_some_and(|km| km > 0.0);
+        let unevaluable = fin_pct.is_none() || phys_pct.is_none();
         return (None, audited, unevaluable);
     }
 
@@ -399,7 +391,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     let explicit_id = first_nonempty_str(rec, &["work_id", "package_id"], "");
     let is_fallback_identifier = explicit_id.is_empty();
-    let (work_id, identifier_source, aggregate_level) = if !explicit_id.is_empty() {
+    let (raw_work_id, identifier_source, aggregate_level) = if !explicit_id.is_empty() {
         (explicit_id, "explicit_source_id", "package_work")
     } else if !district_raw.is_empty() {
         (
@@ -414,6 +406,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             "district_phase_aggregate",
         )
     };
+    let work_id = neutralize_text(&raw_work_id);
 
     let financial_unit = if used_ommas_crore {
         "INR (converted from OMMAS INR Crore)"
@@ -719,8 +712,12 @@ fn eval_mplads(
     }
 
     if triggers.is_empty() {
-        let unevaluable = months_elapsed.is_none()
-            && (is_ongoing_status || (has_release_col && !is_completed_status));
+        let unevaluable = !is_completed_status
+            && ((!is_ongoing_status && !has_release_col)
+                || (has_release_col && (released_pct.is_none() || months_elapsed.is_none()))
+                || (!has_release_col
+                    && is_ongoing_status
+                    && (months_elapsed.is_none() || sanctioned <= 0.0)));
         return (None, audited, unevaluable);
     }
 
@@ -742,11 +739,11 @@ fn eval_mplads(
             extracted_wid
         }
     };
-    let work_id = if !explicit_wid.is_empty() {
+    let work_id = neutralize_text(&if !explicit_wid.is_empty() {
         explicit_wid.clone()
     } else {
         format!("MPLADS-{}", idx + 1)
-    };
+    });
     let constituency = first_nonempty_str(rec, &["CONSTITUENCY", "constituency"], "");
     let ida = norm_str(rec.get("IDA"), "");
     let default_entity = if !ida.is_empty() {
@@ -1564,5 +1561,59 @@ mod tests {
             "must NOT mislabel 6m non-delayed work as Delayed Work: {}",
             geotag_lead.title
         );
+    }
+
+    #[test]
+    fn ec16_ec18_pmgsy_and_mplads_missing_fields_unevaluable_and_neutrality() {
+        let records = vec![
+            // PMGSY missing financial cols -> unevaluable
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-NO-FIN",
+                "sanctioned_km": 10.0,
+                "completed_km": 10.0
+            })),
+            // PMGSY missing road km cols -> unevaluable
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-NO-KM",
+                "sanctioned_cost_inr": 10_000_000.0,
+                "expenditure_inr": 5_000_000.0
+            })),
+            // MPLADS non-ongoing non-completed status without release cols -> unevaluable
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-REC",
+                "work_status": "recommended",
+                "sanctioned_inr": 1_000_000.0
+            })),
+            // MPLADS ongoing with released_inr but missing sanctioned_inr -> unevaluable
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-NOSANC",
+                "work_status": "in_progress",
+                "released_inr": 900_000.0,
+                "months_elapsed": 15.0
+            })),
+        ];
+        let out = run_m7(&records, &Context::new()).expect("m7 ec16");
+        assert!(out.leads.is_empty());
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 4);
+
+        // EC-18: PMGSY work_id with siphoning neutralized in citation
+        let neut_rec = vec![rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PKG-SIPHONING-01",
+            "entity_name": "Rural Works Division",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "expenditure_inr": 9_500_000.0,
+            "sanctioned_km": 10.0,
+            "completed_km": 2.0
+        }))];
+        let out_n = run_m7(&neut_rec, &Context::new()).expect("m7 ec18");
+        assert_eq!(out_n.leads.len(), 1);
+        let ex = out_n.leads[0].citations[0].excerpt.as_deref().unwrap_or("");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(ex).is_empty());
     }
 }

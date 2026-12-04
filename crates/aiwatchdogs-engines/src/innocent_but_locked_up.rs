@@ -22,7 +22,9 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{scrub_pii, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
+};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -198,6 +200,11 @@ static STAGE_1_PRAYER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid STAGE_1_PRAYER_RE")
 });
 
+static PLEADED_GUILT_PLEA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bplead(?:s|ed|ing)?\s+(?:not\s+)?guilty\b")
+        .expect("valid PLEADED_GUILT_PLEA_RE")
+});
+
 static STAGE_1_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:not\s+(?:amount\s+to\s+(?:an?\s+)?|mean\s+|liable\s+to\s+be\s+|deserve\s+to\s+be\s+|entitled\s+to\s+|been\s+|be\s+)?|does\s+not\s+mean|did\s+not|cannot\s+be|can\s+not\s+be|could\s+not\s+be|shall\s+not\s+be|will\s+not\s+be|would\s+not\s+be|refus(?:ed|es|ing)\s+to|declin(?:ed|es|ing)\s+to|dismiss(?:ed|es|ing)|reject(?:ed|s|ing)|deni(?:ed|es)|no\s+ground\s+to|whether\s+(?:a|the)\s+[^.;\n]{0,40}can\s+be)\b",
@@ -259,11 +266,81 @@ static CURRENCY_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid CURRENCY_AMOUNT_RE")
 });
 
+static STAGE_2_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no\s+(?:case\s+of\s+)?(?:illegal|unlawful|wrongful|continued|undue|unexplained|intentional|wilful|willful)?\s*$|there\s+(?:was|is|were|has\s+been|had\s+been)\s+no\s+(?:illegal|unlawful|wrongful|continued|undue)?\s*$|not\s+(?:an?\s+)?(?:case\s+of\s+)?(?:illegal|unlawful|wrongful|detained)?\s*$|never\s+(?:been\s+)?(?:detained|kept|held)\s*$|without\s+(?:any\s+)?(?:illegal|unlawful|undue)?\s*$|neither\s+|cannot\s+be\s+(?:termed|called|treated\s+as)\s+(?:an?\s+)?$|does\s+not\s+amount\s+to\s+(?:an?\s+)?$|no\s+ground\s+to\s+hold\b)",
+    )
+    .expect("valid STAGE_2_NEGATION_RE")
+});
+
+static STAGE_2_DISMISSAL_TRAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[^.;\n]{0,60}\b(?:is\s+unfounded|was\s+unfounded|unfounded|baseless|not\s+made\s+out|not\s+established|not\s+proved|not\s+proven|without\s+merit|devoid\s+of\s+merit|misconceived|negatived|untenable|disproved)\b",
+    )
+    .expect("valid STAGE_2_DISMISSAL_TRAIL_RE")
+});
+
+static STAGE_3_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no\s+(?:case\s+(?:for|of)\s+|ground\s+(?:for|to\s+initiate)\s+|wilful\s+|willful\s+|contempt\s+|question\s+of\s+|occasion\s+for\s+|order\s+(?:for|as\s+to)\s+)?|not\s+(?:a\s+case\s+(?:of|for)\s+|guilty\s+of\s+|warranted|entitled\s+to\s+|liable\s+to\s+pay\s+)?|neither\s+|without\s+(?:any\s+)?|declin(?:ed|es|ing)\s+to\s+(?:initiate|issue|award|grant|order)\s+|refus(?:ed|es|ing)\s+to\s+(?:initiate|issue|award|grant|order)\s+)\s*$",
+    )
+    .expect("valid STAGE_3_NEGATION_RE")
+});
+
+static STAGE_3_DISMISSAL_TRAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[^.;\n]{0,60}\b(?:is\s+not\s+made\s+out|not\s+made\s+out|is\s+not\s+warranted|not\s+warranted|is\s+declined|is\s+refused|is\s+rejected|is\s+dismissed|stands?\s+dismissed|hereby\s+dismissed|dismissed\s+(?:as\s+)?(?:being\s+)?(?:without\s+merit|devoid\s+of\s+merit|infructuous|withdrawn)|no\s+contempt\s+(?:is\s+)?made\s+out|rule\s+(?:is\s+)?discharged|notice\s+(?:is\s+)?discharged|purged\s+(?:of\s+)?contempt|not\s+liable\s+for\s+contempt|unfounded|baseless|without\s+merit)\b",
+    )
+    .expect("valid STAGE_3_DISMISSAL_TRAIL_RE")
+});
+
+static WARRANT_FASTER_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:faster|release\s+warrant|parwana|release\s+order|bail\s+order|e[\s-]?prisons?|transmission|communicat(?:ed|ion)|certified\s+copy|delay(?:ed)?\s+in\s+(?:release|communicating|transmitting|receipt)|jail\s+superintendent|prison\s+authorit(?:y|ies))\b",
+    )
+    .expect("valid WARRANT_FASTER_CUE_RE")
+});
+
+static STATUTORY_COMMISSION_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:nhrc|shrc|human\s+rights\s+commission|nalsa|slsa|utrc|undertrial\s+review\s+committee|cag|audit\s+report|statutory\s+commission|illegal\s+detention|unlawful\s+detention|custody\s+overrun|wrongful\s+detention|compensation|monetary\s+relief|prisoner|undertrial|detenu|detenue|jail|prison)\b",
+    )
+    .expect("valid STATUTORY_COMMISSION_CUE_RE")
+});
+
+static INSTITUTIONAL_CUSTODY_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:undertrial|prisoner|inmate|detenu|detenue|convict|e[\s-]?prisons?|icjs|faster|jail|prison|correctional|custody|remission|bail|parole|release\s+order|utrc|nalsa|slsa|nhrc|shrc|detention)\b",
+    )
+    .expect("valid INSTITUTIONAL_CUSTODY_CUE_RE")
+});
+
+static NON_OVERRUN_DURATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:within|list\s+(?:after|on)|returnable\s+(?:within|after|in)|file\s+(?:a\s+)?(?:reply|counter|affidavit|response|report)\s+(?:within|in)|comply\s+(?:within|in)|pay\s+(?:the\s+\w+\s+)?within|sentenced?\s+(?:to|for|of)|imprisonment\s+(?:for|of)|rigorous\s+imprisonment\s+(?:for|of)|simple\s+imprisonment\s+(?:for|of)|punishable\s+(?:with|for)|limitation\s+(?:of|period))\s+(?:a\s+period\s+of\s+)?$",
+    )
+    .expect("valid NON_OVERRUN_DURATION_PREFIX_RE")
+});
+
 static COMPENSATION_CUE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:compensation|costs?|damages|ex[\s-]?gratia|amount|sum|pay|awarded)[^.;\n]{0,40}?\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)?\b",
+        r"(?i)\b(?:compensation|costs?|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief)[^.;\n]{0,50}?(?:(?:rs\.?|inr|₹|rupees)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)?\b|\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)\b)",
     )
     .expect("valid COMPENSATION_CUE_AMOUNT_RE")
+});
+
+static COMPENSATION_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no\s+(?:case\s+for\s+|order\s+(?:as\s+to|for)\s+|question\s+of\s+)?(?:compensation|costs?|damages|ex[\s-]?gratia|monetary\s+relief)|without\s+(?:any\s+)?(?:compensation|costs?|damages)|declin(?:ed|es|ing)\s+(?:to\s+(?:award|grant|order|pay)\s+)?(?:any\s+)?(?:compensation|costs?|damages)|refus(?:ed|es|ing)\s+(?:to\s+(?:award|grant|order|pay)\s+)?(?:any\s+)?(?:compensation|costs?|damages)|claim(?:ed|s|ing)?\s+(?:a\s+)?(?:compensation|damages)|pray(?:s|ed|ing)?\s+for\s+(?:a\s+)?(?:compensation|damages)|seeks?\s+(?:a\s+)?(?:compensation|damages)|seeking\s+(?:a\s+)?(?:compensation|damages)|not\s+entitled\s+to\s+(?:any\s+)?(?:compensation|damages))\b",
+    )
+    .expect("valid COMPENSATION_NEGATION_RE")
+});
+
+static COMPENSATION_DISMISSAL_TRAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[^.;\n]{0,60}\b(?:is\s+not\s+warranted|not\s+warranted|is\s+declined|is\s+refused|is\s+rejected|is\s+denied|is\s+dismissed|cannot\s+be\s+(?:granted|awarded|ordered)|not\s+made\s+out|unfounded)\b",
+    )
+    .expect("valid COMPENSATION_DISMISSAL_TRAIL_RE")
 });
 
 static WORD_UNIT_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -408,11 +485,13 @@ fn is_stage_1_match_disqualified(raw_text: &str, match_start: usize, match_end: 
         return true;
     }
     let sent = preceding_sentence(raw_text, match_start, 220);
-    if STAGE_1_PRAYER_RE.is_match(sent) {
+    let sent_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(sent, " ");
+    if STAGE_1_PRAYER_RE.is_match(&sent_no_arraignment) {
         return true;
     }
     let clause = preceding_local_clause(raw_text, match_start, 120);
-    STAGE_1_NEGATION_RE.is_match(&clause)
+    let clause_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(&clause, " ");
+    STAGE_1_NEGATION_RE.is_match(&clause_no_arraignment)
 }
 
 fn trailing_sentence(text: &str, match_end: usize, max_chars: usize) -> &str {
@@ -442,6 +521,39 @@ fn trailing_sentence(text: &str, match_end: usize, max_chars: usize) -> &str {
     &after[..win_end]
 }
 
+fn is_stage_2_match_disqualified(raw_text: &str, match_start: usize, match_end: usize) -> bool {
+    let clause = preceding_local_clause(raw_text, match_start, 120);
+    if STAGE_2_NEGATION_RE.is_match(&clause) {
+        return true;
+    }
+    let trail = trailing_sentence(raw_text, match_end, 160);
+    STAGE_2_DISMISSAL_TRAIL_RE.is_match(trail)
+}
+
+fn is_stage_3_match_disqualified(raw_text: &str, match_start: usize, match_end: usize) -> bool {
+    let clause = preceding_local_clause(raw_text, match_start, 120);
+    if STAGE_3_NEGATION_RE.is_match(&clause) {
+        return true;
+    }
+    let trail = trailing_sentence(raw_text, match_end, 160);
+    STAGE_3_DISMISSAL_TRAIL_RE.is_match(trail)
+}
+
+fn is_compensation_match_disqualified(
+    raw_text: &str,
+    match_start: usize,
+    match_end: usize,
+) -> bool {
+    let sent = preceding_sentence(raw_text, match_start, 160);
+    let matched = &raw_text[match_start..match_end];
+    let combined = format!("{sent}{matched}");
+    if COMPENSATION_NEGATION_RE.is_match(&combined) {
+        return true;
+    }
+    let trail = trailing_sentence(raw_text, match_end, 140);
+    COMPENSATION_DISMISSAL_TRAIL_RE.is_match(trail)
+}
+
 fn is_stage_4_match_disqualified_with(
     raw_text: &str,
     match_start: usize,
@@ -449,11 +561,13 @@ fn is_stage_4_match_disqualified_with(
     neg_re: &Regex,
 ) -> bool {
     let sent = preceding_sentence(raw_text, match_start, 220);
-    if STAGE_1_PRAYER_RE.is_match(sent) || STAGE_4_CONDITIONAL_RE.is_match(sent) {
+    let sent_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(sent, " ");
+    if STAGE_1_PRAYER_RE.is_match(&sent_no_arraignment) || STAGE_4_CONDITIONAL_RE.is_match(sent) {
         return true;
     }
     let clause = preceding_local_clause(raw_text, match_start, 120);
-    if neg_re.is_match(&clause) {
+    let clause_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(&clause, " ");
+    if neg_re.is_match(&clause_no_arraignment) {
         return true;
     }
     let trail = trailing_sentence(raw_text, match_end, 180);
@@ -688,6 +802,7 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
         else {
             break;
         };
+        let abs_start = offset + rel_start;
         let end = offset + rel_end;
         let tail = &norm_text[end..];
         let win_end = tail
@@ -700,18 +815,59 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
             .iter()
             .any(|u| match_token_in_norm(u, after).is_some())
         {
-            return true;
+            let mut prefix_start = abs_start.saturating_sub(64);
+            while prefix_start < abs_start && !norm_text.is_char_boundary(prefix_start) {
+                prefix_start += 1;
+            }
+            if !NON_OVERRUN_DURATION_PREFIX_RE.is_match(&norm_text[prefix_start..abs_start]) {
+                return true;
+            }
         }
-        let step = norm_text[offset + rel_start..]
+        let step = norm_text[abs_start..]
             .chars()
             .next()
             .map_or(1, char::len_utf8);
-        offset = offset + rel_start + step;
+        offset = abs_start + step;
     }
     false
 }
 
-fn verify_overrun_days_in_segments(days: i64, segments: &[TextSegment]) -> bool {
+fn extract_order_anchored_dates(
+    segments: &[TextSegment],
+    acq_dt: Option<NaiveDate>,
+) -> Vec<NaiveDate> {
+    let mut order_dates = Vec::new();
+    let mut push_unique = |dt: NaiveDate| {
+        if order_dates.len() < 32 && !order_dates.contains(&dt) {
+            order_dates.push(dt);
+        }
+    };
+    for seg in segments {
+        if let Some(a) = acq_dt {
+            if extract_all_dates(&seg.raw_text).contains(&a) {
+                push_unique(a);
+            }
+        }
+        for m in STAGE_1_PASSAGE_RE.find_iter(&seg.raw_text) {
+            if is_stage_1_match_disqualified(&seg.raw_text, m.start(), m.end()) {
+                continue;
+            }
+            let before = preceding_sentence(&seg.raw_text, m.start(), 140);
+            let after = trailing_sentence(&seg.raw_text, m.end(), 140);
+            let local = format!("{before}{}{after}", &seg.raw_text[m.start()..m.end()]);
+            for dt in extract_all_dates(&local) {
+                push_unique(dt);
+            }
+        }
+    }
+    order_dates
+}
+
+fn verify_overrun_days_in_segments(
+    days: i64,
+    segments: &[TextSegment],
+    acq_dt: Option<NaiveDate>,
+) -> bool {
     if days <= 0 {
         return true;
     }
@@ -740,21 +896,25 @@ fn verify_overrun_days_in_segments(days: i64, segments: &[TextSegment]) -> bool 
             return true;
         }
     }
-    if days >= 365 {
-        let yrs = days / 365;
-        let yr_units = ["year", "years"];
-        let yrs_s = yrs.to_string();
-        if number_near_unit(&combined_norm, &yrs_s, &yr_units)
-            || small_number_word(yrs)
-                .is_some_and(|w| number_near_unit(&combined_norm, w, &yr_units))
-        {
-            return true;
+    if days >= 335 {
+        let yrs = ((days as f64) / 365.25).round() as i64;
+        if yrs > 0 && (days - yrs * 365).abs() <= 30 {
+            let yr_units = ["year", "years"];
+            let yrs_s = yrs.to_string();
+            if number_near_unit(&combined_norm, &yrs_s, &yr_units)
+                || small_number_word(yrs)
+                    .is_some_and(|w| number_near_unit(&combined_norm, w, &yr_units))
+            {
+                return true;
+            }
         }
-    } else if days >= 60 {
+    }
+    if (60..=730).contains(&days) {
         let months = (days as f64 / 30.4375).round() as i64;
         let mo_units = ["month", "months"];
         for cand in [months, days / 30] {
             if cand > 0
+                && ((days as f64) - (cand as f64) * 30.4375).abs() <= 16.0
                 && (number_near_unit(&combined_norm, &cand.to_string(), &mo_units)
                     || small_number_word(cand)
                         .is_some_and(|w| number_near_unit(&combined_norm, w, &mo_units)))
@@ -763,20 +923,30 @@ fn verify_overrun_days_in_segments(days: i64, segments: &[TextSegment]) -> bool 
             }
         }
     }
-    // Check whether two distinct dates in verified document bytes span `days` (±1 day for inclusive counting).
-    let mut doc_dates = Vec::new();
+    // Restrict date-pair duration verification strictly to role-anchored (order_date -> release_date) pairs,
+    // never arbitrary O(D^2) unrelated date pairs across the judgment.
+    let order_dates = extract_order_anchored_dates(segments, acq_dt);
+    let mut release_dates = extract_explicit_release_dates(segments, None);
     for seg in segments {
-        for dt in extract_all_dates(&seg.raw_text) {
-            if doc_dates.len() < 100 && !doc_dates.contains(&dt) {
-                doc_dates.push(dt);
+        for m in STAGE_2_PASSAGE_RE.find_iter(&seg.raw_text) {
+            if is_stage_2_match_disqualified(&seg.raw_text, m.start(), m.end()) {
+                continue;
+            }
+            let after = trailing_sentence(&seg.raw_text, m.end(), 120);
+            for dt in extract_all_dates(after) {
+                if !release_dates.contains(&dt) {
+                    release_dates.push(dt);
+                }
             }
         }
     }
-    for i in 0..doc_dates.len() {
-        for j in (i + 1)..doc_dates.len() {
-            let span = (doc_dates[j] - doc_dates[i]).num_days().abs();
-            if (span - days).abs() <= 1 {
-                return true;
+    for &ord in &order_dates {
+        for &rel in &release_dates {
+            if rel >= ord {
+                let span = (rel - ord).num_days();
+                if (span - days).abs() <= 1 {
+                    return true;
+                }
             }
         }
     }
@@ -829,6 +999,10 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
     let matches_amount = |val: f64| val.is_finite() && (val - comp_inr).abs() <= tol;
     for seg in segments {
         for caps in CURRENCY_AMOUNT_RE.captures_iter(&seg.raw_text) {
+            let Some(full) = caps.get(0) else { continue };
+            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+                continue;
+            }
             let num_str = caps
                 .get(1)
                 .or_else(|| caps.get(3))
@@ -841,8 +1015,15 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
             }
         }
         for caps in COMPENSATION_CUE_AMOUNT_RE.captures_iter(&seg.raw_text) {
-            let num_str = caps.get(1).map(|m| m.as_str().replace(',', ""));
-            let unit_str = caps.get(2).map(|m| m.as_str());
+            let Some(full) = caps.get(0) else { continue };
+            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+                continue;
+            }
+            let num_str = caps
+                .get(1)
+                .or_else(|| caps.get(3))
+                .map(|m| m.as_str().replace(',', ""));
+            let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
             if let Some(base) = num_str.and_then(|s| s.parse::<f64>().ok()) {
                 if matches_amount(base * unit_multiplier(unit_str)) {
                     return true;
@@ -850,6 +1031,10 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
             }
         }
         for caps in WORD_UNIT_AMOUNT_RE.captures_iter(&seg.raw_text) {
+            let Some(full) = caps.get(0) else { continue };
+            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+                continue;
+            }
             if let (Some(w), Some(u)) = (caps.get(1), caps.get(2)) {
                 if let Some(base) = parse_indian_word_number(w.as_str()) {
                     if matches_amount(base * unit_multiplier(Some(u.as_str()))) {
@@ -924,6 +1109,8 @@ fn verify_stage_passage(
             .find_iter(&seg.raw_text)
             .find(|m| match stage {
                 1 => !is_stage_1_match_disqualified(&seg.raw_text, m.start(), m.end()),
+                2 => !is_stage_2_match_disqualified(&seg.raw_text, m.start(), m.end()),
+                3 => !is_stage_3_match_disqualified(&seg.raw_text, m.start(), m.end()),
                 4 => {
                     !is_stage_4_match_disqualified(&seg.raw_text, m.start(), m.end())
                         && !is_stage_4_match_pre_acquittal(
@@ -933,7 +1120,7 @@ fn verify_stage_passage(
                             acq_dt,
                         )
                 }
-                _ => true,
+                _ => false,
             })
             .map(|m| m.as_str().trim().to_string());
         if let Some(cue) = matched_cue {
@@ -1131,7 +1318,15 @@ fn neutral_text(text: &str) -> String {
     let s1 = strip_invisible_and_nfkc(text);
     let s2 = replace_alpha_bounded(&s1, &HELD_GUILTY_CONTEMPT_RE, "held in contempt");
     let s3 = ACB_RE.replace_all(&s2, "Vigilance");
-    replace_non_exempt_banned_terms(&s3, "[REDACTED]")
+    let s4 = replace_non_exempt_banned_terms(&s3, "[REDACTED]");
+    sanitize_external_neutrality_text(&s4)
+}
+
+fn safe_https_url(val: Option<&Value>) -> String {
+    let Some(raw) = value_as_nonempty_str(val) else {
+        return String::new();
+    };
+    validate_safe_http_url_opts(&raw, true, false, 2048).unwrap_or_default()
 }
 
 fn clean_primary_quote_str(raw: &str, max_len: Option<usize>) -> String {
@@ -1144,6 +1339,7 @@ fn clean_primary_quote_str(raw: &str, max_len: Option<usize>) -> String {
     }
     let scrubbed = scrub_pii(trimmed);
     let redacted = replace_non_exempt_banned_terms(&scrubbed, "[REDACTED]");
+    let redacted = sanitize_external_neutrality_text(&redacted);
     let collapsed = MULTI_SPACE_RE.replace_all(&redacted, " ");
     let final_s = collapsed.trim();
     match max_len {
@@ -1586,8 +1782,10 @@ fn apply_archive_member_filter<'a>(
         })
         .collect();
     if tagged.is_empty() {
-        return (pool.to_vec(), false);
+        // Fail closed: caller explicitly requested an archive_member, but no archive metadata exists.
+        return (Vec::new(), true);
     }
+    let target_has_dir = target.contains('/');
     let suffix_match = format!("/{target}");
     let matched: Vec<&'a Record> = tagged
         .into_iter()
@@ -1598,7 +1796,14 @@ fn apply_archive_member_filter<'a>(
                 .unwrap_or("")
                 .trim()
                 .replace('\\', "/");
-            raw.trim_start_matches(['.', '/']) == target || raw.ends_with(&suffix_match)
+            let norm_raw = raw.trim_start_matches(['.', '/']);
+            if norm_raw == target {
+                true
+            } else if !target_has_dir {
+                norm_raw.ends_with(&suffix_match)
+            } else {
+                false
+            }
         })
         .collect();
     if matched.is_empty() {
@@ -1900,15 +2105,16 @@ fn evaluate_custody_overrun_rule(
     }
 
     // Contempt/overrun case mechanisms must be backed by grounded stage verification in
-    // document bytes: never emit a contempt/overrun lead when 0 stages verify or when neither
-    // continued detention (Stage 2) nor contempt/remedial action (Stage 3) is grounded.
+    // document bytes: require either verified continued detention (Stage 2) OR both a verified
+    // release/acquittal order (Stage 1) and verified contempt/remedial action (Stage 3).
     let is_contempt_overrun_mech = matches!(
         overrun_mechanism,
         "post_acquittal_contempt_overrun" | "bail_or_release_order_contempt"
     );
     if is_contempt_overrun_mech
         && (stages_verified_count == 0
-            || (!stage_2_continued_detention_verified && !stage_3_contempt_verified))
+            || (!stage_2_continued_detention_verified
+                && !(stage_1_acquittal_verified && stage_3_contempt_verified)))
     {
         return (
             false,
@@ -2199,6 +2405,14 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let release_dt = parse_iso_date(spec.get("release_date"));
     let doc_dt = parse_iso_date(spec.get("document_date"));
 
+    let claimed_stage_1 = spec.get("stage_1_acquittal_verified") == Some(&Value::Bool(true));
+    let claimed_stage_2 =
+        spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true));
+    let claimed_stage_3 = spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true));
+    let claimed_stage_4 = spec.get("stage_4_release_verified") == Some(&Value::Bool(true));
+    let claimed_release =
+        (spec.get("release_verified") == Some(&Value::Bool(true))) || claimed_stage_4;
+
     if let (Some(a), Some(r)) = (acq_dt, release_dt) {
         if r < a {
             return Ok(make_unevaluable(
@@ -2223,21 +2437,75 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             ));
         }
     }
-
-    let claimed_stage_1 = spec.get("stage_1_acquittal_verified") == Some(&Value::Bool(true));
-    let claimed_stage_2 =
-        spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true));
-    let claimed_stage_3 = spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true));
-    let claimed_stage_4 = spec.get("stage_4_release_verified") == Some(&Value::Bool(true));
-    let claimed_release =
-        (spec.get("release_verified") == Some(&Value::Bool(true))) || claimed_stage_4;
+    if claimed_stage_3 {
+        if let (Some(a), Some(cf)) = (acq_dt, contempt_filing_dt) {
+            if cf < a {
+                return Ok(make_unevaluable(
+                    meta,
+                    "chronology_inconsistent",
+                    format!(
+                        "P10 unevaluable ({case_key}): contempt_filing_date ({}) precedes acquittal_order_date ({}).",
+                        cf.format("%Y-%m-%d"),
+                        a.format("%Y-%m-%d")
+                    ),
+                    &case_key,
+                ));
+            }
+        }
+        if let (Some(a), Some(co)) = (acq_dt, contempt_order_dt) {
+            if co < a {
+                return Ok(make_unevaluable(
+                    meta,
+                    "chronology_inconsistent",
+                    format!(
+                        "P10 unevaluable ({case_key}): contempt_order_date ({}) precedes acquittal_order_date ({}).",
+                        co.format("%Y-%m-%d"),
+                        a.format("%Y-%m-%d")
+                    ),
+                    &case_key,
+                ));
+            }
+        }
+    }
+    if let Some(aod) = as_of_dt {
+        let mut dated_fields: Vec<(&str, Option<NaiveDate>)> =
+            vec![("document_date", doc_dt), ("acquittal_order_date", acq_dt)];
+        if claimed_stage_3 {
+            dated_fields.push(("contempt_filing_date", contempt_filing_dt));
+            dated_fields.push(("contempt_order_date", contempt_order_dt));
+        }
+        if claimed_release {
+            dated_fields.push(("release_date", release_dt));
+        }
+        for (fname, d_opt) in dated_fields {
+            if let Some(d) = d_opt {
+                if d > aod {
+                    return Ok(make_unevaluable(
+                        meta,
+                        "date_after_as_of_date",
+                        format!(
+                            "P10 unevaluable ({case_key}): {fname} ({}) exceeds audit as_of_date ({}).",
+                            d.format("%Y-%m-%d"),
+                            aod.format("%Y-%m-%d")
+                        ),
+                        &case_key,
+                    ));
+                }
+            }
+        }
+    }
 
     let explicit_overrun_days = parse_optional_nonneg_int(spec.get("overrun_days"));
     let derived_overrun_days = match (acq_dt, release_dt) {
         (Some(a), Some(r)) => Some((r - a).num_days().max(0)),
         _ => None,
     };
-    let contradiction_overrun_days = explicit_overrun_days.or(derived_overrun_days);
+    let contradiction_overrun_days = match (explicit_overrun_days, derived_overrun_days) {
+        (Some(e), Some(d)) => Some(e.max(d)),
+        (Some(e), None) => Some(e),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
 
     // Never clear timely_release_or_compliant when overrun_days > 1, stage_2, or stage_3 contempt is set.
     if overrun_mechanism == "timely_release_or_compliant"
@@ -2387,6 +2655,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     &case_key,
                 ));
             }
+        } else {
+            return Ok(make_unevaluable(
+                meta,
+                "archive_member_not_found",
+                format!(
+                    "P10 unevaluable ({case_key}): archive_member '{archive_member}' requested, but loaded records contain no archive_member metadata."
+                ),
+                &case_key,
+            ));
         }
     }
 
@@ -2488,12 +2765,11 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
-    let retrieval_url = value_as_nonempty_str(ctx.get("retrieval_url"))
-        .or_else(|| value_as_nonempty_str(ctx.get("dataset_url")))
-        .unwrap_or_default();
-    let secondary_url = value_as_nonempty_str(ctx.get("secondary_url"))
-        .or_else(|| value_as_nonempty_str(ctx.get("secondary_dataset_url")))
-        .unwrap_or_default();
+    let retrieval_url = safe_https_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
+    let secondary_url = safe_https_url(
+        ctx.get("secondary_url")
+            .or_else(|| ctx.get("secondary_dataset_url")),
+    );
     let has_secondary = !secondary_records.is_empty()
         || (!secondary_url.is_empty() && secondary_url != retrieval_url);
 
@@ -2703,9 +2979,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     // fixes the JSON `null` bug where `"overrun_days": null` bypassed the guard.
     let (overrun_days, overrun_days_verified, unverified_overrun_days_claimed) =
         match explicit_overrun_days {
-            Some(0) => (Some(0), true, None),
+            Some(0) => {
+                if derived_overrun_days.is_some_and(|d| d > 1) {
+                    (None, false, Some(0))
+                } else {
+                    (Some(0), true, None)
+                }
+            }
             Some(d) if stage_2 => {
-                if verify_overrun_days_in_segments(d, &all_stage_segments) {
+                if verify_overrun_days_in_segments(d, &all_stage_segments, acq_dt) {
                     (Some(d), true, None)
                 } else {
                     (None, false, Some(d))
@@ -2816,16 +3098,6 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     };
     let non_release_reason = clean_custody_text(spec.get("non_release_reason"), Some(360));
-    let mut overrun_window = clean_custody_text(spec.get("overrun_window"), Some(160));
-    if overrun_window.is_empty() {
-        overrun_window = match (&acquittal_order_date_iso, release_dt, overrun_days) {
-            (Some(a_iso), Some(r_dt), Some(d)) => {
-                format!("{a_iso} to {} ({d} days)", r_dt.format("%Y-%m-%d"))
-            }
-            (_, _, Some(d)) => format!("{d} days documented"),
-            _ => format!("CY {year} compliance record"),
-        };
-    }
 
     let contempt_case_number = {
         let s = clean_custody_text(spec.get("contempt_case_number"), Some(140));
@@ -2887,6 +3159,30 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     } else {
         None
     };
+    let overrun_window = if stage_2 && overrun_days_verified {
+        let raw_win = clean_custody_text(spec.get("overrun_window"), Some(160));
+        let leaks_unverified_rel = !release_date_verified
+            && unverified_release_date_claimed
+                .as_deref()
+                .is_some_and(|u| !u.is_empty() && raw_win.contains(u));
+        if !raw_win.is_empty() && !leaks_unverified_rel {
+            raw_win
+        } else {
+            match (
+                &acquittal_order_date_iso,
+                effective_release_dt,
+                overrun_days,
+            ) {
+                (Some(a_iso), Some(r_dt), Some(d)) => {
+                    format!("{a_iso} to {} ({d} days)", r_dt.format("%Y-%m-%d"))
+                }
+                (_, _, Some(d)) => format!("{d} days documented"),
+                _ => format!("CY {year} compliance record"),
+            }
+        }
+    } else {
+        format!("CY {year} compliance record")
+    };
     let observed_release_dates_iso: Vec<String> = observed_release_dates
         .iter()
         .map(|d| d.format("%Y-%m-%d").to_string())
@@ -2919,7 +3215,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let is_anchor_case = spec.get("is_anchor_case") == Some(&Value::Bool(true));
 
     let (
-        flagged,
+        mut flagged,
         rule_triggered,
         signal_category,
         triggered_rules,
@@ -2936,6 +3232,26 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         compensation_inr,
         is_anchor_case,
     );
+
+    // EI-07: Non-contempt mechanisms with 0 verified stages still require grounded domain-specific
+    // documentary cues in retrieved document bytes (never flag unrelated documents).
+    if flagged && stages_verified_count == 0 {
+        let domain_grounded = match overrun_mechanism.as_str() {
+            "warrant_or_faster_transmission_delay" => all_stage_segments
+                .iter()
+                .any(|s| WARRANT_FASTER_CUE_RE.is_match(&s.raw_text)),
+            "statutory_commission_detention_finding" => all_stage_segments
+                .iter()
+                .any(|s| STATUTORY_COMMISSION_CUE_RE.is_match(&s.raw_text)),
+            "institutional_compliance_gap" => all_stage_segments
+                .iter()
+                .any(|s| INSTITUTIONAL_CUSTODY_CUE_RE.is_match(&s.raw_text)),
+            _ => false,
+        };
+        if !domain_grounded {
+            flagged = false;
+        }
+    }
 
     let safe_custody_tokens: Vec<String> = custody_ver
         .matched_tokens
@@ -3017,26 +3333,23 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         });
     }
 
-    let raw_record_url = value_as_nonempty_str(selector.get("record_url")).unwrap_or_default();
-    let safe_record_url = if !raw_record_url.is_empty()
-        && validate_safe_http_url_opts(&raw_record_url, false, false, 2048).is_ok()
-    {
-        raw_record_url
-    } else {
-        String::new()
-    };
+    let safe_record_url = safe_https_url(selector.get("record_url"));
 
-    let landing_url = if !safe_record_url.is_empty() {
-        safe_record_url
-    } else {
-        value_as_nonempty_str(ctx.get("source_landing_page"))
-            .or_else(|| value_as_nonempty_str(ctx.get("source_url")))
-            .unwrap_or_else(|| retrieval_url.clone())
-    };
-    let expected_sha = expected_sha_early;
+    let landing_url = [
+        safe_record_url,
+        safe_https_url(ctx.get("source_landing_page")),
+        safe_https_url(ctx.get("source_url")),
+        retrieval_url.clone(),
+    ]
+    .into_iter()
+    .find(|u| !u.is_empty())
+    .unwrap_or_default();
+    let expected_sha = expected_sha_early.or(observed_sha_early);
     let expected_sec_sha = expected_sec_sha_early
         .or_else(|| {
-            value_as_nonempty_str(ctx.get("secondary_sha256")).map(|s| s.to_ascii_lowercase())
+            value_as_nonempty_str(ctx.get("secondary_observed_sha256"))
+                .or_else(|| value_as_nonempty_str(ctx.get("secondary_sha256")))
+                .map(|s| s.to_ascii_lowercase())
         })
         .or(sec_sha_from_recs);
     let official_publisher = {
@@ -3048,29 +3361,19 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     };
 
-    let custody_url = if custody_uses_secondary && !secondary_url.is_empty() {
-        secondary_url.clone()
+    let (custody_url, custody_sha) = if custody_uses_secondary && !secondary_url.is_empty() {
+        (secondary_url.clone(), expected_sec_sha.clone())
     } else if !retrieval_url.is_empty() {
-        retrieval_url.clone()
+        (retrieval_url.clone(), expected_sha.clone())
     } else {
-        landing_url.clone()
+        (landing_url.clone(), None)
     };
-    let custody_sha = if custody_uses_secondary {
-        expected_sec_sha.clone()
-    } else {
-        expected_sha.clone()
-    };
-    let contempt_url = if contempt_uses_secondary && !secondary_url.is_empty() {
-        secondary_url.clone()
+    let (contempt_url, contempt_sha) = if contempt_uses_secondary && !secondary_url.is_empty() {
+        (secondary_url.clone(), expected_sec_sha.clone())
     } else if !retrieval_url.is_empty() {
-        retrieval_url.clone()
+        (retrieval_url.clone(), expected_sha.clone())
     } else {
-        landing_url.clone()
-    };
-    let contempt_sha = if contempt_uses_secondary {
-        expected_sec_sha.clone()
-    } else {
-        expected_sha.clone()
+        (landing_url.clone(), None)
     };
 
     let section_hint = clean_custody_text(selector.get("section_hint"), Some(120));
@@ -3101,9 +3404,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let acq_date_label = acquittal_order_date_iso
         .clone()
         .unwrap_or_else(|| year.to_string());
-    let stage1_clause = format!(
-        "Stage 1 (Order): {acquittal_court} ({acquittal_case_number}, {acq_date_label}) — {acquittal_quote}"
-    );
+    let stage1_clause = if stage_1 {
+        format!(
+            "Stage 1 (Order): {acquittal_court} ({acquittal_case_number}, {acq_date_label}) — {acquittal_quote}"
+        )
+    } else {
+        format!(
+            "Stage 1 (Order): {acquittal_court} ({acquittal_case_number}, {acq_date_label}) — acquittal/release order not verified in document bytes."
+        )
+    };
     let stage2_reason_part = if non_release_reason.is_empty() {
         String::new()
     } else {
@@ -3228,10 +3537,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         contempt_ver.best_page,
     );
 
-    let bench_url = if !landing_url.is_empty() {
+    let (bench_url, bench_sha) = if !retrieval_url.is_empty() {
+        (retrieval_url.clone(), expected_sha.clone())
+    } else {
+        (landing_url.clone(), None)
+    };
+    let bench_landing = if !landing_url.is_empty() {
         landing_url.clone()
     } else {
-        retrieval_url.clone()
+        bench_url.clone()
     };
     let overrun_disp = overrun_days
         .map(|d| d.to_string())
@@ -3240,11 +3554,11 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         "statutory_benchmark",
         "Constitutional & Statutory Compliance Anchor",
         statutory_anchor.clone(),
-        bench_url.clone(),
         bench_url,
+        bench_landing,
         official_publisher,
         format!("rule={rule_triggered}; mechanism={overrun_mechanism}; chain={chain_status}"),
-        expected_sha.clone(),
+        bench_sha,
         clean_custody_str(
             &format!(
                 "{rule_triggered}: {stages_verified_count}/4 stages verified ({chain_status}); overrun={overrun_disp}d; verified {} custody-order token(s) and {} contempt/outcome token(s) in official bytes.",
@@ -3367,6 +3681,14 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     anomaly_metrics.insert("as_of_date".into(), json!(as_of_iso));
     anomaly_metrics.insert("source_locator".into(), json!(source_locator));
 
+    let (lead_source_url, lead_artifact_sha256) = if !retrieval_url.is_empty() {
+        (Some(retrieval_url), expected_sha)
+    } else if !landing_url.is_empty() {
+        (Some(landing_url), None)
+    } else {
+        (None, None)
+    };
+
     let entity_short = truncate_chars(&custody_authority, 160);
     let rounded_audited = (audited_inr * 100.0).round() / 100.0;
     let lead = AuditLead {
@@ -3386,14 +3708,8 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         citations: vec![custody_cit, contempt_cit, benchmark_cit],
         benign_explanations: benign_list,
         suggested_authority: entity_short,
-        source_url: if !landing_url.is_empty() {
-            Some(landing_url)
-        } else if !retrieval_url.is_empty() {
-            Some(retrieval_url)
-        } else {
-            None
-        },
-        artifact_sha256: expected_sha,
+        source_url: lead_source_url,
+        artifact_sha256: lead_artifact_sha256,
         editorial_interpretation: None,
         plain_brief: None,
         plain_detail: None,
@@ -4675,5 +4991,255 @@ mod tests {
             "must never rewrite 'not guilty' to 'acquitted': {cit_excerpt}"
         );
         assert!(lead.summary.contains("pleaded not guilty"));
+    }
+
+    #[test]
+    fn ei07_stage_2_and_3_negation_dismissal_guards_and_zero_stage_domain_check() {
+        // 1. Order dismissing illegal detention & contempt allegations must NOT verify Stage 2 or Stage 3!
+        let mut spec = base_spec("post_acquittal_contempt_overrun");
+        spec.insert("is_anchor_case".into(), json!(false));
+        spec.insert("overrun_days".into(), Value::Null);
+        spec.insert("compensation_inr".into(), Value::Null);
+        spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "unfounded"]),
+        );
+        spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["contempt", "compensation"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let recs = vec![make_rec(
+            "primary",
+            "In Crl.A. 1234/2025, the petitioner's allegation of illegal detention is unfounded; there was no delay in release; no case for contempt is made out and no compensation is warranted.",
+            None,
+            None,
+        )];
+        let out = run_p10(&recs, &ctx).expect("p10 ei07 dismissed");
+        assert!(
+            out.leads.is_empty(),
+            "dismissed contempt/detention order must not flag"
+        );
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("stage_2_continued_detention_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            out.engine_meta.get("stage_3_contempt_verified"),
+            Some(&json!(false))
+        );
+
+        // 2. Non-contempt mechanism with 0 stages AND unrelated non-custody text fails closed
+        let mut spec_unrelated = base_spec("institutional_compliance_gap");
+        spec_unrelated.insert("is_anchor_case".into(), json!(false));
+        spec_unrelated.insert("stage_1_acquittal_verified".into(), json!(false));
+        spec_unrelated.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec_unrelated.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_unrelated.insert("stage_4_release_verified".into(), json!(false));
+        spec_unrelated.insert("release_verified".into(), json!(false));
+        spec_unrelated.insert("overrun_days".into(), Value::Null);
+        spec_unrelated.insert("compensation_inr".into(), Value::Null);
+        spec_unrelated.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["annual budget", "ministry"]),
+        );
+        spec_unrelated.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["road works", "committee"]),
+        );
+        let mut ctx_u = Map::new();
+        ctx_u.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_unrelated),
+        );
+        let recs_u = vec![make_rec(
+            "primary",
+            "Standing committee review of annual budget expenditure by the ministry on rural road works and bridges.",
+            None,
+            None,
+        )];
+        let out_u = run_p10(&recs_u, &ctx_u).expect("p10 ei07 unrelated");
+        assert!(out_u.leads.is_empty());
+        assert_eq!(out_u.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn ei08_overrun_year_truncation_arbitrary_date_pairs_and_zero_overrun_contradiction() {
+        // 1. 550 days must NOT match "1 year" (old days/365 truncation bug); 425 days CAN match "14 months"
+        let seg_1yr = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: "Prisoner suffered continued detention for 1 year after order.".into(),
+            norm_text: norm_search("Prisoner suffered continued detention for 1 year after order."),
+        };
+        assert!(!verify_overrun_days_in_segments(550, &[seg_1yr], None));
+
+        // 2. Unrelated FIR/chargesheet date pair (14 days apart) and court deadline ("within 7 days") must NOT verify overrun_days
+        let seg_unrelated = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: "FIR registered on 01.01.2020; chargesheet filed on 15.01.2020. List after 7 days; file reply within 30 days.".into(),
+            norm_text: norm_search("FIR registered on 01.01.2020; chargesheet filed on 15.01.2020. List after 7 days; file reply within 30 days."),
+        };
+        assert!(!verify_overrun_days_in_segments(
+            14,
+            std::slice::from_ref(&seg_unrelated),
+            None
+        ));
+        assert!(!verify_overrun_days_in_segments(
+            7,
+            std::slice::from_ref(&seg_unrelated),
+            None
+        ));
+        assert!(!verify_overrun_days_in_segments(30, &[seg_unrelated], None));
+
+        // 3. timely_release_or_compliant with overrun_days=0 but release_dt - acq_dt = 45 days MUST fail closed!
+        let mut spec = base_spec("timely_release_or_compliant");
+        spec.insert("overrun_days".into(), json!(0));
+        spec.insert("acquittal_order_date".into(), json!("2025-01-01"));
+        spec.insert("release_date".into(), json!("2025-02-15"));
+        spec.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec.insert("stage_3_contempt_verified".into(), json!(false));
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let recs = vec![make_rec(
+            "primary",
+            "Order Crl.A. 1234/2025 released forthwith at Ghaziabad without compensation.",
+            None,
+            None,
+        )];
+        let out = run_p10(&recs, &ctx).expect("p10 ei08 contradiction");
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("contradictory_compliant_spec"))
+        );
+    }
+
+    #[test]
+    fn ei15_ei19_ei20_provenance_chronology_unverified_leaks_compensation_and_archive_fail_closed()
+    {
+        // 1. Chronology inversion: contempt_filing_date < acquittal_order_date -> unevaluable
+        let mut spec_inv = base_spec("post_acquittal_contempt_overrun");
+        spec_inv.insert("acquittal_order_date".into(), json!("2026-01-23"));
+        spec_inv.insert("contempt_filing_date".into(), json!("2025-10-24"));
+        let mut ctx_inv = Map::new();
+        ctx_inv.insert("innocent_but_locked_up".into(), Value::Object(spec_inv));
+        let recs = vec![make_rec(
+            "primary",
+            "Order Crl.A. 1234/2025 released forthwith at Ghaziabad with compensation.",
+            None,
+            None,
+        )];
+        let out_inv = run_p10(&recs, &ctx_inv).expect("p10 ei19 inv");
+        assert_eq!(out_inv.unevaluable_count, 1);
+        assert_eq!(
+            out_inv.engine_meta.get("reason"),
+            Some(&json!("chronology_inconsistent"))
+        );
+
+        // 2. Denied compensation & bare WP number must NOT certify compensation_inr!
+        let seg_denied = TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: "No compensation of Rs. 5,00,000 is warranted; claim for compensation in WP No. 100000 of 2024 is rejected.".into(),
+            norm_text: String::new(),
+        };
+        assert!(!verify_compensation_inr_in_segments(
+            500_000.0,
+            std::slice::from_ref(&seg_denied)
+        ));
+        assert!(!verify_compensation_inr_in_segments(
+            100_000.0,
+            &[seg_denied]
+        ));
+
+        // 3. archive_member requested on non-archive records fails closed (EI-20)
+        let mut spec_arc = base_spec("post_acquittal_contempt_overrun");
+        spec_arc.insert(
+            "record_selector".into(),
+            json!({"archive_member": "orders/order1.pdf"}),
+        );
+        let mut ctx_arc = Map::new();
+        ctx_arc.insert("innocent_but_locked_up".into(), Value::Object(spec_arc));
+        let out_arc = run_p10(&recs, &ctx_arc).expect("p10 ei20 arc");
+        assert_eq!(out_arc.unevaluable_count, 1);
+        assert_eq!(
+            out_arc.engine_meta.get("reason"),
+            Some(&json!("archive_member_not_found"))
+        );
+
+        // 4. URL validation + SHA binding strictly to retrieval_url (EI-15) + unverified stage1_quote suppressed (EI-19)
+        let sha = "e".repeat(64);
+        let mut spec_prov = base_spec("bail_or_release_order_contempt");
+        spec_prov.insert("is_anchor_case".into(), json!(false));
+        spec_prov.insert("stage_1_acquittal_verified".into(), json!(false));
+        spec_prov.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_prov.insert("stage_4_release_verified".into(), json!(false));
+        spec_prov.insert("release_verified".into(), json!(false));
+        spec_prov.insert("overrun_days".into(), json!(99));
+        spec_prov.insert(
+            "overrun_window".into(),
+            json!("2025-05-27 to 2025-09-03 (99 days)"),
+        );
+        spec_prov.insert("compensation_inr".into(), Value::Null);
+        spec_prov.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Ghaziabad", "detention"]),
+        );
+        spec_prov.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["continued detention", "Jail"]),
+        );
+        let mut ctx_prov = Map::new();
+        ctx_prov.insert("innocent_but_locked_up".into(), Value::Object(spec_prov));
+        ctx_prov.insert(
+            "retrieval_url".into(),
+            json!("https://sci.gov.in/order.pdf"),
+        );
+        ctx_prov.insert(
+            "source_landing_page".into(),
+            json!("https://sci.gov.in/portal"),
+        );
+        ctx_prov.insert("secondary_url".into(), json!("javascript:alert(1)"));
+        ctx_prov.insert("expected_sha256".into(), json!(sha));
+        let recs_prov = vec![make_rec(
+            "primary",
+            "District Jail Ghaziabad record confirms continued detention of prisoner in custody.",
+            None,
+            None,
+        )];
+        let out_prov = run_p10(&recs_prov, &ctx_prov).expect("p10 ei15+ei19");
+        assert_eq!(out_prov.leads.len(), 1);
+        let lead = &out_prov.leads[0];
+        assert_eq!(
+            lead.source_url.as_deref(),
+            Some("https://sci.gov.in/order.pdf")
+        );
+        assert_eq!(lead.artifact_sha256.as_deref(), Some(sha.as_str()));
+        assert!(
+            !lead
+                .summary
+                .contains("Petitioner directed to be released forthwith"),
+            "unverified stage1_quote must not leak"
+        );
+        assert!(
+            !lead.summary.contains("2025-09-03"),
+            "unverified overrun_window must not leak"
+        );
+        for cit in &lead.citations {
+            if cit.source_sha256.is_some() {
+                assert_eq!(
+                    cit.source_url.as_deref(),
+                    Some("https://sci.gov.in/order.pdf")
+                );
+            }
+        }
     }
 }

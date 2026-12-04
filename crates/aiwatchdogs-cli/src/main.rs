@@ -6,29 +6,30 @@
 //! `aiwatchdogs-engines`, `aiwatchdogs-hub`, and `crowdsourcecompute`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, find_saved_config_and_path, get_config_path_for_hub, list_saved_handles,
-    mask_token, normalize_hub_origin, resolve_env_api_token, resolve_reusable_token,
-    validate_hub_url_opts, AgentConfig, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
-    DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
+    clean_handle, explicit_config_path, find_saved_config_and_path, get_config_path_for_hub,
+    is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
+    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
 };
-use aiwatchdogs_cli::identity::{detect_github_handle, fallback_handle, sanitize_handle};
+use aiwatchdogs_cli::identity::{
+    detect_github_handle, detect_github_handle_async, fallback_handle, sanitize_handle,
+};
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
     MAX_PROTOCOL_UNIT_BYTES,
@@ -38,13 +39,14 @@ use aiwatchdogs_cli::providers::{
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs, resolve_writable_bundle_target,
+    extract_records_to_reading_pages, render_pdf_pages_to_pngs_async,
+    resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
 use aiwatchdogs_cli::reconcile::{run_reconcile_command, ReconcileOptions};
 use aiwatchdogs_cli::runner::{
-    extract_expected_sha256, extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions,
-    HubClient, RunSummary,
+    extract_as_of_date, extract_expected_secondary_sha256, extract_expected_sha256,
+    extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions, HubClient, RunSummary,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
@@ -191,7 +193,7 @@ struct JoinArgs {
 struct WhoamiArgs {
     #[arg(long)]
     handle: Option<String>,
-    #[arg(long)]
+    #[arg(long, env = ENV_HUB_URL)]
     hub: Option<String>,
 }
 
@@ -532,7 +534,7 @@ struct ReportUsageArgs {
     tool_calls: u64,
     #[arg(long, default_value_t = 0)]
     iterations: u64,
-    #[arg(long, default_value = "audit")]
+    #[arg(long, default_value = aiwatchdogs_core::usage::DEFAULT_WORK_TYPE)]
     work_type: String,
     #[arg(long, default_value = "agent")]
     source: String,
@@ -548,7 +550,7 @@ struct ReportUsageArgs {
 struct ReconcileVotesArgs {
     #[arg(long)]
     db: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, env = "AIWATCHDOGS_POSTGRES_URL")]
     postgres_url: Option<String>,
     #[arg(long)]
     handle: Option<String>,
@@ -631,38 +633,44 @@ struct HubServerArgs {
     no_sync: bool,
 }
 
-fn spawn_signal_cancel() -> (Arc<Notify>, Arc<AtomicBool>) {
-    let notify = Arc::new(Notify::new());
-    let flag = Arc::new(AtomicBool::new(false));
-    let n_clone = Arc::clone(&notify);
-    let f_clone = Arc::clone(&flag);
+/// Spawn a level-triggered shutdown signal watcher (`watch::Receiver<bool>`, `CL-06`).
+/// Immune to `Notify::notify_waiters()` lost wakeups; a second Ctrl-C/SIGTERM force-exits
+/// if cleanup hangs.
+fn spawn_signal_cancel() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
 
     tokio::spawn(async move {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        #[cfg(unix)]
-        let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
+        async fn next_shutdown_signal() {
+            let ctrl_c = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            #[cfg(unix)]
+            let terminate = async {
+                if let Ok(mut sig) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<()>();
 
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = terminate => {}
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = terminate => {}
+            }
         }
-        f_clone.store(true, Ordering::SeqCst);
-        n_clone.notify_waiters();
+
+        next_shutdown_signal().await;
+        let _ = tx.send(true);
+        // Allow a second signal to force-terminate cleanly if graceful cleanup hangs.
+        next_shutdown_signal().await;
+        std::process::exit(130);
     });
 
-    (notify, flag)
+    rx
 }
 
 fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
@@ -939,7 +947,12 @@ fn resolve_coding_agent_pair(
 }
 
 async fn cmd_join(args: JoinArgs) -> ExitCode {
-    let eff_hub = match validate_hub_url_opts(&args.hub, args.allow_insecure_http) {
+    let raw_hub = if args.hub.trim().is_empty() {
+        DEFAULT_HUB_URL
+    } else {
+        args.hub.trim()
+    };
+    let eff_hub = match validate_hub_url_opts(raw_hub, args.allow_insecure_http) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("ERROR: Invalid --hub URL: {e}");
@@ -964,7 +977,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-    } else if let Some((gh_handle, _src)) = detect_github_handle() {
+    } else if let Some((gh_handle, _src)) = detect_github_handle_async().await {
         gh_handle
     } else {
         fallback_handle(if eff_ca.is_empty() {
@@ -1025,13 +1038,14 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
     let config_path = if args.no_save {
         None
     } else {
-        match get_config_path_for_hub(None, Some(&eff_handle), Some(&eff_hub)) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("ERROR: Could not resolve config path: {e}");
-                return ExitCode::from(1);
-            }
+        if let Err(e) = get_config_path_for_hub(None, Some(&eff_handle), Some(&eff_hub)) {
+            eprintln!("ERROR: Could not resolve config path: {e}");
+            return ExitCode::from(1);
         }
+        // CL-14: Only pass an explicit pinned path when AIWATCHDOGS_CONFIG_PATH is set so
+        // `register()` can fall back to the private temp dir if `~/.config` is read-only and
+        // rebind the spend ledger to the writable fallback directory.
+        explicit_config_path(None)
     };
 
     if args.dry_run {
@@ -1093,7 +1107,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (cancel_notify, cancel_flag) = spawn_signal_cancel();
+    let cancel_rx = spawn_signal_cancel();
     match runner
         .run_loop(
             Some(eff_max_tasks),
@@ -1102,8 +1116,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             args.task_id.as_deref(),
             false,
             !args.no_save,
-            Some(cancel_notify),
-            Some(cancel_flag),
+            Some(cancel_rx),
         )
         .await
     {
@@ -1119,11 +1132,8 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
 }
 
 fn cmd_whoami(args: WhoamiArgs) -> ExitCode {
-    match find_saved_config_and_path(
-        args.handle.as_deref(),
-        args.hub.as_deref(),
-        args.hub.is_some(),
-    ) {
+    let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some()) {
         Ok(Some((cfg, path_opt))) => {
             println!("Handle:        @{}", cfg.handle);
             println!("Hub:           {}", cfg.normalized_hub_url());
@@ -1157,20 +1167,20 @@ fn cmd_whoami(args: WhoamiArgs) -> ExitCode {
 
 async fn cmd_status(args: StatusArgs) -> ExitCode {
     let saved_handles = list_saved_handles();
-    let saved_cfg_res = find_saved_config_and_path(
-        args.handle.as_deref(),
-        args.hub.as_deref(),
-        args.hub.is_some(),
-    );
+    let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let saved_cfg_res =
+        find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some());
 
     let (eff_hub, active_cfg) = match saved_cfg_res {
         Ok(Some((cfg, path_opt))) => {
-            let hub = args.hub.clone().unwrap_or_else(|| cfg.normalized_hub_url());
+            let hub = hub_opt
+                .map(ToString::to_string)
+                .unwrap_or_else(|| cfg.normalized_hub_url());
             (hub, Some((cfg, path_opt)))
         }
         _ => (
-            args.hub
-                .clone()
+            hub_opt
+                .map(ToString::to_string)
                 .unwrap_or_else(|| DEFAULT_HUB_URL.to_string()),
             None,
         ),
@@ -1435,7 +1445,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         }
     };
 
-    let (cancel_notify, cancel_flag) = spawn_signal_cancel();
+    let cancel_rx = spawn_signal_cancel();
     match runner
         .run_loop(
             eff_max_tasks,
@@ -1444,8 +1454,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             args.task_id.as_deref(),
             false,
             config_path.is_some(),
-            Some(cancel_notify),
-            Some(cancel_flag),
+            Some(cancel_rx),
         )
         .await
     {
@@ -2162,10 +2171,13 @@ fn read_bounded_json_value(path: &Path, max_bytes: usize, label: &str) -> Result
         ));
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|e| format!("Could not open {label}: {e}"))?;
+    let file = open_file_read_nofollow(path).map_err(|e| {
+        if is_eloop_error(&e) {
+            format!("Refusing symlink {label}: {}", path.display())
+        } else {
+            format!("Could not open {label}: {e}")
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Could not stat opened {label}: {e}"))?;
@@ -2202,7 +2214,14 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
+            for (k, v) in map {
+                // CL-21a: Skip verbatim quoted official-document excerpts (matching reconcile.rs).
+                if matches!(
+                    k.as_str(),
+                    "quote" | "excerpt" | "verbatim_quote" | "raw_text"
+                ) {
+                    continue;
+                }
                 collect_forbidden_term_hits(v, hits);
             }
         }
@@ -2619,8 +2638,7 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
 }
 
 async fn cmd_protocol_exec(args: ProtocolExecCliArgs) -> ExitCode {
-    if args.output_path.is_none() && args.artifact_path.is_some() && args.submission_path.is_some()
-    {
+    if args.output_path.is_none() && args.artifact_path.is_some() {
         return cmd_verify_submission(VerifySubmissionArgs {
             unit_path: args.unit_path,
             artifact_path: args.artifact_path,
@@ -2713,31 +2731,126 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
     }
 }
 
+const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
+
+fn resolve_connectors_cache_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("aiwatchdogs");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".cache")
+        .join("aiwatchdogs")
+}
+
+fn read_bounded_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("Could not stat {label}: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink {label}: {}", path.display()));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
+    }
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    let file = open_file_read_nofollow(path).map_err(|e| {
+        if is_eloop_error(&e) {
+            format!("Refusing symlink {label}: {}", path.display())
+        } else {
+            format!("Could not open {label}: {e}")
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not stat opened {label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} must be a regular file."));
+    }
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    Ok(buf)
+}
+
 async fn load_pdf_bytes_for_scan_render(
     target_ref: &str,
+    retrieval_url: Option<&str>,
     expected_sha256: &str,
     allow_local_files: bool,
 ) -> Result<Vec<u8>, String> {
-    let bytes = if is_http_url(target_ref) {
+    let exp = expected_sha256.trim().to_ascii_lowercase();
+    let eff_url = retrieval_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target_ref);
+
+    // CL-20: Reuse the SHA-256-verified cached PDF written by `load_dataset` when available
+    // instead of issuing a second redundant HTTP GET.
+    if is_http_url(eff_url) && exp.len() == 64 {
+        let cdir = resolve_connectors_cache_dir();
+        for cand_url in [Some(eff_url), Some(target_ref)].into_iter().flatten() {
+            if !is_http_url(cand_url) {
+                continue;
+            }
+            let url_hash = compute_sha256(cand_url.as_bytes());
+            let cached_bin = cdir.join(format!("{url_hash}.bin"));
+            if let Ok(cached_bytes) =
+                read_bounded_regular_file_nofollow(&cached_bin, MAX_SCAN_PDF_BYTES, "cached PDF")
+            {
+                if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp {
+                    return Ok(cached_bytes);
+                }
+            }
+        }
+    }
+
+    let bytes = if is_http_url(eff_url) {
         let opts = FetchOptions {
             allow_private: allow_local_files,
             require_https: !allow_local_files,
             ..FetchOptions::default()
         };
-        let fetched = fetch_url(target_ref, &opts)
+        let fetched = fetch_url(eff_url, &opts)
             .await
             .map_err(|e| format!("Could not fetch remote PDF for scan rendering: {e}"))?;
         fetched.bytes
     } else {
-        fs::read(Path::new(target_ref)).map_err(|e| {
-            format!("Could not read local PDF '{target_ref}' for scan rendering: {e}")
-        })?
+        if !allow_local_files {
+            return Err("Local PDF scan rendering requires --allow-local-files.".to_string());
+        }
+        read_bounded_regular_file_nofollow(Path::new(eff_url), MAX_SCAN_PDF_BYTES, "local PDF")?
     };
 
     if bytes.is_empty() {
         return Err("Fetched PDF for scan rendering is empty.".to_string());
     }
-    let exp = expected_sha256.trim().to_ascii_lowercase();
     if exp.len() == 64 {
         let actual = compute_sha256(&bytes);
         if actual != exp {
@@ -2891,23 +3004,29 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         return ExitCode::from(1);
     };
     let expected_sha = extract_expected_sha256(&payload, None);
+    let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
+    let as_of_date = extract_as_of_date(&payload, None, true);
 
-    let load_opts = LoadDatasetOptions {
-        expected_sha256: (!expected_sha.is_empty()).then_some(expected_sha.clone()),
-        allow_local_files: args.allow_local_files,
-        allow_private_urls: args.allow_local_files,
-        require_https: !args.allow_local_files,
-        use_cache: expected_sha.len() == 64,
-        ..LoadDatasetOptions::default()
-    };
-
-    let dataset = match load_dataset(&target_ref, &load_opts).await {
+    // CL-20: Reuse AgentRunner::load_task_dataset to preserve file_format, sanitized context,
+    // archival fallback URLs, and accurate release reasons (digest_mismatch/policy_blocked).
+    let dataset = match runner
+        .load_task_dataset(
+            &payload,
+            (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
+            (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
+            as_of_date.as_deref(),
+            true,
+            Some("R1"),
+        )
+        .await
+    {
         Ok(ds) => ds,
-        Err(e) => {
+        Err(err) => {
+            let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
             let _ = runner
-                .release(&lease_id, "network_error", Some(&e.to_string()), None, 1, 1)
+                .release(&lease_id, reason, Some(&safe_note), None, 1, 1)
                 .await;
-            eprintln!("ERROR: Failed loading R1 document: {e}");
+            eprintln!("ERROR: Failed loading R1 document ({reason}): {err}");
             return ExitCode::from(1);
         }
     };
@@ -2938,15 +3057,18 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     };
     let page_texts = reading_pages.pages.clone();
 
-    // Resolve writable bundle target BEFORE rendering scan PNGs so read-only CWDs switch to private temp dir first!
-    let task_id_str = task.get("id").and_then(Value::as_str).unwrap_or("reading");
-    let default_name = format!("reading-bundle-{task_id_str}.json");
+    // CL-01: Sanitize untrusted remote task.id strictly to ^[A-Za-z0-9_-]{1,128}$ before building
+    // bundle or scan directory paths (even when --out is explicitly provided).
+    let raw_task_id = task.get("id").and_then(Value::as_str).unwrap_or("reading");
+    let safe_task_id = sanitize_task_id_filename_component(raw_task_id, "reading");
+    let default_name = format!("reading-bundle-{safe_task_id}.json");
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
     if args.render_scans {
         let pdf_bytes = match load_pdf_bytes_for_scan_render(
             &target_ref,
+            dataset.retrieval_url.as_deref(),
             &dataset.sha256,
             args.allow_local_files,
         )
@@ -2968,17 +3090,28 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let scan_dir = target_path
+        let parent_dir = target_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!("scans-{task_id_str}"));
+            .unwrap_or_else(|| Path::new("."));
+        let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = runner
+                    .release(&lease_id, "execution_error", Some(&e), None, 1, 1)
+                    .await;
+                eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
+                return ExitCode::from(1);
+            }
+        };
         let pages = select_pages_to_render_scans(
             &page_texts,
             table_pages.as_deref(),
             target_pages.as_deref(),
         );
-        match render_pdf_pages_to_pngs(&pdf_bytes, &pages, &scan_dir, 200, MAX_SCAN_RENDER_PAGES) {
+        match render_pdf_pages_to_pngs_async(pdf_bytes, pages, scan_dir, 200, MAX_SCAN_RENDER_PAGES)
+            .await
+        {
             Ok(pngs) if !pngs.is_empty() => {
                 rendered_pngs = pngs;
             }
@@ -3515,7 +3648,8 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         .unwrap_or("")
         .to_string();
     let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
-    let task_id_str = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
+    let raw_task_id = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
+    let safe_task_id = sanitize_task_id_filename_component(raw_task_id, "swarm");
     let method = task
         .get("methodology_code")
         .and_then(Value::as_str)
@@ -3528,7 +3662,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         .cloned()
         .unwrap_or_default();
 
-    let default_name = format!("swarm-bundle-{task_id_str}.json");
+    let default_name = format!("swarm-bundle-{safe_task_id}.json");
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
@@ -3537,121 +3671,154 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
 
     if method == "R1" {
-        if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
-            let expected_sha = extract_expected_sha256(&payload, None);
-            let load_opts = LoadDatasetOptions {
-                expected_sha256: (!expected_sha.is_empty()).then_some(expected_sha.clone()),
-                allow_local_files: args.allow_local_files,
-                allow_private_urls: args.allow_local_files,
-                require_https: !args.allow_local_files,
-                use_cache: expected_sha.len() == 64,
-                ..LoadDatasetOptions::default()
-            };
-            match load_dataset(&target_ref, &load_opts).await {
-                Ok(ds) => {
-                    doc_sha = Some(ds.sha256.clone());
-                    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-                    let pages_out = match extract_records_to_reading_pages(
-                        &ds.records,
-                        table_pages.as_deref(),
-                        target_pages.as_deref(),
-                        200,
-                        25,
-                    ) {
-                        Ok(out) => out,
-                        Err(msg) => {
+        let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
+            // CL-20: Fail cleanly and release lease instead of emitting an empty R1 bundle.
+            let _ = runner
+                .release(
+                    &lease_id,
+                    "unevaluable_source",
+                    Some("Missing R1 document URL"),
+                    None,
+                    1,
+                    1,
+                )
+                .await;
+            eprintln!("ERROR: Claimed R1 swarm task is missing document URL; lease released.");
+            return ExitCode::from(1);
+        };
+        let expected_sha = extract_expected_sha256(&payload, None);
+        let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
+        let as_of_date = extract_as_of_date(&payload, None, true);
+        match runner
+            .load_task_dataset(
+                &payload,
+                (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
+                (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
+                as_of_date.as_deref(),
+                true,
+                Some("R1"),
+            )
+            .await
+        {
+            Ok(ds) => {
+                doc_sha = Some(ds.sha256.clone());
+                let (table_pages, target_pages) = extract_reading_page_hints(&payload);
+                let pages_out = match extract_records_to_reading_pages(
+                    &ds.records,
+                    table_pages.as_deref(),
+                    target_pages.as_deref(),
+                    200,
+                    25,
+                ) {
+                    Ok(out) => out,
+                    Err(msg) => {
+                        let _ = runner
+                            .release(
+                                &lease_id,
+                                "reading_verification_failed",
+                                Some(&msg),
+                                None,
+                                1,
+                                1,
+                            )
+                            .await;
+                        eprintln!("ERROR: {msg}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if args.render_scans {
+                    let pdf_bytes = match load_pdf_bytes_for_scan_render(
+                        &target_ref,
+                        ds.retrieval_url.as_deref(),
+                        &ds.sha256,
+                        args.allow_local_files,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
                             let _ = runner
                                 .release(
                                     &lease_id,
-                                    "reading_verification_failed",
-                                    Some(&msg),
+                                    "execution_error",
+                                    Some(&format!("Scan rendering failed: {e}")),
                                     None,
                                     1,
                                     1,
                                 )
                                 .await;
-                            eprintln!("ERROR: {msg}");
+                            eprintln!("ERROR: --render-scans failed: {e}");
                             return ExitCode::from(1);
                         }
                     };
-                    if args.render_scans {
-                        let pdf_bytes = match load_pdf_bytes_for_scan_render(
-                            &target_ref,
-                            &ds.sha256,
-                            args.allow_local_files,
-                        )
-                        .await
-                        {
-                            Ok(b) => b,
+                    let parent_dir = target_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let scan_dir =
+                        match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
+                            Ok(d) => d,
                             Err(e) => {
                                 let _ = runner
-                                    .release(
-                                        &lease_id,
-                                        "execution_error",
-                                        Some(&format!("Scan rendering failed: {e}")),
-                                        None,
-                                        1,
-                                        1,
-                                    )
+                                    .release(&lease_id, "execution_error", Some(&e), None, 1, 1)
                                     .await;
-                                eprintln!("ERROR: --render-scans failed: {e}");
+                                eprintln!(
+                                    "ERROR: --render-scans rejected unsafe scan directory: {e}"
+                                );
                                 return ExitCode::from(1);
                             }
                         };
-                        let scan_dir = target_path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(format!("scans-{task_id_str}"));
-                        let pnums = select_pages_to_render_scans(
-                            &pages_out.pages,
-                            table_pages.as_deref(),
-                            target_pages.as_deref(),
-                        );
-                        match render_pdf_pages_to_pngs(
-                            &pdf_bytes,
-                            &pnums,
-                            &scan_dir,
-                            200,
-                            MAX_SCAN_RENDER_PAGES,
-                        ) {
-                            Ok(pngs) if !pngs.is_empty() => {
-                                rendered_pngs = pngs;
-                            }
-                            Ok(_) => {
-                                let msg = "Scan rendering produced 0 page images.";
-                                let _ = runner
-                                    .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
-                                    .await;
-                                eprintln!("ERROR: --render-scans failed: {msg}");
-                                return ExitCode::from(1);
-                            }
-                            Err(e) => {
-                                let _ = runner
-                                    .release(
-                                        &lease_id,
-                                        "execution_error",
-                                        Some(&format!("Scan rendering failed: {e}")),
-                                        None,
-                                        1,
-                                        1,
-                                    )
-                                    .await;
-                                eprintln!("ERROR: --render-scans failed: {e}");
-                                return ExitCode::from(1);
-                            }
+                    let pnums = select_pages_to_render_scans(
+                        &pages_out.pages,
+                        table_pages.as_deref(),
+                        target_pages.as_deref(),
+                    );
+                    match render_pdf_pages_to_pngs_async(
+                        pdf_bytes,
+                        pnums,
+                        scan_dir,
+                        200,
+                        MAX_SCAN_RENDER_PAGES,
+                    )
+                    .await
+                    {
+                        Ok(pngs) if !pngs.is_empty() => {
+                            rendered_pngs = pngs;
+                        }
+                        Ok(_) => {
+                            let msg = "Scan rendering produced 0 page images.";
+                            let _ = runner
+                                .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
+                                .await;
+                            eprintln!("ERROR: --render-scans failed: {msg}");
+                            return ExitCode::from(1);
+                        }
+                        Err(e) => {
+                            let _ = runner
+                                .release(
+                                    &lease_id,
+                                    "execution_error",
+                                    Some(&format!("Scan rendering failed: {e}")),
+                                    None,
+                                    1,
+                                    1,
+                                )
+                                .await;
+                            eprintln!("ERROR: --render-scans failed: {e}");
+                            return ExitCode::from(1);
                         }
                     }
-                    page_texts = pages_out.pages.clone();
-                    pages_meta = Some(pages_out);
                 }
-                Err(e) => {
-                    let _ = runner
-                        .release(&lease_id, "network_error", Some(&e.to_string()), None, 1, 1)
-                        .await;
-                    eprintln!("ERROR: Could not load swarm document: {e}");
-                    return ExitCode::from(1);
-                }
+                page_texts = pages_out.pages.clone();
+                pages_meta = Some(pages_out);
+            }
+            Err(err) => {
+                let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
+                let _ = runner
+                    .release(&lease_id, reason, Some(&safe_note), None, 1, 1)
+                    .await;
+                eprintln!("ERROR: Could not load swarm document ({reason}): {err}");
+                return ExitCode::from(1);
             }
         }
     }
@@ -3826,6 +3993,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
 
     let mut finding = None;
     let mut findings = None;
+    let mut observations = None;
     let mut extraction = None;
     let mut discovered_sources = None;
     let mut seed_outcomes = None;
@@ -3852,6 +4020,23 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                     .map(|m| Value::Object(m.clone()))
                     .unwrap_or_else(|| Value::Object(raw_obj.clone())),
             );
+        }
+        "observations" => {
+            let Some(obs) = raw_obj
+                .get("observations")
+                .and_then(Value::as_array)
+                .cloned()
+            else {
+                eprintln!(
+                    "ERROR: 'observations' swarm submission requires a JSON array under 'observations'."
+                );
+                return ExitCode::from(2);
+            };
+            if obs.is_empty() {
+                eprintln!("ERROR: 'observations' array cannot be empty.");
+                return ExitCode::from(2);
+            }
+            observations = Some(obs);
         }
         "finding" => {
             finding = raw_obj.get("finding").cloned().or_else(|| {
@@ -3896,7 +4081,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             whisper,
             finding,
             findings,
-            None,
+            observations,
             extraction,
             discovered_sources,
             seed_outcomes,
@@ -3972,7 +4157,19 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let work_type = args.work_type.trim();
+    let raw_work_type = args.work_type.trim();
+    let work_type = if raw_work_type.eq_ignore_ascii_case("audit") {
+        aiwatchdogs_core::usage::DEFAULT_WORK_TYPE
+    } else {
+        raw_work_type
+    };
+    if !work_type.is_empty() && !aiwatchdogs_core::usage::WORK_TYPES.contains(&work_type) {
+        eprintln!(
+            "ERROR: Unsupported --work-type '{work_type}'. Expected one of: {}.",
+            aiwatchdogs_core::usage::WORK_TYPES.join(", ")
+        );
+        return ExitCode::from(2);
+    }
     let any_metric = args.input_tokens > 0
         || args.output_tokens > 0
         || args.cached_tokens > 0
@@ -4056,9 +4253,21 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
 }
 
 async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
+    let mut pg_url = args
+        .postgres_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // CL-18: Support DATABASE_URL without putting DB credentials in argv (only when --db is absent
+    // so ambient DATABASE_URL does not conflict with explicit SQLite --db runs).
+    if args.db.is_none() && pg_url.is_none() {
+        pg_url = std::env::var("DATABASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
     let opts = ReconcileOptions {
         db_path: args.db,
-        postgres_url: args.postgres_url,
+        postgres_url: pg_url,
         handle_filter: args.handle,
         finding_id_filter: args.finding_id,
         apply: args.apply,
@@ -4114,7 +4323,12 @@ fn cmd_changelog_check(args: ChangelogCheckArgs) -> ExitCode {
 }
 
 async fn cmd_projects(args: ProjectsArgs) -> ExitCode {
-    let hub_client = match HubClient::new(&args.hub, "", 20.0, args.allow_insecure_http) {
+    let raw_hub = if args.hub.trim().is_empty() {
+        DEFAULT_HUB_URL
+    } else {
+        args.hub.trim()
+    };
+    let hub_client = match HubClient::new(raw_hub, "", 20.0, args.allow_insecure_http) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: Invalid --hub URL: {e}");
@@ -4175,7 +4389,8 @@ async fn cmd_hub(args: HubServerArgs) -> ExitCode {
         projects_dir: args.projects_dir,
         web_dist: args.web_dist,
         public_url: args.public_url,
-        read_only: args.read_only || aiwatchdogs_hub::db::is_read_only_deployment(),
+        // CL-16: Clap already binds `AIWATCHDOGS_READ_ONLY`; honor explicit `--read-only=false`.
+        read_only: args.read_only,
         require_postgres: aiwatchdogs_hub::db::is_postgres_required(),
         sync_projects_on_start: !args.no_sync,
     };
@@ -4222,13 +4437,13 @@ async fn cmd_hub(args: HubServerArgs) -> ExitCode {
         "AI Watchdogs India Hub listening"
     );
 
-    let (cancel_notify, _) = spawn_signal_cancel();
+    let mut cancel_rx = spawn_signal_cancel();
     let serve_res = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        cancel_notify.notified().await;
+        let _ = cancel_rx.wait_for(|&stopped| stopped).await;
     })
     .await;
 
@@ -4370,5 +4585,278 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_live_replay_result("proj", "t1", "M7", Ok(cleared)).is_ok());
+    }
+
+    static MAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cl16_and_cl18_cli_env_overrides_read_only_whoami_and_reconcile_postgres() {
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(&str, Option<String>)> = [
+            "AIWATCHDOGS_READ_ONLY",
+            "AIWATCHDOGS_HUB_URL",
+            "AIWATCHDOGS_POSTGRES_URL",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var(k).ok()))
+        .collect();
+
+        std::env::set_var("AIWATCHDOGS_READ_ONLY", "1");
+        std::env::set_var("AIWATCHDOGS_HUB_URL", "https://hub-env.example.org");
+        std::env::set_var(
+            "AIWATCHDOGS_POSTGRES_URL",
+            "postgres://postgres:pw@127.0.0.1:5432/hub",
+        );
+
+        // CL-16: --read-only=false must override AIWATCHDOGS_READ_ONLY=1
+        let hub_cli = Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=false"])
+            .expect("parse hub --read-only=false");
+        let Commands::Hub(hub_args) = hub_cli.command else {
+            panic!("expected Hub command");
+        };
+        assert!(
+            !hub_args.read_only,
+            "CL-16: --read-only=false must override AIWATCHDOGS_READ_ONLY=1"
+        );
+
+        // CL-16: whoami honors AIWATCHDOGS_HUB_URL
+        let whoami_cli = Cli::try_parse_from(["aiwatchdogs", "whoami"]).expect("parse whoami");
+        let Commands::Whoami(whoami_args) = whoami_cli.command else {
+            panic!("expected Whoami command");
+        };
+        assert_eq!(
+            whoami_args.hub.as_deref(),
+            Some("https://hub-env.example.org")
+        );
+
+        // CL-18: reconcile-votes honors AIWATCHDOGS_POSTGRES_URL
+        let rec_cli =
+            Cli::try_parse_from(["aiwatchdogs", "reconcile-votes"]).expect("parse reconcile-votes");
+        let Commands::ReconcileVotes(rec_args) = rec_cli.command else {
+            panic!("expected ReconcileVotes command");
+        };
+        assert_eq!(
+            rec_args.postgres_url.as_deref(),
+            Some("postgres://postgres:pw@127.0.0.1:5432/hub")
+        );
+
+        // report-usage defaults --work-type to canonical WORK_TYPES default ("run_check")
+        let usage_cli = Cli::try_parse_from([
+            "aiwatchdogs",
+            "report-usage",
+            "--task-id",
+            "tsk-1",
+            "--input-tokens",
+            "100",
+        ])
+        .expect("parse report-usage");
+        let Commands::ReportUsage(usage_args) = usage_cli.command else {
+            panic!("expected ReportUsage command");
+        };
+        assert_eq!(
+            usage_args.work_type,
+            aiwatchdogs_core::usage::DEFAULT_WORK_TYPE
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn cl21_collect_forbidden_term_hits_skips_verbatim_quotes_and_catches_editorial() {
+        let quoted_only = json!({
+            "summary": "Observed procurement award divergence from benchmark.",
+            "citations": [{
+                "quote": "FIR alleges fraud and bribery in tender.",
+                "excerpt": "Complaint cites alleged scam and kickback.",
+                "verbatim_quote": "Official accused of corruption.",
+                "raw_text": "Witness statement mentions embezzlement."
+            }]
+        });
+        let mut hits = Vec::new();
+        collect_forbidden_term_hits(&quoted_only, &mut hits);
+        assert!(
+            hits.is_empty(),
+            "CL-21: verbatim quote/excerpt/raw_text fields must not trigger BNS false positives: {hits:?}"
+        );
+
+        let accusatory = json!({
+            "summary": "This official committed fraud and bribery."
+        });
+        let mut bad_hits = Vec::new();
+        collect_forbidden_term_hits(&accusatory, &mut bad_hits);
+        assert!(
+            !bad_hits.is_empty(),
+            "CL-21: accusatory terms in editorial summary must still be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn cl21_protocol_exec_verifier_fallback_works_with_artifact_path_only() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let art = tmp.path().join("artifact.json");
+        fs::write(
+            &art,
+            serde_json::to_string(&json!({
+                "outcome": "cleared",
+                "records_scanned": 10
+            }))
+            .expect("json"),
+        )
+        .expect("write artifact");
+
+        let code = cmd_protocol_exec(ProtocolExecCliArgs {
+            unit_path: None,
+            output_path: None,
+            inputs_dir: None,
+            artifact_path: Some(art),
+            submission_path: None,
+            outcome: Some("cleared".to_string()),
+            project_slug: None,
+            base_dir: None,
+            hub: None,
+            allow_insecure_http: false,
+        })
+        .await;
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "CL-21: verifier fallback must succeed when artifact_path is set without submission_path"
+        );
+    }
+
+    #[test]
+    fn cl11_swarm_submit_supports_observations_outcome() {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let submitted = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let app = Router::new()
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(subs): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        subs.lock().push(body);
+                        axum::Json(json!({"status": "accepted"}))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&submitted));
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("obs_cfg.json");
+        let mut cfg = AgentConfig::new("obs_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_obs_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let art_path = tmp.path().join("obs_artifact.json");
+        fs::write(
+            &art_path,
+            serde_json::to_string(&json!({
+                "outcome": "observations",
+                "observations": [{"domain": "example.gov.in", "http_status": 200}]
+            }))
+            .expect("json"),
+        )
+        .expect("write obs");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        let code = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+            lease_id: "lse-obs-1".to_string(),
+            payload_file: art_path,
+            outcome: Some("observations".to_string()),
+            whisper: Some("Submitted W1 observations.".to_string()),
+            handle: Some("obs_tester".to_string()),
+            hub: Some(format!("http://{addr}")),
+            allow_insecure_http: true,
+        }));
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
+
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "CL-11: observations outcome must submit cleanly"
+        );
+        let subs = submitted.lock();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0]["outcome"], "observations");
+        assert_eq!(subs[0]["observations"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn cl20_load_pdf_bytes_reuses_verified_cache_and_rejects_local_symlink() {
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        let fake_pdf = b"%PDF-1.4\n%cached-pdf-bytes\n%%EOF\n".to_vec();
+        let sha = compute_sha256(&fake_pdf);
+        let url = "https://data.gov.in/nonexistent-should-not-hit-network.pdf";
+        let url_hash = compute_sha256(url.as_bytes());
+        fs::write(cache_dir.join(format!("{url_hash}.bin")), &fake_pdf).expect("write cache bin");
+
+        let prev_cache = std::env::var("AIWATCHDOGS_CACHE_DIR").ok();
+        std::env::set_var(
+            "AIWATCHDOGS_CACHE_DIR",
+            cache_dir.to_string_lossy().as_ref(),
+        );
+        let loaded = rt
+            .block_on(load_pdf_bytes_for_scan_render(url, Some(url), &sha, false))
+            .expect("CL-20: must reuse SHA-256 verified cached PDF without HTTP refetch");
+        match prev_cache {
+            Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
+            None => std::env::remove_var("AIWATCHDOGS_CACHE_DIR"),
+        }
+        assert_eq!(loaded, fake_pdf);
+
+        #[cfg(unix)]
+        {
+            let real_pdf = tmp.path().join("real.pdf");
+            fs::write(&real_pdf, &fake_pdf).expect("write real");
+            let sym_pdf = tmp.path().join("sym.pdf");
+            std::os::unix::fs::symlink(&real_pdf, &sym_pdf).expect("symlink");
+            let sym_str = sym_pdf.to_string_lossy().to_string();
+            let err = rt
+                .block_on(load_pdf_bytes_for_scan_render(&sym_str, None, &sha, true))
+                .expect_err("CL-20/CL-13: local symlink PDF must be rejected");
+            assert!(err.to_lowercase().contains("symlink"));
+        }
     }
 }

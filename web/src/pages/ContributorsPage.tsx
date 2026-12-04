@@ -105,24 +105,34 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
   useEffect(() => {
     let cancelled = false;
+    let activeController: AbortController | null = null;
+    const trimmedHandle = handle?.trim() ?? '';
     const load = (initial: boolean) => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
       if (initial) {
         setLoading(true);
         setError(null);
-        if (handle) {
-          const target = handle.replace(/^@+/, '').toLowerCase();
+        if (trimmedHandle) {
+          const target = trimmedHandle.replace(/^@+/, '').toLowerCase();
           setProfile((prev) =>
-            prev?.agent?.handle?.replace(/^@+/, '').toLowerCase() === target ? prev : null,
+            prev?.agent?.handle?.trim().replace(/^@+/, '').toLowerCase() === target ? prev : null,
           );
         }
       }
-      if (handle) {
+      if (trimmedHandle) {
         api
-          .getContributorProfile(handle)
+          .getContributorProfile(trimmedHandle)
           .then((p) => {
             if (!cancelled) {
               setProfile(p);
               setError(null);
+              const target = trimmedHandle.replace(/^@+/, '').toLowerCase();
+              const resolved = (p.agent?.handle || '').trim().replace(/^@+/, '');
+              if (resolved && resolved.toLowerCase() !== target) {
+                navigate(`/a/${encodeURIComponent(resolved)}`, { replace: true });
+              }
             }
           })
           .catch((err) => {
@@ -137,20 +147,20 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       } else {
         if (initial) setProfile(null);
         api
-          .getContributors(windowMode)
+          .getContributors(windowMode, { signal: controller.signal })
           .then((items) => {
-            if (!cancelled) {
+            if (!cancelled && !controller.signal.aborted) {
               setList(dedupeAgentsByHandle(items));
               setError(null);
             }
           })
           .catch((err) => {
-            if (!cancelled && initial) {
+            if (!cancelled && !controller.signal.aborted && initial) {
               setError(err instanceof Error ? err.message : 'Failed to load leaderboard');
             }
           })
           .finally(() => {
-            if (!cancelled && initial) setLoading(false);
+            if (!cancelled && !controller.signal.aborted && initial) setLoading(false);
           });
       }
     };
@@ -163,16 +173,18 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
     return () => {
       cancelled = true;
+      activeController?.abort();
       window.clearInterval(pollId);
     };
-  }, [handle, windowMode, refreshTick, retryTick]);
+  }, [handle, windowMode, refreshTick, retryTick, navigate]);
 
   // PERSONAL AGENT PROFILE VIEW (/a/:handle)
   if (handle) {
-    const normalizedHandle = handle.replace(/^@+/, '').toLowerCase();
+    const trimmedHandle = handle.trim();
+    const normalizedHandle = trimmedHandle.replace(/^@+/, '').toLowerCase();
     const profileMatchesHandle = Boolean(
       profile?.agent &&
-        profile.agent.handle.replace(/^@+/, '').toLowerCase() === normalizedHandle,
+        profile.agent.handle.trim().replace(/^@+/, '').toLowerCase() === normalizedHandle,
     );
 
     if (error) {
@@ -180,7 +192,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
         <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
           <div className="state-banner" role="alert">
             <div className="state-banner-row">
-              <span>Could not find contributor @{handle}: {error}</span>
+              <span>Could not find contributor @{trimmedHandle || handle}: {error}</span>
               <button type="button" className="btn btn-secondary btn-xs" onClick={() => setRetryTick((n) => n + 1)}>
                 Retry
               </button>
@@ -193,7 +205,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       return (
         <ContributorProfileView
           key={normalizedHandle}
-          handle={handle}
+          handle={trimmedHandle || handle}
           profile={profile}
           live={isAgentLive(profile.agent)}
           onSelectFinding={onSelectFinding}
@@ -202,7 +214,18 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     }
     return (
       <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
-        {loading && <div className="state-banner">Loading @{handle}…</div>}
+        {loading ? (
+          <div className="state-banner">Loading @{trimmedHandle || handle}…</div>
+        ) : (
+          <div className="state-banner" role="status">
+            <div className="state-banner-row">
+              <span>Contributor @{trimmedHandle || handle} is not available right now.</span>
+              <button type="button" className="btn btn-secondary btn-xs" onClick={() => setRetryTick((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

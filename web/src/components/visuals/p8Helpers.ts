@@ -396,6 +396,28 @@ export function p8FilterJurisdictions(
   });
 }
 
+function inferP8Tier(
+  jurisdictionLevel?: string | null,
+  jurisdiction?: string | null,
+): P8TierKey | '' {
+  const lvl = safeStr(jurisdictionLevel).trim().toLowerCase();
+  if (lvl === 'union' || lvl === 'state' || lvl === 'ut') return lvl;
+  const jur = safeStr(jurisdiction).trim().toLowerCase();
+  if (!jur) return '';
+  if (
+    jur === 'union' ||
+    jur === 'central' ||
+    jur === 'india' ||
+    jur === 'union of india' ||
+    jur.startsWith('union:')
+  ) {
+    return 'union';
+  }
+  if (jur.startsWith('ut:')) return 'ut';
+  if (jur.startsWith('state:')) return 'state';
+  return '';
+}
+
 export function p8FilterSchemes(
   schemes: VisualSovereignLiesScheme[],
   query: string,
@@ -411,7 +433,7 @@ export function p8FilterSchemes(
 
   return safeArr<VisualSovereignLiesScheme>(schemes).filter((s) => {
     if (!s || typeof s !== 'object') return false;
-    const lvl = safeStr(s.jurisdiction_level).trim().toLowerCase();
+    const lvl = inferP8Tier(s.jurisdiction_level, s.jurisdiction);
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (cat && cat !== 'all' && safeStr(s.scheme_category).trim().toLowerCase() !== cat) {
       return false;
@@ -448,8 +470,8 @@ export function p8FilterLeads(
 
   return safeArr<VisualSovereignLiesLead>(leads).filter((l) => {
     if (!l || typeof l !== 'object') return false;
-    const lvl = safeStr(l.jurisdiction_level).trim().toLowerCase();
-    if (tierFilter !== 'all' && lvl && lvl !== tierFilter) return false;
+    const lvl = inferP8Tier(l.jurisdiction_level, l.jurisdiction);
+    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (cat && cat !== 'all' && safeStr(l.scheme_category).trim().toLowerCase() !== cat) {
       return false;
     }

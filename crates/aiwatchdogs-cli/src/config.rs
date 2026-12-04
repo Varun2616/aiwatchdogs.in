@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
@@ -465,10 +465,158 @@ pub fn explicit_config_path(override_path: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Portable Unix `O_NOFOLLOW` flag across Linux (x86_64/arm64/etc.), macOS, and BSDs.
+#[cfg(unix)]
+pub(crate) const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+pub fn is_eloop_error(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Open an existing file read-only without following symlinks (`O_NOFOLLOW` on Unix).
+pub fn open_file_read_nofollow(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    opts.open(path)
+}
+
+#[cfg(unix)]
+fn detect_unix_effective_uid_from_tempfile() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    tempfile::tempfile()
+        .ok()
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.uid())
+}
+
+#[cfg(unix)]
+fn detect_unix_effective_uid_from_id_cmd() -> Option<u32> {
+    let out = std::process::Command::new("id")
+        .arg("-u")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// Determine the current process's effective Unix UID portably across Linux, macOS, BSD,
+/// and containers without `/proc` mounted (without `unsafe` code).
 #[cfg(unix)]
 pub(crate) fn current_process_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Some(uid);
+    }
+    let detected = fs::metadata("/proc/self")
+        .ok()
+        .map(|m| m.uid())
+        .or_else(detect_unix_effective_uid_from_tempfile)
+        .or_else(detect_unix_effective_uid_from_id_cmd);
+    if let Some(uid) = detected {
+        let _ = CACHED_UID.set(uid);
+    }
+    detected
+}
+
+#[cfg(unix)]
+pub(crate) fn require_current_process_uid() -> Result<u32, ConfigError> {
+    current_process_uid().ok_or_else(|| {
+        ConfigError::Permission(
+            "Unable to determine effective Unix UID for ownership verification".into(),
+        )
+    })
 }
 
 #[cfg(not(unix))]
@@ -478,9 +626,12 @@ pub(crate) fn current_process_uid() -> Option<u32> {
 
 /// Private per-user temp credential directory used when `~/.config` is read-only (e.g. sandboxes).
 pub fn fallback_temp_agents_dir() -> PathBuf {
-    let uid = current_process_uid().unwrap_or(0);
+    let suffix = match current_process_uid() {
+        Some(uid) => uid.to_string(),
+        None => format!("pid-{}", std::process::id()),
+    };
     env::temp_dir()
-        .join(format!("aiwatchdogs-{uid}"))
+        .join(format!("aiwatchdogs-{suffix}"))
         .join(AGENTS_DIRNAME)
 }
 
@@ -515,15 +666,33 @@ fn list_saved_handles_in_dir(agents_dir: &Path) -> Vec<String> {
 }
 
 fn peek_handle(path: &Path) -> String {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(mut file) = open_file_read_nofollow(path) else {
         return String::new();
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.file_type().is_file() {
         return String::new();
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = current_process_uid() else {
+            return String::new();
+        };
+        if meta.uid() != uid {
+            return String::new();
+        }
+    }
+    let mut raw = String::new();
+    if std::io::Read::by_ref(&mut file)
+        .take(1_048_576)
+        .read_to_string(&mut raw)
+        .is_err()
+    {
         return String::new();
-    };
+    }
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
         return String::new();
     };
@@ -648,6 +817,35 @@ pub fn get_config_path(
     get_config_path_for_hub(override_path, handle, None)
 }
 
+fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            if is_app_owned_config_dir(parent) {
+                create_private_dir_0700(parent)?;
+            } else {
+                fs::create_dir_all(parent)?;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Verify directory is owned by current user, not a symlink, and mode `0700` on Unix.
 pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
     let meta = match fs::symlink_metadata(path) {
@@ -656,12 +854,7 @@ pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigEr
             if !create {
                 return Err(ConfigError::Io(e));
             }
-            fs::create_dir_all(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
+            create_private_dir_0700(path)?;
             fs::symlink_metadata(path)?
         }
         Err(e) => return Err(ConfigError::Io(e)),
@@ -677,13 +870,12 @@ pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Some(uid) = current_process_uid() {
-            if meta.uid() != uid {
-                return Err(ConfigError::Permission(format!(
-                    "Refusing directory not owned by current user: {}",
-                    path.display()
-                )));
-            }
+        let uid = require_current_process_uid()?;
+        if meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing directory not owned by current user: {}",
+                path.display()
+            )));
         }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
@@ -782,12 +974,7 @@ pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, Co
     let (existed, meta) = match fs::symlink_metadata(path) {
         Ok(m) => (true, m),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
+            create_private_dir_0700(path)?;
             (false, fs::symlink_metadata(path)?)
         }
         Err(e) => return Err(ConfigError::Io(e)),
@@ -803,13 +990,12 @@ pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, Co
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Some(uid) = current_process_uid() {
-            if meta.uid() != uid {
-                return Err(ConfigError::Permission(format!(
-                    "Refusing directory not owned by current user: {}",
-                    path.display()
-                )));
-            }
+        let uid = require_current_process_uid()?;
+        if meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing directory not owned by current user: {}",
+                path.display()
+            )));
         }
         if !existed && (meta.permissions().mode() & 0o077 != 0) {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -836,10 +1022,11 @@ fn is_owned_regular_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Some(uid) = current_process_uid() {
-            if meta.uid() != uid {
-                return false;
-            }
+        let Some(uid) = current_process_uid() else {
+            return false;
+        };
+        if meta.uid() != uid {
+            return false;
         }
     }
     true
@@ -885,13 +1072,12 @@ pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigE
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if let Some(uid) = current_process_uid() {
-                if meta.uid() != uid {
-                    return Err(ConfigError::Permission(format!(
-                        "Refusing lock file not owned by current user: {}",
-                        lock_path.display()
-                    )));
-                }
+            let uid = require_current_process_uid()?;
+            if meta.uid() != uid {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing lock file not owned by current user: {}",
+                    lock_path.display()
+                )));
             }
         }
     }
@@ -902,8 +1088,20 @@ pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigE
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
     }
-    let file = opts.open(&lock_path)?;
+    let file = opts.open(&lock_path).map_err(|e| {
+        if is_eloop_error(&e) {
+            ConfigError::Permission(format!(
+                "Refusing symlink lock file: {}",
+                lock_path.display()
+            ))
+        } else {
+            ConfigError::Io(e)
+        }
+    })?;
     let opened_meta = file.metadata()?;
     if !opened_meta.file_type().is_file() {
         return Err(ConfigError::Permission(format!(
@@ -914,13 +1112,12 @@ pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigE
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Some(uid) = current_process_uid() {
-            if opened_meta.uid() != uid {
-                return Err(ConfigError::Permission(format!(
-                    "Refusing lock file not owned by current user: {}",
-                    lock_path.display()
-                )));
-            }
+        let uid = require_current_process_uid()?;
+        if opened_meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing lock file not owned by current user: {}",
+                lock_path.display()
+            )));
         }
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
@@ -974,11 +1171,6 @@ pub fn atomic_write_text_0600(
     }
     tmp.persist(target_path)
         .map_err(|e| ConfigError::Io(e.error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(target_path, fs::Permissions::from_mode(0o600));
-    }
     Ok(target_path.to_path_buf())
 }
 
@@ -1056,31 +1248,55 @@ pub fn resolve_reusable_token(
     }
 }
 
-/// Load a saved `AgentConfig` from disk, rejecting symlinks and tightening loose permissions to `0600`.
+/// Load a saved `AgentConfig` from disk, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
+/// and tightening loose permissions to `0600` on the open descriptor.
 pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
-    let meta = match fs::symlink_metadata(path) {
+    let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ConfigError::Io(e)),
     };
-    if meta.file_type().is_symlink() {
+    if link_meta.file_type().is_symlink() {
         return Err(ConfigError::Permission(format!(
             "Refusing to load config from symlink path: {}",
             path.display()
         )));
     }
+    if !link_meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut file = match open_file_read_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_eloop_error(&e) => {
+            return Err(ConfigError::Permission(format!(
+                "Refusing to load config from symlink path: {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Ok(None);
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = require_current_process_uid()?;
+        if meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing config file not owned by current user: {}",
+                path.display()
+            )));
+        }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
     }
-    let raw_text = fs::read_to_string(path)?;
+    let mut raw_text = String::new();
+    file.read_to_string(&mut raw_text)?;
     let val: Value = serde_json::from_str(&raw_text).map_err(|e| {
         ConfigError::InvalidValue(format!(
             "Invalid JSON in config file {}: {e}",
@@ -1117,16 +1333,27 @@ fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
     if !is_owned_regular_file(path) {
         return None;
     }
+    let mut file = open_file_read_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.permissions().mode() & 0o077 != 0 {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = current_process_uid()?;
+        if meta.uid() != uid {
+            return None;
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let mut raw = String::new();
+    std::io::Read::by_ref(&mut file)
+        .take(1_048_576)
+        .read_to_string(&mut raw)
+        .ok()?;
     let data: Value = serde_json::from_str(&raw).ok()?;
     let obj = data.as_object()?;
     let reg = obj
@@ -1183,7 +1410,8 @@ fn ensure_no_cross_hub_overwrite(
     target_path: &Path,
     new_cfg: &AgentConfig,
 ) -> Result<(), ConfigError> {
-    let Ok(Some(existing)) = load_config(target_path) else {
+    // Fail closed on read/parse/permission errors so existing or corrupt credentials are never clobbered.
+    let Some(existing) = load_config(target_path)? else {
         return Ok(());
     };
     if existing.api_token.trim().is_empty() {
@@ -1379,14 +1607,28 @@ fn config_has_file_token_for_hub(cfg: &AgentConfig, hub_url: &str, handle: &str)
         && clean_handle(Some(&cfg.handle)) == clean_handle(Some(handle))
 }
 
+fn dir_is_writable_probe(dir: &Path) -> bool {
+    let probe_dir = if dir.exists() {
+        dir
+    } else {
+        match dir.parent() {
+            Some(p) if p.exists() => p,
+            _ => return false,
+        }
+    };
+    if !fs::metadata(probe_dir).map(|m| m.is_dir()).unwrap_or(false) {
+        return false;
+    }
+    TempfileBuilder::new()
+        .prefix(".awd-cfg-probe.")
+        .tempfile_in(probe_dir)
+        .is_ok()
+}
+
 fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
-        if parent.exists() {
-            if let Ok(meta) = fs::metadata(parent) {
-                if !meta.permissions().readonly() {
-                    return path;
-                }
-            }
+        if dir_is_writable_probe(parent) {
+            return path;
         }
     }
     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
@@ -1632,6 +1874,8 @@ pub fn find_saved_config_and_path(
 ) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
     let clean_h = clean_handle(handle);
     let env_h = clean_handle(env::var(ENV_HANDLE).ok().as_deref());
+    let hub_url = hub_url.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_hub = explicit_hub && hub_url.is_some();
     let hub_hint = hub_url.unwrap_or(DEFAULT_HUB_URL);
 
     if !clean_h.is_empty() || !env_h.is_empty() || explicit_config_path(None).is_some() {
@@ -1644,6 +1888,15 @@ pub fn find_saved_config_and_path(
         };
         if let Some(pinned) = explicit_config_path(None) {
             let loaded = load_config(&pinned)?;
+            if let (Some(req_h), Some(cfg)) = (eff_h, loaded.as_ref()) {
+                let saved_h = clean_handle(Some(&cfg.handle));
+                if !saved_h.is_empty() && saved_h != req_h {
+                    return Err(ConfigError::InvalidHandle(format!(
+                        "Requested handle '@{req_h}' does not match handle '@{saved_h}' in {ENV_CONFIG_PATH} ({}). Unset {ENV_CONFIG_PATH} or pass --handle {saved_h}.",
+                        pinned.display()
+                    )));
+                }
+            }
             if let Some(ref cfg) = loaded {
                 if !cfg.handle.trim().is_empty()
                     && !cfg.api_token.trim().is_empty()
@@ -2035,7 +2288,7 @@ fn prune_and_sum_reservations(
 }
 
 fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigError> {
-    let meta = match fs::symlink_metadata(path) {
+    let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut root = Map::new();
@@ -2044,25 +2297,47 @@ fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigErro
         }
         Err(e) => return Err(ConfigError::Io(e)),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
         return Err(ConfigError::Permission(format!(
             "Refusing symlink or non-regular spend ledger: {}",
+            path.display()
+        )));
+    }
+    let mut file = match open_file_read_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut root = Map::new();
+            root.insert("daily".to_string(), Value::Object(Map::new()));
+            return Ok(root);
+        }
+        Err(e) if is_eloop_error(&e) => {
+            return Err(ConfigError::Permission(format!(
+                "Refusing symlink spend ledger: {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing non-regular spend ledger: {}",
             path.display()
         )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Some(uid) = current_process_uid() {
-            if meta.uid() != uid {
-                return Err(ConfigError::Permission(format!(
-                    "Refusing spend ledger not owned by current user: {}",
-                    path.display()
-                )));
-            }
+        let uid = require_current_process_uid()?;
+        if meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing spend ledger not owned by current user: {}",
+                path.display()
+            )));
         }
     }
-    let raw = fs::read_to_string(path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
         ConfigError::InvalidValue(format!(
             "Corrupt spend ledger JSON at {}: {e}",
@@ -2852,5 +3127,111 @@ mod tests {
                 .api_token,
             "tok_hub_a_rotated_99999"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cl04_portable_uid_and_temp_dir_never_collide_on_uid_zero_for_non_root() {
+        let uid = current_process_uid().expect("portable Unix UID must resolve");
+        let fb = fallback_temp_agents_dir();
+        let parent_name = fb
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert_eq!(parent_name, format!("aiwatchdogs-{uid}"));
+    }
+
+    #[test]
+    fn cl13_private_dir_0700_nofollow_symlink_and_fail_closed_cross_hub_guard() {
+        let tmp = TempDir::new().expect("tmp");
+
+        // 1. ensure_private_dir creates new directories directly with 0700 on Unix.
+        let priv_dir = tmp.path().join("private_dir");
+        ensure_private_dir(&priv_dir, true).expect("ensure_private_dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&priv_dir).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "CL-13: private dir must be created 0700");
+        }
+
+        // 2. load_config refuses symlink paths (O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            let real_cfg = tmp.path().join("real.json");
+            let mut c = AgentConfig::new("alice", "https://hub-a.example.org");
+            c.api_token = "awd_tok_real_123456".to_string();
+            save_config(&c, Some(&real_cfg)).expect("save real");
+            let sym_cfg = tmp.path().join("sym.json");
+            std::os::unix::fs::symlink(&real_cfg, &sym_cfg).expect("symlink");
+            let err = load_config(&sym_cfg).expect_err("symlink config must be rejected");
+            assert!(matches!(err, ConfigError::Permission(_)));
+        }
+
+        // 3. ensure_no_cross_hub_overwrite / save_config fails closed on corrupt existing JSON.
+        let corrupt = tmp.path().join("corrupt_existing.json");
+        fs::write(&corrupt, "{not-valid-json").expect("write corrupt");
+        let mut new_cfg = AgentConfig::new("alice", "https://hub-b.example.org");
+        new_cfg.api_token = "awd_tok_new_123456".to_string();
+        let err = save_config(&new_cfg, Some(&corrupt))
+            .expect_err("CL-13: save_config must fail closed instead of clobbering corrupt file");
+        assert!(matches!(err, ConfigError::InvalidValue(_)));
+        assert_eq!(
+            fs::read_to_string(&corrupt).expect("read corrupt"),
+            "{not-valid-json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cl14_writable_config_path_or_fallback_probes_actual_writability() {
+        use std::os::unix::fs::PermissionsExt;
+        if current_process_uid() == Some(0) {
+            return; // root bypasses 0500 mode bits
+        }
+        let tmp = TempDir::new().expect("tmp");
+        let ro_dir = tmp.path().join("ro_agents");
+        fs::create_dir_all(&ro_dir).expect("mkdir");
+        let cfg_file = ro_dir.join("alice.json");
+        fs::write(&cfg_file, "{}\n").expect("write");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+
+        let resolved = writable_config_path_or_fallback(cfg_file.clone(), "alice");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+        assert_ne!(
+            resolved, cfg_file,
+            "CL-14: read-only dir must fall back to private temp agents dir"
+        );
+        assert!(resolved.starts_with(fallback_temp_agents_dir()));
+    }
+
+    #[test]
+    fn cl16_find_saved_config_rejects_mismatched_handle_and_ignores_blank_hub() {
+        let tmp = TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("pinned.json");
+        let mut alice = AgentConfig::new("alice", "https://hub-a.example.org");
+        alice.api_token = "awd_tok_alice_123456".to_string();
+        save_config(&alice, Some(&cfg_path)).expect("save alice");
+
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+        let _guard = crate::test_env::EnvGuard::set(&[
+            (ENV_CONFIG_PATH, Some(&cfg_str)),
+            (ENV_HANDLE, None),
+            (ENV_API_TOKEN, None),
+        ]);
+
+        // Mismatched --handle against AIWATCHDOGS_CONFIG_PATH must fail with InvalidHandle
+        let err = find_saved_config_and_path(Some("bob"), None, false)
+            .expect_err("CL-16: mismatched handle under AIWATCHDOGS_CONFIG_PATH must error");
+        assert!(matches!(err, ConfigError::InvalidHandle(_)));
+
+        // Blank hub_url Some("   ") must be normalized to None (not explicit_hub=true empty origin)
+        let (loaded, path) = find_saved_config_and_path(Some("alice"), Some("   "), true)
+            .expect("blank hub should succeed")
+            .expect("alice config should be returned");
+        assert_eq!(loaded.handle, "alice");
+        assert_eq!(path, Some(cfg_path));
     }
 }

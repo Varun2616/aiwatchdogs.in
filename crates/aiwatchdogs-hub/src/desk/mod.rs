@@ -25,13 +25,14 @@ use aiwatchdogs_core::rti::generate_rti_draft;
 use aiwatchdogs_core::safety::{
     compute_client_ip_hash, compute_sha256, compute_token_digest, contains_pii, escape_like,
     finding_voter_key, is_strict_production_env, sanitize_csv_cell, scan_forbidden_terms,
-    scrub_pii, seal_registration_token_with_key, unseal_registration_token_with_key,
-    validate_safe_http_url_opts, validate_strict_single_line_text, verify_token_digest,
+    scrub_pii, scrub_pii_in_value_with_tags, seal_registration_token_with_key,
+    unseal_registration_token_with_key, validate_safe_http_url_opts,
+    validate_strict_single_line_text, verify_token_digest, MAX_VALUE_PII_DEPTH,
 };
 use aiwatchdogs_core::usage::{merge_usage_layers, public_usage, tokens_used, UsageReport};
 use aiwatchdogs_engines::{gigw_matrix, reading_verifier, swarm_verifier};
 use aiwatchdogs_projects::{
-    filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_active_project_headers,
+    filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_project_headers,
     project_mission_id, project_task_id, try_files_fingerprint, try_load_projects, ub_line_keys,
     CANONICAL_PROJECT_CODES,
 };

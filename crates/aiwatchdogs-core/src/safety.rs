@@ -95,7 +95,12 @@ pub(crate) fn unicode_nd_digit(ch: char) -> Option<char> {
     }
 }
 
-/// Map fullwidth ASCII (`U+FF01..=U+FF5E`) and Unicode `Nd` decimal digits to ASCII.
+/// Map fullwidth ASCII (`U+FF01..=U+FF5E`), Unicode `Nd` decimal digits,
+/// Mathematical Alphanumeric ASCII letters (`U+1D400..=U+1D7FF`), selected Letterlike ASCII
+/// symbols (`U+2100..=U+214F`), and Small Form Variants (`U+FE50..=U+FE6B`) to ASCII.
+///
+/// Explicitly preserves Unicode `No` superscripts/subscripts (`²`, `₄`, `¹`) unmapped so
+/// Verhoeff/Luhn validation continues rejecting non-`Nd` superscript digits.
 #[inline]
 fn translate_unicode_char(ch: char) -> char {
     let cp = ch as u32;
@@ -106,6 +111,22 @@ fn translate_unicode_char(ch: char) -> char {
     if cp >= 0x80 {
         if let Some(d) = unicode_nd_digit(ch) {
             return d;
+        }
+        if (0x1D400..=0x1D7FF).contains(&cp)
+            || (0xFE50..=0xFE6B).contains(&cp)
+            || (0x2100..=0x214F).contains(&cp)
+        {
+            let mut buf = [0u8; 4];
+            let mut nfkc = ch.encode_utf8(&mut buf).nfkc();
+            if let (Some(a), None) = (nfkc.next(), nfkc.next()) {
+                if (0x2100..=0x214F).contains(&cp) {
+                    if a.is_ascii_alphabetic() {
+                        return a;
+                    }
+                } else if a.is_ascii() && !a.is_ascii_digit() {
+                    return a;
+                }
+            }
         }
     }
     ch
@@ -127,6 +148,14 @@ fn is_cf_or_mn(ch: char) -> bool {
     }
     let mut buf = [0u8; 4];
     format_or_mark_re().is_match(ch.encode_utf8(&mut buf))
+}
+
+#[inline]
+fn is_dropped_invisible_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_control() && !matches!(ch, '\n' | '\r' | '\t');
+    }
+    is_cf_or_mn(ch)
 }
 
 fn is_cc_or_cf(ch: char) -> bool {
@@ -747,12 +776,12 @@ fn build_normalized_views(text: &str) -> NormalizedViews {
     let mut keep_ostarts = Vec::with_capacity(char_cap);
     let mut keep_oends = Vec::with_capacity(char_cap);
 
-    let mut has_cf_mn = false;
+    let mut has_dropped = false;
     for (orig_start, ch) in text.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
         let mapped = translate_unicode_char(ch);
-        if is_cf_or_mn(mapped) {
-            has_cf_mn = true;
+        if is_dropped_invisible_char(mapped) {
+            has_dropped = true;
         }
         keep_vstarts.push(keep_text.len());
         keep_ostarts.push(orig_start);
@@ -761,14 +790,14 @@ fn build_normalized_views(text: &str) -> NormalizedViews {
     }
     keep_vstarts.push(keep_text.len());
 
-    let dropped = if has_cf_mn {
+    let dropped = if has_dropped {
         let mut d_text = String::with_capacity(keep_text.len());
         let mut d_vstarts = Vec::with_capacity(keep_ostarts.len() + 1);
         let mut d_ostarts = Vec::with_capacity(keep_ostarts.len());
         let mut d_oends = Vec::with_capacity(keep_oends.len());
 
         for (i, ch) in keep_text.chars().enumerate() {
-            if is_cf_or_mn(ch) {
+            if is_dropped_invisible_char(ch) {
                 continue;
             }
             d_vstarts.push(d_text.len());
@@ -858,13 +887,12 @@ where
 
 fn needs_unicode_normalization_view(text: &str) -> bool {
     if text.is_ascii() {
-        return false;
+        return text
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t'));
     }
-    let has_fullwidth_or_nd = text.chars().any(|ch| {
-        let cp = ch as u32;
-        (0xFF01..=0xFF5E).contains(&cp) || (cp >= 0x80 && unicode_nd_digit(ch).is_some())
-    });
-    has_fullwidth_or_nd || format_or_mark_re().is_match(text)
+    text.chars()
+        .any(|ch| translate_unicode_char(ch) != ch || is_dropped_invisible_char(ch))
 }
 
 /// Run a bounded pattern across direct fast path (when no fullwidth/Nd/Cf/Mn chars exist)
@@ -1062,20 +1090,24 @@ fn aadhaar_spans(
             let e = m1.end();
             let matched = m1.as_str();
 
+            let skip_leading_digit_run = |src: &str, start: usize| -> usize {
+                let mut jump = start;
+                while let Some(c) = next_char(src, jump) {
+                    if c.is_ascii_digit() {
+                        jump += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                jump.max(next_char_boundary(src, start))
+            };
+
             let left_digit = prev_char(view_str, s).is_some_and(|c| c.is_ascii_digit());
             let right_digit = next_char(view_str, e).is_some_and(|c| c.is_ascii_digit());
             if left_digit || right_digit {
                 if left_digit {
                     // Skip past the current contiguous digit run to guarantee O(N).
-                    let mut jump = s;
-                    while let Some(c) = next_char(view_str, jump) {
-                        if c.is_ascii_digit() {
-                            jump += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    pos = jump.max(next_char_boundary(view_str, s));
+                    pos = skip_leading_digit_run(view_str, s);
                 } else {
                     pos = next_char_boundary(view_str, s);
                 }
@@ -1091,19 +1123,19 @@ fn aadhaar_spans(
                     .and_then(|r| r.chars().next())
                     .is_some_and(|c| c.is_ascii_digit());
                 if prev_comma || next_comma_digit {
-                    pos = next_char_boundary(view_str, s);
+                    pos = skip_leading_digit_run(view_str, s);
                     continue;
                 }
             }
 
             // URL percent-escape guard (e.g. "LDCE,%202022_311224.pdf")
             if prev_char(view_str, s) == Some('%') {
-                pos = next_char_boundary(view_str, s);
+                pos = skip_leading_digit_run(view_str, s);
                 continue;
             }
 
             if !is_valid_aadhaar(matched) {
-                pos = e.max(next_char_boundary(view_str, s));
+                pos = skip_leading_digit_run(view_str, s);
                 continue;
             }
 
@@ -1117,7 +1149,7 @@ fn aadhaar_spans(
                             && a.bytes().all(|x| x.is_ascii_digit())
                             && b.bytes().all(|x| x.is_ascii_digit())
                         {
-                            pos = e.max(next_char_boundary(view_str, s));
+                            pos = skip_leading_digit_run(view_str, s);
                             continue;
                         }
                     }
@@ -1132,7 +1164,7 @@ fn aadhaar_spans(
                                 && p.parse::<u16>().is_ok_and(|v| v <= 255)
                         })
                     {
-                        pos = e.max(next_char_boundary(view_str, s));
+                        pos = skip_leading_digit_run(view_str, s);
                         continue;
                     }
                 }
@@ -1143,7 +1175,7 @@ fn aadhaar_spans(
                     if financial_prefix_re().is_match(prefix)
                         || currency_unit_suffix_re().is_match(suffix)
                     {
-                        pos = e.max(next_char_boundary(view_str, s));
+                        pos = skip_leading_digit_run(view_str, s);
                         continue;
                     }
                 }
@@ -1161,7 +1193,7 @@ fn aadhaar_spans(
             };
 
             if is_inside_any_span(orig_span.0, orig_span.1, skip_spans) {
-                pos = e.max(next_char_boundary(view_str, s));
+                pos = skip_leading_digit_run(view_str, s);
                 continue;
             }
 
@@ -1209,13 +1241,16 @@ fn aadhaar_spans(
         return (found_orig.into_iter().collect(), false);
     }
 
-    // Tabular exemption: exclude candidate tokens themselves AND date/time spans.
+    // Tabular exemption: exclude candidate tokens themselves AND date/time spans from
+    // surrounding plain-number counts, while keeping date exclusion distinct so adjacent
+    // coincident cells inside a genuine >=8-column numeric row don't mask each other's adjacency.
     let tokens: Vec<(usize, usize)> = number_token_re()
         .find_iter(keep_str)
         .map(|m| (m.start(), m.end()))
         .collect();
     let token_starts: Vec<usize> = tokens.iter().map(|t| t.0).collect();
     let mut excluded = vec![false; tokens.len()];
+    let mut date_excluded = vec![false; tokens.len()];
 
     for &(ks, ke, _, _) in &found_keep {
         if ks < ke {
@@ -1229,8 +1264,9 @@ fn aadhaar_spans(
     for (ds, de) in find_date_time_spans(keep_str) {
         let lo = token_starts.partition_point(|&t| t < ds);
         let hi = token_starts.partition_point(|&t| t < de);
-        for flag in excluded.iter_mut().take(hi).skip(lo) {
-            *flag = true;
+        for idx in lo..hi {
+            excluded[idx] = true;
+            date_excluded[idx] = true;
         }
     }
 
@@ -1277,12 +1313,12 @@ fn aadhaar_spans(
 
         let surrounding_numbers = plain_prefix[last].saturating_sub(plain_prefix[first]);
         let number_before = own_first > first
-            && !excluded[own_first - 1]
+            && !date_excluded[own_first - 1]
             && keep_str
                 .get(tokens[own_first - 1].1..ks)
                 .is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace));
         let number_after = own_last < last
-            && !excluded[own_last]
+            && !date_excluded[own_last]
             && keep_str
                 .get(ke..tokens[own_last].0)
                 .is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace));
@@ -1395,7 +1431,12 @@ fn scrub_parentage_residential(text: &str, needs_view: bool) -> (String, bool) {
             if prev_char(view, s).is_some_and(|c| c == '/' || c.is_alphanumeric()) {
                 continue;
             }
-            if slice_before_chars(view, s, 60).contains("://") {
+            let before_60 = slice_before_chars(view, s, 60);
+            if before_60
+                .rsplit(char::is_whitespace)
+                .next()
+                .is_some_and(|tok| tok.contains("://"))
+            {
                 continue;
             }
             if let Some(matched) = view.get(s..e) {
@@ -1453,7 +1494,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
     }
     let needs_view = needs_unicode_normalization_view(text);
     let (mut digit_count, mut has_zero, mut has_at) = count_effective_digits(text, needs_view);
-    let has_slash = text.contains('/');
+    let has_slash = text.contains('/') || text.contains('\u{ff0f}');
     if digit_count == 0 && !has_at && !has_slash {
         return (text.to_string(), Vec::new(), false);
     }
@@ -1461,12 +1502,6 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
     let mut redactions = Vec::new();
     let mut cleaned = text.to_string();
     let mut kept_table_numbers = false;
-
-    let mut hex_digest_spans = if digit_count >= 12 && cleaned.len() >= 32 {
-        compute_hex_digest_spans(&cleaned)
-    } else {
-        Vec::new()
-    };
 
     // 0. Luhn-validated payment card numbers (before Aadhaar so 16-digit cards are not split as 12-digit Aadhaar)
     if digit_count >= 13 {
@@ -1486,7 +1521,6 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
         cleaned = next;
 
         let mut card_kept = false;
-        let hex_ref = &hex_digest_spans;
         let (next, c_hit_2) = replace_spans_with_views(
             &cleaned,
             card_formatted_re(),
@@ -1497,9 +1531,6 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
                 if prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
                     || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
                 {
-                    return false;
-                }
-                if is_inside_any_span(s, e, hex_ref) {
                     return false;
                 }
                 let raw_card = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -1525,16 +1556,16 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
         if c_hit_1 || c_hit_2 {
             record_redaction(&mut redactions, "payment_card");
             (digit_count, has_zero, has_at) = count_effective_digits(&cleaned, needs_view);
-            hex_digest_spans = if digit_count >= 12 && cleaned.len() >= 32 {
-                compute_hex_digest_spans(&cleaned)
-            } else {
-                Vec::new()
-            };
         }
     }
 
     // 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
     if digit_count >= 12 {
+        let hex_digest_spans = if cleaned.len() >= 32 {
+            compute_hex_digest_spans(&cleaned)
+        } else {
+            Vec::new()
+        };
         let (a_spans, a_kept) = aadhaar_spans(&cleaned, &hex_digest_spans, needs_view);
         kept_table_numbers |= a_kept;
         if !a_spans.is_empty() {
@@ -1738,7 +1769,6 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             |_c, v, _s, e| !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric()),
         );
         cleaned = next;
-        let hex_ref_epic = &hex_digest_spans;
         let (next, epic_hit_2) = replace_spans_with_views(
             &cleaned,
             voter_epic_bare_re(),
@@ -1750,9 +1780,6 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
                     || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
-                    return false;
-                }
-                if is_inside_any_span(s, e, hex_ref_epic) {
                     return false;
                 }
                 let tok = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -1868,7 +1895,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
                 }
                 let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                 let mut digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                if raw.starts_with("(+91") || raw.starts_with("+91") {
+                if raw.starts_with("(+91") || raw.starts_with("(91") || raw.starts_with("+91") {
                     if digits.len() >= 2 {
                         digits = digits[2..].to_string();
                     }
@@ -1992,7 +2019,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
     }
 
     // 8. Person-context-anchored residential parentage/address patterns (`S/o`, `D/o`, `W/o` + optional `R/o`)
-    if cleaned.contains('/') {
+    if cleaned.contains('/') || cleaned.contains('\u{ff0f}') {
         let (next, addr_hit) = scrub_parentage_residential(&cleaned, needs_view);
         cleaned = next;
         if addr_hit {
@@ -2245,18 +2272,41 @@ const SENSITIVE_NUMERIC_KEY_TOKENS: &[&str] = &[
     "whatsapp",
     "contact",
     "helpline",
+    "card",
+    "credit",
+    "debit",
+    "rupay",
+    "visa",
+    "mastercard",
+    "amex",
+    "bank",
+    "account",
+    "acct",
 ];
+
+/// Maximum JSON recursion depth inspected by `scrub_pii_in_value*` before failing closed.
+pub const MAX_VALUE_PII_DEPTH: usize = 32;
+
+/// Redaction tag recorded when `scrub_pii_in_value*` hits `MAX_VALUE_PII_DEPTH`.
+pub const DEPTH_EXCEEDED_TAG: &str = "max_depth_exceeded";
 
 fn normalize_pii_scalar_str(raw: &str) -> String {
     let cleaned = raw.replace('\0', "");
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed.is_ascii() {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.is_ascii()
+        && !trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t'))
+    {
         return trimmed.to_string();
     }
     let mut out = String::with_capacity(trimmed.len());
     for ch in trimmed.chars() {
         let mapped = translate_unicode_char(ch);
-        if !is_cf_or_mn(mapped) {
+        if !is_dropped_invisible_char(mapped) {
             out.push(mapped);
         }
     }
@@ -2307,16 +2357,57 @@ fn normalize_sensitive_key(key: &str) -> String {
     out
 }
 
-fn is_any_sensitive_key(norm_key: &str) -> bool {
-    SENSITIVE_BANK_ACCT_KEYS.contains(&norm_key)
-        || SENSITIVE_PHONE_KEYS.contains(&norm_key)
-        || SENSITIVE_AADHAAR_KEYS.contains(&norm_key)
-        || SENSITIVE_PAN_KEYS.contains(&norm_key)
-        || SENSITIVE_PASSPORT_KEYS.contains(&norm_key)
-        || SENSITIVE_VOTER_KEYS.contains(&norm_key)
-        || SENSITIVE_DL_KEYS.contains(&norm_key)
-        || SENSITIVE_CARD_KEYS.contains(&norm_key)
-        || SENSITIVE_UPI_KEYS.contains(&norm_key)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveKeyKind {
+    BankAccount,
+    Phone,
+    Aadhaar,
+    Pan,
+    Passport,
+    VoterId,
+    DrivingLicence,
+    Card,
+    Upi,
+}
+
+fn matches_key_or_suffix(norm_key: &str, keys: &[&str]) -> bool {
+    keys.iter().any(|&k| {
+        norm_key == k
+            || (norm_key.len() > k.len()
+                && norm_key.ends_with(k)
+                && norm_key.as_bytes()[norm_key.len() - k.len() - 1] == b'_')
+    })
+}
+
+fn classify_sensitive_key(norm_key: &str) -> Option<SensitiveKeyKind> {
+    if norm_key.is_empty()
+        || EXPLICIT_MEASURE_NUMERIC_SUFFIXES
+            .iter()
+            .any(|sfx| norm_key.ends_with(sfx))
+    {
+        return None;
+    }
+    if matches_key_or_suffix(norm_key, SENSITIVE_BANK_ACCT_KEYS) {
+        Some(SensitiveKeyKind::BankAccount)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_PHONE_KEYS) {
+        Some(SensitiveKeyKind::Phone)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_AADHAAR_KEYS) {
+        Some(SensitiveKeyKind::Aadhaar)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_PAN_KEYS) {
+        Some(SensitiveKeyKind::Pan)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_PASSPORT_KEYS) {
+        Some(SensitiveKeyKind::Passport)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_VOTER_KEYS) {
+        Some(SensitiveKeyKind::VoterId)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_DL_KEYS) {
+        Some(SensitiveKeyKind::DrivingLicence)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_CARD_KEYS) {
+        Some(SensitiveKeyKind::Card)
+    } else if matches_key_or_suffix(norm_key, SENSITIVE_UPI_KEYS) {
+        Some(SensitiveKeyKind::Upi)
+    } else {
+        None
+    }
 }
 
 fn is_non_pii_numeric_key_norm(norm: &str) -> bool {
@@ -2343,8 +2434,8 @@ fn is_non_pii_numeric_key_norm(norm: &str) -> bool {
         .any(|sfx| norm.ends_with(sfx))
 }
 
-fn scrub_sensitive_field_value_norm(
-    norm_key: &str,
+fn scrub_sensitive_field_value_kind(
+    kind: SensitiveKeyKind,
     val: &Value,
     redactions: &mut Vec<String>,
 ) -> Option<Value> {
@@ -2354,86 +2445,321 @@ fn scrub_sensitive_field_value_norm(
     ) {
         return None;
     }
-    if !is_any_sensitive_key(norm_key) {
-        return None;
-    }
     let raw = value_to_pii_scalar(val)?;
 
-    if SENSITIVE_BANK_ACCT_KEYS.contains(&norm_key) {
-        if let Some(digits) = to_ascii_digits(&raw, false) {
-            if (9..=18).contains(&digits.len()) {
-                record_redaction(redactions, "bank_account");
-                return Some(Value::String("[REDACTED_BANK_ACCOUNT]".to_string()));
+    match kind {
+        SensitiveKeyKind::BankAccount => {
+            if let Some(digits) = to_ascii_digits(&raw, false) {
+                if (9..=18).contains(&digits.len()) {
+                    record_redaction(redactions, "bank_account");
+                    return Some(Value::String("[REDACTED_BANK_ACCOUNT]".to_string()));
+                }
             }
         }
-    }
-    if SENSITIVE_PHONE_KEYS.contains(&norm_key) {
-        let stripped: String = raw
-            .chars()
-            .filter(|c| !matches!(c, '(' | ')' | '+' | '.'))
-            .collect();
-        if let Some(digits) = to_ascii_digits(&stripped, false) {
-            if digits.len() == 10
-                || (digits.len() == 11 && digits.starts_with('0'))
-                || (digits.len() == 12 && digits.starts_with("91"))
-            {
-                record_redaction(redactions, "phone");
-                return Some(Value::String("[REDACTED_PHONE]".to_string()));
+        SensitiveKeyKind::Phone => {
+            let stripped: String = raw
+                .chars()
+                .filter(|c| !matches!(c, '(' | ')' | '+' | '.'))
+                .collect();
+            if let Some(digits) = to_ascii_digits(&stripped, false) {
+                if digits.len() == 10
+                    || (digits.len() == 11 && digits.starts_with('0'))
+                    || (digits.len() == 12 && digits.starts_with("91"))
+                {
+                    record_redaction(redactions, "phone");
+                    return Some(Value::String("[REDACTED_PHONE]".to_string()));
+                }
             }
         }
-    }
-    if SENSITIVE_AADHAAR_KEYS.contains(&norm_key) && is_valid_aadhaar(&raw) {
-        record_redaction(redactions, "aadhaar");
-        return Some(Value::String("[REDACTED_AADHAAR]".to_string()));
-    }
-    if SENSITIVE_PAN_KEYS.contains(&norm_key) && pan_strict_key_re().is_match(&raw) {
-        record_redaction(redactions, "pan");
-        return Some(Value::String("[REDACTED_PAN]".to_string()));
-    }
-    if SENSITIVE_PASSPORT_KEYS.contains(&norm_key) {
-        static PP_FULL: OnceLock<Regex> = OnceLock::new();
-        let re = PP_FULL.get_or_init(|| {
-            Regex::new(r"\A[A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9]\z").expect("valid PP_FULL")
-        });
-        if re.is_match(&raw) {
-            record_redaction(redactions, "passport");
-            return Some(Value::String("[REDACTED_PASSPORT]".to_string()));
+        SensitiveKeyKind::Aadhaar => {
+            if is_valid_aadhaar(&raw) {
+                record_redaction(redactions, "aadhaar");
+                return Some(Value::String("[REDACTED_AADHAAR]".to_string()));
+            }
         }
-    }
-    if SENSITIVE_VOTER_KEYS.contains(&norm_key) {
-        static EPIC_FULL: OnceLock<Regex> = OnceLock::new();
-        let re =
-            EPIC_FULL.get_or_init(|| Regex::new(r"\A[A-Za-z]{3}\d{7}\z").expect("valid EPIC_FULL"));
-        if re.is_match(&raw) {
-            record_redaction(redactions, "voter_id");
-            return Some(Value::String("[REDACTED_VOTER_ID]".to_string()));
+        SensitiveKeyKind::Pan => {
+            if pan_strict_key_re().is_match(&raw) {
+                record_redaction(redactions, "pan");
+                return Some(Value::String("[REDACTED_PAN]".to_string()));
+            }
         }
-    }
-    if SENSITIVE_DL_KEYS.contains(&norm_key) {
-        static DL_FULL: OnceLock<Regex> = OnceLock::new();
-        let re = DL_FULL.get_or_init(|| {
-            Regex::new(r"\A[A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7}\z").expect("valid DL_FULL")
-        });
-        if re.is_match(&raw) {
-            record_redaction(redactions, "driving_licence");
-            return Some(Value::String("[REDACTED_DRIVING_LICENCE]".to_string()));
+        SensitiveKeyKind::Passport => {
+            static PP_FULL: OnceLock<Regex> = OnceLock::new();
+            let re = PP_FULL.get_or_init(|| {
+                Regex::new(r"\A[A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9]\z").expect("valid PP_FULL")
+            });
+            if re.is_match(&raw) {
+                record_redaction(redactions, "passport");
+                return Some(Value::String("[REDACTED_PASSPORT]".to_string()));
+            }
         }
-    }
-    if SENSITIVE_CARD_KEYS.contains(&norm_key) && luhn_validate(&raw) {
-        record_redaction(redactions, "payment_card");
-        return Some(Value::String("[REDACTED_CARD]".to_string()));
-    }
-    if SENSITIVE_UPI_KEYS.contains(&norm_key) {
-        static UPI_FULL: OnceLock<Regex> = OnceLock::new();
-        let re = UPI_FULL.get_or_init(|| {
-            Regex::new(r"\A[A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32}\z").expect("valid UPI_FULL")
-        });
-        if re.is_match(&raw) {
-            record_redaction(redactions, "upi");
-            return Some(Value::String("[REDACTED_UPI]".to_string()));
+        SensitiveKeyKind::VoterId => {
+            static EPIC_FULL: OnceLock<Regex> = OnceLock::new();
+            let re = EPIC_FULL
+                .get_or_init(|| Regex::new(r"\A[A-Za-z]{3}\d{7}\z").expect("valid EPIC_FULL"));
+            if re.is_match(&raw) {
+                record_redaction(redactions, "voter_id");
+                return Some(Value::String("[REDACTED_VOTER_ID]".to_string()));
+            }
+        }
+        SensitiveKeyKind::DrivingLicence => {
+            static DL_FULL: OnceLock<Regex> = OnceLock::new();
+            let re = DL_FULL.get_or_init(|| {
+                Regex::new(r"\A[A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7}\z")
+                    .expect("valid DL_FULL")
+            });
+            if re.is_match(&raw) {
+                record_redaction(redactions, "driving_licence");
+                return Some(Value::String("[REDACTED_DRIVING_LICENCE]".to_string()));
+            }
+        }
+        SensitiveKeyKind::Card => {
+            if luhn_validate(&raw) {
+                record_redaction(redactions, "payment_card");
+                return Some(Value::String("[REDACTED_CARD]".to_string()));
+            }
+        }
+        SensitiveKeyKind::Upi => {
+            static UPI_FULL: OnceLock<Regex> = OnceLock::new();
+            let re = UPI_FULL.get_or_init(|| {
+                Regex::new(r"\A[A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32}\z").expect("valid UPI_FULL")
+            });
+            if re.is_match(&raw) {
+                record_redaction(redactions, "upi");
+                return Some(Value::String("[REDACTED_UPI]".to_string()));
+            }
         }
     }
     None
+}
+
+fn scrub_sensitive_string_substrings(
+    kind: SensitiveKeyKind,
+    text: &str,
+    redactions: &mut Vec<String>,
+) -> String {
+    let initial = if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text.to_string()
+    };
+    if initial.is_empty() {
+        return initial;
+    }
+    let needs_view = needs_unicode_normalization_view(&initial);
+
+    match kind {
+        SensitiveKeyKind::BankAccount => {
+            static BANK_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = BANK_SUB_RE.get_or_init(|| {
+                Regex::new(r"(\d(?:[\s\-\u2010-\u2015]?\d){8,17})").expect("valid BANK_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_BANK_ACCOUNT]",
+                1,
+                needs_view,
+                |caps, v, s, e| {
+                    if prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        return false;
+                    }
+                    let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    to_ascii_digits(raw, false).is_some_and(|d| (9..=18).contains(&d.len()))
+                },
+            );
+            if hit {
+                record_redaction(redactions, "bank_account");
+            }
+            out
+        }
+        SensitiveKeyKind::Phone => {
+            static PHONE_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = PHONE_SUB_RE.get_or_init(|| {
+                Regex::new(
+                    r"((?:\(\+?91\)|\+?91|0)?[\s\-\u2010-\u2015.]?\(?[1-9]\d{1,4}\)?(?:[\s\-\u2010-\u2015.]?\d){5,9})",
+                )
+                .expect("valid PHONE_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_PHONE]",
+                1,
+                needs_view,
+                |caps, v, s, e| {
+                    if prev_char(v, s).is_some_and(is_word_char)
+                        || next_char(v, e).is_some_and(is_word_char)
+                    {
+                        return false;
+                    }
+                    let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let stripped: String = raw
+                        .chars()
+                        .filter(|c| !matches!(c, '(' | ')' | '+' | '.'))
+                        .collect();
+                    to_ascii_digits(&stripped, false).is_some_and(|d| {
+                        d.len() == 10
+                            || (d.len() == 11 && d.starts_with('0'))
+                            || (d.len() == 12 && d.starts_with("91"))
+                    })
+                },
+            );
+            if hit {
+                record_redaction(redactions, "phone");
+            }
+            out
+        }
+        SensitiveKeyKind::Aadhaar => {
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                aadhaar_candidate_re(),
+                "[REDACTED_AADHAAR]",
+                1,
+                needs_view,
+                |caps, v, s, e| {
+                    if prev_char(v, s).is_some_and(|c| c.is_ascii_digit())
+                        || next_char(v, e).is_some_and(|c| c.is_ascii_digit())
+                    {
+                        return false;
+                    }
+                    caps.get(1).is_some_and(|m| is_valid_aadhaar(m.as_str()))
+                },
+            );
+            if hit {
+                record_redaction(redactions, "aadhaar");
+            }
+            out
+        }
+        SensitiveKeyKind::Pan => {
+            static PAN_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = PAN_SUB_RE.get_or_init(|| {
+                Regex::new(r"([A-Za-z]{5}\d{4}[A-Za-z])").expect("valid PAN_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_PAN]",
+                1,
+                needs_view,
+                |_caps, v, s, e| {
+                    !prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        && !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                },
+            );
+            if hit {
+                record_redaction(redactions, "pan");
+            }
+            out
+        }
+        SensitiveKeyKind::Passport => {
+            static PP_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = PP_SUB_RE.get_or_init(|| {
+                Regex::new(r"([A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9])").expect("valid PP_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_PASSPORT]",
+                1,
+                needs_view,
+                |_caps, v, s, e| {
+                    !prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        && !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                },
+            );
+            if hit {
+                record_redaction(redactions, "passport");
+            }
+            out
+        }
+        SensitiveKeyKind::VoterId => {
+            static EPIC_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = EPIC_SUB_RE
+                .get_or_init(|| Regex::new(r"([A-Za-z]{3}\d{7})").expect("valid EPIC_SUB_RE"));
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_VOTER_ID]",
+                1,
+                needs_view,
+                |_caps, v, s, e| {
+                    !prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        && !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                },
+            );
+            if hit {
+                record_redaction(redactions, "voter_id");
+            }
+            out
+        }
+        SensitiveKeyKind::DrivingLicence => {
+            static DL_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = DL_SUB_RE.get_or_init(|| {
+                Regex::new(r"([A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7})")
+                    .expect("valid DL_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_DRIVING_LICENCE]",
+                1,
+                needs_view,
+                |_caps, v, s, e| {
+                    !prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        && !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                },
+            );
+            if hit {
+                record_redaction(redactions, "driving_licence");
+            }
+            out
+        }
+        SensitiveKeyKind::Card => {
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                card_formatted_re(),
+                "[REDACTED_CARD]",
+                1,
+                needs_view,
+                |caps, v, s, e| {
+                    if prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric())
+                        || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        return false;
+                    }
+                    caps.get(1).is_some_and(|m| luhn_validate(m.as_str()))
+                },
+            );
+            if hit {
+                record_redaction(redactions, "payment_card");
+            }
+            out
+        }
+        SensitiveKeyKind::Upi => {
+            static UPI_SUB_RE: OnceLock<Regex> = OnceLock::new();
+            let re = UPI_SUB_RE.get_or_init(|| {
+                Regex::new(r"([A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32})").expect("valid UPI_SUB_RE")
+            });
+            let (out, hit) = replace_spans_with_views(
+                &initial,
+                re,
+                "[REDACTED_UPI]",
+                1,
+                needs_view,
+                |_caps, v, s, e| {
+                    !prev_char(v, s).is_some_and(is_ascii_email_local_char)
+                        && !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
+                },
+            );
+            if hit {
+                record_redaction(redactions, "upi");
+            }
+            out
+        }
+    }
 }
 
 fn scrub_pii_u64(val: u64, redactions: &mut Vec<String>) -> Option<Value> {
@@ -2467,22 +2793,28 @@ fn walk_value_pii(
     depth: usize,
     max_depth: usize,
     allow_raw_int: bool,
-    sensitive_key: Option<&str>,
+    sensitive_key: Option<SensitiveKeyKind>,
     redactions: &mut Vec<String>,
 ) -> Value {
     if depth > max_depth {
+        record_redaction(redactions, DEPTH_EXCEEDED_TAG);
         return Value::String("[TRUNCATED_DEPTH]".to_string());
     }
-    if let Some(skey) = sensitive_key {
+    if let Some(kind) = sensitive_key {
         if !matches!(item, Value::Object(_) | Value::Array(_)) {
-            if let Some(redacted) = scrub_sensitive_field_value_norm(skey, item, redactions) {
+            if let Some(redacted) = scrub_sensitive_field_value_kind(kind, item, redactions) {
                 return redacted;
             }
         }
     }
     match item {
         Value::String(s) => {
-            let (cleaned, tags) = scrub_pii_with_tags(s);
+            let pre_scrubbed = if let Some(kind) = sensitive_key {
+                scrub_sensitive_string_substrings(kind, s, redactions)
+            } else {
+                s.clone()
+            };
+            let (cleaned, tags) = scrub_pii_with_tags(&pre_scrubbed);
             for t in tags {
                 record_redaction(redactions, &t);
             }
@@ -2539,23 +2871,23 @@ fn walk_value_pii(
                     k.clone()
                 };
                 let norm_k = normalize_sensitive_key(&clean_k);
-                let is_sens = is_any_sensitive_key(&norm_k);
-                if is_sens {
-                    if let Some(redacted_v) =
-                        scrub_sensitive_field_value_norm(&norm_k, v, redactions)
+                let key_kind = classify_sensitive_key(&norm_k);
+                let child_allow_int = is_non_pii_numeric_key_norm(&norm_k);
+                let effective_kind =
+                    key_kind.or_else(|| (!child_allow_int).then_some(sensitive_key).flatten());
+                if let Some(kind) = effective_kind {
+                    if let Some(redacted_v) = scrub_sensitive_field_value_kind(kind, v, redactions)
                     {
                         out.insert(clean_k, redacted_v);
                         continue;
                     }
                 }
-                let child_sensitive = is_sens.then_some(norm_k.as_str());
-                let child_allow_int = is_non_pii_numeric_key_norm(&norm_k);
                 let cleaned_v = walk_value_pii(
                     v,
                     depth + 1,
                     max_depth,
                     child_allow_int,
-                    child_sensitive,
+                    effective_kind,
                     redactions,
                 );
                 out.insert(clean_k, cleaned_v);
@@ -2569,10 +2901,11 @@ fn walk_value_pii(
 /// Recursively scrub PII from strings, integers, integer-valued floats, keys, and
 /// arrays under sensitive keys inside a `serde_json::Value`.
 ///
-/// Returns `(scrubbed_value, redaction_categories)`.
+/// Returns `(scrubbed_value, redaction_categories)`. If nesting exceeds `MAX_VALUE_PII_DEPTH`
+/// (`32`), records `DEPTH_EXCEEDED_TAG` (`"max_depth_exceeded"`) so callers fail closed.
 pub fn scrub_pii_in_value_with_tags(val: &Value) -> (Value, Vec<String>) {
     let mut redactions = Vec::new();
-    let scrubbed = walk_value_pii(val, 0, 32, false, None, &mut redactions);
+    let scrubbed = walk_value_pii(val, 0, MAX_VALUE_PII_DEPTH, false, None, &mut redactions);
     (scrubbed, redactions)
 }
 
@@ -2685,8 +3018,52 @@ fn map_confusable_homoglyph(ch: char) -> char {
         '\u{0142}' => 'l',
         '\u{0141}' => 'L',
         '\u{0261}' => 'g',
+        // Armenian confusables
+        '\u{0555}' => 'O',
+        '\u{0570}' => 'h',
+        '\u{0578}' => 'n',
+        '\u{057c}' => 'n',
+        '\u{057d}' => 'u',
+        '\u{0581}' => 'g',
+        '\u{0585}' => 'o',
+        // Latin IPA & small-caps confusables
+        '\u{0251}' => 'a',
+        '\u{025b}' => 'e',
+        '\u{0262}' => 'g',
+        '\u{026a}' => 'i',
+        '\u{0274}' => 'n',
+        '\u{0280}' => 'r',
+        '\u{028f}' => 'y',
+        '\u{0299}' => 'b',
+        '\u{029c}' => 'h',
+        '\u{029f}' => 'l',
+        '\u{1d00}' => 'a',
+        '\u{1d04}' => 'c',
+        '\u{1d05}' => 'd',
+        '\u{1d07}' => 'e',
+        '\u{1d0a}' => 'j',
+        '\u{1d0b}' => 'k',
+        '\u{1d0d}' => 'm',
+        '\u{1d0f}' => 'o',
+        '\u{1d18}' => 'p',
+        '\u{1d1b}' => 't',
+        '\u{1d1c}' => 'u',
+        '\u{1d20}' => 'v',
+        '\u{1d21}' => 'w',
+        '\u{1d22}' => 'z',
+        '\u{a730}' => 'f',
+        '\u{a731}' => 's',
         other => other,
     }
+}
+
+#[inline]
+fn is_intraword_split_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '-' | '_' | '*' | '·' | '•' | '/' | '\'' | '\u{2018}' | '\u{2019}' | '\u{2010}'
+            ..='\u{2015}' | '\u{2212}'
+    )
 }
 
 fn normalize_for_lint(text: &str) -> String {
@@ -2707,9 +3084,9 @@ fn collapse_intraword_punct_splits(s: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        if matches!(ch, '.' | '-' | '_' | '*' | '·' | '•') {
+        if is_intraword_split_punct(ch) {
             let mut j = i;
-            while j < chars.len() && matches!(chars[j], '.' | '-' | '_' | '*' | '·' | '•') {
+            while j < chars.len() && is_intraword_split_punct(chars[j]) {
                 j += 1;
             }
             let prev_alpha = i > 0 && chars[i - 1].is_ascii_alphabetic();
@@ -2730,6 +3107,43 @@ fn collapse_intraword_punct_splits(s: &str) -> String {
     out
 }
 
+/// Extract collapsed runs of `>= 4` single ASCII letters separated by single spaces
+/// (e.g., `"s c a m"`, `"f r a u d"`, `"a s c a m"`), returning `(byte_start, byte_end, word)`.
+fn spaced_single_letter_runs(view: &str) -> Vec<(usize, usize, String)> {
+    let bytes = view.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphabetic())
+            && (i + 1 == bytes.len() || !bytes[i + 1].is_ascii_alphabetic())
+        {
+            let mut starts = vec![i];
+            let mut j = i;
+            while j + 2 < bytes.len()
+                && bytes[j + 1] == b' '
+                && bytes[j + 2].is_ascii_alphabetic()
+                && (j + 3 == bytes.len() || !bytes[j + 3].is_ascii_alphabetic())
+            {
+                j += 2;
+                starts.push(j);
+            }
+            if starts.len() >= 4 {
+                let word: String = starts.iter().map(|&p| bytes[p] as char).collect();
+                let run_end = starts[starts.len() - 1] + 1;
+                out.push((starts[0], run_end, word.clone()));
+                if starts.len() >= 5 && matches!(bytes[starts[0]], b'a' | b'A' | b'i' | b'I') {
+                    out.push((starts[1], run_end, word[1..].to_string()));
+                }
+            }
+            i = starts[starts.len() - 1] + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn forbidden_term_patterns() -> &'static [(&'static str, Regex)] {
     static PATS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     PATS.get_or_init(|| {
@@ -2738,12 +3152,15 @@ fn forbidden_term_patterns() -> &'static [(&'static str, Regex)] {
             ("corrupt", r"\A(?i)corrupt(?:ing|ive|ed|ly|s)?\z"),
             ("corruption", r"\A(?i)corruption\z"),
             ("bribe", r"\A(?i)brib(?:ery|ers|ing|er|es|ed|e)\z"),
-            ("fraud", r"\A(?i)fraud(?:ulently|ulent|sters|ster|s)?\z"),
+            (
+                "fraud",
+                r"\A(?i)(?:fraud(?:ulently|ulent|sters|ster|s)?|defraud(?:ing|ed|s)?)\z",
+            ),
             ("kickback", r"\A(?i)kickback(?:s)?\z"),
             ("guilty", r"\A(?i)guilty\z"),
             (
                 "stolen",
-                r"\A(?i)(?:stealing|steals|steal|stolen|stole|thefts|theft)\z",
+                r"\A(?i)(?:stealing|steals|steal|stolen|stole|thefts|theft|thie(?:very|ving|ves|f))\z",
             ),
             ("rigged", r"\A(?i)rigg(?:ing|ed)\z"),
             ("crook", r"\A(?i)crook(?:edly|ed|s)?\z"),
@@ -2752,7 +3169,7 @@ fn forbidden_term_patterns() -> &'static [(&'static str, Regex)] {
                 "embezzl",
                 r"\A(?i)embezzl(?:ements|ement|ers|ing|er|es|ed|e)\z",
             ),
-            ("siphon", r"\A(?i)siphon(?:ing|ed)\z"),
+            ("siphon", r"\A(?i)siphon(?:ing|ed|s)?\z"),
             (
                 "collusion",
                 r"\A(?i)(?:collusively|collusion|collusive|colluding|colluded|colludes|collude)\z",
@@ -2784,22 +3201,24 @@ fn ascii_alpha_words_with_spans(view: &str) -> Vec<(usize, &str)> {
 }
 
 fn is_exempt_not_guilty(view: &str, guilty_start: usize) -> bool {
-    let prefix = &view[..guilty_start];
+    let Some(prefix) = view.get(..guilty_start) else {
+        return false;
+    };
     let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '_');
     if trimmed.len() == prefix.len() || trimmed.len() < 3 {
         return false;
     }
     let not_start = trimmed.len() - 3;
-    if !trimmed[not_start..].eq_ignore_ascii_case("not") {
+    if !trimmed.is_char_boundary(not_start) || !trimmed[not_start..].eq_ignore_ascii_case("not") {
         return false;
     }
     !prev_char(trimmed, not_start).is_some_and(|c| c.is_alphanumeric())
 }
 
 /// Scan `text` for prohibited BNS Sec 356 accusatory/defamatory stem families after
-/// NFKD normalization, `Mn`/`Cf`/`Cc` stripping, Cyrillic/Greek homoglyph mapping,
-/// intra-word punctuation collapse (`s.c.a.m`, `f-r-a-u-d`), statutory title exemption,
-/// and exculpatory `"not guilty"` plea-recital exemption.
+/// NFKD normalization, `Mn`/`Cf`/`Cc` stripping, homoglyph mapping, intra-word punctuation
+/// collapse (`s.c.a.m`, `f-r-a-u-d`, `f/r/a/u/d`), spaced single-letter collapse (`s c a m`),
+/// statutory title exemption, and exculpatory `"not guilty"` plea-recital exemption.
 pub fn scan_forbidden_terms(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -2809,6 +3228,7 @@ pub fn scan_forbidden_terms(text: &str) -> Vec<String> {
     let collapsed_view = collapse_intraword_punct_splits(&normalized);
     let base_words = ascii_alpha_words_with_spans(&base_view);
     let collapsed_words = ascii_alpha_words_with_spans(&collapsed_view);
+    let spaced_runs = spaced_single_letter_runs(&base_view);
     forbidden_term_patterns()
         .iter()
         .filter(|(label, re)| {
@@ -2823,10 +3243,167 @@ pub fn scan_forbidden_terms(text: &str) -> Vec<String> {
                     true
                 })
             };
-            matches_view(&base_words, &base_view) || matches_view(&collapsed_words, &collapsed_view)
+            let matches_spaced = spaced_runs.iter().any(|(s, _e, w)| {
+                if !re.is_match(w) {
+                    return false;
+                }
+                if *label == "guilty" && is_exempt_not_guilty(&base_view, *s) {
+                    return false;
+                }
+                true
+            });
+            matches_view(&base_words, &base_view)
+                || matches_view(&collapsed_words, &collapsed_view)
+                || matches_spaced
         })
         .map(|(label, _)| (*label).to_string())
         .collect()
+}
+
+fn build_lint_mapped_view(text: &str) -> MappedView {
+    let cap = text.len();
+    let mut mapped_text = String::with_capacity(cap);
+    let mut view_starts = Vec::with_capacity(cap + 1);
+    let mut orig_starts = Vec::with_capacity(cap);
+    let mut orig_ends = Vec::with_capacity(cap);
+
+    for (orig_start, ch) in text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let mut buf = [0u8; 4];
+        for d in ch.encode_utf8(&mut buf).nfkd() {
+            if matches!(d, '\n' | '\t' | ' ') || (!is_cf_or_mn(d) && !is_cc_or_cf(d)) {
+                view_starts.push(mapped_text.len());
+                orig_starts.push(orig_start);
+                orig_ends.push(orig_end);
+                mapped_text.push(map_confusable_homoglyph(d));
+            }
+        }
+    }
+    view_starts.push(mapped_text.len());
+
+    MappedView {
+        text: mapped_text,
+        view_starts,
+        orig_starts,
+        orig_ends,
+    }
+}
+
+fn overlaps_any_span(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s0, s1)| start < s1 && s0 < end)
+}
+
+fn matches_any_forbidden_word(word: &str, view: &str, word_start: usize) -> bool {
+    forbidden_term_patterns().iter().any(|(label, re)| {
+        if !re.is_match(word) {
+            return false;
+        }
+        if *label == "guilty" && is_exempt_not_guilty(view, word_start) {
+            return false;
+        }
+        true
+    })
+}
+
+/// Sanitize untrusted external document text (e.g. CAG excerpts, tender descriptions, vendor
+/// names, CSR company names) by replacing all BNS Sec 356 forbidden terms with `"compliance-review"`,
+/// while preserving exempted statutory titles (e.g. `"Prevention of Corruption Act"`) and
+/// exculpatory `"not guilty"` recitals.
+///
+/// Backed by the exact same `forbidden_term_patterns()`, homoglyph/NFKD normalization,
+/// intra-word punctuation collapse, and spaced-letter detection as [`scan_forbidden_terms`],
+/// guaranteeing `scan_forbidden_terms(&sanitize_external_neutrality_text(s)).is_empty()`.
+pub fn sanitize_external_neutrality_text(text: &str) -> String {
+    if text.is_empty() || scan_forbidden_terms(text).is_empty() {
+        return text.to_string();
+    }
+
+    let mut current = text.to_string();
+    for _ in 0..2 {
+        let view = build_lint_mapped_view(&current);
+        let mapped = &view.text;
+        let exempt_spans: Vec<(usize, usize)> = neutral_statutory_exemptions_re()
+            .find_iter(mapped)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+
+        let mut orig_spans = BTreeSet::new();
+
+        // 1. Standard ASCII alphabetic words (matches base_view since '_' is non-alpha).
+        for (ws, w) in ascii_alpha_words_with_spans(mapped) {
+            let we = ws + w.len();
+            if !overlaps_any_span(ws, we, &exempt_spans)
+                && matches_any_forbidden_word(w, mapped, ws)
+            {
+                if let Some(orig) = view.map_span(ws, we) {
+                    orig_spans.insert(orig);
+                }
+            }
+        }
+
+        // 2. Intra-word punctuation-split groups (e.g. "s.c.a.m", "f-r-a-u-d", "f/r/a/u/d").
+        let char_pos: Vec<(usize, char)> = mapped.char_indices().collect();
+        let mut idx = 0usize;
+        while idx < char_pos.len() {
+            if char_pos[idx].1.is_ascii_alphabetic() {
+                let group_start = char_pos[idx].0;
+                let mut collapsed = String::new();
+                let mut had_punct = false;
+                let mut last_end = group_start;
+                while idx < char_pos.len() && char_pos[idx].1.is_ascii_alphabetic() {
+                    let (bpos, ch) = char_pos[idx];
+                    collapsed.push(ch);
+                    last_end = bpos + ch.len_utf8();
+                    idx += 1;
+                    // Look ahead across intra-word split punctuation followed by another ASCII letter.
+                    let mut p = idx;
+                    while p < char_pos.len() && is_intraword_split_punct(char_pos[p].1) {
+                        p += 1;
+                    }
+                    if p > idx && p < char_pos.len() && char_pos[p].1.is_ascii_alphabetic() {
+                        had_punct = true;
+                        idx = p;
+                    }
+                }
+                if had_punct
+                    && !overlaps_any_span(group_start, last_end, &exempt_spans)
+                    && matches_any_forbidden_word(&collapsed, mapped, group_start)
+                {
+                    if let Some(orig) = view.map_span(group_start, last_end) {
+                        orig_spans.insert(orig);
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        // 3. Spaced single-letter runs (e.g. "s c a m", "a f r a u d").
+        let base_view = mapped.replace('_', " ");
+        for (rs, re, w) in spaced_single_letter_runs(&base_view) {
+            if !overlaps_any_span(rs, re, &exempt_spans)
+                && matches_any_forbidden_word(&w, &base_view, rs)
+            {
+                if let Some(orig) = view.map_span(rs, re) {
+                    orig_spans.insert(orig);
+                }
+            }
+        }
+
+        if orig_spans.is_empty() {
+            break;
+        }
+        current = apply_span_replacements(&current, &orig_spans, "compliance-review");
+        if scan_forbidden_terms(&current).is_empty() {
+            return current;
+        }
+    }
+
+    if scan_forbidden_terms(&current).is_empty() {
+        current
+    } else {
+        "compliance-review".to_string()
+    }
 }
 
 /// Lint a single piece of text for BNS Sec 356 journalistic neutrality.
@@ -2940,6 +3517,7 @@ fn non_public_v4_nets() -> &'static [Ipv4Net] {
             "172.16.0.0/12",   // RFC 1918 private
             "192.0.0.0/24",    // IETF protocol assignments
             "192.0.2.0/24",    // TEST-NET-1
+            "192.88.99.0/24",  // 6to4 Relay Anycast (RFC 7526)
             "192.168.0.0/16",  // RFC 1918 private
             "198.18.0.0/15",   // Benchmarking
             "198.51.100.0/24", // TEST-NET-2
@@ -2966,14 +3544,14 @@ fn non_public_v6_nets() -> &'static [Ipv6Net] {
             "::1/128",        // Loopback
             "64:ff9b:1::/48", // Local-use NAT64
             "100::/64",       // Discard-only
-            "2001:db8::/32",  // Documentation
-            "2001:2::/48",    // Benchmarking
-            "2001:10::/28",   // ORCHID
-            "2001:20::/28",   // ORCHIDv2
-            "fc00::/7",       // Unique local (ULA)
-            "fe80::/10",      // Link-local
-            "fec0::/10",      // Deprecated site-local
-            "ff00::/8",       // Multicast
+            "2001::/23", // IETF Protocol Assignments (incl. Teredo 2001::/32, Benchmarking, ORCHID)
+            "2001:db8::/32", // Documentation (RFC 3849)
+            "2002::/16", // 6to4 IPv4-embedded tunneling (RFC 3056)
+            "3fff::/20", // Documentation (RFC 9637)
+            "fc00::/7",  // Unique local (ULA)
+            "fe80::/10", // Link-local
+            "fec0::/10", // Deprecated site-local
+            "ff00::/8",  // Multicast
         ]
         .into_iter()
         .map(|s| s.parse().expect("valid static Ipv6Net"))
@@ -3038,6 +3616,9 @@ pub fn validate_safe_http_url_opts(
     {
         return Err("URL must not contain whitespace or control characters.".to_string());
     }
+    if cleaned.contains('\\') {
+        return Err("URL must not contain backslash characters.".to_string());
+    }
 
     // Inspect raw scheme & authority BEFORE `url::Url` normalizes empty userinfo (`https://@host`)
     // or converts non-canonical IPv4 literals (`0x7f000001`, `2130706433`).
@@ -3082,9 +3663,19 @@ pub fn validate_safe_http_url_opts(
         raw_authority.split(':').next().unwrap_or("")
     };
     let raw_host_lower = raw_host_part.trim().to_ascii_lowercase();
-    let raw_host_trimmed = raw_host_lower.trim_end_matches('.');
+    if raw_host_lower.contains("..") {
+        return Err(format!(
+            "Invalid hostname with consecutive dots: '{raw_host_lower}'"
+        ));
+    }
+    let raw_host_trimmed = raw_host_lower.strip_suffix('.').unwrap_or(&raw_host_lower);
     if raw_host_trimmed.is_empty() {
         return Err("URL must include a valid hostname.".to_string());
+    }
+    if raw_host_lower.ends_with('.') && raw_host_trimmed.parse::<IpAddr>().is_ok() {
+        return Err(format!(
+            "Trailing dot on IP literal rejected: '{raw_host_lower}'"
+        ));
     }
 
     if !allow_private
@@ -3108,12 +3699,22 @@ pub fn validate_safe_http_url_opts(
         .trim_end_matches(']')
         .trim()
         .to_ascii_lowercase();
-    let host = host_clean.trim_end_matches('.');
+    if host_clean.contains("..") {
+        return Err(format!(
+            "Invalid hostname with consecutive dots: '{host_clean}'"
+        ));
+    }
+    let host = host_clean.strip_suffix('.').unwrap_or(&host_clean);
     if host.is_empty() {
         return Err("URL must include a valid hostname.".to_string());
     }
     if host.contains('%') {
         return Err("URL must not contain an IPv6 zone identifier.".to_string());
+    }
+    if host_clean.ends_with('.') && host.parse::<IpAddr>().is_ok() {
+        return Err(format!(
+            "Trailing dot on IP literal rejected: '{host_clean}'"
+        ));
     }
 
     if !allow_private {
@@ -3146,7 +3747,13 @@ pub fn validate_safe_http_url_opts(
         }
     }
 
-    Ok(cleaned.to_string())
+    let canonical = parsed.as_str();
+    if canonical.len() > max_length {
+        return Err(format!(
+            "Canonical URL exceeds maximum length of {max_length} characters."
+        ));
+    }
+    Ok(canonical.to_string())
 }
 
 // ============================================================================
@@ -3244,6 +3851,9 @@ pub fn sanitize_csv_cell(cell: &str) -> String {
 
 /// Defense-in-depth inline Markdown sanitizer for untrusted/legacy DB strings.
 pub fn sanitize_markdown_inline(value: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
     let mut cleaned = String::with_capacity(value.len());
     for ch in value.chars() {
         if matches!(ch, '\r' | '\n' | '\t') {
@@ -3258,16 +3868,29 @@ pub fn sanitize_markdown_inline(value: &str, max_len: usize) -> String {
         .join(" ")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    if max_len == 0 {
-        return String::new();
+    if text.chars().count() <= max_len {
+        return text;
     }
-    if text.chars().count() > max_len {
-        let mut out: String = text.chars().take(max_len.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    } else {
-        text
+    if max_len == 1 {
+        return "…".to_string();
     }
+    let limit = max_len - 1;
+    let mut safe = truncate_preserving_redaction_tokens(&text, limit);
+    // Avoid splitting an `&lt;` or `&gt;` entity across the truncation boundary.
+    while safe.ends_with('&')
+        || safe.ends_with("&l")
+        || safe.ends_with("&lt")
+        || safe.ends_with("&g")
+        || safe.ends_with("&gt")
+    {
+        if let Some(pos) = safe.rfind('&') {
+            safe.truncate(pos);
+        } else {
+            break;
+        }
+    }
+    let trimmed = safe.trim_end();
+    format!("{trimmed}…")
 }
 
 /// Escape SQL LIKE wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\\'`.
@@ -3380,11 +4003,17 @@ pub fn validate_production_crypto_secrets_opts(strict: bool) -> Result<(), Strin
         }
     }
 
-    if !vote_salt.is_empty() && is_placeholder_crypto_secret(&vote_salt) {
-        problems.push(
-            "AIWATCHDOGS_VOTE_SALT uses a placeholder template value and must be replaced with a real secret"
-                .to_string(),
-        );
+    if !vote_salt.is_empty() {
+        if vote_salt.len() < MIN_CRYPTO_SECRET_LENGTH {
+            problems.push(format!(
+                "AIWATCHDOGS_VOTE_SALT must be at least {MIN_CRYPTO_SECRET_LENGTH} characters"
+            ));
+        } else if is_placeholder_crypto_secret(&vote_salt) {
+            problems.push(
+                "AIWATCHDOGS_VOTE_SALT uses a placeholder template value and must be replaced with a real secret"
+                    .to_string(),
+            );
+        }
     }
 
     if !pepper.is_empty() && !ip_secret.is_empty() && pepper == ip_secret {
@@ -3423,9 +4052,11 @@ pub fn compute_sha256(data: &[u8]) -> String {
 /// failing closed in strict production if the pepper is missing or shorter than 16 chars.
 pub fn compute_token_digest(token: &str) -> Result<String, String> {
     let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env() && secret.len() < MIN_CRYPTO_SECRET_LENGTH {
+    if is_strict_production_env()
+        && (secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&secret))
+    {
         return Err(format!(
-            "AIWATCHDOGS_TOKEN_PEPPER must be configured (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
+            "AIWATCHDOGS_TOKEN_PEPPER must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
         ));
     }
     if !secret.is_empty() {
@@ -3445,7 +4076,9 @@ pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
     let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
     if stored_digest.starts_with("hmac:") {
         if secret.is_empty()
-            || (is_strict_production_env() && secret.len() < MIN_CRYPTO_SECRET_LENGTH)
+            || (is_strict_production_env()
+                && (secret.len() < MIN_CRYPTO_SECRET_LENGTH
+                    || is_placeholder_crypto_secret(&secret)))
         {
             return false;
         }
@@ -3511,9 +4144,11 @@ pub fn compute_client_ip_hash(ip: &str) -> Result<String, String> {
 
     let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
     let token_pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env() && ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH {
+    if is_strict_production_env()
+        && (ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&ip_secret))
+    {
         return Err(format!(
-            "AIWATCHDOGS_IP_HASH_SECRET must be configured (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
+            "AIWATCHDOGS_IP_HASH_SECRET must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
         ));
     }
 
@@ -3537,25 +4172,34 @@ fn derive_vote_key() -> Result<Vec<u8>, String> {
     let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
 
     if !vote_salt.is_empty() {
-        if is_prod && vote_salt.len() < MIN_CRYPTO_SECRET_LENGTH {
+        if is_prod
+            && (vote_salt.len() < MIN_CRYPTO_SECRET_LENGTH
+                || is_placeholder_crypto_secret(&vote_salt))
+        {
             return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT must be at least {MIN_CRYPTO_SECRET_LENGTH} characters in production."
+                "AIWATCHDOGS_VOTE_SALT must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
             ));
         }
         return Ok(vote_salt.into_bytes());
     }
     if !token_pepper.is_empty() {
-        if is_prod && token_pepper.len() < MIN_CRYPTO_SECRET_LENGTH {
+        if is_prod
+            && (token_pepper.len() < MIN_CRYPTO_SECRET_LENGTH
+                || is_placeholder_crypto_secret(&token_pepper))
+        {
             return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT (or >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_TOKEN_PEPPER) must be configured in production."
+                "AIWATCHDOGS_VOTE_SALT (or non-placeholder >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_TOKEN_PEPPER) must be configured in production."
             ));
         }
         return Ok(hmac_sha256_bytes(token_pepper.as_bytes(), b"awd-vote-salt-v1").to_vec());
     }
     if !ip_secret.is_empty() {
-        if is_prod && ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH {
+        if is_prod
+            && (ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH
+                || is_placeholder_crypto_secret(&ip_secret))
+        {
             return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT (or >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_IP_HASH_SECRET) must be configured in production."
+                "AIWATCHDOGS_VOTE_SALT (or non-placeholder >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_IP_HASH_SECRET) must be configured in production."
             ));
         }
         return Ok(hmac_sha256_bytes(ip_secret.as_bytes(), b"awd-vote-salt-v1").to_vec());
@@ -3587,9 +4231,11 @@ pub fn finding_voter_key_single(voter_id: &str) -> Result<String, String> {
 
 fn require_reg_seal_pepper() -> Result<String, String> {
     let pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env() && pepper.len() < MIN_CRYPTO_SECRET_LENGTH {
+    if is_strict_production_env()
+        && (pepper.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&pepper))
+    {
         return Err(format!(
-            "AIWATCHDOGS_TOKEN_PEPPER must be at least {MIN_CRYPTO_SECRET_LENGTH} characters in production to seal registration recovery tokens."
+            "AIWATCHDOGS_TOKEN_PEPPER must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production to seal registration recovery tokens."
         ));
     }
     Ok(pepper)
@@ -4421,6 +5067,240 @@ mod tests {
         env::set_var("AIWATCHDOGS_VOTE_SALT", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(validate_production_crypto_secrets_opts(true).is_ok());
 
+        // CO-16: short AIWATCHDOGS_VOTE_SALT rejected by validator, and placeholder secrets
+        // rejected at runtime across all strict-production cryptographic functions.
+        env::set_var("AIWATCHDOGS_VOTE_SALT", "tiny");
+        let short_vote_err = validate_production_crypto_secrets_opts(true).unwrap_err();
+        assert!(
+            short_vote_err.contains("AIWATCHDOGS_VOTE_SALT"),
+            "{short_vote_err}"
+        );
+
+        env::set_var("AIWATCHDOGS_ENV", "production");
+        env::set_var(
+            "AIWATCHDOGS_TOKEN_PEPPER",
+            "replace-with-64-hex-char-token-pepper",
+        );
+        env::set_var(
+            "AIWATCHDOGS_IP_HASH_SECRET",
+            "replace-with-64-hex-char-ip-hash-secret",
+        );
+        env::set_var(
+            "AIWATCHDOGS_VOTE_SALT",
+            "replace-with-64-hex-char-vote-salt-value",
+        );
+        assert!(compute_token_digest("tok").is_err());
+        assert!(!verify_token_digest("tok", "hmac:00"));
+        assert!(compute_client_ip_hash("203.0.113.10").is_err());
+        assert!(finding_voter_key("f-1", "ip").is_err());
+        assert!(seal_registration_token("agent-1", "raw-token").is_err());
+
         clear_crypto_env();
+    }
+
+    #[test]
+    fn wave1_safety_regressions_co01_to_co06_co08_co12_co20_cp05_cp25_ec01_ec18() {
+        // CO-01: non-ASCII before "guilty" must never panic on char boundary slicing
+        for sample in [
+            "The court\u{2019}s guilty verdict",
+            "\u{20b9}10 guilty",
+            "caf\u{00e9} guilty",
+        ] {
+            let hits = scan_forbidden_terms(sample);
+            assert!(
+                hits.contains(&"guilty".to_string()),
+                "CO-01 expected guilty hit on {sample:?}, got {hits:?}"
+            );
+        }
+
+        // CO-02: leading invalid digit groups must not skip over subsequent valid Aadhaar
+        for sample in [
+            "Year 2024 2345 6789 0124",
+            "FY 2024\n2345 6789 0124",
+            "201 234 567 890 124",
+            "400001 234567 890124",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(sample);
+            assert!(
+                out.contains("[REDACTED_AADHAAR]") && tags.contains(&"aadhaar".to_string()),
+                "CO-02 leaked Aadhaar in {sample:?} -> {out:?}"
+            );
+        }
+
+        // CO-03: hex digest + card + EPIC + Unicode must not corrupt spans or miss PII
+        let digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let mixed = format!(
+            "Card: 4532-0151-1283-0366 \u{200b}SHA {digest} Voter ABC1234567 Aadhaar 2345 6789 0124"
+        );
+        let (out_c3, tags_c3) = scrub_pii_with_tags(&mixed);
+        assert!(
+            out_c3.contains(digest),
+            "hex digest must stay intact: {out_c3}"
+        );
+        assert!(out_c3.contains("[REDACTED_CARD]"), "{out_c3}");
+        assert!(out_c3.contains("[REDACTED_VOTER_ID]"), "{out_c3}");
+        assert!(out_c3.contains("[REDACTED_AADHAAR]"), "{out_c3}");
+        assert!(tags_c3.contains(&"payment_card".to_string()));
+        assert!(tags_c3.contains(&"voter_id".to_string()));
+        assert!(tags_c3.contains(&"aadhaar".to_string()));
+
+        // CO-04: forbidden-term stem, punctuation, spaced-letter, and homoglyph evasions
+        for bad in [
+            "attempt to siphon public funds",
+            "siphons funds from welfare account",
+            "conspired to defraud taxpayers",
+            "defrauding the exchequer",
+            "caught as a thief in the audit",
+            "thieves took the public money",
+            "public thievery documented",
+            "this is a s c a m in procurement",
+            "f r a u d reported in scheme",
+            "f/r/a/u/d in bidding",
+            "f'r'a'u'd in contract",
+            "f\u{2014}r\u{2014}a\u{2014}u\u{2014}d",
+            "c\u{0585}rrupt official",          // Armenian 'օ'
+            "\u{a731}\u{1d04}\u{1d00}\u{1d0d}", // Latin small caps 'ꜱᴄᴀᴍ'
+            "fr\u{0251}ud",                     // Latin IPA 'ɑ'
+        ] {
+            assert!(
+                !scan_forbidden_terms(bad).is_empty(),
+                "CO-04 missed forbidden term in {bad:?}"
+            );
+        }
+
+        // CO-05: URL before whitespace + S/o and fullwidth slash S／o
+        let url_then_addr =
+            "Order: https://ecourts.gov.in/ord/123 Petitioner Ramesh S/o Suresh R/o Sector 4";
+        let (out_addr, tags_addr) = scrub_pii_with_tags(url_then_addr);
+        assert!(
+            out_addr.contains("[REDACTED_ADDRESS]")
+                && tags_addr.contains(&"residential_address".to_string())
+                && !out_addr.contains("Suresh"),
+            "CO-05 leaked address after URL: {out_addr}"
+        );
+        let fw_addr = "Petitioner Ramesh S\u{ff0f}o Suresh R\u{ff0f}o Sector 4";
+        let (out_fw, tags_fw) = scrub_pii_with_tags(fw_addr);
+        assert!(
+            out_fw.contains("[REDACTED_ADDRESS]")
+                && tags_fw.contains(&"residential_address".to_string()),
+            "CO-05 missed fullwidth slash address: {out_fw}"
+        );
+
+        // CO-06: ASCII control chars, Math Alphanumerics, small-form @, (91) landline
+        for (raw, marker) in [
+            ("Call 98765\x0143210 now", "[REDACTED_PHONE]"),
+            ("ID 2345\x076789\x070124 here", "[REDACTED_AADHAAR]"),
+            ("PAN ABCDE\x1b1234F filed", "[REDACTED_PAN]"),
+            (
+                "PAN \u{1d400}\u{1d401}\u{1d402}\u{1d403}\u{1d404}1234\u{1d405}",
+                "[REDACTED_PAN]",
+            ),
+            ("Mail rahul\u{fe6b}gmail.com", "[REDACTED_EMAIL]"),
+            ("Landline (91) 11-23456789", "[REDACTED_PHONE]"),
+        ] {
+            let out = scrub_pii(raw);
+            assert!(
+                out.contains(marker),
+                "CO-06 failed on {raw:?} -> {out:?} (expected {marker})"
+            );
+            assert_eq!(scrub_pii(&out), out, "CO-06 not idempotent on {raw:?}");
+        }
+
+        // CO-08: sensitive numeric tokens, nested objects, prefixed keys, mixed strings
+        let val = serde_json::json!({
+            "card_count": 4532015112830366u64,
+            "bank_account_value": 234567890124u64,
+            "bank_account": {
+                "primary": "123456789012",
+                "balance_inr": 123456789012u64
+            },
+            "vendor_bank_account": "SBI 123456789012",
+            "applicant_passport": "A1234567 (valid)",
+            "beneficiary_pan": "abcde1234f (individual)",
+            "payee_upi": "Pay via alice@custombank",
+            "officer_phone": "9876500000 (office)"
+        });
+        let (clean_val, tags_val) = scrub_pii_in_value_with_tags(&val);
+        assert_eq!(clean_val["card_count"], "[REDACTED_CARD]");
+        assert_eq!(clean_val["bank_account_value"], "[REDACTED_AADHAAR]");
+        assert_eq!(
+            clean_val["bank_account"]["primary"],
+            "[REDACTED_BANK_ACCOUNT]"
+        );
+        assert_eq!(clean_val["bank_account"]["balance_inr"], 123456789012u64);
+        assert_eq!(
+            clean_val["vendor_bank_account"],
+            "SBI [REDACTED_BANK_ACCOUNT]"
+        );
+        assert_eq!(
+            clean_val["applicant_passport"],
+            "[REDACTED_PASSPORT] (valid)"
+        );
+        assert_eq!(clean_val["beneficiary_pan"], "[REDACTED_PAN] (individual)");
+        assert_eq!(clean_val["payee_upi"], "Pay via [REDACTED_UPI]");
+        assert_eq!(clean_val["officer_phone"], "[REDACTED_PHONE] (office)");
+        assert!(!tags_val.is_empty());
+
+        // CP-05: JSON nesting deeper than MAX_VALUE_PII_DEPTH fails closed with DEPTH_EXCEEDED_TAG
+        let mut deep = serde_json::json!("9876543210");
+        for _ in 0..(MAX_VALUE_PII_DEPTH + 3) {
+            deep = serde_json::json!({"nested": deep});
+        }
+        let (_, deep_tags) = scrub_pii_in_value_with_tags(&deep);
+        assert!(
+            deep_tags.contains(&DEPTH_EXCEEDED_TAG.to_string()),
+            "CP-05 expected {DEPTH_EXCEEDED_TAG} in {deep_tags:?}"
+        );
+        assert!(contains_pii_in_value(&deep));
+
+        // CO-12, EC-01/CP-03, CP-25: IP ranges, backslash URLs, double-dot hosts, canonical return
+        assert!(!is_public_ip("2002:7f00:1::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:0::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:1ff::1".parse().unwrap()));
+        assert!(!is_public_ip("3fff::1".parse().unwrap()));
+        assert!(!is_public_ip("192.88.99.1".parse().unwrap()));
+        assert!(is_public_ip("2001:4860:4860::8888".parse().unwrap()));
+        for bad_url in [
+            r"https://raw.githubusercontent.com\attacker\evil\main/org/repo/0123456789abcdef0123456789abcdef01234567/data.csv",
+            r"https://data.gov.in\..\internal/public.pdf",
+            "https://8.8.8.8../",
+            "https://8.8.8.8./",
+            "https://example..com/data.csv",
+        ] {
+            assert!(
+                validate_safe_http_url_opts(bad_url, true, false, 2048).is_err(),
+                "expected URL rejection for {bad_url}"
+            );
+        }
+        assert_eq!(
+            validate_safe_http_url_opts("https://CAG.GOV.IN/report.pdf", true, false, 2048)
+                .unwrap(),
+            "https://cag.gov.in/report.pdf"
+        );
+
+        // CO-20: sanitize_markdown_inline never bisects &lt;/&gt; or [REDACTED_*]
+        let md1 = sanitize_markdown_inline("<b>hello</b>", 8);
+        assert!(md1.chars().count() <= 8, "md1={md1:?}");
+        assert!(!md1.contains("&g…") && !md1.contains("&l…"), "md1={md1:?}");
+        let md2 = sanitize_markdown_inline("abc [REDACTED_PHONE] def", 12);
+        assert!(md2.chars().count() <= 12, "md2={md2:?}");
+        assert!(!md2.contains("[REDACT"), "md2={md2:?}");
+
+        // EC-18: shared external neutrality sanitizer covers all forbidden families while
+        // preserving statutory titles and "not guilty"
+        let ext = "Under the Prevention of Corruption Act, 1988 the accused pleaded not guilty despite claims of siphoning, colluding, theft, s.c.a.m, and f r a u d.";
+        let sanitized = sanitize_external_neutrality_text(ext);
+        assert!(
+            scan_forbidden_terms(&sanitized).is_empty(),
+            "EC-18 leftover terms in {sanitized:?}: {:?}",
+            scan_forbidden_terms(&sanitized)
+        );
+        assert!(sanitized.contains("Prevention of Corruption Act, 1988"));
+        assert!(sanitized.contains("not guilty"));
+        assert!(sanitized.contains("compliance-review"));
+        assert_eq!(
+            sanitize_external_neutrality_text("Routine CAG audit observation on fund utilization."),
+            "Routine CAG audit observation on fund utilization."
+        );
     }
 }

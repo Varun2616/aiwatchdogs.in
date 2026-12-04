@@ -540,8 +540,8 @@ test('F141 (live DOM): VoteButtons renders accessible visible role="alert" error
     wrapProviders(
       React.createElement(VoteButtons, {
         findingId: 'f-vote-err',
-        initialUp: 4,
-        initialDown: 1,
+        upvotes: 4,
+        downvotes: 1,
       }),
     ),
   );

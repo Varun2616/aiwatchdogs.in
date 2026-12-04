@@ -105,7 +105,17 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
     try {
       const res = await api.voteOnFinding(targetId, next, getVoterId());
       setMyVote(targetId, res.your_vote);
-      rememberTally(targetId, { upvotes: res.upvotes, downvotes: res.downvotes, vote_score: res.vote_score });
+      const propTally = tallyFrom(upvotes, downvotes);
+      const baselineTally = tallyFrom(
+        Math.max(before.tally.upvotes, propTally.upvotes),
+        Math.max(before.tally.downvotes, propTally.downvotes),
+      );
+      rememberTally(
+        targetId,
+        { upvotes: res.upvotes, downvotes: res.downvotes, vote_score: res.vote_score },
+        Date.now(),
+        baselineTally,
+      );
       const detail: VoteEventDetail = { finding_id: targetId, ...res };
       window.dispatchEvent(new CustomEvent<VoteEventDetail>(VOTE_EVENT, { detail }));
     } catch (err) {

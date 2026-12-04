@@ -4,7 +4,7 @@
 > **The government made a promise when it launched the scheme. Did it keep it?**
 
 ## Objective
-Audit **1,000 SHA-256-pinned Indian government scheme commitments** spanning the **Union Government** (`500` tasks) and **all 36 States & Union Territories** (`419` State + `81` UT tasks across all 28 States and 8 UTs) covering **322 unique schemes** and **668 unique live-verified official documents**. Every task compares an explicit launch promise (Union/State Budget, Finance Bill, RBI/NSE SGB notification, Parliamentary answer, or CAG-documented Government Order) against a subsequent statutory amendment, benefit cut, premature discontinuation, eligibility narrowing, exit restriction, or documented arrears record — failing closed as `unevaluable` whenever downloaded bytes fail SHA-256 verification or lack required verbatim documentary tokens.
+Audit **991 SHA-256-pinned Indian government scheme commitments** spanning the **Union Government** (`491` tasks) and **all 36 States & Union Territories** (`419` State + `81` UT tasks across all 28 States and 8 UTs) covering **322 unique schemes** and **659 unique live-verified official documents**. Every task compares an explicit launch promise (Union/State Budget, Finance Bill, RBI/NSE SGB notification, Parliamentary answer, or CAG-documented Government Order) against a subsequent statutory amendment, benefit cut, premature discontinuation, eligibility narrowing, exit restriction, or documented arrears record — failing closed as `unevaluable` whenever downloaded bytes fail SHA-256 verification or lack required verbatim documentary tokens.
 
 ## Flagship Anchor Case (Task #1: `p8-union-sgb-anchor-0001`)
 - **Scheme:** Sovereign Gold Bond (SGB) Scheme — Capital Gains Tax Exemption on Redemption

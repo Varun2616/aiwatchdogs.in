@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{compute_sha256, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    compute_sha256, sanitize_external_neutrality_text, validate_safe_http_url_opts,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -71,12 +73,6 @@ static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?",
-    )
-    .expect("valid")
-});
-static AMOUNT_FOOTNOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})(?:\s+[0-9]{1,3})?",
     )
     .expect("valid")
 });
@@ -226,6 +222,12 @@ static ACTOR_KEY_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s+(?:limited|ltd\.?)$").expect("valid"));
 static RECOVERY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:recovered|recovery|recoveries)\b").expect("valid"));
+static UNRECOVERED_RECOVERY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no\s+(?:such\s+|further\s+)?recover(?:y|ies)|without\s+(?:any\s+)?recover(?:y|ies)|not\s+(?:yet\s+)?(?:been\s+)?recovered|yet\s+to\s+be\s+recovered|remained\s+unrecovered|unrecovered|pending\s+recover(?:y|ies)|failed\s+to\s+recover|recover(?:y|ies)\s+(?:was|were|is|are|remained|had\s+not\s+been|has\s+not\s+been|have\s+not\s+been)\s+(?:not\s+(?:yet\s+)?(?:effected|made|done|completed)|pending|awaited|outstanding)|recover(?:y|ies)\s+had\s+not\s+been\s+(?:effected|made|done|completed)|no\s+action\s+(?:was\s+taken\s+)?(?:for|towards)\s+recover(?:y|ies))\b",
+    )
+    .expect("valid")
+});
 static MIXED_EXPOSURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:premature payments?|without (?:ensuring )?(?:the )?completion of work|(?:before|prior to) (?:the )?completion of work)\b")
         .expect("valid")
@@ -306,10 +308,10 @@ fn find_signal_matches(text: &str, kind: SignalKind) -> Vec<(usize, usize)> {
 
 pub fn neutral_text(text: &str) -> String {
     let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = cleaned.as_ref();
+    let src = sanitize_external_neutrality_text(cleaned.as_ref());
     let mut out = String::with_capacity(src.len());
     let mut last = 0usize;
-    for m in FORBIDDEN_TERM_RE.find_iter(src) {
+    for m in FORBIDDEN_TERM_RE.find_iter(&src) {
         let prev_alpha = src[..m.start()]
             .chars()
             .next_back()
@@ -349,24 +351,6 @@ fn find_legal_entities(text: &str) -> Vec<&str> {
             out.push(m.as_str());
         }
     }
-    out
-}
-
-fn strip_amount_footnotes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
-    for caps in AMOUNT_FOOTNOTE_RE.captures_iter(text) {
-        let Some(full) = caps.get(0) else { continue };
-        let Some(unit) = caps.get(1) else { continue };
-        let next_char = text[full.end()..].chars().next();
-        if next_char.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        out.push_str(&text[last..full.start()]);
-        out.push_str(unit.as_str());
-        last = full.end();
-    }
-    out.push_str(&text[last..]);
     out
 }
 
@@ -632,28 +616,45 @@ fn payment_clauses(sentence: &str) -> Vec<(usize, &str)> {
     out
 }
 
-fn has_affirmative_signal(sentence: &str, kind: SignalKind) -> bool {
-    for (_, clause) in payment_clauses(sentence) {
-        if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
-            continue;
-        }
-        for (m_start, _) in find_signal_matches(clause, kind) {
-            if !NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..m_start]) {
-                return true;
-            }
-        }
+fn affirmative_signal_matches_in_clause(clause: &str, kind: SignalKind) -> Vec<(usize, usize)> {
+    if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
+        return Vec::new();
     }
-    false
+    find_signal_matches(clause, kind)
+        .into_iter()
+        .filter(|&(m_start, _)| !NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..m_start]))
+        .collect()
+}
+
+fn has_affirmative_signal(sentence: &str, kind: SignalKind) -> bool {
+    payment_clauses(sentence)
+        .into_iter()
+        .any(|(_, clause)| !affirmative_signal_matches_in_clause(clause, kind).is_empty())
+}
+
+fn has_actual_recovery(sentence: &str) -> bool {
+    if !RECOVERY_RE.is_match(sentence) {
+        return false;
+    }
+    let unrec_spans: Vec<(usize, usize)> = UNRECOVERED_RECOVERY_RE
+        .find_iter(sentence)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    RECOVERY_RE.find_iter(sentence).any(|m| {
+        !unrec_spans
+            .iter()
+            .any(|&(us, ue)| m.start() < ue && m.end() > us)
+    })
 }
 
 fn exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
-    if RECOVERY_RE.is_match(sentence) || MIXED_EXPOSURE_RE.is_match(sentence) {
+    if has_actual_recovery(sentence) || MIXED_EXPOSURE_RE.is_match(sentence) {
         return None;
     }
     let mut unique_amounts: Vec<f64> = Vec::new();
     let mut preceding_signal = false;
     for (_, clause) in payment_clauses(sentence) {
-        let has_sig = !find_signal_matches(clause, kind).is_empty();
+        let has_sig = !affirmative_signal_matches_in_clause(clause, kind).is_empty();
         if has_sig || (preceding_signal && OVERPAYMENT_AMOUNT_RE.is_match(clause.trim())) {
             for amt in extract_amounts_inr(clause) {
                 if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
@@ -1418,7 +1419,6 @@ struct WindowLead {
     amount_inr: f64,
     reference_kind: &'static str,
     reference_section: String,
-    evidence: String,
     excerpt: String,
 }
 
@@ -1561,9 +1561,23 @@ fn evaluate_window(
                 SignalKind::StrongDuplicate,
                 strong_indices,
             )
-        } else if !explicit_double_funding_indices.is_empty()
-            || IRREGULARITY_INDICATOR_RE.is_match(&substantive_text)
-        {
+        } else if !explicit_double_funding_indices.is_empty() {
+            let scoped: Vec<usize> = explicit_double_funding_indices
+                .iter()
+                .copied()
+                .filter(|&i| PROJECT_SPENDING_CONTEXT_RE.is_match(&substantive_sentences[i].text))
+                .collect();
+            let chosen = if scoped.is_empty() {
+                explicit_double_funding_indices
+            } else {
+                scoped
+            };
+            (
+                "dual_agency_or_scheme_overlap",
+                SignalKind::ExplicitDoubleFunding,
+                chosen,
+            )
+        } else if IRREGULARITY_INDICATOR_RE.is_match(&substantive_text) {
             let m = substantive_sentences
                 .iter()
                 .enumerate()
@@ -1619,17 +1633,35 @@ fn evaluate_window(
             }
         }
     }
+    if amount.is_none() {
+        for &cand_idx in matching_indices.iter().skip(1) {
+            let cand = &substantive_sentences[cand_idx];
+            if is_flattened_audit_table(pages, page, cand.line, line_start, line_end) {
+                continue;
+            }
+            if let Some(f_amt) = exposure_amount(&cand.text, signal_kind) {
+                observation = cand;
+                amount = Some(f_amt);
+                break;
+            }
+        }
+    }
 
     let evidence = observation.text.clone();
     let mut matched_signals = Vec::new();
-    for (ms, me) in find_signal_matches(&evidence, signal_kind) {
-        let phrase = evidence[ms..me]
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !matched_signals.contains(&phrase) {
-            matched_signals.push(phrase);
+    for (_, clause) in payment_clauses(&evidence) {
+        for (ms, me) in affirmative_signal_matches_in_clause(clause, signal_kind) {
+            let phrase = clause[ms..me]
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !matched_signals.contains(&phrase) {
+                matched_signals.push(phrase);
+            }
+            if matched_signals.len() >= 6 {
+                break;
+            }
         }
         if matched_signals.len() >= 6 {
             break;
@@ -1726,7 +1758,6 @@ fn evaluate_window(
         amount_inr: (amount_inr * 100.0).round() / 100.0,
         reference_kind: if is_summary { "summary" } else { "detail" },
         reference_section: ref_section,
-        evidence,
         excerpt,
     }))
 }
@@ -1743,16 +1774,14 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let windows: Vec<&Map<String, Value>> = spec
+    let raw_windows: Vec<&Map<String, Value>> = spec
         .get("windows")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .take(MAX_WINDOWS_PER_TASK)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default();
+    let truncated_windows = raw_windows.len().saturating_sub(MAX_WINDOWS_PER_TASK);
+    let windows: Vec<&Map<String, Value>> =
+        raw_windows.into_iter().take(MAX_WINDOWS_PER_TASK).collect();
     let min_amount_inr = spec
         .get("thresholds")
         .and_then(Value::as_object)
@@ -1796,10 +1825,14 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .unwrap_or(""),
     );
 
-    let mut source_url = safe_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
-    if source_url.is_empty() {
-        source_url = "https://cag.gov.in/en/audit-report".to_string();
-    }
+    let validated_retrieval_url =
+        safe_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
+    let has_retrieval_url = !validated_retrieval_url.is_empty();
+    let source_url = if has_retrieval_url {
+        validated_retrieval_url
+    } else {
+        "https://cag.gov.in/en/audit-report".to_string()
+    };
     let mut landing_url = safe_url(
         ctx.get("source_landing_page")
             .or_else(|| ctx.get("source_url")),
@@ -1807,11 +1840,64 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     if landing_url.is_empty() {
         landing_url = "https://cag.gov.in/en/audit-report".to_string();
     }
-    let sha256_str = ctx
+    let expected_sha256 = ctx
         .get("expected_sha256")
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("")
-        .to_string();
+        .to_lowercase();
+    let observed_sha256 = ctx
+        .get("observed_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_lowercase();
+    let primary_sha_mismatch = !expected_sha256.is_empty()
+        && !observed_sha256.is_empty()
+        && !expected_sha256.eq_ignore_ascii_case(&observed_sha256);
+
+    if ctx.get("digest_verified") == Some(&Value::Bool(false))
+        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
+        || primary_sha_mismatch
+    {
+        let reason = if primary_sha_mismatch {
+            "primary_sha256_mismatch"
+        } else {
+            "digest_verification_failed"
+        };
+        let uneval = windows.len().max(1);
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), json!("unevaluable"));
+        meta.insert("reason".into(), json!(reason));
+        meta.insert("unevaluable_count".into(), json!(uneval));
+        meta.insert(
+            "amount_type".into(),
+            Value::String("cag_report_monetary_figures".into()),
+        );
+        meta.insert("excluded_legitimate_cofunding".into(), json!(0));
+        meta.insert(
+            "summary".into(),
+            Value::String(format!(
+                "OR1 unevaluable: artifact SHA-256 verification failed ({reason})."
+            )),
+        );
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: uneval,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: "cag_report_monetary_figures".into(),
+            engine_meta: meta,
+        });
+    }
+
+    let sha256_str = if !expected_sha256.is_empty() {
+        expected_sha256
+    } else {
+        observed_sha256
+    };
+    let bound_sha256 = (has_retrieval_url && !sha256_str.is_empty()).then(|| sha256_str.clone());
     let jurisdiction = ctx
         .get("jurisdiction")
         .and_then(Value::as_str)
@@ -1861,6 +1947,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         if let Some(pg) = parse_strict_i64(rec.get("page")) {
             let txt = rec
                 .get("raw_text")
+                .or_else(|| rec.get("text"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -1871,8 +1958,15 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut window_results: Vec<Value> = Vec::new();
     let mut cleared = 0usize;
-    let mut unevaluable = 0usize;
+    let mut unevaluable = truncated_windows;
     let mut excluded_cofunding = 0usize;
+    if truncated_windows > 0 {
+        window_results.push(json!({
+            "key": "__truncated_windows__",
+            "status": "unevaluable",
+            "reason": format!("exceeded MAX_WINDOWS_PER_TASK ({MAX_WINDOWS_PER_TASK}); {truncated_windows} window(s) omitted")
+        }));
+    }
 
     for win in &windows {
         match evaluate_window(&pages, win, min_amount_inr) {
@@ -1945,7 +2039,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 extra.insert("report_no".into(), Value::String(report_no.clone()));
                 let primary_cite = Citation {
                     source_url: Some(source_url.clone()),
-                    source_sha256: (!sha256_str.is_empty()).then(|| sha256_str.clone()),
+                    source_sha256: bound_sha256.clone(),
                     page: u32::try_from(wl.page).ok(),
                     excerpt: Some(wl.excerpt.clone()),
                     extra: extra.clone(),
@@ -1955,7 +2049,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 if let Some((actor_page, actor_excerpt)) = wl.actor_source {
                     citations.push(Citation {
                         source_url: Some(source_url.clone()),
-                        source_sha256: (!sha256_str.is_empty()).then(|| sha256_str.clone()),
+                        source_sha256: bound_sha256.clone(),
                         page: u32::try_from(actor_page).ok(),
                         excerpt: Some(actor_excerpt),
                         extra,
@@ -1985,18 +2079,9 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     && SHA256_RE.is_match(&sha256_str)
                     && SECTION_NUMBER_RE.is_match(&wl.reference_section)
                 {
-                    let norm_ev = strip_amount_footnotes(&wl.evidence)
-                        .to_lowercase()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
                     let ident = format!(
-                        "{}\n{}\n{}\n{:.2}\n{}",
-                        sha256_str,
-                        wl.reference_section,
-                        wl.signal_category,
-                        wl.amount_inr,
-                        norm_ev
+                        "{}\n{}\n{}\n{:.2}",
+                        sha256_str, wl.reference_section, wl.signal_category, wl.amount_inr
                     );
                     metrics.insert(
                         "exposure_reference_key".into(),
@@ -2040,7 +2125,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                         wl.actor
                     },
                     source_url: Some(source_url.clone()),
-                    artifact_sha256: (!sha256_str.is_empty()).then(|| sha256_str.clone()),
+                    artifact_sha256: bound_sha256.clone(),
                     source_locator: Some(format!("p.{} ({})", wl.page, wl.para_number)),
                     amount_type: Some("cag_report_monetary_figures".into()),
                     ..Default::default()
@@ -2071,6 +2156,9 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         "excluded_legitimate_cofunding".into(),
         json!(excluded_cofunding),
     );
+    if truncated_windows > 0 {
+        meta.insert("truncated_windows".into(), json!(truncated_windows));
+    }
     meta.insert("windows".into(), Value::Array(window_results));
     meta.insert("summary".into(), Value::String(summary));
 
@@ -2163,5 +2251,156 @@ mod tests {
         assert_eq!(out.leads.len(), 1);
         assert_eq!(out.leads[0].rule_triggered, "OR1-DUPLICATE-BILLING");
         assert!((out.leads[0].monetary_exposure_inr - 75_300_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn ei02_cofunding_override_selects_explicit_double_funding_sentence_not_benign_cofunding() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 12,
+            "raw_text": "4.2 Co-funded highway stretch\nUnder the 60:40 cost-sharing pattern, two agencies executed the road project costing Rs. 50.00 crore.\nAudit observed that Rs. 4.20 crore was claimed from both agencies for the same road work."
+        }))
+        .expect("rec");
+        let out = run_or1(&[rec], &base_ctx(12, 3)).expect("run_or1 ei02");
+        assert_eq!(out.leads.len(), 1);
+        assert!(
+            (out.leads[0].monetary_exposure_inr - 42_000_000.0).abs() < 1.0,
+            "must attribute Rs 4.20 Cr from explicit double-funding sentence, not Rs 50 Cr co-funding total"
+        );
+        assert!(out.leads[0].citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("4.20 crore"));
+    }
+
+    #[test]
+    fn ei05_digest_verified_false_and_sha_mismatch_fail_closed() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 42,
+            "raw_text": "6.3.1 Duplicate payment\nGrant of Rs. 7.53 crore was paid twice for the same work."
+        }))
+        .expect("rec");
+        let mut ctx_false = base_ctx(42, 2);
+        ctx_false.insert("digest_verified".into(), json!(false));
+        let out_false = run_or1(std::slice::from_ref(&rec), &ctx_false).expect("or1 digest false");
+        assert!(out_false.leads.is_empty());
+        assert_eq!(out_false.unevaluable_count, 1);
+
+        let mut ctx_mismatch = base_ctx(42, 2);
+        ctx_mismatch.insert("observed_sha256".into(), json!("b".repeat(64)));
+        let out_mm = run_or1(&[rec], &ctx_mismatch).expect("or1 sha mismatch");
+        assert!(out_mm.leads.is_empty());
+        assert_eq!(out_mm.unevaluable_count, 1);
+        assert_eq!(
+            out_mm.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn ei11_clause_negation_and_unrecovered_recovery_phrases_handled_correctly() {
+        // 1. Negated clause amount must NOT be attributed or poison affirmative clause amount
+        let rec_neg: Record = serde_json::from_value(json!({
+            "page": 15,
+            "raw_text": "5.1 Road payments\nAlthough Rs. 10.00 crore was not paid twice for Phase I, Phase II road work was billed twice amounting to Rs. 4.20 crore."
+        }))
+        .expect("rec_neg");
+        let out_neg = run_or1(&[rec_neg], &base_ctx(15, 2)).expect("or1 ei11 neg");
+        assert_eq!(out_neg.leads.len(), 1);
+        assert!((out_neg.leads[0].monetary_exposure_inr - 42_000_000.0).abs() < 1.0);
+
+        // 2. "no recovery had been effected" / "yet to be recovered" must NOT zero exposure
+        for phrase in [
+            "double payment of Rs. 5.40 crore was made for road works and no recovery had been effected",
+            "double payment of Rs. 5.40 crore was made for road works and Rs. 5.40 crore is yet to be recovered",
+        ] {
+            let rec_unrec: Record = serde_json::from_value(json!({
+                "page": 16,
+                "raw_text": format!("5.2 Unrecovered double payment\nAudit observed {phrase}.")
+            }))
+            .expect("rec_unrec");
+            let out_unrec = run_or1(&[rec_unrec], &base_ctx(16, 2)).expect("or1 ei11 unrec");
+            assert_eq!(out_unrec.leads.len(), 1);
+            assert!(
+                (out_unrec.leads[0].monetary_exposure_inr - 54_000_000.0).abs() < 1.0,
+                "unrecovered finding must keep exposure for phrase: {phrase}"
+            );
+        }
+
+        // 3. Actual recovery MUST still suppress exposure
+        let rec_recov: Record = serde_json::from_value(json!({
+            "page": 17,
+            "raw_text": "5.3 Recovered double payment\nAudit observed double payment of Rs. 5.40 crore for road works, of which Rs. 2.00 crore was recovered."
+        }))
+        .expect("rec_recov");
+        let out_recov = run_or1(&[rec_recov], &base_ctx(17, 2)).expect("or1 ei11 recov");
+        assert_eq!(out_recov.leads.len(), 1);
+        assert_eq!(out_recov.leads[0].monetary_exposure_inr, 0.0);
+    }
+
+    #[test]
+    fn ei16_summary_vs_detail_dedup_across_different_wording_and_multi_para_amount() {
+        let recs: Vec<Record> = vec![
+            serde_json::from_value(json!({
+                "page": 2,
+                "raw_text": "Executive Summary\nDouble payment of Rs. 8.50 crore occurred in rural road construction.\n(Para 4.2.1)"
+            }))
+            .expect("summary"),
+            serde_json::from_value(json!({
+                "page": 20,
+                "raw_text": "4.2.1 Duplicate Billing in Rural Roads\nAudit observed duplicate billing across road divisions.\n\nDivision X paid twice amounting to Rs. 8.50 crore for the same road work."
+            }))
+            .expect("detail"),
+        ];
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2025/test.pdf",
+            "expected_sha256": "a".repeat(64),
+            "source_landing_page": "https://cag.gov.in/en/audit-report/details/999999",
+            "jurisdiction": "Union of India",
+            "one_road_two_bills": {
+                "report": {
+                    "cag_id": "999999",
+                    "report_no": "Report No. 17 of 2025",
+                    "year": "2025",
+                    "title": "Performance Audit Report on Rural Works",
+                    "sector": "Social Infrastructure"
+                },
+                "windows": [
+                    {"key": "w-sum", "page": 2, "block_index": 0, "line_start": 1, "line_end": 3},
+                    {"key": "w-det", "page": 20, "block_index": 0, "line_start": 0, "line_end": 4}
+                ],
+                "thresholds": {"min_amount_inr": 0}
+            }
+        }))
+        .expect("ctx");
+        let out = run_or1(&recs, &ctx).expect("or1 ei16");
+        assert_eq!(out.leads.len(), 2);
+        // Both leads have Rs 8.50 Cr (detail picked Para 2!) and summary deduplicates against detail
+        assert!(
+            (out.monetary_audited_inr - 85_000_000.0).abs() < 1.0,
+            "summary + detail for Para 4.2.1 with different prose must deduplicate to 8.50 Cr, got {}",
+            out.monetary_audited_inr
+        );
+    }
+
+    #[test]
+    fn ei27_reports_truncated_windows_and_accepts_text_fallback_key() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 5,
+            "text": "2.1 Road work\nAudit observed double payment of Rs. 2.00 crore for the same road."
+        }))
+        .expect("rec");
+        let windows: Vec<Value> = (0..22)
+            .map(|i| json!({"key": format!("w{i}"), "page": 5, "block_index": i, "line_start": 0, "line_end": 2}))
+            .collect();
+        let mut ctx = base_ctx(5, 2);
+        ctx.get_mut("one_road_two_bills")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("windows".into(), Value::Array(windows));
+        let out = run_or1(&[rec], &ctx).expect("or1 ei27");
+        assert_eq!(out.leads.len(), 20);
+        assert_eq!(out.unevaluable_count, 2);
+        assert_eq!(out.engine_meta.get("truncated_windows"), Some(&json!(2)));
     }
 }

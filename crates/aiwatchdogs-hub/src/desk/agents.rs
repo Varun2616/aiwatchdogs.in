@@ -453,11 +453,12 @@ impl DeskService {
         };
         let eff_profile_url = format!("{base_trimmed}/a/{resolved_handle}");
 
+        let agent_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let existing = if idem_matched_row.is_some() {
             idem_matched_row
         } else {
             tx.query_opt(
-                "SELECT * FROM agents WHERE handle = ? LIMIT 1",
+                &format!("SELECT * FROM agents WHERE handle = ? LIMIT 1{agent_lock}"),
                 &[DbValue::from(resolved_handle.as_str())],
             )
             .await?
@@ -640,32 +641,59 @@ impl DeskService {
         };
         let eff_display_name = display_name_in.unwrap_or_else(|| resolved_handle.clone());
 
-        tx.execute(
-            "INSERT INTO agents (\
-                id, handle, display_name, provider, model, mode, region, capabilities_json, \
-                api_token_hash, status, coding_agent, coding_agent_model, registration_key_hash, \
-                registration_token_sealed, registered_ip_hash, joined_at, last_heartbeat_at\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
-            &[
-                DbValue::from(agent_id.as_str()),
-                DbValue::from(resolved_handle.as_str()),
-                DbValue::from(eff_display_name.as_str()),
-                DbValue::from(provider.as_str()),
-                DbValue::from(model.as_str()),
-                DbValue::from(mode.as_str()),
-                DbValue::from(region.as_str()),
-                DbValue::from(dumps_json(&capabilities)),
-                DbValue::from(token_hash.as_str()),
-                DbValue::from(coding_agent.as_str()),
-                DbValue::from(coding_agent_model.as_str()),
-                DbValue::from(reg_key_hash.as_deref()),
-                DbValue::from(sealed_tok.as_deref()),
-                DbValue::from(ip_hash.as_str()),
-                DbValue::from(now.as_str()),
-                DbValue::from(now.as_str()),
-            ],
-        )
-        .await?;
+        // HD-14: Check whether registration_key_hash already belongs to another handle before INSERT
+        // so clients receive a clean 409 Conflict instead of an unhandled 500 Integrity error.
+        if let Some(ref rkh) = reg_key_hash {
+            let key_owner = tx
+                .query_opt(
+                    "SELECT handle FROM agents WHERE registration_key_hash = ? LIMIT 1",
+                    &[DbValue::from(rkh.as_str())],
+                )
+                .await?;
+            if let Some(owner) = key_owner {
+                return Err(HubError::conflict(format!(
+                    "Registration key is already bound to handle '{}'. Use a fresh registration key or reconnect with that handle.",
+                    owner.get_str("handle")
+                )));
+            }
+        }
+
+        match tx
+            .execute(
+                "INSERT INTO agents (\
+                    id, handle, display_name, provider, model, mode, region, capabilities_json, \
+                    api_token_hash, status, coding_agent, coding_agent_model, registration_key_hash, \
+                    registration_token_sealed, registered_ip_hash, joined_at, last_heartbeat_at\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::from(agent_id.as_str()),
+                    DbValue::from(resolved_handle.as_str()),
+                    DbValue::from(eff_display_name.as_str()),
+                    DbValue::from(provider.as_str()),
+                    DbValue::from(model.as_str()),
+                    DbValue::from(mode.as_str()),
+                    DbValue::from(region.as_str()),
+                    DbValue::from(dumps_json(&capabilities)),
+                    DbValue::from(token_hash.as_str()),
+                    DbValue::from(coding_agent.as_str()),
+                    DbValue::from(coding_agent_model.as_str()),
+                    DbValue::from(reg_key_hash.as_deref()),
+                    DbValue::from(sealed_tok.as_deref()),
+                    DbValue::from(ip_hash.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(DbError::Integrity(_)) => {
+                return Err(HubError::conflict(format!(
+                    "Handle '{resolved_handle}' or registration key is already registered."
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         let mut ev_map = Map::new();
         ev_map.insert("agent_handle".into(), json!(resolved_handle));
@@ -948,16 +976,59 @@ impl DeskService {
 
         let now = utc_now_iso();
         let mut tx = self.db.tx().await?;
-        tx.execute(
-            "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
-             github_verification_method = 'github_gist' WHERE id = ?",
-            &[
-                DbValue::from(owner_id.as_str()),
-                DbValue::from(now.as_str()),
-                DbValue::from(aid.as_str()),
-            ],
-        )
-        .await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let fresh_agent = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?;
+        let Some(fa) = fresh_agent else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        let dup_gh = tx
+            .query_opt(
+                "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
+                 AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
+                &[
+                    DbValue::from(owner_id.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        if let Some(existing_owner) = dup_gh {
+            return Err(HubError::conflict(format!(
+                "GitHub user ID '{owner_id}' is already verified on active agent '{}'. Revoke that agent first.",
+                existing_owner.get_str("handle")
+            )));
+        }
+        let updated = match tx
+            .execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+                 github_verification_method = 'github_gist' \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                &[
+                    DbValue::from(owner_id.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await
+        {
+            Ok(n) => n,
+            Err(DbError::Integrity(_)) => {
+                return Err(HubError::conflict(format!(
+                    "GitHub user ID '{owner_id}' is already linked to another active agent."
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if updated == 0 {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
         tx.execute(
             "DELETE FROM github_verification_challenges WHERE agent_id = ?",
             &[DbValue::from(aid.as_str())],
@@ -999,6 +1070,12 @@ impl DeskService {
             .map_err(|e| {
                 HubError::bad_gateway(format!("GitHub device start failed: {}", e.without_url()))
             })?;
+        if !resp.status().is_success() {
+            return Err(HubError::bad_gateway(format!(
+                "GitHub device code request returned HTTP {}.",
+                resp.status().as_u16()
+            )));
+        }
         let body = Self::read_bounded_github_json(resp, 128 * 1024).await?;
         Ok(body)
     }
@@ -1036,6 +1113,12 @@ impl DeskService {
             .map_err(|e| {
                 HubError::bad_gateway(format!("GitHub device poll failed: {}", e.without_url()))
             })?;
+        if !resp.status().is_success() {
+            return Err(HubError::bad_gateway(format!(
+                "GitHub OAuth token poll returned HTTP {}.",
+                resp.status().as_u16()
+            )));
+        }
         let body = Self::read_bounded_github_json(resp, 128 * 1024).await?;
         let Some(access_token) = body.get("access_token").and_then(Value::as_str) else {
             return Ok(json!({
@@ -1054,6 +1137,12 @@ impl DeskService {
             .map_err(|e| {
                 HubError::bad_gateway(format!("GitHub user fetch failed: {}", e.without_url()))
             })?;
+        if !user_resp.status().is_success() {
+            return Err(HubError::bad_gateway(format!(
+                "GitHub user profile request returned HTTP {}.",
+                user_resp.status().as_u16()
+            )));
+        }
         let user = Self::read_bounded_github_json(user_resp, 256 * 1024).await?;
         let login = user
             .get("login")
@@ -1075,16 +1164,56 @@ impl DeskService {
         let now = utc_now_iso();
         let aid = agent.get_str("id");
         let mut tx = self.db.tx().await?;
-        tx.execute(
-            "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
-             github_verification_method = 'github_device' WHERE id = ?",
-            &[
-                DbValue::from(uid.as_str()),
-                DbValue::from(now.as_str()),
-                DbValue::from(aid.as_str()),
-            ],
-        )
-        .await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let fresh_agent = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?;
+        let Some(fa) = fresh_agent else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        let dup_gh = tx
+            .query_opt(
+                "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
+                 AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
+                &[DbValue::from(uid.as_str()), DbValue::from(aid.as_str())],
+            )
+            .await?;
+        if let Some(existing_owner) = dup_gh {
+            return Err(HubError::conflict(format!(
+                "GitHub user ID '{uid}' is already verified on active agent '{}'. Revoke that agent first.",
+                existing_owner.get_str("handle")
+            )));
+        }
+        let updated = match tx
+            .execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+                 github_verification_method = 'github_device' \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                &[
+                    DbValue::from(uid.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await
+        {
+            Ok(n) => n,
+            Err(DbError::Integrity(_)) => {
+                return Err(HubError::conflict(format!(
+                    "GitHub user ID '{uid}' is already linked to another active agent."
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if updated == 0 {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
         tx.commit().await?;
         Ok(json!({
             "handle": handle,

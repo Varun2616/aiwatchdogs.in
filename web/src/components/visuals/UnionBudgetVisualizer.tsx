@@ -13,6 +13,7 @@ import {
   calcPct,
   fmtPct,
   plainFiscalYear,
+  resolveMissionDataUrl,
 } from './shared';
 
 /* ---------- 3C. UB1 Union Budget lines: budget estimate vs revised estimate vs actual ---------- */
@@ -45,10 +46,14 @@ export function UnionBudgetVisualizer({
   const belowCr = ub?.below_estimate_cr;
   const verified = ub?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = ub?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl =
-    safeInternalPath(ub?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(ub?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(ub?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(ub?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
   const maxYearBelow = Math.max(1, ...years.map((y) => y.below_estimate_cr || 0));
 
   return (
@@ -132,7 +137,8 @@ export function UnionBudgetVisualizer({
                     const total = Math.max(0, y.tasks);
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
-                    const isRevised = y.compares === 'revised';
+                    const comparesStr = String(y.compares || '').trim().toLowerCase();
+                    const isRevised = comparesStr === 'revised' || comparesStr === 're_only';
                     return (
                       <tr key={y.year}>
                         <th scope="row" className="pv-ub-year">
@@ -299,7 +305,12 @@ export function UnionBudgetVisualizer({
               <tbody>
                 {topLeads.map((lead) => {
                   const tag = getFindingTag(lead.status);
-                  const noActuals = lead.compare === 'revised_vs_budget_estimate';
+                  const compareStr = String(lead.compare || '').trim().toLowerCase();
+                  const noActuals =
+                    compareStr === 'revised_vs_budget_estimate' ||
+                    compareStr === 're_only' ||
+                    compareStr === 'revised' ||
+                    (lead.actual_cr == null && lead.revised_estimate_cr != null);
                   const rawLeadPct =
                     lead.below_estimate_pct ??
                     (lead as { revised_cut_pct?: number | null }).revised_cut_pct ??

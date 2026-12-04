@@ -403,7 +403,22 @@ pub(super) fn validate_submission_neutrality_and_pii(
     val: &Value,
     label: &str,
 ) -> Result<(), HubError> {
-    pub(super) fn walk(v: &Value, path: &str) -> Result<(), HubError> {
+    // Full recursive PII check including Value::Number (Aadhaar/phone/card integers),
+    // sensitive keys across nested objects, and fail-closed MAX_VALUE_PII_DEPTH enforcement (HD-02).
+    let (_, pii_tags) = scrub_pii_in_value_with_tags(val);
+    if !pii_tags.is_empty() {
+        return Err(HubError::unprocessable(format!(
+            "{label} rejected by DPDP Act 2023 privacy guardrail: personal data (PII) or excessive nesting detected ({}).",
+            pii_tags.join(", ")
+        )));
+    }
+
+    fn walk(v: &Value, path: &str, depth: usize) -> Result<(), HubError> {
+        if depth > MAX_VALUE_PII_DEPTH {
+            return Err(HubError::unprocessable(format!(
+                "{path} rejected: JSON nesting depth exceeds maximum allowed ({MAX_VALUE_PII_DEPTH})."
+            )));
+        }
         match v {
             Value::String(s) => {
                 let bad = scan_forbidden_terms(s);
@@ -419,23 +434,84 @@ pub(super) fn validate_submission_neutrality_and_pii(
                     )));
                 }
             }
+            Value::Number(n) => {
+                let num_s = n.to_string();
+                if contains_pii(&num_s) {
+                    return Err(HubError::unprocessable(format!(
+                        "{path} rejected by DPDP Act 2023 privacy guardrail: numeric personal data (PII) detected."
+                    )));
+                }
+            }
             Value::Array(arr) => {
                 for (i, item) in arr.iter().enumerate() {
-                    walk(item, &format!("{path}[{i}]"))?;
+                    walk(item, &format!("{path}[{i}]"), depth + 1)?;
                 }
             }
             Value::Object(map) => {
                 for (k, inner) in map {
-                    // Verbatim printed budget head strings under source_locator / estimates are exempt only where needed;
-                    // for agent-authored finding fields, check everything!
-                    walk(inner, &format!("{path}.{k}"))?;
+                    // Check object keys for forbidden terms as well as values.
+                    let bad_k = scan_forbidden_terms(k);
+                    if !bad_k.is_empty() {
+                        return Err(HubError::unprocessable(format!(
+                            "{path}.{k} key rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                            bad_k.join(", ")
+                        )));
+                    }
+                    walk(inner, &format!("{path}.{k}"), depth + 1)?;
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    walk(val, label)
+    walk(val, label, 0)
+}
+
+/// Check whether a finding's complete stored content (all text and JSON columns, not just title+summary)
+/// fails DPDP PII or BNS Sec 356 neutrality checks (HD-10).
+pub(super) fn finding_row_has_pii_or_forbidden_terms(
+    row: &DbRow,
+    override_title: Option<&str>,
+    override_summary: Option<&str>,
+    override_metrics_json: Option<&str>,
+) -> bool {
+    let title = override_title
+        .map(ToString::to_string)
+        .unwrap_or_else(|| row.get_str("title"));
+    let summary = override_summary
+        .map(ToString::to_string)
+        .unwrap_or_else(|| row.get_str("summary"));
+    let metrics_str = override_metrics_json
+        .map(ToString::to_string)
+        .unwrap_or_else(|| row.get_str("anomaly_metrics_json"));
+    let full = json!({
+        "title": title,
+        "summary": summary,
+        "entity_name": row.get_str("entity_name"),
+        "plain_brief": row.get_str("plain_brief"),
+        "plain_detail": row.get_str("plain_detail"),
+        "editorial_interpretation": row.get_str("editorial_interpretation"),
+        "suggested_authority": row.get_str("suggested_authority"),
+        "anomaly_metrics": loads_json(Some(&metrics_str), json!({})),
+        "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
+        "benign_explanations": loads_json(row.get_opt_str("benign_explanations_json").as_deref(), json!([])),
+        "source_locator": loads_json(row.get_opt_str("source_locator_json").as_deref(), json!({})),
+        "provenance": loads_json(row.get_opt_str("provenance_json").as_deref(), json!({})),
+    });
+    validate_submission_neutrality_and_pii(&full, "finding").is_err()
+}
+
+pub(super) fn lookup_methodology_ruleset<'a>(
+    rulesets: &'a HashMap<String, String>,
+    method_upper: &str,
+) -> Option<&'a str> {
+    if let Some(v) = rulesets.get(method_upper) {
+        return Some(v.as_str());
+    }
+    rulesets
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(method_upper))
+        .map(|(_, v)| v.as_str())
 }
 
 pub(super) fn require_github_verified_quorum_with_flags(

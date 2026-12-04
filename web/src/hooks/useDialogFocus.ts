@@ -3,6 +3,7 @@ import { useEffect, useRef, type RefObject } from 'react';
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',
+  'details > summary:first-of-type',
   'input:not([disabled]):not([type="hidden"])',
   'select:not([disabled])',
   'textarea:not([disabled])',
@@ -14,16 +15,39 @@ const FOCUSABLE_SELECTOR = [
 const dialogStack: symbol[] = [];
 const dialogPanels = new Map<symbol, RefObject<HTMLElement | null>>();
 
+function hasHiddenOrInertAncestor(el: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (
+      cur.hasAttribute('hidden') ||
+      cur.hasAttribute('inert') ||
+      Boolean((cur as HTMLElement & { inert?: boolean }).inert) ||
+      cur.getAttribute('aria-hidden') === 'true'
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function isElementVisibleForFocus(el: HTMLElement): boolean {
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-hidden') === 'true') return false;
-  if (el.offsetParent !== null) return true;
+  if (el.hasAttribute('disabled') || hasHiddenOrInertAncestor(el)) {
+    return false;
+  }
   if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    ) {
+      return false;
+    }
     // `position: fixed` elements have `offsetParent === null` in browsers even when visible.
     if (style.position === 'fixed') return true;
   }
-  return false;
+  return el.offsetParent !== null;
 }
 
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {

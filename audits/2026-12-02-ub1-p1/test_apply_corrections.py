@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import csv
+import email.message
 import io
 import os
 import sys
 import unittest
+import urllib.error
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -248,6 +251,103 @@ class TestApplyCorrections(unittest.TestCase):
         out = buf_out.getvalue()
         self.assertIn("DRY-RUN summary: total=32", out)
         self.assertIn("revise_figures=14", out)
+
+    def test_io05_redirects_refused_to_protect_admin_secret(self) -> None:
+        handler = mod._NoRedirectHandler()
+        req = urllib.request.Request(
+            "https://www.aiwatchdogs.in/api/admin/findings/fnd-98d6040d5493/correction",
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": "Bearer super-secret-admin-token"},
+        )
+        hdrs = email.message.Message()
+        hdrs["Location"] = "http://evil.example/capture"
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            handler.http_error_302(req, io.BytesIO(b""), 301, "Moved Permanently", hdrs)
+        try:
+            self.assertEqual(ctx.exception.code, 301)
+            self.assertIn("Refusing HTTP 301 redirect", str(ctx.exception))
+        finally:
+            ctx.exception.close()
+
+        # Verify post_correction uses _NO_REDIRECT_OPENER (never raw urllib.request.urlopen)
+        err_301 = urllib.error.HTTPError(
+            "https://www.aiwatchdogs.in/api/admin/findings/fnd-1/correction",
+            301,
+            "Refusing HTTP 301 redirect",
+            hdrs,
+            io.BytesIO(b""),
+        )
+        with mock.patch.object(
+            mod._NO_REDIRECT_OPENER,
+            "open",
+            side_effect=err_301,
+        ) as mocked_open:
+            try:
+                with self.assertRaises(urllib.error.HTTPError):
+                    mod.post_correction("https://www.aiwatchdogs.in", "x" * 24, "fnd-1", {"summary": "test"})
+                mocked_open.assert_called_once()
+            finally:
+                err_301.close()
+
+    def test_io06_stale_retraction_missing_evidence_urls_or_rti_hold_not_skipped(self) -> None:
+        evidence = mod.load_manifest_evidence(HERE / "manifest.jsonl")
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        retract_row = next(r for r in rows if r["action"] == "below_threshold")
+        fid = retract_row["finding_id"]
+        urls = evidence[fid]
+        self.assertGreaterEqual(len(urls), 2)
+        payload = mod.build_payload(retract_row, urls, "editorial-desk")
+
+        # Stale pre-F121 retraction with only primary URL -> MUST NOT skip
+        stale_single_url = {
+            "id": fid,
+            "status": "retracted",
+            "rti_draft": {"status": "editorial_hold"},
+            "corrections": [{"summary": payload["summary"], "source_evidence_url": urls[0]}],
+        }
+        self.assertFalse(mod.finding_matches_payload(stale_single_url, payload))
+
+        # Stale retraction whose RTI draft is still active (not editorial_hold) -> MUST NOT skip
+        stale_unheld_rti = {
+            "id": fid,
+            "status": "retracted",
+            "rti_draft": {"status": "draft"},
+            "corrections": [{"summary": payload["summary"], "evidence_urls": urls}],
+        }
+        self.assertFalse(mod.finding_matches_payload(stale_unheld_rti, payload))
+
+        # Fully converged retraction (all evidence URLs + editorial_hold) -> SKIP
+        converged = {
+            "id": fid,
+            "status": "retracted",
+            "rti_draft": {"status": "editorial_hold"},
+            "corrections": [
+                {
+                    "summary": payload["summary"],
+                    "source_evidence_url": urls[0],
+                    "secondary_evidence_url": urls[1],
+                    "evidence_urls": urls,
+                }
+            ],
+        }
+        self.assertTrue(mod.finding_matches_payload(converged, payload))
+
+    def test_io06_below_threshold_malformed_numeric_cells_fail_fast(self) -> None:
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            bt_row = next(r for r in csv.DictReader(fh) if r["action"] == "below_threshold")
+        for bad_col, bad_val in (
+            ("v2_budget_estimate_crore", "NaN"),
+            ("v2_revised_estimate_crore", "not-a-number"),
+            ("v2_actual_crore", ""),
+            ("v2_gap_crore", "inf"),
+            ("v2_gap_pct", "-inf"),
+        ):
+            bad = dict(bt_row)
+            bad[bad_col] = bad_val
+            with self.assertRaises(ValueError):
+                mod.build_payload(bad, None, "editorial-desk")
 
 
 if __name__ == "__main__":

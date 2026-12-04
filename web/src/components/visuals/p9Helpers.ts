@@ -574,6 +574,28 @@ export function p9FilterAndSortJurisdictions(
   });
 }
 
+function inferP9Tier(
+  jurisdictionLevel?: string | null,
+  jurisdiction?: string | null,
+): P9TierKey | '' {
+  const lvl = safeStr(jurisdictionLevel).trim().toLowerCase();
+  if (lvl === 'union' || lvl === 'state' || lvl === 'ut') return lvl;
+  const jur = safeStr(jurisdiction).trim().toLowerCase();
+  if (!jur) return '';
+  if (
+    jur === 'union' ||
+    jur === 'central' ||
+    jur === 'india' ||
+    jur === 'union of india' ||
+    jur.startsWith('union:')
+  ) {
+    return 'union';
+  }
+  if (jur.startsWith('ut:')) return 'ut';
+  if (jur.startsWith('state:')) return 'state';
+  return '';
+}
+
 export function p9FilterAuthorities(
   authorities: VisualExamAuthority[],
   query: string,
@@ -587,7 +609,7 @@ export function p9FilterAuthorities(
 
   return safeArr<VisualExamAuthority>(authorities).filter((a) => {
     if (!a || typeof a !== 'object') return false;
-    const lvl = safeStr(a.jurisdiction_level).trim().toLowerCase();
+    const lvl = inferP9Tier(a.jurisdiction_level, a.jurisdiction);
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (at && at !== 'all' && safeStr(a.authority_type).trim().toLowerCase() !== at) return false;
     if (jur && jur !== 'all' && safeStr(a.jurisdiction).trim().toLowerCase() !== jur) return false;
@@ -627,8 +649,8 @@ export function p9FilterLeads(
       return false;
     }
 
-    const lvl = safeStr(l.jurisdiction_level).trim().toLowerCase();
-    if (tierFilter !== 'all' && lvl && lvl !== tierFilter) return false;
+    const lvl = inferP9Tier(l.jurisdiction_level, l.jurisdiction);
+    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
 
     if (jur && jur !== 'all' && safeStr(l.jurisdiction).trim().toLowerCase() !== jur) return false;
 

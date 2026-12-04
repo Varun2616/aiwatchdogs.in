@@ -2,17 +2,22 @@
 //! RFC 9309 `robots.txt` parser, and per-host polite rate limiter.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use flate2::read::MultiGzDecoder;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
-use url::Url;
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION,
+};
+use url::{Host, Url};
 
 use aiwatchdogs_core::safety::{compute_sha256, is_public_ip, validate_safe_http_url_opts};
 
+use crate::decompress::{decompress_gzip_bounded, DEFAULT_MAX_COMPRESSION_RATIO};
 use crate::formats::is_access_denied_block_page;
 use crate::ConnectorError;
 
@@ -165,6 +170,11 @@ pub async fn resolve_and_validate_url(
         .trim_end_matches(']')
         .trim()
         .to_ascii_lowercase();
+    if host_clean.contains("..") {
+        return Err(ConnectorError::SsrfBlocked(format!(
+            "Refused malformed hostname with consecutive dots '{host_raw}' in {url:?}."
+        )));
+    }
     let host_nodot = host_clean.trim_end_matches('.').to_string();
     if host_nodot.is_empty() {
         return Err(ConnectorError::InvalidUrl(
@@ -173,13 +183,31 @@ pub async fn resolve_and_validate_url(
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
 
-    if let Ok(ip) = host_nodot.parse::<IpAddr>() {
-        if !allow_private && !is_public_ip(ip) {
-            return Err(ConnectorError::SsrfBlocked(format!(
-                "Refused non-public IP address '{ip}' in {url:?}."
-            )));
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if !allow_private && !is_public_ip(ip) {
+                return Err(ConnectorError::SsrfBlocked(format!(
+                    "Refused non-public IP address '{ip}' in {url:?}."
+                )));
+            }
+            return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
         }
-        return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if !allow_private && !is_public_ip(ip) {
+                return Err(ConnectorError::SsrfBlocked(format!(
+                    "Refused non-public IP address '{ip}' in {url:?}."
+                )));
+            }
+            return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
+        }
+        Some(Host::Domain(_)) => {}
+        None => {
+            return Err(ConnectorError::InvalidUrl(
+                "URL missing hostname".to_string(),
+            ));
+        }
     }
 
     let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
@@ -225,7 +253,7 @@ fn build_pinned_client(
         .timeout(hop_timeout.max(Duration::from_millis(10)))
         .user_agent(user_agent);
 
-    if host_nodot.parse::<IpAddr>().is_err() {
+    if matches!(parsed.host(), Some(Host::Domain(_))) {
         if let Some(raw_host) = parsed.host_str() {
             builder = builder.resolve_to_addrs(raw_host, addrs);
             if raw_host != host_nodot {
@@ -380,11 +408,19 @@ impl RobotsRules {
             for agent in &group.agents {
                 if agent == "*" {
                     has_wildcard = true;
-                } else if !agent.is_empty()
-                    && (ua_lower.contains(agent.as_str())
-                        || product_token.starts_with(agent.as_str()))
-                {
-                    group_best = group_best.max(agent.len());
+                } else if !agent.is_empty() {
+                    let agent_token = agent
+                        .split(|c: char| c.is_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or(agent.as_str());
+                    if !agent_token.is_empty()
+                        && (product_token == agent_token
+                            || product_token
+                                .strip_prefix(agent_token)
+                                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_')))
+                    {
+                        group_best = group_best.max(agent_token.len());
+                    }
                 }
             }
             if group_best > 0 {
@@ -475,36 +511,73 @@ fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
         None => (false, pattern),
     };
     let segments: Vec<&str> = core.split('*').collect();
-    let mut pos = 0usize;
+    if anchored_end && segments.len() == 1 {
+        return path == core;
+    }
 
-    for (idx, seg) in segments.iter().enumerate() {
+    let (prefix_end, search_slice, must_match_count) = if anchored_end {
+        let last = *segments.last().unwrap_or(&"");
+        if last.is_empty() {
+            (path.len(), path, segments.len())
+        } else {
+            if !path.ends_with(last) {
+                return false;
+            }
+            let end = path.len() - last.len();
+            (end, &path[..end], segments.len() - 1)
+        }
+    } else {
+        (path.len(), path, segments.len())
+    };
+
+    let mut pos = 0usize;
+    for (idx, seg) in segments.iter().take(must_match_count).enumerate() {
         if idx == 0 {
-            if !path.starts_with(seg) {
+            if !search_slice.starts_with(seg) {
                 return false;
             }
             pos = seg.len();
         } else if seg.is_empty() {
             continue;
-        } else if let Some(rel) = path[pos..].find(seg) {
+        } else if let Some(rel) = search_slice[pos..].find(seg) {
             pos += rel + seg.len();
         } else {
             return false;
         }
     }
 
-    if anchored_end {
-        if let Some(last) = segments.last() {
-            if last.is_empty() {
-                true
-            } else {
-                path.ends_with(last) && pos <= path.len()
+    pos <= prefix_end
+}
+
+/// Parse all `Content-Encoding` header values via `get_all`, filtering out `"identity"`.
+/// Returns `Err` if any `Content-Encoding` header contains non-ASCII/unparseable bytes.
+fn collect_non_identity_encodings(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<Vec<String>, String> {
+    let mut encodings = Vec::new();
+    for raw_val in headers.get_all(CONTENT_ENCODING) {
+        let s = raw_val
+            .to_str()
+            .map_err(|_| "non-ASCII Content-Encoding header".to_string())?;
+        for tok in s.split(',') {
+            let norm = tok.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "identity" {
+                encodings.push(norm);
             }
-        } else {
-            path.is_empty()
         }
-    } else {
-        true
     }
+    Ok(encodings)
+}
+
+/// Bounded decompression of at most `max_bytes` from a gzip stream for WAF/CAPTCHA inspection.
+fn decompress_gzip_prefix(raw_bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let decoder = MultiGzDecoder::new(raw_bytes);
+    let mut out = Vec::new();
+    decoder
+        .take(max_bytes as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("invalid gzip stream: {e}"))?;
+    Ok(out)
 }
 
 /// Fetch and verify `/robots.txt` for `url` using the pinned SSRF-safe client, failing closed
@@ -647,6 +720,11 @@ where
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let encodings = collect_non_identity_encodings(resp.headers()).map_err(|reason| {
+                ConnectorError::AccessDenied(format!(
+                    "robots.txt for '{host_key}' had invalid Content-Encoding ({reason}); failing closed."
+                ))
+            })?;
             let raw_robots = read_bounded_stream(resp, MAX_ROBOTS_BYTES, deadline, &current_robots)
                 .await
                 .map_err(|e| match e {
@@ -655,7 +733,33 @@ where
                         "robots.txt for '{host_key}' failed validation: {other}"
                     )),
                 })?;
-            let decoded = String::from_utf8_lossy(&raw_robots).into_owned();
+            let effective_robots: Vec<u8> = if encodings.is_empty() {
+                if raw_robots.starts_with(&[0x1f, 0x8b]) {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "robots.txt for '{host_key}' returned compressed gzip payload without identity text; failing closed."
+                    )));
+                }
+                raw_robots
+            } else if encodings.len() == 1 && matches!(encodings[0].as_str(), "gzip" | "x-gzip") {
+                decompress_gzip_bounded(
+                    &raw_robots,
+                    &current_robots,
+                    MAX_ROBOTS_BYTES,
+                    DEFAULT_MAX_COMPRESSION_RATIO,
+                    None,
+                )
+                .map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "robots.txt for '{host_key}' gzip decompression failed: {e}; failing closed."
+                    ))
+                })?
+            } else {
+                return Err(ConnectorError::AccessDenied(format!(
+                    "robots.txt for '{host_key}' returned unsupported Content-Encoding ({}); failing closed.",
+                    encodings.join(", ")
+                )));
+            };
+            let decoded = String::from_utf8_lossy(&effective_robots).into_owned();
             if ct.contains("html") || decoded.trim_start().starts_with('<') {
                 return Err(ConnectorError::AccessDenied(format!(
                     "robots.txt for '{host_key}' returned HTML instead of robots directives; failing closed."
@@ -944,22 +1048,59 @@ where
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let resp_encodings =
+                    collect_non_identity_encodings(resp.headers()).map_err(|reason| {
+                        ConnectorError::AccessDenied(format!(
+                            "Remote source {current_url} returned invalid Content-Encoding ({reason}); failing closed."
+                        ))
+                    })?;
 
                 let raw_bytes =
                     read_bounded_stream(resp, opts.max_download_bytes, deadline, &current_url)
                         .await?;
 
+                let ct_is_html = content_type.to_ascii_lowercase().contains("text/html")
+                    || content_type.to_ascii_lowercase().contains("application/xhtml");
+                let is_gzip_encoded = resp_encodings.len() == 1
+                    && matches!(resp_encodings[0].as_str(), "gzip" | "x-gzip");
+                if !resp_encodings.is_empty() && !is_gzip_encoded {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "Remote source {current_url} returned unsupported Content-Encoding ({}); failing closed.",
+                        resp_encodings.join(", ")
+                    )));
+                }
+
                 if opts.check_captcha_and_waf {
-                    let head_low = String::from_utf8_lossy(&raw_bytes[..raw_bytes.len().min(512)])
-                        .trim_start()
-                        .to_ascii_lowercase();
-                    if content_type.to_ascii_lowercase().contains("text/html")
+                    let inspect_owned: Option<Vec<u8>> = if is_gzip_encoded
+                        || (ct_is_html && raw_bytes.starts_with(&[0x1f, 0x8b]))
+                    {
+                        match decompress_gzip_prefix(&raw_bytes, 65_536) {
+                            Ok(prefix) => Some(prefix),
+                            Err(reason) => {
+                                if ct_is_html || is_gzip_encoded {
+                                    return Err(ConnectorError::AccessDenied(format!(
+                                        "Remote source {current_url} returned unreadable gzip Content-Encoding ({reason}); failing closed."
+                                    )));
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let inspect_slice: &[u8] = inspect_owned.as_deref().unwrap_or(&raw_bytes);
+                    let head_low =
+                        String::from_utf8_lossy(&inspect_slice[..inspect_slice.len().min(512)])
+                            .trim_start()
+                            .to_ascii_lowercase();
+                    if ct_is_html
                         || head_low.starts_with("<!doctype html")
                         || head_low.starts_with("<html")
                     {
-                        let snippet_lower =
-                            String::from_utf8_lossy(&raw_bytes[..raw_bytes.len().min(8192)])
-                                .to_ascii_lowercase();
+                        let snippet_lower = String::from_utf8_lossy(
+                            &inspect_slice[..inspect_slice.len().min(8192)],
+                        )
+                        .to_ascii_lowercase();
                         for marker in CAPTCHA_MARKERS {
                             if snippet_lower.contains(marker) {
                                 return Err(ConnectorError::AccessDenied(format!(
@@ -967,7 +1108,7 @@ where
                                 )));
                             }
                         }
-                        if is_access_denied_block_page(&raw_bytes, &snippet_lower) {
+                        if is_access_denied_block_page(inspect_slice, &snippet_lower) {
                             return Err(ConnectorError::AccessDenied(format!(
                                 "Remote source {url} is gated by a CAPTCHA/anti-bot check ('access denied'). Per IT Act Sec 43 policy, please download the official file manually and audit locally."
                             )));
@@ -1531,5 +1672,111 @@ mod tests {
             "must abort promptly at deadline (elapsed={:?})",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn robots_end_anchor_and_rfc9309_ua_matching_cp06_cp15() {
+        // CP-06: `Disallow: /` + `Allow: /$` must allow ONLY `/` and disallow `/admin/`, `/a/b/`
+        let rules = RobotsRules::parse("User-agent: *\nDisallow: /\nAllow: /$\n");
+        assert!(rules.can_fetch("/", USER_AGENT));
+        assert!(!rules.can_fetch("/admin/", USER_AGENT));
+        assert!(!rules.can_fetch("/private/data/", USER_AGENT));
+        assert!(!rules.can_fetch("/index.html", USER_AGENT));
+
+        // CP-06: single-segment `$` and bare `$`
+        assert!(robots_pattern_matches("/a$", "/a"));
+        assert!(!robots_pattern_matches("/a$", "/a/anything/a"));
+        assert!(!robots_pattern_matches("$", "/anything"));
+        assert!(robots_pattern_matches("/*.pdf$", "/docs/report.pdf"));
+        assert!(!robots_pattern_matches("/*.pdf$", "/docs/report.pdf?v=1"));
+        assert!(!robots_pattern_matches("/ab*b$", "/ab"));
+
+        // CP-15: `User-agent: ai` / `open` / `audit` / `in` must NOT match USER_AGENT comment
+        let ua_rules = RobotsRules::parse(
+            "User-agent: *\nDisallow: /private\n\nUser-agent: ai\nAllow: /\n\nUser-agent: audit\nAllow: /\n",
+        );
+        assert!(
+            !ua_rules.can_fetch("/private/secret", USER_AGENT),
+            "unrelated `User-agent: ai` / `audit` must not override `User-agent: *`"
+        );
+        assert!(ua_rules.can_fetch("/public/ok", USER_AGENT));
+    }
+
+    #[tokio::test]
+    async fn content_encoding_gzip_robots_and_waf_and_double_dot_ip_cp07_cp25() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let gz = |data: &[u8]| -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // CP-07a: gzip-encoded robots.txt must be decompressed & enforced (never fail open!)
+        let gz_robots = gz(b"User-agent: *\nDisallow: /secret\n");
+        let gz_waf = gz(
+            b"<!doctype html><html><head><title>Verify</title></head><body>Please complete recaptcha challenge</body></html>",
+        );
+        let (addr, _h) = spawn_one_shot_http(move |req| {
+            let r_bytes = gz_robots.clone();
+            let w_bytes = gz_waf.clone();
+            async move {
+                if req.starts_with("GET /robots.txt ") {
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        r_bytes.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&r_bytes);
+                    resp
+                } else {
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        w_bytes.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&w_bytes);
+                    resp
+                }
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err_robots = fetch_url(&format!("http://{addr}/secret/doc.pdf"), &opts)
+            .await
+            .expect_err("gzipped robots.txt Disallow must be enforced");
+        assert!(matches!(err_robots, ConnectorError::AccessDenied(_)));
+
+        // CP-07b: gzipped HTML CAPTCHA page must be detected & blocked
+        let err_waf = fetch_url(&format!("http://{addr}/allowed/page.html"), &opts)
+            .await
+            .expect_err("gzipped HTML CAPTCHA page must be blocked");
+        assert!(matches!(err_waf, ConnectorError::AccessDenied(_)));
+
+        // CP-07c: unsupported Content-Encoding: br on robots.txt must fail closed
+        let (addr_br, _h_br) = spawn_one_shot_http(|_| async move {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: br\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x01\x02\x03\x04".to_vec()
+        })
+        .await;
+        let err_br = fetch_url(&format!("http://{addr_br}/any"), &opts)
+            .await
+            .expect_err("br-encoded robots.txt must fail closed");
+        assert!(matches!(err_br, ConnectorError::AccessDenied(_)));
+
+        // CP-25: double-dot IP literal must be rejected
+        let err_dd = resolve_and_validate_url("https://8.8.8.8../data.csv", true, false)
+            .await
+            .expect_err("8.8.8.8.. must be refused");
+        assert!(matches!(err_dd, ConnectorError::SsrfBlocked(_)));
     }
 }

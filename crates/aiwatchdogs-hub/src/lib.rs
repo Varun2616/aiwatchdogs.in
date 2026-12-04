@@ -278,10 +278,91 @@ impl IntoResponse for HubError {
 }
 
 /// Thread-safe fixed-window in-memory fallback limiter used on read-only preview deployments
-/// (e.g. `POST /mcp`).
+/// (e.g. `POST /mcp`) and static-secret authentication endpoints.
 pub struct InMemoryRateLimiter {
-    buckets: Mutex<HashMap<String, (i64, i64)>>,
+    /// Key -> `(win_start, win_end, count)` so multi-window callers never wipe longer active windows.
+    buckets: Mutex<HashMap<String, (i64, i64, i64)>>,
     max_buckets: usize,
+}
+
+type DistinctVoterBuckets = HashMap<(String, String), (i64, HashSet<String>)>;
+
+/// Bounded per-`(ip, resource)` distinct-identity tracker used to stop single-IP vote stuffing
+/// while still permitting a single `voter_id` to toggle/retract its own vote cleanly (HC-09).
+pub struct DistinctVoterLimiter {
+    /// Key `(rate_ip, finding_id_prefix)` -> `(win_end, distinct_voter_ids)`
+    buckets: Mutex<DistinctVoterBuckets>,
+    max_buckets: usize,
+}
+
+impl DistinctVoterLimiter {
+    pub fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            max_buckets: 4096,
+        }
+    }
+
+    /// Returns `Ok(is_new_voter)` when allowed, or `Err(429)` if `max_distinct` distinct
+    /// `voter_id`s have already voted on this `(rate_ip, resource_key)` in the current window.
+    pub fn check_and_record(
+        &self,
+        rate_ip: &str,
+        resource_key: &str,
+        voter_id: &str,
+        max_distinct: usize,
+        window_seconds: i64,
+    ) -> Result<bool, HubError> {
+        if is_rate_limit_disabled() {
+            return Ok(false);
+        }
+        let now_sec = chrono::Utc::now().timestamp();
+        let win = window_seconds.max(1);
+        let win_start = (now_sec / win) * win;
+        let win_end = win_start + win;
+        let retry_after = (win_end - now_sec).max(1);
+        let key = (
+            rate_ip.chars().take(80).collect::<String>(),
+            resource_key.chars().take(80).collect::<String>(),
+        );
+        let voter_norm: String = voter_id.chars().take(128).collect();
+
+        let mut map = self.buckets.lock();
+        if map.len() >= self.max_buckets && !map.contains_key(&key) {
+            map.retain(|_, (end_ts, _)| *end_ts > now_sec);
+            if map.len() >= self.max_buckets {
+                if let Some(evict_key) = map
+                    .iter()
+                    .min_by_key(|(_, (end_ts, set))| (*end_ts, set.len()))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&evict_key);
+                }
+            }
+        }
+        let entry = map.entry(key).or_insert_with(|| (win_end, HashSet::new()));
+        if entry.0 <= now_sec {
+            entry.0 = win_end;
+            entry.1.clear();
+        }
+        if entry.1.contains(&voter_norm) {
+            return Ok(false);
+        }
+        if entry.1.len() >= max_distinct.max(1) {
+            return Err(HubError::too_many_requests(
+                "Too many distinct voter identities from this network for this finding; please retry later.",
+                retry_after,
+            ));
+        }
+        entry.1.insert(voter_norm);
+        Ok(true)
+    }
+}
+
+impl Default for DistinctVoterLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Return `true` when `AIWATCHDOGS_DISABLE_RATE_LIMIT` is truthy AND the hub is NOT running
@@ -318,6 +399,13 @@ impl InMemoryRateLimiter {
         }
     }
 
+    pub fn with_max_buckets(max_buckets: usize) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
     pub fn check(
         &self,
         bucket_key: &str,
@@ -331,28 +419,35 @@ impl InMemoryRateLimiter {
         let now_sec = chrono::Utc::now().timestamp();
         let win = window_seconds.max(1);
         let win_start = (now_sec / win) * win;
-        let retry_after = ((win_start + win) - now_sec).max(1);
+        let win_end = win_start + win;
+        let retry_after = (win_end - now_sec).max(1);
         let charge = cost.max(1);
         let key: String = bucket_key.chars().take(160).collect();
 
         let new_count = {
             let mut map = self.buckets.lock();
             if map.len() >= self.max_buckets && !map.contains_key(&key) {
-                let cutoff = now_sec - win.max(300);
-                map.retain(|_, (ws, _)| *ws >= cutoff);
+                // HC-17: Prune only genuinely expired buckets using each bucket's own `win_end`
+                // so short-window callers never wipe active longer-window counters.
+                map.retain(|_, (_, end_ts, _)| *end_ts > now_sec);
                 if map.len() >= self.max_buckets {
-                    if let Some(first_key) = map.keys().next().cloned() {
-                        map.remove(&first_key);
+                    // Evict the earliest-expiring / lowest-count bucket instead of arbitrary `keys().next()`.
+                    if let Some(evict_key) = map
+                        .iter()
+                        .min_by_key(|(_, (_, end_ts, count))| (*end_ts, *count))
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&evict_key);
                     }
                 }
             }
-            let entry = map.entry(key).or_insert((win_start, 0));
-            if entry.0 == win_start {
-                entry.1 += charge;
+            let entry = map.entry(key).or_insert((win_start, win_end, 0));
+            if entry.0 == win_start && entry.1 == win_end {
+                entry.2 = entry.2.saturating_add(charge);
             } else {
-                *entry = (win_start, charge);
+                *entry = (win_start, win_end, charge);
             }
-            entry.1
+            entry.2
         };
 
         if new_count > limit {
@@ -498,12 +593,40 @@ pub(crate) fn vercel_team_host_re() -> Option<Regex> {
     Regex::new(&format!(r"^aiwatchdogs-[a-z0-9-]+-{escaped}\.vercel\.app$")).ok()
 }
 
-fn is_trusted_host(host_header: &str) -> bool {
+fn is_vercel_runtime() -> bool {
+    env_truthy("VERCEL")
+}
+
+fn split_host_and_port(cleaned: &str) -> Option<(&str, Option<u16>)> {
+    if let Some((host, port_str)) = cleaned.split_once(':') {
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some((host, Some(port)))
+    } else {
+        Some((cleaned, None))
+    }
+}
+
+fn is_trusted_host_with_flags(host_header: &str, allow_local_dev: bool) -> bool {
     let cleaned = host_header.trim().to_ascii_lowercase();
     if cleaned.is_empty() || cleaned.len() > 255 || !safe_host_port_re().is_match(&cleaned) {
         return false;
     }
-    let hostname = cleaned.split(':').next().unwrap_or("");
+    let Some((hostname, port_opt)) = split_host_and_port(&cleaned) else {
+        return false;
+    };
+    if LOCAL_DEV_HOSTS.contains(&hostname) {
+        return allow_local_dev;
+    }
+    // HC-04: Non-local trusted hosts must not accept arbitrary non-standard ports (prevents
+    // Host: aiwatchdogs.in:10001..10512 origin poisoning and ReadCache cardinality attacks).
+    if let Some(port) = port_opt {
+        if port != 80 && port != 443 {
+            return false;
+        }
+    }
     if CANONICAL_HOSTS.contains(&hostname) {
         return true;
     }
@@ -518,11 +641,16 @@ fn is_trusted_host(host_header: &str) -> bool {
             return true;
         }
     }
-    std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-        && LOCAL_DEV_HOSTS.contains(&hostname)
+    false
+}
+
+fn is_trusted_host(host_header: &str) -> bool {
+    // HC-04: Never trust localhost/127.0.0.1/testserver in production (Vercel or self-hosted prod).
+    let allow_local_dev = !is_vercel_runtime()
+        && !is_production_env()
+        && !is_strict_production_env()
+        && !env_truthy("AIWATCHDOGS_REQUIRE_POSTGRES");
+    is_trusted_host_with_flags(host_header, allow_local_dev)
 }
 
 fn normalize_ip(raw: &str) -> Option<IpAddr> {
@@ -592,14 +720,19 @@ pub(crate) fn is_trusted_cloudflare_peer(peer_host: Option<&str>) -> bool {
     is_trusted_proxy_peer(peer_host) || is_cloudflare_peer(peer_host)
 }
 
+/// Read the rightmost non-empty UTF-8 occurrence of a possibly-repeated header line (HC-02).
+fn last_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .rev()
+        .find_map(|v| v.to_str().ok().map(str::trim).filter(|s| !s.is_empty()))
+}
+
 /// Return `true` iff the direct TCP peer (or Vercel edge runtime) is authorized to supply
 /// `X-Forwarded-Proto` for HSTS emission and public URL scheme resolution.
 pub fn is_trusted_forwarded_proto_peer(peer: Option<SocketAddr>) -> bool {
-    if !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-    {
+    if is_vercel_runtime() {
         return true;
     }
     let peer_str = peer.map(|s| s.ip().to_string());
@@ -611,19 +744,13 @@ pub fn is_trusted_forwarded_proto_peer(peer: Option<SocketAddr>) -> bool {
 /// Return `true` iff the incoming request arrived over HTTPS according to Vercel edge runtime
 /// or an `X-Forwarded-Proto` header from a verified trusted proxy / Cloudflare peer.
 pub fn is_https_request(headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-    if !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-    {
+    if is_vercel_runtime() {
         return true;
     }
     if !is_trusted_forwarded_proto_peer(peer) {
         return false;
     }
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
+    last_header_value(headers, "x-forwarded-proto")
         .and_then(|s| s.split(',').next_back())
         .map(|s| s.trim().eq_ignore_ascii_case("https"))
         .unwrap_or(false)
@@ -730,9 +857,12 @@ pub struct HubState {
     pub desk: Arc<DeskService>,
     pub read_cache: Arc<ReadCache>,
     pub ro_mcp_limiter: Arc<InMemoryRateLimiter>,
+    pub auth_limiter: Arc<InMemoryRateLimiter>,
+    pub distinct_voter_limiter: Arc<DistinctVoterLimiter>,
     pub catalog_sync: Arc<Mutex<CatalogSyncState>>,
     pub projects_dir: PathBuf,
     pub web_dist: PathBuf,
+    pub canonical_web_dist: Option<PathBuf>,
     pub public_url: Option<String>,
     pub read_only: bool,
     pub enable_docs: bool,
@@ -772,10 +902,7 @@ impl HubState {
             return normalize_base_url(&env_url);
         }
 
-        let is_vercel = !std::env::var("VERCEL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
+        let is_vercel = is_vercel_runtime();
         let mut candidates: Vec<String> = Vec::new();
         if let Some(host) = headers
             .get(header::HOST)
@@ -786,10 +913,7 @@ impl HubState {
             candidates.push(host.to_string());
         }
         if is_trusted_forwarded_proto_peer(peer) {
-            if let Some(fwd) = headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-            {
+            if let Some(fwd) = last_header_value(headers, "x-forwarded-host") {
                 if let Some(last) = fwd.split(',').map(str::trim).rfind(|s| !s.is_empty()) {
                     candidates.push(last.to_string());
                 }
@@ -805,6 +929,14 @@ impl HubState {
         };
 
         let hostname = chosen_host.split(':').next().unwrap_or("");
+        let is_local = LOCAL_DEV_HOSTS.contains(&hostname);
+        let effective_host = if is_local {
+            chosen_host.as_str()
+        } else {
+            // Strip `:80`/`:443` from non-local trusted hosts so `Host: aiwatchdogs.in:80`
+            // never produces `https://aiwatchdogs.in:80` or splits cache keys.
+            hostname
+        };
         let team_match = vercel_team_host_re().is_some_and(|re| re.is_match(hostname));
         let scheme = if is_vercel
             || CANONICAL_HOSTS.contains(&hostname)
@@ -816,57 +948,26 @@ impl HubState {
         } else {
             "http"
         };
-        normalize_base_url(&format!("{scheme}://{chosen_host}"))
+        normalize_base_url(&format!("{scheme}://{effective_host}"))
     }
 
     /// Extract a trusted client IP for rate limiting, Sybil identity hashing, and SSE slot caps.
     ///
-    /// - `CF-Connecting-IP` is trusted ONLY when `AIWATCHDOGS_TRUST_CLOUDFLARE=1` AND the direct
-    ///   TCP peer matches a configured/default trusted proxy OR official Cloudflare CIDR ranges.
-    /// - `x-vercel-forwarded-for` (rightmost IP) is trusted ONLY when `VERCEL` is set.
-    /// - `X-Real-IP` is trusted ONLY when `AIWATCHDOGS_TRUST_PROXY=1` AND the direct peer is trusted.
+    /// - Under `VERCEL`: reads the rightmost IP from `x-vercel-forwarded-for`. When
+    ///   `AIWATCHDOGS_TRUST_CLOUDFLARE=1`, `CF-Connecting-IP` is trusted ONLY if that rightmost
+    ///   `x-vercel-forwarded-for` IP belongs to `cloudflare_proxy_nets()` (blocking direct
+    ///   `*.vercel.app` callers from spoofing `CF-Connecting-IP`).
+    /// - Outside `VERCEL`: `CF-Connecting-IP` is trusted ONLY when `AIWATCHDOGS_TRUST_CLOUDFLARE=1`
+    ///   AND the direct TCP peer matches a trusted proxy OR Cloudflare CIDR ranges; `X-Real-IP` is
+    ///   trusted ONLY when `AIWATCHDOGS_TRUST_PROXY=1` AND the direct peer is trusted.
     pub fn extract_client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-        let peer_str = peer.map(|s| s.ip().to_string());
-        let peer_ref = peer_str.as_deref();
-
-        if env_truthy("AIWATCHDOGS_TRUST_CLOUDFLARE") && is_trusted_cloudflare_peer(peer_ref) {
-            if let Some(cf) = headers
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| parse_proxy_client_ip(v, false))
-            {
-                return cf;
-            }
-        }
-
-        if !std::env::var("VERCEL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
-            if let Some(vercel_ip) = headers
-                .get("x-vercel-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| parse_proxy_client_ip(v, true))
-            {
-                return vercel_ip;
-            }
-        }
-
-        if env_truthy("AIWATCHDOGS_TRUST_PROXY") && is_trusted_proxy_peer(peer_ref) {
-            if let Some(real_ip) = headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| parse_proxy_client_ip(v, false))
-            {
-                return real_ip;
-            }
-        }
-
-        if let Some(p) = peer_str {
-            return p.chars().take(64).collect();
-        }
-        "127.0.0.1".to_string()
+        extract_client_ip_with_flags(
+            headers,
+            peer,
+            is_vercel_runtime(),
+            env_truthy("AIWATCHDOGS_TRUST_CLOUDFLARE"),
+            env_truthy("AIWATCHDOGS_TRUST_PROXY"),
+        )
     }
 
     /// Compute the salted hash stored in DB rate-limit buckets (never the raw client IP).
@@ -970,10 +1071,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
             st.synced_count = 0;
             st.last_error = Some(err_msg);
         } else {
-            let on_vercel = !std::env::var("VERCEL")
-                .unwrap_or_default()
-                .trim()
-                .is_empty();
+            let on_vercel = is_vercel_runtime();
             let existing_mission_count = db
                 .read()
                 .await
@@ -1093,6 +1191,9 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
 
     let read_cache = Arc::new(ReadCache::new(db.write_generation_arc(), None));
     let ro_mcp_limiter = Arc::new(InMemoryRateLimiter::new());
+    let auth_limiter = Arc::new(InMemoryRateLimiter::new());
+    let distinct_voter_limiter = Arc::new(DistinctVoterLimiter::new());
+    let canonical_web_dist = std::fs::canonicalize(&web_dist).ok();
 
     let enable_docs = !is_production_env()
         || std::env::var("AIWATCHDOGS_ENABLE_DOCS")
@@ -1106,9 +1207,12 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         desk,
         read_cache,
         ro_mcp_limiter,
+        auth_limiter,
+        distinct_voter_limiter,
         catalog_sync,
         projects_dir,
         web_dist,
+        canonical_web_dist,
         public_url: config.public_url,
         read_only: config.read_only,
         enable_docs,
@@ -1116,4 +1220,132 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
 
     let app = router::build_router(state.clone());
     Ok((app, state))
+}
+
+pub(crate) fn extract_client_ip_with_flags(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    is_vercel: bool,
+    trust_cf: bool,
+    trust_proxy: bool,
+) -> String {
+    let peer_str = peer.map(|s| s.ip().to_string());
+    let peer_ref = peer_str.as_deref();
+
+    if is_vercel {
+        let vercel_ip = last_header_value(headers, "x-vercel-forwarded-for")
+            .and_then(|v| parse_proxy_client_ip(v, true));
+        if trust_cf && is_cloudflare_peer(vercel_ip.as_deref()) {
+            if let Some(cf) = last_header_value(headers, "cf-connecting-ip")
+                .and_then(|v| parse_proxy_client_ip(v, true))
+            {
+                return cf;
+            }
+        }
+        if let Some(vip) = vercel_ip {
+            return vip;
+        }
+    } else if trust_cf && is_trusted_cloudflare_peer(peer_ref) {
+        if let Some(cf) = last_header_value(headers, "cf-connecting-ip")
+            .and_then(|v| parse_proxy_client_ip(v, true))
+        {
+            return cf;
+        }
+    }
+
+    if trust_proxy && is_trusted_proxy_peer(peer_ref) {
+        if let Some(real_ip) =
+            last_header_value(headers, "x-real-ip").and_then(|v| parse_proxy_client_ip(v, true))
+        {
+            return real_ip;
+        }
+    }
+
+    if let Some(p) = peer_str {
+        return p.chars().take(64).collect();
+    }
+    "127.0.0.1".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn hc02_io01_vercel_cloudflare_spoofing_and_multi_header_rightmost() {
+        let vercel_peer: SocketAddr = "10.0.0.5:44321".parse().unwrap();
+
+        // 1. Direct *.vercel.app caller forging CF-Connecting-IP (non-Cloudflare x-vercel-forwarded-for)
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
+            "x-vercel-forwarded-for",
+            HeaderValue::from_static("198.51.100.42"),
+        );
+        spoofed.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.99"));
+        assert_eq!(
+            extract_client_ip_with_flags(&spoofed, Some(vercel_peer), true, true, false),
+            "198.51.100.42",
+            "direct *.vercel.app request must NOT trust forged CF-Connecting-IP"
+        );
+
+        // 2. Genuine Cloudflare-proxied request (Cloudflare CIDR in x-vercel-forwarded-for)
+        let mut cf_proxied = HeaderMap::new();
+        cf_proxied.insert(
+            "x-vercel-forwarded-for",
+            HeaderValue::from_static("173.245.48.10"),
+        );
+        cf_proxied.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.77"));
+        assert_eq!(
+            extract_client_ip_with_flags(&cf_proxied, Some(vercel_peer), true, true, false),
+            "203.0.113.77",
+            "Cloudflare-proxied Vercel request must resolve CF-Connecting-IP"
+        );
+
+        // 3. Duplicate header lines: must read RIGHTMOST header, never client-spoofed first header
+        let mut dup = HeaderMap::new();
+        dup.append(
+            "x-vercel-forwarded-for",
+            HeaderValue::from_static("198.51.100.1"),
+        );
+        dup.append(
+            "x-vercel-forwarded-for",
+            HeaderValue::from_static("203.0.113.55"),
+        );
+        assert_eq!(
+            extract_client_ip_with_flags(&dup, Some(vercel_peer), true, false, false),
+            "203.0.113.55",
+            "duplicate x-vercel-forwarded-for lines must take rightmost header"
+        );
+    }
+
+    #[test]
+    fn hc04_trusted_host_rejects_arbitrary_ports_and_prod_localhost() {
+        assert!(is_trusted_host_with_flags("aiwatchdogs.in", false));
+        assert!(is_trusted_host_with_flags("aiwatchdogs.in:443", false));
+        assert!(!is_trusted_host_with_flags("aiwatchdogs.in:12345", false));
+        assert!(!is_trusted_host_with_flags("aiwatchdogs.in:0", false));
+        assert!(!is_trusted_host_with_flags("localhost:8000", false));
+        assert!(is_trusted_host_with_flags("localhost:8000", true));
+    }
+
+    #[test]
+    fn hc17_in_memory_rate_limiter_preserves_long_window_and_evicts_oldest() {
+        let limiter = InMemoryRateLimiter::with_max_buckets(3);
+        // Active 1-hour bucket that reaches limit (2/2)
+        limiter.check("long_key", 2, 3600, 1).expect("1/2");
+        limiter.check("long_key", 2, 3600, 1).expect("2/2");
+        assert!(limiter.check("long_key", 2, 3600, 1).is_err());
+
+        // Add two 10s-window buckets, then a third: eviction must remove an earliest-expiring
+        // 10s bucket, NEVER the active 3600s `long_key`!
+        limiter.check("short_a", 5, 10, 1).expect("short_a");
+        limiter.check("short_b", 5, 10, 1).expect("short_b");
+        limiter.check("short_c", 5, 10, 1).expect("short_c");
+
+        assert!(
+            limiter.check("long_key", 2, 3600, 1).is_err(),
+            "short-window pressure must never evict active longer-window throttled bucket"
+        );
+    }
 }

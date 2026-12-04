@@ -346,8 +346,19 @@ pub fn page_url(base: &str, target: &str, domain: &str) -> Result<String, &'stat
     if !raw_path.is_empty() && !raw_path.is_ascii() {
         return Err("unsupported_page");
     }
-    let decoded = percent_decode_str(raw_path).decode_utf8_lossy();
-    if decoded.chars().any(|c| matches!(c, '@' | '\\' | '?' | '#'))
+    let mut decoded = raw_path.to_string();
+    for _ in 0..3 {
+        let next = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .into_owned();
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if decoded
+        .chars()
+        .any(|c| matches!(c, '@' | '\\' | '?' | '#' | '\0'))
         || PATH_FORBIDDEN_RE.is_match(&decoded)
         || decoded.split('/').any(|seg| seg == "." || seg == "..")
     {
@@ -468,7 +479,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     let domain = row
         .get("domain")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|s| is_valid_gov_domain(s))
         .ok_or_else(|| "Observation row requires a valid .gov.in or .nic.in domain".to_string())?;
 
@@ -552,9 +563,19 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
         return Err("Observed sites require page evidence".to_string());
     }
 
-    let distinct_pages: HashSet<&str> = pages.iter().copied().collect();
-    if distinct_pages.len() != pages.len() {
-        return Err("Sampled evidence pages must be distinct".to_string());
+    let mut distinct_pages: HashSet<String> = HashSet::new();
+    for &page in &pages {
+        let canon_key = Url::parse(page)
+            .ok()
+            .and_then(|u| {
+                let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+                let bare_host = host.strip_prefix("www.").unwrap_or(&host);
+                Some(format!("{}://{}{}", u.scheme(), bare_host, u.path()))
+            })
+            .unwrap_or_else(|| page.to_string());
+        if !distinct_pages.insert(canon_key) {
+            return Err("Sampled evidence pages must be distinct".to_string());
+        }
     }
 
     for &page in &pages {
@@ -662,7 +683,7 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
                     .ok_or_else(|| "Each website observation must be a JSON object".to_string())?;
                 validate_observation_row(obj)?;
                 if let Some(dom) = obj.get("domain").and_then(Value::as_str) {
-                    let norm = dom.trim().to_ascii_lowercase();
+                    let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
                     if !seen_domains.insert(norm) {
                         return Err("Unexpected or repeated host".to_string());
                     }
@@ -832,5 +853,34 @@ mod tests {
             .insert("hindi_english_bilingual".into(), json!("not_applicable"));
         let err = validate_website_report(&Value::Object(union_row)).unwrap_err();
         assert!(err.contains("hindi_english_bilingual"));
+    }
+
+    #[test]
+    fn ec20_double_encoded_traversal_www_duplicate_page_and_fqdn_trailing_dot_dedup() {
+        // Double-encoded path traversal rejected
+        assert_eq!(
+            page_url("https://meity.gov.in/", "/%252e%252e/admin", "meity.gov.in"),
+            Err("unsupported_page")
+        );
+        assert_eq!(
+            page_url("https://meity.gov.in/", "/%255cadmin", "meity.gov.in"),
+            Err("unsupported_page")
+        );
+
+        // Same path under bare and www host rejected as duplicate evidence pages
+        let mut dup_pages_row = valid_observed_row("meity.gov.in");
+        dup_pages_row.insert(
+            "pages".into(),
+            json!(["https://meity.gov.in/", "https://www.meity.gov.in/"]),
+        );
+        assert!(validate_website_report(&Value::Object(dup_pages_row)).is_err());
+
+        // Trailing-dot FQDN duplicate in array report rejected
+        let r1 = Value::Object(valid_observed_row("meity.gov.in"));
+        let mut r2_map = valid_observed_row("meity.gov.in");
+        r2_map.insert("domain".into(), json!("meity.gov.in."));
+        let r2 = Value::Object(r2_map);
+        let err = validate_website_report(&Value::Array(vec![r1, r2])).unwrap_err();
+        assert!(err.contains("Unexpected or repeated host"));
     }
 }

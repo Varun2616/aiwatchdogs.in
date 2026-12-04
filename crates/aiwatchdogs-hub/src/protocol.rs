@@ -17,10 +17,13 @@ use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
 use crate::{HubError, HubState};
 use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
 use aiwatchdogs_core::constants::{is_generic_agent_handle, is_reserved_handle};
-use aiwatchdogs_core::safety::{compute_sha256, compute_token_digest, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    compute_sha256, compute_token_digest, is_production_env as core_is_production_env,
+    is_strict_production_env as core_is_strict_production_env, validate_safe_http_url_opts,
+};
 use aiwatchdogs_core::usage::{UsageReport, MAX_DURATION_SECONDS, MAX_TOKENS};
 use aiwatchdogs_projects::KNOWN_METHODOLOGIES;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -30,6 +33,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -40,21 +44,31 @@ const KNOWN_DIFFICULTIES: &[&str] = &[
 ];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
 
-fn is_sse_stream_enabled() -> bool {
-    let is_vercel = aiwatchdogs_core::safety::is_production_env()
-        && !std::env::var("VERCEL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
-    let sse_override = matches!(
-        std::env::var("AIWATCHDOGS_ENABLE_SSE")
+fn env_flag_truthy(var: &str) -> bool {
+    matches!(
+        std::env::var(var)
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
             .as_str(),
-        "1" | "true" | "yes"
-    );
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_sse_stream_enabled() -> bool {
+    // VE-06: Use truthy VERCEL detection consistent with aiwatchdogs_core::safety::is_production_env().
+    let is_vercel = core_is_production_env() && env_flag_truthy("VERCEL");
+    let sse_override = env_flag_truthy("AIWATCHDOGS_ENABLE_SSE");
     !is_vercel || sse_override
+}
+
+fn protocol_stage_for_method(method: &str) -> Option<&'static str> {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "S1" => Some("S1"),
+        "R1" => Some("R1"),
+        "X1" => Some("X1"),
+        _ => None,
+    }
 }
 
 fn canonical_json_bytes(val: &Value) -> Vec<u8> {
@@ -231,22 +245,10 @@ fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), H
 }
 
 fn is_prod_env() -> bool {
-    !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-        || matches!(
-            std::env::var("AIWATCHDOGS_ENV")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "prod" | "production"
-        )
-        || std::env::var("VERCEL_ENV")
-            .unwrap_or_default()
-            .trim()
-            .eq_ignore_ascii_case("production")
+    // VE-06: Delegate to canonical core production detection & honor AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS.
+    core_is_production_env()
+        || core_is_strict_production_env()
+        || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
 }
 
 fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
@@ -415,8 +417,12 @@ fn map_release_reason(raw: &str) -> String {
         "invalid_unit" => "unevaluable_source".to_string(),
         "exhausted" => "exhausted".to_string(),
         "reduced" => "reduced".to_string(),
-        "other" => "protocol_other".to_string(),
-        other => other.chars().take(64).collect(),
+        // Preserve canonical non-excluding transient reasons from TASK_RELEASE_REASONS_NON_EXCLUDING.
+        "interrupted" => "interrupted".to_string(),
+        "budget_exhausted" => "budget_exhausted".to_string(),
+        // VE-02: Map unknown/arbitrary reasons to `protocol_other` (which is in
+        // TASK_SKIP_REASONS_EXCLUDE_RELEASER) so workers never enter infinite claim-release loops.
+        _ => "protocol_other".to_string(),
     }
 }
 
@@ -726,8 +732,12 @@ fn unsupported_field_error(field: &str, msg: &str) -> HubError {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
-async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+async fn well_known_csc(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let missions_data = match state
         .read_cache
         .get_or_compute("/api/missions", "", || state.desk.list_missions())
@@ -867,7 +877,7 @@ async fn v1_register(
     headers: HeaderMap,
     Json(body): Json<ProtoRegisterReq>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1133,7 +1143,7 @@ async fn v1_verify(
     headers: HeaderMap,
     Json(body): Json<ProtoVerifyReq>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1186,7 +1196,7 @@ async fn v1_rotate_token(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1215,7 +1225,7 @@ async fn v1_revoke_token(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1275,7 +1285,7 @@ async fn v1_claim(
     headers: HeaderMap,
     body: Option<Json<ProtoClaimReq>>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1336,6 +1346,17 @@ async fn v1_claim(
     }
     let eff_difficulties = if diffs.is_empty() { None } else { Some(diffs) };
 
+    // HC-19: Enforce identical max_estimated_tokens bounds as POST /api/desk/next.
+    if let Some(m) = req.max_estimated_tokens {
+        if m < 0 || (m as u64) > MAX_TOKENS {
+            return protocol_error_response(HubError::with_code(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                "max_estimated_tokens out of range.",
+            ));
+        }
+    }
+
     let caps_lower: HashSet<String> = req
         .capabilities
         .unwrap_or_default()
@@ -1343,15 +1364,24 @@ async fn v1_claim(
         .map(|c| c.trim().to_ascii_lowercase())
         .filter(|c| !c.is_empty())
         .collect();
-    let ev_methods: HashSet<String> = req
-        .engine_versions
-        .as_ref()
-        .map(|m| {
-            m.keys()
-                .map(|k| k.trim().to_ascii_uppercase())
-                .filter(|k| !k.is_empty())
+    // VE-03: Canonicalize engine_versions keys to uppercase for ClaimParams.methodology_rulesets,
+    // and exclude wildcard "*" from SQL methodology IN (...) filtering so {"*": "allow_legacy"} works!
+    let normalized_engine_versions: Option<HashMap<String, String>> =
+        req.engine_versions.map(|m| {
+            m.into_iter()
+                .filter_map(|(k, v)| {
+                    let up = k.trim().to_ascii_uppercase();
+                    if up.is_empty() {
+                        None
+                    } else {
+                        Some((up, v))
+                    }
+                })
                 .collect()
-        })
+        });
+    let ev_methods: HashSet<String> = normalized_engine_versions
+        .as_ref()
+        .map(|m| m.keys().filter(|k| k.as_str() != "*").cloned().collect())
         .unwrap_or_default();
     let req_id = headers
         .get("idempotency-key")
@@ -1504,7 +1534,7 @@ async fn v1_claim(
         task_id: req.unit_id,
         request_id: req_id,
         supported_methodologies: eff_methods,
-        methodology_rulesets: req.engine_versions,
+        methodology_rulesets: normalized_engine_versions,
         max_concurrent_leases: Some(max_concurrent),
         allowed_task_types: eff_types,
         review_type_filter: eff_review_filter,
@@ -1560,25 +1590,53 @@ async fn v1_claim(
         .unwrap_or("");
     let est_tokens = task.get("estimated_tokens").and_then(Value::as_i64);
     let unit_diff = task_difficulty(task_type_str, method_str, est_tokens);
-    let unit_obj = json!({
-        "id": task.get("id"),
-        "project": mission_slug,
-        "kind": unit_kind_for_task(&task),
-        "difficulty": unit_diff,
-        "stage": task.get("methodology_code"),
-        "program": task.get("methodology_code").and_then(Value::as_str).unwrap_or("main"),
-        "title": task.get("title").and_then(Value::as_str).unwrap_or(""),
-        "instructions": task.get("instructions").and_then(Value::as_str).unwrap_or(""),
-        "estimated_tokens": est_tokens.unwrap_or(100_000),
-        "inputs": extract_unit_inputs(&t_payload, &base_url),
-        "constraints": {
+    let mut unit_map = Map::new();
+    unit_map.insert("id".into(), task.get("id").cloned().unwrap_or(Value::Null));
+    unit_map.insert("project".into(), json!(mission_slug));
+    unit_map.insert("kind".into(), json!(unit_kind_for_task(&task)));
+    unit_map.insert("difficulty".into(), json!(unit_diff));
+    // VE-05: Emit `stage` ONLY for staged pipeline methodologies (S1, R1, X1).
+    if let Some(st_name) = protocol_stage_for_method(method_str) {
+        unit_map.insert("stage".into(), json!(st_name));
+    }
+    unit_map.insert(
+        "program".into(),
+        json!(if method_str.is_empty() {
+            "main"
+        } else {
+            method_str
+        }),
+    );
+    unit_map.insert(
+        "title".into(),
+        json!(task.get("title").and_then(Value::as_str).unwrap_or("")),
+    );
+    unit_map.insert(
+        "instructions".into(),
+        json!(task
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap_or("")),
+    );
+    unit_map.insert(
+        "estimated_tokens".into(),
+        json!(est_tokens.unwrap_or(100_000)),
+    );
+    unit_map.insert(
+        "inputs".into(),
+        Value::Array(extract_unit_inputs(&t_payload, &base_url)),
+    );
+    unit_map.insert(
+        "constraints".into(),
+        json!({
             "neutral_language": true,
             "scrub_pii": true,
             "require_benign_explanations": true,
-        },
-        "payload": t_payload,
-        "state": "leased",
-    });
+        }),
+    );
+    unit_map.insert("payload".into(), t_payload);
+    unit_map.insert("state".into(), json!("leased"));
+    let unit_obj = Value::Object(unit_map);
     let lease_obj = json!({
         "lease_id": claimed.get("lease_id"),
         "unit_id": task.get("id"),
@@ -1632,7 +1690,7 @@ async fn v1_inspect_lease(
     Path(lease_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1707,10 +1765,11 @@ async fn v1_inspect_lease(
 
 async fn v1_unit_status(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(unit_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1751,7 +1810,8 @@ async fn v1_unit_status(
 struct ProtoBeatReq {
     #[serde(default)]
     progress_pct: Option<i64>,
-    #[serde(default)]
+    // HC-19: Accept both `whisper` and `note` (matching ProtoReleaseReq) so heartbeat notes aren't dropped.
+    #[serde(default, alias = "note")]
     whisper: String,
 }
 
@@ -1762,7 +1822,7 @@ async fn v1_beat(
     headers: HeaderMap,
     body: Option<Json<ProtoBeatReq>>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1834,7 +1894,7 @@ async fn v1_submit(
     headers: HeaderMap,
     Json(body): Json<ProtoSubmitReq>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -1899,7 +1959,14 @@ async fn v1_submit(
     }
 
     let raw_outcome = body.outcome.trim().to_ascii_lowercase();
-    let art = body.artifact.as_object().cloned().unwrap_or_default();
+    // HC-19: Reject non-object `artifact` payloads explicitly instead of silently coercing to `{}`.
+    let Some(art) = body.artifact.as_object().cloned() else {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "Field 'artifact' must be a JSON object.",
+        ));
+    };
     if let Some(ref sha) = top_sha {
         // DOCD-NEW-N4: Top-level artifact_sha256 MUST equal canonical_body_sha (no expected_sha256-only bypass!).
         if *sha != canonical_body_sha {
@@ -2026,10 +2093,18 @@ async fn v1_submit(
         }
     }
 
-    let idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let idem_owned = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
     match state
         .desk
-        .submit_task(&Value::Object(submit_payload), tok.as_deref(), idem)
+        .submit_task(
+            &Value::Object(submit_payload),
+            tok.as_deref(),
+            idem_owned.as_deref(),
+        )
         .await
     {
         Ok(mut res) => {
@@ -2091,7 +2166,7 @@ async fn v1_release(
     headers: HeaderMap,
     Json(body): Json<ProtoReleaseReq>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -2163,7 +2238,7 @@ async fn v1_usage(
     headers: HeaderMap,
     Json(body): Json<ProtoUsageReq>,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
@@ -2206,8 +2281,12 @@ async fn v1_usage(
     }
 }
 
-async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+async fn v1_head(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let head = match state
         .read_cache
         .get_or_compute("/api/head", "", || state.desk.get_head())
@@ -2223,38 +2302,55 @@ async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response 
         .map(Vec::len)
         .unwrap_or(0);
     let now = utc_now_iso();
-    let unit_counts = {
-        let r = state.desk.db.read().await;
-        let sql = format!(
-            "SELECT COUNT(*) AS total, \
-             SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
-             SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END) AS leased_c, \
-             SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
-             FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
-        );
-        r.query_opt(
-            &sql,
-            &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
-        )
+    // HC-10: Cache the /v1/head tasks table aggregate scan in ReadCache instead of running a full
+    // tasks scan on every unauthenticated GET /v1/head.
+    let unit_counts_val = state
+        .read_cache
+        .get_or_compute("/v1/head/units", "", || {
+            let db = state.desk.db.clone();
+            let now_q = now.clone();
+            async move {
+                let r = db.read().await;
+                let sql = format!(
+                    "SELECT COUNT(*) AS total, \
+                     SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
+                     SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END) AS leased_c, \
+                     SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
+                     FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                );
+                let row = r
+                    .query_opt(
+                        &sql,
+                        &[DbValue::from(now_q.as_str()), DbValue::from(now_q.as_str())],
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                Ok::<Value, HubError>(json!({
+                    "total": row.as_ref().map(|r| r.get_i64("total")).unwrap_or(0),
+                    "open_c": row.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0),
+                    "leased_c": row.as_ref().map(|r| r.get_i64("leased_c")).unwrap_or(0),
+                    "settled_c": row.as_ref().map(|r| r.get_i64("settled_c")).unwrap_or(0),
+                }))
+            }
+        })
         .await
-        .ok()
-        .flatten()
-    };
-    let units_open = unit_counts
-        .as_ref()
-        .map(|r| r.get_i64("open_c"))
+        .unwrap_or_else(|_| json!({}));
+    let units_open = unit_counts_val
+        .get("open_c")
+        .and_then(Value::as_i64)
         .unwrap_or(0);
-    let units_leased = unit_counts
-        .as_ref()
-        .map(|r| r.get_i64("leased_c"))
+    let units_leased = unit_counts_val
+        .get("leased_c")
+        .and_then(Value::as_i64)
         .unwrap_or(0);
-    let units_settled = unit_counts
-        .as_ref()
-        .map(|r| r.get_i64("settled_c"))
+    let units_settled = unit_counts_val
+        .get("settled_c")
+        .and_then(Value::as_i64)
         .unwrap_or(0);
-    let units_total = unit_counts
-        .as_ref()
-        .map(|r| r.get_i64("total"))
+    let units_total = unit_counts_val
+        .get("total")
+        .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(units_open + units_leased + units_settled);
 
@@ -2283,8 +2379,12 @@ async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response 
     )
 }
 
-async fn v1_projects(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+async fn v1_projects(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let data = match state
         .read_cache
         .get_or_compute("/api/missions", "", || state.desk.list_missions())
@@ -2319,13 +2419,18 @@ async fn v1_projects(State(state): State<HubState>, headers: HeaderMap) -> Respo
 
 async fn v1_project_detail(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let detail = match state
-        .desk
-        .get_mission_detail(&slug, Some(50), 0, Some(200), 0)
+        .read_cache
+        .get_or_compute("/v1/projects/{slug}", &slug, || {
+            state
+                .desk
+                .get_mission_detail(&slug, Some(50), 0, Some(200), 0)
+        })
         .await
     {
         Ok(d) => d,
@@ -2338,21 +2443,52 @@ async fn v1_project_detail(
         .map(|arr| {
             arr.iter()
                 .map(|t| {
-                    json!({
-                        "id": t.get("id"),
-                        "project": detail.get("slug"),
-                        "kind": unit_kind_for_task(t),
-                        "state": unit_state_for_task_status(
+                    let m_code = t
+                        .get("methodology_code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut u = Map::new();
+                    u.insert("id".into(), t.get("id").cloned().unwrap_or(Value::Null));
+                    u.insert(
+                        "project".into(),
+                        detail.get("slug").cloned().unwrap_or(Value::Null),
+                    );
+                    u.insert("kind".into(), json!(unit_kind_for_task(t)));
+                    u.insert(
+                        "state".into(),
+                        json!(unit_state_for_task_status(
                             t.get("status").and_then(Value::as_str).unwrap_or(""),
                             t.get("lease_expires_at").and_then(Value::as_str),
-                        ),
-                        "stage": t.get("methodology_code"),
-                        "title": t.get("title"),
-                        "estimated_tokens": t.get("estimated_tokens").and_then(Value::as_i64).unwrap_or(100_000),
-                        "status": t.get("status"),
-                        "methodology_code": t.get("methodology_code"),
-                        "task_type": t.get("task_type"),
-                    })
+                        )),
+                    );
+                    // VE-05: Emit `stage` ONLY when methodology_code is a staged pipeline step (S1/R1/X1).
+                    if let Some(st_name) = protocol_stage_for_method(m_code) {
+                        u.insert("stage".into(), json!(st_name));
+                    }
+                    u.insert(
+                        "title".into(),
+                        t.get("title").cloned().unwrap_or(Value::Null),
+                    );
+                    u.insert(
+                        "estimated_tokens".into(),
+                        json!(t
+                            .get("estimated_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(100_000)),
+                    );
+                    u.insert(
+                        "status".into(),
+                        t.get("status").cloned().unwrap_or(Value::Null),
+                    );
+                    u.insert(
+                        "methodology_code".into(),
+                        t.get("methodology_code").cloned().unwrap_or(Value::Null),
+                    );
+                    u.insert(
+                        "task_type".into(),
+                        t.get("task_type").cloned().unwrap_or(Value::Null),
+                    );
+                    Value::Object(u)
                 })
                 .collect()
         })
@@ -2423,26 +2559,32 @@ async fn v1_leaderboard(
         }
     };
     let lim = q.limit.clamp(1, 200);
-    let raw_rows: Vec<Value> =
-        if let Some(proj) = q.project.as_deref().filter(|s| !s.trim().is_empty()) {
-            match state.desk.get_project_leaderboard(proj, mapped, lim).await {
-                Ok(d) => d
-                    .get("contributors")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-                Err(e) => return protocol_error_response(e),
+    let proj_opt = q
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // HC-10: Cache `/v1/leaderboard` in ReadCache keyed on canonical (window, project, limit).
+    let cache_params = format!("{mapped}:{}:{lim}", proj_opt.unwrap_or(""));
+    let cached_val = match state
+        .read_cache
+        .get_or_compute("/v1/leaderboard", &cache_params, || async {
+            if let Some(proj) = proj_opt {
+                state.desk.get_project_leaderboard(proj, mapped, lim).await
+            } else {
+                state.desk.list_contributors(mapped).await
             }
-        } else {
-            match state.desk.list_contributors(mapped).await {
-                Ok(d) => d
-                    .get("contributors")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-                Err(e) => return protocol_error_response(e),
-            }
-        };
+        })
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let raw_rows: Vec<Value> = cached_val
+        .get("contributors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
 
     let is_windowed = mapped != "all";
     let mut board = Vec::new();
@@ -2642,7 +2784,7 @@ async fn v1_not_found() -> Response {
 }
 
 /// Build the complete `crowdsourcecompute/1.0` sub-router mounted on the Hub.
-pub fn protocol_router() -> Router<HubState> {
+pub fn protocol_router(state: HubState) -> Router<HubState> {
     let v1_routes = Router::new()
         .route("/v1/agents/register", post(v1_register))
         .route("/v1/agents/verify", post(v1_verify))
@@ -2664,19 +2806,28 @@ pub fn protocol_router() -> Router<HubState> {
         .route("/v1/events", get(v1_events))
         .route("/v1", any(v1_not_found))
         .route("/v1/{*rest}", any(v1_not_found))
-        .layer(axum::middleware::from_fn(v1_version_guard_middleware));
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            v1_version_guard_middleware,
+        ));
 
     Router::new()
         .route("/.well-known/crowdsourcecompute.json", get(well_known_csc))
         .merge(v1_routes)
 }
 
-async fn v1_version_guard_middleware(
+pub(crate) async fn v1_version_guard_middleware(
+    State(state): State<HubState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let base_url = crate::templates::DEFAULT_PUBLIC_HUB_URL;
-    if let Err(e) = require_protocol_version(req.headers(), base_url) {
+    // HC-12: Derive public hub URL dynamically (including peer info) rather than hardcoding DEFAULT_PUBLIC_HUB_URL.
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let base_url = state.resolve_public_url_with_peer(req.headers(), peer);
+    if let Err(e) = require_protocol_version(req.headers(), &base_url) {
         return protocol_error_response(e);
     }
     next.run(req).await
@@ -3278,5 +3429,34 @@ mod tests {
             "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}"
         );
         assert_eq!(u_resp["updated"], json!(1));
+    }
+
+    #[test]
+    fn ve02_ve05_hc19_protocol_release_stage_and_beat_alias() {
+        // VE-02: unknown release reasons map to protocol_other
+        assert_eq!(map_release_reason("some_unknown_reason"), "protocol_other");
+        assert_eq!(map_release_reason("other"), "protocol_other");
+        assert_eq!(
+            map_release_reason("missing_prerequisite"),
+            "missing_prerequisite"
+        );
+        assert_eq!(map_release_reason("exhausted"), "exhausted");
+        assert_eq!(map_release_reason("reduced"), "reduced");
+        assert_eq!(map_release_reason("interrupted"), "interrupted");
+        assert_eq!(map_release_reason("budget_exhausted"), "budget_exhausted");
+
+        // VE-05: stage emitted ONLY for S1/R1/X1
+        assert_eq!(protocol_stage_for_method("S1"), Some("S1"));
+        assert_eq!(protocol_stage_for_method("r1"), Some("R1"));
+        assert_eq!(protocol_stage_for_method("X1"), Some("X1"));
+        assert_eq!(protocol_stage_for_method("UB1"), None);
+        assert_eq!(protocol_stage_for_method("P7"), None);
+
+        // HC-19: ProtoBeatReq accepts both `whisper` and `note`
+        let beat_note: ProtoBeatReq =
+            serde_json::from_value(json!({"note": "Checking fiscal table", "progress_pct": 40}))
+                .expect("deserialize note alias");
+        assert_eq!(beat_note.whisper, "Checking fiscal table");
+        assert_eq!(beat_note.progress_pct, Some(40));
     }
 }

@@ -7,7 +7,7 @@ import {
 } from '../../lib/tags';
 import type { MissionItem, ProjectVisualSummary } from '../../types';
 import { formatInrCr, safeInternalPath } from '../../utils';
-import { fmtCount, calcPct, fmtPct, plainFiscalYear } from './shared';
+import { fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl } from './shared';
 
 /* ---------- 3D. OR1 One Road, Two Bills: Union duplicate billing & dual-agency claims ---------- */
 
@@ -41,10 +41,14 @@ export function OneRoadTwoBillsVisualizer({
   const flaggedCr = or1?.flagged_inr_cr ?? 0;
   const verified = or1?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = or1?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl =
-    safeInternalPath(or1?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(or1?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(or1?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(or1?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
   const maxYearFlagged = Math.max(1, ...years.map((y) => y.flagged_inr_cr || 0));
 
   return (

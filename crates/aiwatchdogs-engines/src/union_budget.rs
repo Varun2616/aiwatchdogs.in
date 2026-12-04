@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::validate_safe_http_url_opts;
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -95,13 +95,6 @@ static UNIT_OR_SECTION_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid ACB_RE"));
-
-static FORBIDDEN_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
-    )
-    .expect("valid FORBIDDEN_TERM_RE")
-});
 
 const PART_LABELS: &[&str] = &["revenue", "capital", "loans", "loans and advances"];
 const SMALL_WORDS: &[&str] = &["of", "and", "the", "for", "in", "to", "on", "with"];
@@ -297,29 +290,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// Replace BNS Sec 356 accusatory terms on ASCII alphabetic boundaries.
+/// Replace BNS Sec 356 accusatory terms using the canonical neutrality sanitizer.
 pub fn neutral_text(text: &str) -> String {
     let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = cleaned.as_ref();
-    let mut out = String::with_capacity(src.len());
-    let mut last = 0usize;
-    for m in FORBIDDEN_TERM_RE.find_iter(src) {
-        let prev_alpha = src[..m.start()]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let next_alpha = src[m.end()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !prev_alpha && !next_alpha {
-            out.push_str(&src[last..m.start()]);
-            out.push_str("compliance-review");
-            last = m.end();
-        }
-    }
-    out.push_str(&src[last..]);
-    out
+    sanitize_external_neutrality_text(cleaned.as_ref())
 }
 
 pub fn display_ministry(printed: &str) -> String {
@@ -1037,10 +1011,16 @@ fn read_rows<'a>(
     if arr.is_empty() {
         return Err("no row was specified".to_string());
     }
+    if arr.len() > MAX_ROWS_PER_LINE {
+        return Err(format!(
+            "row list exceeds maximum {MAX_ROWS_PER_LINE} rows per line (got {})",
+            arr.len()
+        ));
+    }
     let mut found: Vec<&'a LineReading> = Vec::new();
     let mut seen_nums: HashSet<&str> = HashSet::new();
 
-    for locator in arr.iter().take(MAX_ROWS_PER_LINE) {
+    for locator in arr {
         let Some(obj) = locator.as_object() else {
             return Err("a row was not specified as an object".to_string());
         };
@@ -1087,14 +1067,18 @@ fn read_rows<'a>(
 fn pair_allocations<'a>(
     estimates: &[&'a LineReading],
     actuals: &[&'a LineReading],
-) -> (Vec<(&'a LineReading, &'a LineReading)>, Vec<String>) {
+) -> (
+    Vec<(&'a LineReading, &'a LineReading)>,
+    Vec<String>,
+    Vec<String>,
+) {
     if estimates.len() == 1 && actuals.len() == 1 {
         let pairs = if estimates[0].values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0 {
             vec![(estimates[0], actuals[0])]
         } else {
             Vec::new()
         };
-        return (pairs, Vec::new());
+        return (pairs, Vec::new(), Vec::new());
     }
 
     let funded_estimates: Vec<&'a LineReading> = estimates
@@ -1154,7 +1138,11 @@ fn pair_allocations<'a>(
         }
         missing.push(row.number.clone());
     }
-    (pairs, missing)
+    let extra_actuals: Vec<String> = unmatched_actuals
+        .into_iter()
+        .map(|a| a.number.clone())
+        .collect();
+    (pairs, missing, extra_actuals)
 }
 
 /// Funded estimate components whose actuals counterpart prints `'...'` (`None`) without
@@ -1264,16 +1252,14 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let line_specs: Vec<&Map<String, Value>> = spec
+    let all_line_specs: Vec<&Map<String, Value>> = spec
         .get("lines")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .take(MAX_LINES_PER_TASK)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default();
+    let split_at = all_line_specs.len().min(MAX_LINES_PER_TASK);
+    let line_specs = &all_line_specs[..split_at];
+    let overflow_line_specs = &all_line_specs[split_at..];
 
     let raw_thresholds = spec.get("thresholds").and_then(Value::as_object);
     let threshold_pct = parse_threshold(
@@ -1309,8 +1295,8 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .to_string();
 
     let skip_all = |reason: &str| -> EngineOutput {
-        let uneval = line_specs.len().max(1);
-        let readings: Vec<Value> = line_specs
+        let uneval = all_line_specs.len().max(1);
+        let readings: Vec<Value> = all_line_specs
             .iter()
             .map(|item| {
                 json!({
@@ -1320,7 +1306,10 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 })
             })
             .collect();
-        let summary = format!("UB1 read 0 of {} budget lines: {reason}.", line_specs.len());
+        let summary = format!(
+            "UB1 read 0 of {} budget lines: {reason}.",
+            all_line_specs.len()
+        );
         let mut meta = Map::new();
         meta.insert("unevaluable_count".into(), json!(uneval));
         meta.insert(
@@ -1403,7 +1392,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let mut unevaluable = 0usize;
     let mut audited_crore = 0.0f64;
 
-    for item in &line_specs {
+    for item in line_specs {
         let key = item
             .get("key")
             .and_then(Value::as_str)
@@ -1533,7 +1522,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     continue;
                 }
             }
-            let (matched_pairs, missing) = pair_allocations(&est_rows, &act_rows);
+            let (matched_pairs, missing, extra_actuals) = pair_allocations(&est_rows, &act_rows);
             if !missing.is_empty() {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
@@ -1542,6 +1531,19 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     Value::String(format!(
                         "No actuals counterpart for estimates line(s) {}",
                         missing.join(", ")
+                    )),
+                );
+                readings.push(Value::Object(reading_obj));
+                continue;
+            }
+            if est_rows.len() > 1 && !extra_actuals.is_empty() {
+                unevaluable += 1;
+                reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+                reading_obj.insert(
+                    "reason".into(),
+                    Value::String(format!(
+                        "Actuals line(s) {} could not be paired with an estimates component",
+                        extra_actuals.join(", ")
                     )),
                 );
                 readings.push(Value::Object(reading_obj));
@@ -1733,6 +1735,18 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
 
         // Estimates stage only (BE vs RE)
+        if revised < 0.0 {
+            unevaluable += 1;
+            reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+            reading_obj.insert(
+                "reason".into(),
+                Value::String(
+                    "the printed revised estimate is negative (net of recoveries)".into(),
+                ),
+            );
+            readings.push(Value::Object(reading_obj));
+            continue;
+        }
         let missing_re_uncarried = est_rows.iter().any(|row| {
             row.values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0
                 && row.values[COL_REVISED_PREV].is_none()
@@ -1827,6 +1841,20 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         });
     }
 
+    for item in overflow_line_specs {
+        let key = item
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("line");
+        unevaluable += 1;
+        readings.push(json!({
+            "key": key,
+            "status": "unevaluable",
+            "reason": format!("line exceeds maximum {MAX_LINES_PER_TASK} lines per task"),
+        }));
+    }
+
     leads.sort_by(|a, b| {
         b.monetary_exposure_inr
             .total_cmp(&a.monetary_exposure_inr)
@@ -1839,7 +1867,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .count();
     let summary = format!(
         "UB1 read {read_count} of {} budget lines for {year} ({where_str}): {} below the budget estimate by at least {threshold_pct:.0}%, {cleared} within it, {unevaluable} unevaluable.",
-        line_specs.len(),
+        all_line_specs.len(),
         leads.len()
     );
     let mut meta = Map::new();
@@ -2438,5 +2466,92 @@ mod tests {
             .collect();
         assert!(flagged_keys.contains(&"1"));
         assert!(flagged_keys.contains(&"2"));
+    }
+
+    #[test]
+    fn ec14_ec18_ub1_row_overflow_line_overflow_unmatched_actuals_neg_re_and_neutrality() {
+        // EC-18: neutral_text catches siphoning/defrauding while preserving ACB->Vigilance
+        assert_eq!(neutral_text("Anti-Corruption Branch"), "Vigilance Branch");
+        let neut = neutral_text("Scheme for siphoning and defrauding");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&neut).is_empty());
+
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Comp A 10.00 ... 10.00 20.00 ... 20.00 18.00 ... 18.00 20.00 ... 20.00",
+            "2. Comp B 10.00 ... 10.00 20.00 ... 20.00 18.00 ... 18.00 20.00 ... 20.00",
+            "3. Neg RE 10.00 ... 10.00 20.00 ... 20.00 -5.00 ... -5.00 20.00 ... 20.00",
+            "Grand Total 30.00 ... 30.00 60.00 ... 60.00 31.00 ... 31.00 60.00 ... 60.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Comp A 10.00 ... 10.00 20.00 ... 20.00 20.00 ... 20.00 20.00 ... 20.00",
+            "2. Comp B 10.00 ... 10.00 20.00 ... 20.00 20.00 ... 20.00 20.00 ... 20.00",
+            "4. Extra Unmatched 1.00 ... 1.00 0.00 ... 0.00 0.00 ... 0.00 0.00 ... 0.00",
+            "Grand Total 21.00 ... 21.00 40.00 ... 40.00 40.00 ... 40.00 40.00 ... 40.00",
+        ]
+        .join("\n");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"}))
+                .expect("r2");
+
+        // 13 rows (> MAX_ROWS_PER_LINE=12) + unmatched extra actuals + negative RE + >MAX_LINES_PER_TASK overflow
+        let overflow_rows: Vec<Value> = (0..=MAX_ROWS_PER_LINE)
+            .map(|i| json!({"number": format!("{}", i + 1)}))
+            .collect();
+        let mut lines = vec![
+            json!({"key": "row_cap", "estimates": overflow_rows}),
+            json!({
+                "key": "extra_act",
+                "estimates": [{"number": "1"}, {"number": "2"}],
+                "actuals": [{"number": "1"}, {"number": "2"}, {"number": "4"}]
+            }),
+            json!({"key": "neg_re", "estimates": [{"number": "3"}]}),
+        ];
+        // Pad past MAX_LINES_PER_TASK (40) to test line overflow accounting
+        while lines.len() < MAX_LINES_PER_TASK + 2 {
+            lines.push(json!({"key": format!("pad_{}", lines.len()), "estimates": [{"number": "1"}], "actuals": [{"number": "1"}]}));
+        }
+        let ctx: Context = serde_json::from_value(json!({
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": lines
+            }
+        }))
+        .expect("ctx");
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1 ec14");
+        // row_cap (1) + extra_act (1) + neg_re (1) + 2 overflow lines = 5 unevaluable!
+        assert_eq!(out.unevaluable_count, 5);
+        let readings = out.engine_meta["readings"].as_array().expect("readings");
+        assert_eq!(readings.len(), MAX_LINES_PER_TASK + 2);
+        assert!(readings[0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exceeds maximum"));
+        assert!(readings[1]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("could not be paired"));
+        assert!(readings[2]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("revised estimate is negative"));
     }
 }

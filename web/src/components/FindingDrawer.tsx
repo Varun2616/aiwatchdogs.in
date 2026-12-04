@@ -20,7 +20,7 @@ import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
-import { getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
+import { getEditorialStatusTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
 import { Link } from '../router';
 import type { Citation, FindingItem, RtiDraft, VerificationCheckState } from '../types';
 import {
@@ -682,16 +682,15 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   {workTag.label}
                 </span>
               )}
-              {finding?.editorial_status &&
-                finding.editorial_status !== 'none' &&
-                getFindingTag(finding.editorial_status).id !== sm?.id && (
-                  <span
-                    className={getFindingTag(finding.editorial_status).badgeClass}
-                    title={getFindingTag(finding.editorial_status).description}
-                  >
-                    {getFindingTag(finding.editorial_status).label}
+              {(() => {
+                const editorialTag = getEditorialStatusTag(finding?.editorial_status);
+                if (!editorialTag || editorialTag.id === sm?.id) return null;
+                return (
+                  <span className={editorialTag.badgeClass} title={editorialTag.description}>
+                    {editorialTag.label}
                   </span>
-                )}
+                );
+              })()}
             </div>
             <h2
               id="finding-drawer-title"
@@ -758,14 +757,15 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   <div className="dossier-notice-head">
                     <History size={15} aria-hidden="true" />
                     <span>Correction &amp; Editorial Review History</span>
-                    {finding.editorial_status && finding.editorial_status !== 'none' && (
-                      <span
-                        className={getFindingTag(finding.editorial_status).badgeClass}
-                        style={{ marginLeft: 'auto' }}
-                      >
-                        {getFindingTag(finding.editorial_status).label}
-                      </span>
-                    )}
+                    {(() => {
+                      const editorialTag = getEditorialStatusTag(finding.editorial_status);
+                      if (!editorialTag) return null;
+                      return (
+                        <span className={editorialTag.badgeClass} style={{ marginLeft: 'auto' }}>
+                          {editorialTag.label}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <p style={{ margin: '6px 0 10px', fontSize: 13, lineHeight: 1.55, color: 'var(--ink-2)' }}>
                     This permanent URL (<code className="font-mono">/findings?finding={String(finding.id)}</code>)

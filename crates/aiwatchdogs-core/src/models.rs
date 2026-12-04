@@ -52,7 +52,7 @@ where
 }
 
 fn default_engine_version() -> String {
-    "3.0.0".to_string()
+    "3.1.0".to_string()
 }
 
 /// Outcome of the automated BNS Sec 356 neutrality and fairness linter.
@@ -477,6 +477,8 @@ pub enum FindingStatus {
     PeerReview,
     NeedsAdjudication,
     Verified,
+    RtiFiled,
+    OfficialResponseLogged,
     Cleared,
     ResolvedExplained,
     Disputed,
@@ -494,6 +496,8 @@ impl FindingStatus {
             Self::PeerReview => "peer_review",
             Self::NeedsAdjudication => "needs_adjudication",
             Self::Verified => "verified",
+            Self::RtiFiled => "rti_filed",
+            Self::OfficialResponseLogged => "official_response_logged",
             Self::Cleared => "cleared",
             Self::ResolvedExplained => "resolved_explained",
             Self::Disputed => "disputed",
@@ -521,6 +525,8 @@ impl FromStr for FindingStatus {
             "peer_review" => Ok(Self::PeerReview),
             "needs_adjudication" => Ok(Self::NeedsAdjudication),
             "verified" => Ok(Self::Verified),
+            "rti_filed" => Ok(Self::RtiFiled),
+            "official_response_logged" => Ok(Self::OfficialResponseLogged),
             "cleared" => Ok(Self::Cleared),
             "resolved_explained" => Ok(Self::ResolvedExplained),
             "disputed" => Ok(Self::Disputed),
@@ -625,6 +631,8 @@ mod tests {
             FindingStatus::PeerReview,
             FindingStatus::NeedsAdjudication,
             FindingStatus::Verified,
+            FindingStatus::RtiFiled,
+            FindingStatus::OfficialResponseLogged,
             FindingStatus::Cleared,
             FindingStatus::ResolvedExplained,
             FindingStatus::Disputed,
@@ -639,5 +647,14 @@ mod tests {
             assert_eq!(st, back);
             assert_eq!(FindingStatus::from_str(st.as_str()).unwrap(), st);
         }
+
+        // VE-07: EngineRunResult default engine_version matches registry ENGINE_VERSION ("3.1.0")
+        let run: EngineRunResult = serde_json::from_value(serde_json::json!({
+            "methodology_code": "M1",
+            "script_hash": "0".repeat(64),
+            "records_scanned": 0
+        }))
+        .expect("deserialize EngineRunResult");
+        assert_eq!(run.engine_version, "3.1.0");
     }
 }

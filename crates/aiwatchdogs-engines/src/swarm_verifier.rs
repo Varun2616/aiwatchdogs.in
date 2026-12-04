@@ -4,7 +4,7 @@
 //! - Stage 2 (R1 2-model quorum): `verify_generalized_reading_agreement`
 //! - Stage 3 (X1 cross-check): `verify_cross_check_submission`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::safety::{
@@ -16,8 +16,9 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::reading_verifier::{
-    extract_numeric_tokens, norm_text, strip_nul_chars_value, to_float, try_unit_to_inr_multiplier,
-    within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
+    extract_numeric_tokens, extract_scale_multipliers_in_text, norm_text, strip_nul_chars_value,
+    to_float, try_unit_to_inr_multiplier, within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
+    MAX_EXTRACTION_ROWS,
 };
 use crate::VerificationOutcome;
 
@@ -187,7 +188,7 @@ const X1_METRIC_SKIP_KEYS: &[&str] = &[
     "fiscal_year_end",
     "year",
 ];
-const X1_QUOTE_SKIP_KEYS: &[&str] = &["evidence_quotes", "citations", "verbatim_quote"];
+const X1_FINDING_QUOTE_SKIP_KEYS: &[&str] = &["evidence_quotes", "citations"];
 const X1_ALLOWED_FINDING_FIELDS: &[&str] = &[
     "title",
     "summary",
@@ -265,6 +266,20 @@ const NON_MONETARY_COL_EXACT: &[&str] = &[
     "major_head",
     "demand_no",
     "ptr",
+    "schools",
+    "teachers",
+    "students",
+    "bids",
+    "bidders",
+    "posts",
+    "vacancies",
+    "cases",
+    "inmates",
+    "prisoners",
+    "undertrials",
+    "candidates",
+    "beds",
+    "km",
 ];
 
 const NON_MONETARY_COL_SUFFIXES: &[&str] = &[
@@ -293,6 +308,14 @@ const NON_MONETARY_COL_SUFFIXES: &[&str] = &[
     "_bidders",
     "_ptr",
     "_share",
+    "_posts",
+    "_vacancies",
+    "_cases",
+    "_inmates",
+    "_prisoners",
+    "_undertrials",
+    "_candidates",
+    "_beds",
 ];
 
 fn canonical_github_host(host: &str) -> String {
@@ -327,7 +350,7 @@ fn extract_raw_path_and_query(raw: &str) -> (String, String) {
         .unwrap_or(after_scheme);
     let (auth_and_path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
     let path = auth_and_path
-        .find('/')
+        .find(['/', '\\'])
         .map(|i| auth_and_path[i..].to_string())
         .unwrap_or_default();
     (path, query.to_string())
@@ -465,13 +488,19 @@ pub fn extract_allowed_domains(project_context: &Value) -> BTreeSet<String> {
         let Some(raw_dom) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if let Some((canon_host, owner, repo)) = extract_github_repo_scope(raw_dom) {
-            out.insert(format!("{canon_host}/{owner}/{repo}"));
-        } else {
-            let host = normalize_domain(raw_dom);
-            if !host.is_empty() {
-                out.insert(host);
+        let host = normalize_domain(raw_dom);
+        if host.is_empty() {
+            continue;
+        }
+        if GITHUB_SCOPED_HOSTS.contains(&host.as_str()) {
+            if let Some((canon_host, owner, repo)) = extract_github_repo_scope(raw_dom) {
+                out.insert(format!("{canon_host}/{owner}/{repo}"));
+                if canon_host == "github.com" {
+                    out.insert(format!("raw.githubusercontent.com/{owner}/{repo}"));
+                }
             }
+        } else {
+            out.insert(host);
         }
     }
     out
@@ -493,6 +522,9 @@ pub fn check_official_public_record_url(
     if raw.contains('#') {
         return Err("URL must not include a '#' fragment.".into());
     }
+    if raw.contains('\\') {
+        return Err("URL must not contain backslashes ('\\').".into());
+    }
     validate_safe_http_url_opts(raw, true, false, 2048)?;
 
     let parsed = Url::parse(raw).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -505,12 +537,16 @@ pub fn check_official_public_record_url(
         .to_string();
     let (raw_path, raw_query) = extract_raw_path_and_query(raw);
     let decoded_path = decode_url_path(&raw_path);
+    let parsed_path = parsed.path();
+    let decoded_parsed_path = decode_url_path(parsed_path);
 
-    if decoded_path.contains('\0') {
+    if decoded_path.contains('\0') || decoded_parsed_path.contains('\0') {
         return Err("URL path must not contain NUL bytes.".into());
     }
     if raw_path.replace('\\', "/").split('/').any(|s| s == "..")
         || decoded_path.split('/').any(|s| s == "..")
+        || parsed_path.split('/').any(|s| s == "..")
+        || decoded_parsed_path.split('/').any(|s| s == "..")
     {
         return Err("URL path must not contain '..' segments.".into());
     }
@@ -522,7 +558,9 @@ pub fn check_official_public_record_url(
     }
     if host == "raw.githubusercontent.com"
         && !(PINNED_RAW_GHUSER_PATH_RE.is_match(&raw_path)
-            && PINNED_RAW_GHUSER_PATH_RE.is_match(&decoded_path))
+            && PINNED_RAW_GHUSER_PATH_RE.is_match(&decoded_path)
+            && PINNED_RAW_GHUSER_PATH_RE.is_match(parsed_path)
+            && PINNED_RAW_GHUSER_PATH_RE.is_match(&decoded_parsed_path))
     {
         return Err(
             "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA.".into(),
@@ -540,11 +578,20 @@ pub fn check_official_public_record_url(
                 .to_ascii_lowercase();
             kd == "raw" && matches!(vd.as_str(), "1" | "true" | "yes")
         });
-        let is_blob_raw =
-            (raw_path.contains("/blob/") || decoded_path.contains("/blob/")) && is_raw_query;
-        if (raw_path.contains("/raw/") || decoded_path.contains("/raw/") || is_blob_raw)
+        let is_blob_raw = (raw_path.contains("/blob/")
+            || decoded_path.contains("/blob/")
+            || parsed_path.contains("/blob/")
+            || decoded_parsed_path.contains("/blob/"))
+            && is_raw_query;
+        if (raw_path.contains("/raw/")
+            || decoded_path.contains("/raw/")
+            || parsed_path.contains("/raw/")
+            || decoded_parsed_path.contains("/raw/")
+            || is_blob_raw)
             && !(PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&raw_path)
-                && PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&decoded_path))
+                && PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&decoded_path)
+                && PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(parsed_path)
+                && PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&decoded_parsed_path))
         {
             return Err(
                 "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA.".into(),
@@ -561,6 +608,10 @@ pub fn check_official_public_record_url(
     }
 
     let decoded_segs: Vec<&str> = decoded_path.split('/').filter(|s| !s.is_empty()).collect();
+    let parsed_segs: Vec<&str> = decoded_parsed_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     let canon_host = canonical_github_host(&host);
     for raw_entry in allowed_domains {
         let (dom_host, repo_scope) = parse_allowed_entry(raw_entry);
@@ -570,11 +621,16 @@ pub fn check_official_public_record_url(
         if let Some((req_owner, req_repo)) = repo_scope {
             if canon_host == dom_host
                 && decoded_segs.len() >= 2
+                && parsed_segs.len() >= 2
                 && decoded_segs[0].eq_ignore_ascii_case(&req_owner)
                 && decoded_segs[1].eq_ignore_ascii_case(&req_repo)
+                && parsed_segs[0].eq_ignore_ascii_case(&req_owner)
+                && parsed_segs[1].eq_ignore_ascii_case(&req_repo)
             {
                 return Ok(());
             }
+        } else if GITHUB_SCOPED_HOSTS.contains(&dom_host.as_str()) {
+            continue;
         } else if host == dom_host
             || host.ends_with(&format!(".{dom_host}"))
             || dom_host
@@ -681,6 +737,88 @@ fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
+fn canonical_dedup_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if let Some(host) = parsed.host_str() {
+        let canon_host = host.trim_end_matches('.').to_ascii_lowercase();
+        let _ = parsed.set_host(Some(&canon_host));
+    }
+    parsed.to_string()
+}
+
+fn compute_row_column_sums(rows: &[&Map<String, Value>]) -> BTreeMap<String, f64> {
+    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut col_unit_mults: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for &row in rows {
+        let row_unit_mult = row
+            .get("unit")
+            .and_then(Value::as_str)
+            .and_then(try_unit_to_inr_multiplier);
+        let mut has_amount_inr = false;
+        let mut amount_printed_val: Option<f64> = None;
+        for (k, v) in row {
+            if META_SKIP_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            let fv_opt = if v.is_number() && !v.is_boolean() {
+                to_float(v)
+            } else if let Some(s) = v.as_str() {
+                if s.bytes().any(|b| b.is_ascii_digit()) {
+                    to_float(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(fv) = fv_opt {
+                if k == "amount_inr" {
+                    has_amount_inr = true;
+                } else {
+                    if k == "amount_printed" {
+                        amount_printed_val = Some(fv);
+                    }
+                    if let Some(um) = row_unit_mult {
+                        col_unit_mults
+                            .entry(k.clone())
+                            .or_default()
+                            .insert(um.to_bits());
+                    }
+                }
+                *sums.entry(k.clone()).or_insert(0.0) += fv;
+            }
+        }
+        if !has_amount_inr {
+            if let (Some(amt_p), Some(um)) = (amount_printed_val, row_unit_mult) {
+                *sums.entry("amount_inr".into()).or_insert(0.0) += round2(amt_p * um);
+            }
+        }
+    }
+    for (col_k, mults) in &col_unit_mults {
+        if mults.len() > 1 {
+            sums.remove(col_k);
+        }
+    }
+    for v in sums.values_mut() {
+        *v = round4(*v);
+    }
+    sums
+}
+
+fn pop_next_unused(q: &mut VecDeque<usize>, used: &HashSet<usize>) -> Option<usize> {
+    while let Some(&front) = q.front() {
+        if used.contains(&front) {
+            q.pop_front();
+        } else {
+            return Some(front);
+        }
+    }
+    None
+}
+
 /// Compare two independent AI models' extractions for a Stage 2 R1 task.
 pub fn verify_generalized_reading_agreement(
     r1: &Value,
@@ -704,26 +842,6 @@ pub fn verify_generalized_reading_agreement(
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_REL_TOLERANCE);
 
-    let sums_1 = extract_col_sums(
-        context
-            .get("first_column_sums")
-            .or_else(|| r1.get("column_sums")),
-    );
-    let sums_2 = extract_col_sums(
-        context
-            .get("second_column_sums")
-            .or_else(|| r2.get("column_sums")),
-    );
-    let both_have_gt = r1
-        .get("printed_grand_total")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-        && r2
-            .get("printed_grand_total")
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-    let is_budget_totals_mode = clean_type == "union_budget_sbe" || both_have_gt;
-
     let rows_1: Vec<&Map<String, Value>> = r1
         .get("rows")
         .and_then(Value::as_array)
@@ -735,6 +853,68 @@ pub fn verify_generalized_reading_agreement(
         .map(|a| a.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default();
     let (n1, n2) = (rows_1.len(), rows_2.len());
+
+    if n1 > MAX_EXTRACTION_ROWS || n2 > MAX_EXTRACTION_ROWS {
+        let errs = vec![format!(
+            "Row count exceeds maximum {MAX_EXTRACTION_ROWS} rows per document ({n1} vs {n2})."
+        )];
+        let mut checks = Map::new();
+        checks.insert("reading_agreement".into(), Value::String("fail".into()));
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("generalized".into()));
+        meta.insert("row_counts".into(), json!([n1, n2]));
+        meta.insert("mismatches".into(), json!(errs));
+        return VerificationOutcome {
+            accepted: false,
+            errors: errs,
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+
+    if n1 == 0 || n2 == 0 {
+        let errs = vec![format!("empty rows: {n1} vs {n2}")];
+        let mut checks = Map::new();
+        checks.insert("reading_agreement".into(), Value::String("fail".into()));
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("generalized".into()));
+        meta.insert("row_counts".into(), json!([n1, n2]));
+        meta.insert("mismatches".into(), json!(errs));
+        return VerificationOutcome {
+            accepted: false,
+            errors: errs,
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+
+    let gt_1 = extract_col_sums(r1.get("printed_grand_total"));
+    let gt_2 = extract_col_sums(r2.get("printed_grand_total"));
+    let both_have_gt = !gt_1.is_empty() && !gt_2.is_empty();
+    let is_budget_totals_mode = clean_type == "union_budget_sbe" || both_have_gt;
+
+    let mut sums_1 = extract_col_sums(
+        context
+            .get("first_column_sums")
+            .or_else(|| r1.get("column_sums")),
+    );
+    let mut sums_2 = extract_col_sums(
+        context
+            .get("second_column_sums")
+            .or_else(|| r2.get("column_sums")),
+    );
+    if is_budget_totals_mode || !sums_1.is_empty() || !sums_2.is_empty() {
+        if sums_1.is_empty() {
+            sums_1 = compute_row_column_sums(&rows_1);
+        }
+        if sums_2.is_empty() {
+            sums_2 = compute_row_column_sums(&rows_2);
+        }
+    }
 
     let mut mismatches: Vec<String> = Vec::new();
     let first_cols: BTreeSet<String> = sums_1.keys().cloned().collect();
@@ -772,41 +952,24 @@ pub fn verify_generalized_reading_agreement(
         }
     }
 
-    if is_budget_totals_mode && (n1 == 0 || n2 == 0) {
-        let accepted = mismatches.is_empty();
-        let mut checks = Map::new();
-        checks.insert(
-            "reading_agreement".into(),
-            Value::String(if accepted { "pass" } else { "fail" }.into()),
-        );
-        let mut meta = Map::new();
-        meta.insert("mode".into(), Value::String("column_sums".into()));
-        meta.insert("mismatches".into(), json!(mismatches));
-        return VerificationOutcome {
-            accepted,
-            errors: mismatches,
-            warnings: Vec::new(),
-            checks,
-            sanitized: Value::Null,
-            meta,
-        };
-    }
-
-    if n1 == 0 || n2 == 0 {
-        let errs = vec![format!("empty rows: {n1} vs {n2}")];
-        let mut checks = Map::new();
-        checks.insert("reading_agreement".into(), Value::String("fail".into()));
-        let mut meta = Map::new();
-        meta.insert("mode".into(), Value::String("generalized".into()));
-        meta.insert("mismatches".into(), json!(errs));
-        return VerificationOutcome {
-            accepted: false,
-            errors: errs,
-            warnings: Vec::new(),
-            checks,
-            sanitized: Value::Null,
-            meta,
-        };
+    if both_have_gt {
+        let gt_keys: BTreeSet<&String> = gt_1.keys().chain(gt_2.keys()).collect();
+        for col in gt_keys {
+            match (gt_1.get(col), gt_2.get(col)) {
+                (Some(&v1), Some(&v2)) => {
+                    if !within_symmetric_tol(v1, v2, abs_tol, num_rel_tol) {
+                        mismatches.push(format!(
+                            "printed_grand_total.{col}: reader1={v1:.2} vs reader2={v2:.2}"
+                        ));
+                    }
+                }
+                _ => {
+                    mismatches.push(format!(
+                        "printed_grand_total.{col} present on only one reader"
+                    ));
+                }
+            }
+        }
     }
 
     let max_n = n1.max(n2);
@@ -857,6 +1020,34 @@ pub fn verify_generalized_reading_agreement(
         out
     };
 
+    // Precompute normalized label, normalized quote, and page once per row to avoid O(N^2) regex work.
+    let keys_1: Vec<(String, String, Option<i64>)> = rows_1
+        .iter()
+        .map(|&row| {
+            let (lbl, q) = row_key(row);
+            (lbl, q, row_page_opt(row, r1))
+        })
+        .collect();
+    let keys_2: Vec<(String, String, Option<i64>)> = rows_2
+        .iter()
+        .map(|&row| {
+            let (lbl, q) = row_key(row);
+            (lbl, q, row_page_opt(row, r2))
+        })
+        .collect();
+
+    let mut exact_by_page_and_lbl: HashMap<(Option<i64>, &str), VecDeque<usize>> = HashMap::new();
+    let mut exact_by_lbl: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (i2, (lbl2, _, p2)) in keys_2.iter().enumerate() {
+        if !lbl2.is_empty() {
+            exact_by_page_and_lbl
+                .entry((*p2, lbl2.as_str()))
+                .or_default()
+                .push_back(i2);
+            exact_by_lbl.entry(lbl2.as_str()).or_default().push_back(i2);
+        }
+    }
+
     let mut used_r2: HashSet<usize> = HashSet::new();
     let mut matched_rows = 0usize;
     let mut consistent_rows = 0usize;
@@ -865,51 +1056,62 @@ pub fn verify_generalized_reading_agreement(
     let mut uncorroborated_rows_r2_disputed: Vec<Value> = Vec::new();
     let mut row_field_mismatches: Vec<String> = Vec::new();
 
-    for &row1 in &rows_1 {
-        let (lbl1, q1) = row_key(row1);
-        let p1 = row_page_opt(row1, r1);
+    for (i1, &row1) in rows_1.iter().enumerate() {
+        let (lbl1, q1, p1) = &keys_1[i1];
+        let p1 = *p1;
         let mut match_idx: Option<usize> = None;
 
         'search: for require_same_page in [true, false] {
-            for (i2, &row2) in rows_2.iter().enumerate() {
-                if used_r2.contains(&i2) {
-                    continue;
-                }
-                if require_same_page {
-                    let p2 = row_page_opt(row2, r2);
-                    if let (Some(a), Some(b)) = (p1, p2) {
-                        if a != b {
-                            continue;
+            if !lbl1.is_empty() {
+                let exact_cand = if require_same_page {
+                    if p1.is_some() {
+                        let a = exact_by_page_and_lbl
+                            .get_mut(&(p1, lbl1.as_str()))
+                            .and_then(|q| pop_next_unused(q, &used_r2));
+                        let b = exact_by_page_and_lbl
+                            .get_mut(&(None, lbl1.as_str()))
+                            .and_then(|q| pop_next_unused(q, &used_r2));
+                        match (a, b) {
+                            (Some(ia), Some(ib)) => Some(ia.min(ib)),
+                            (Some(ia), None) => Some(ia),
+                            (None, Some(ib)) => Some(ib),
+                            (None, None) => None,
                         }
+                    } else {
+                        exact_by_lbl
+                            .get_mut(lbl1.as_str())
+                            .and_then(|q| pop_next_unused(q, &used_r2))
                     }
-                }
-                let (lbl2, _) = row_key(row2);
-                if !lbl1.is_empty() && !lbl2.is_empty() && lbl1 == lbl2 {
+                } else {
+                    exact_by_lbl
+                        .get_mut(lbl1.as_str())
+                        .and_then(|q| pop_next_unused(q, &used_r2))
+                };
+                if let Some(i2) = exact_cand {
                     match_idx = Some(i2);
                     break 'search;
                 }
             }
-            for (i2, &row2) in rows_2.iter().enumerate() {
+
+            for (i2, (lbl2, q2, p2)) in keys_2.iter().enumerate() {
                 if used_r2.contains(&i2) {
                     continue;
                 }
                 if require_same_page {
-                    let p2 = row_page_opt(row2, r2);
-                    if let (Some(a), Some(b)) = (p1, p2) {
+                    if let (Some(a), Some(b)) = (p1, *p2) {
                         if a != b {
                             continue;
                         }
                     }
                 }
-                let (lbl2, q2) = row_key(row2);
                 let lbl_match = !lbl1.is_empty()
                     && !lbl2.is_empty()
                     && lbl1.len().min(lbl2.len()) >= 6
-                    && (lbl2.contains(&lbl1) || lbl1.contains(&lbl2));
+                    && (lbl2.contains(lbl1.as_str()) || lbl1.contains(lbl2.as_str()));
                 let q_match = !q1.is_empty()
                     && !q2.is_empty()
                     && q1.len().min(q2.len()) >= 8
-                    && (q2.contains(&q1) || q1.contains(&q2));
+                    && (q2.contains(q1.as_str()) || q1.contains(q2.as_str()));
                 if lbl_match || q_match {
                     match_idx = Some(i2);
                     break 'search;
@@ -1172,7 +1374,7 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
+                .map(canonical_dedup_url)
                 .filter(|s| !s.is_empty())
                 .collect()
         })
@@ -1400,20 +1602,21 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
 
         let mut table_pages_out: Option<[i64; 2]> = None;
         if let Some(tp_val) = item.get("table_pages").filter(|v| !v.is_null()) {
+            let max_tp = page_count_out.unwrap_or(5000);
             let parsed_tp = tp_val.as_array().and_then(|arr| {
                 if arr.len() != 2 {
                     return None;
                 }
                 let a = arr[0].as_i64().filter(|_| !arr[0].is_boolean())?;
                 let b = arr[1].as_i64().filter(|_| !arr[1].is_boolean())?;
-                (a >= 1 && a <= b).then_some([a, b])
+                (a >= 1 && a <= b && b <= max_tp).then_some([a, b])
             });
             match parsed_tp {
                 Some(tp) => table_pages_out = Some(tp),
                 None => {
                     schema_failed = true;
                     errors.push(format!(
-                        "{where_str}.table_pages must be [start_page, end_page] with 1 <= start <= end."
+                        "{where_str}.table_pages must be [start_page, end_page] with 1 <= start <= end <= {max_tp}."
                     ));
                     continue;
                 }
@@ -1504,15 +1707,16 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             exp_gt_clean = Some(parsed_gt);
         }
 
-        if seen_urls.contains(&url)
+        let canon_url = canonical_dedup_url(&url);
+        if seen_urls.contains(&canon_url)
             || seen_shas.contains(&sha)
-            || known_urls.contains(&url)
+            || known_urls.contains(&canon_url)
             || known_shas.contains(&sha)
         {
             skipped_dups.push(url);
             continue;
         }
-        seen_urls.insert(url.clone());
+        seen_urls.insert(canon_url);
         seen_shas.insert(sha.clone());
 
         let mut clean_entry = Map::new();
@@ -1996,7 +2200,7 @@ fn scan_forbidden_terms_in_val(
         }
         Value::Object(map) => {
             for (k, v) in map {
-                if skip_keys.contains(&k.as_str()) {
+                if depth == 0 && skip_keys.contains(&k.as_str()) {
                     continue;
                 }
                 if !k.trim().is_empty() {
@@ -2106,31 +2310,114 @@ fn pick_primary_row_inr(row_inr_by_key: &BTreeMap<String, f64>) -> Option<f64> {
     row_inr_by_key.values().next().copied()
 }
 
-fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f64>, Vec<f64>) {
+fn parse_metric_numeric_string(raw: &str) -> Option<(f64, Option<f64>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut s = trimmed;
+    for prefix in ["INR", "inr", "Rs.", "rs.", "Rs", "rs", "₹"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix('%') {
+        let cleaned = rest.trim().replace(',', "");
+        if let Ok(v) = cleaned.parse::<f64>() {
+            if v.is_finite() {
+                return Some((v, None));
+            }
+        }
+    }
+    let cleaned_plain = s.replace(',', "");
+    if let Ok(v) = cleaned_plain.trim().parse::<f64>() {
+        if v.is_finite() {
+            return Some((v, None));
+        }
+    }
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() == 2 {
+        let num_str = parts[0].replace(',', "");
+        if let (Ok(v), Some(mult)) = (
+            num_str.parse::<f64>(),
+            try_unit_to_inr_multiplier(parts[1].trim_end_matches('.')),
+        ) {
+            if v.is_finite() {
+                return Some((v, Some(mult)));
+            }
+        }
+    }
+    None
+}
+
+fn is_quantitative_metric_key(key: &str) -> bool {
+    let kl = key.trim().to_ascii_lowercase();
+    if col_name_inr_multiplier(&kl).is_some() {
+        return true;
+    }
+    const QUANT_SUFFIXES: &[&str] = &[
+        "_pct",
+        "_percent",
+        "_percentage",
+        "_ratio",
+        "_rate",
+        "_amount",
+        "_value",
+        "_total",
+        "_sum",
+        "_diff",
+        "_gap",
+        "_shortfall",
+        "_unspent",
+        "_exposure",
+        "_count",
+        "_spent",
+        "_released",
+        "_sanctioned",
+        "_budget",
+    ];
+    QUANT_SUFFIXES.iter().any(|s| kl.ends_with(s))
+}
+
+fn derive_grounded_metric_pools(
+    matched_rows: &[&Map<String, Value>],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut general_pool: Vec<f64> = vec![matched_rows.len() as f64];
     let mut inr_pool: Vec<f64> = Vec::new();
+    let mut unitless_monetary_pool: Vec<f64> = Vec::new();
     let mut col_sums: BTreeMap<String, f64> = BTreeMap::new();
     let mut col_units: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut col_inr_sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut unitless_mon_col_sums: BTreeMap<String, f64> = BTreeMap::new();
     let mut row_num_lists: Vec<Vec<f64>> = Vec::new();
     let mut row_inr_lists: Vec<Vec<f64>> = Vec::new();
+    let mut row_unitless_mon_lists: Vec<Vec<f64>> = Vec::new();
     let mut row_inr_totals: Vec<f64> = Vec::new();
-    let mut any_unitless_row = false;
 
     for &row in matched_rows {
         let mut r_vals: Vec<f64> = Vec::new();
         let mut r_inr_vals: Vec<f64> = Vec::new();
+        let mut r_unitless_mon_vals: Vec<f64> = Vec::new();
         let mut row_inr_by_key: BTreeMap<String, f64> = BTreeMap::new();
         let row_unit_mult = row
             .get("unit")
             .and_then(Value::as_str)
             .and_then(try_unit_to_inr_multiplier);
-        let mut row_has_unit_info = row_unit_mult.is_some();
         let row_has_printed_with_unit = row_unit_mult.is_some()
             && row
                 .get("amount_printed")
                 .and_then(strict_numeric_value)
                 .is_some();
+        let quote_str = row
+            .get("verbatim_quote")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let quote_scale_mults: Vec<f64> = extract_scale_multipliers_in_text(quote_str)
+            .into_iter()
+            .map(f64::from_bits)
+            .filter(|m| *m > 1.0)
+            .collect();
 
         // Deterministic sorted key traversal
         let mut sorted_keys: Vec<&String> = row.keys().collect();
@@ -2168,7 +2455,6 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
             }
 
             if let Some(col_mult) = col_name_inr_multiplier(k) {
-                row_has_unit_info = true;
                 col_units
                     .entry(k.clone())
                     .or_default()
@@ -2194,21 +2480,31 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
                     general_pool.push(exact_inr / 100_000.0);
                     *col_inr_sums.entry(k.clone()).or_insert(0.0) += exact_inr;
                 }
+            } else if !is_non_monetary_col(k) {
+                unitless_monetary_pool.push(fv);
+                r_unitless_mon_vals.push(fv);
+                *unitless_mon_col_sums.entry(k.clone()).or_insert(0.0) += fv;
+                // Only apply scale multipliers explicitly printed in this row's verbatim_quote.
+                for &qm in &quote_scale_mults {
+                    let scaled = fv * qm;
+                    inr_pool.push(scaled);
+                    r_inr_vals.push(scaled);
+                    row_inr_by_key.entry(k.clone()).or_insert(scaled);
+                    general_pool.push(scaled);
+                    general_pool.push(scaled / 10_000_000.0);
+                    general_pool.push(scaled / 100_000.0);
+                    if quote_scale_mults.len() == 1 {
+                        *col_inr_sums.entry(k.clone()).or_insert(0.0) += scaled;
+                    }
+                }
             }
             *col_sums.entry(k.clone()).or_insert(0.0) += fv;
         }
 
-        if !row_has_unit_info && !r_vals.is_empty() {
-            any_unitless_row = true;
-        }
         if let Some(primary_inr) = pick_primary_row_inr(&row_inr_by_key) {
             row_inr_totals.push(primary_inr);
         }
-        let mut q_toks = extract_numeric_tokens(
-            row.get("verbatim_quote")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
+        let mut q_toks = extract_numeric_tokens(quote_str);
         q_toks.sort_by(f64::total_cmp);
         general_pool.extend(q_toks);
 
@@ -2217,6 +2513,9 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
         }
         if !r_inr_vals.is_empty() {
             row_inr_lists.push(r_inr_vals);
+        }
+        if !r_unitless_mon_vals.is_empty() {
+            row_unitless_mon_lists.push(r_unitless_mon_vals);
         }
     }
 
@@ -2235,6 +2534,8 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
         general_pool.push(sv / 10_000_000.0);
         general_pool.push(sv / 100_000.0);
     }
+    let unitless_mon_sum_vals: Vec<f64> = unitless_mon_col_sums.values().copied().collect();
+    unitless_monetary_pool.extend(&unitless_mon_sum_vals);
     if row_inr_totals.len() > 1 {
         let tot_r_inr: f64 = row_inr_totals.iter().sum();
         inr_pool.push(tot_r_inr);
@@ -2265,8 +2566,12 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
 
     add_pair_derivations(&sum_vals, &mut general_pool, true);
     add_pair_derivations(&inr_sum_vals, &mut inr_pool, false);
+    add_pair_derivations(&unitless_mon_sum_vals, &mut unitless_monetary_pool, false);
     for r_inr in &row_inr_lists {
         add_pair_derivations(r_inr, &mut inr_pool, false);
+    }
+    for r_um in &row_unitless_mon_lists {
+        add_pair_derivations(r_um, &mut unitless_monetary_pool, false);
     }
     let inr_snapshot: Vec<f64> = inr_pool.iter().take(160).copied().collect();
     for iv in inr_snapshot {
@@ -2278,21 +2583,7 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
         add_pair_derivations(r_vals, &mut general_pool, true);
     }
 
-    if any_unitless_row && inr_pool.is_empty() {
-        let scalable: Vec<f64> = general_pool.iter().take(120).copied().collect();
-        for v in scalable {
-            if v.abs() > 0.0 && v.abs() < 1e9 {
-                general_pool.push(v * 1e7);
-                general_pool.push(v * 1e5);
-            }
-            if v.abs() >= 1e5 {
-                general_pool.push(v / 1e7);
-                general_pool.push(v / 1e5);
-            }
-        }
-    }
-
-    (general_pool, inr_pool)
+    (general_pool, inr_pool, unitless_monetary_pool)
 }
 
 fn metric_grounded_in_pool(val: f64, pool: &[f64]) -> bool {
@@ -2485,7 +2776,7 @@ pub fn verify_cross_check_submission(
             };
         }
         let mut bad_terms = Vec::new();
-        scan_forbidden_terms_in_val(&clean_metrics, X1_QUOTE_SKIP_KEYS, 0, &mut bad_terms);
+        scan_forbidden_terms_in_val(&clean_metrics, &[], 0, &mut bad_terms);
         if !bad_terms.is_empty() {
             checks.insert("neutrality_privacy".into(), Value::String("fail".into()));
             let uniq: BTreeSet<String> = bad_terms.into_iter().collect();
@@ -2686,7 +2977,7 @@ pub fn verify_cross_check_submission(
             ));
         }
         let mut outer_bad = Vec::new();
-        scan_forbidden_terms_in_val(outer_m, X1_QUOTE_SKIP_KEYS, 0, &mut outer_bad);
+        scan_forbidden_terms_in_val(outer_m, &[], 0, &mut outer_bad);
         if !outer_bad.is_empty() {
             safety_failed = true;
             let uniq: BTreeSet<String> = outer_bad.into_iter().collect();
@@ -2778,7 +3069,7 @@ pub fn verify_cross_check_submission(
         }
 
         let mut bad_terms = Vec::new();
-        scan_forbidden_terms_in_val(&clean_fval, X1_QUOTE_SKIP_KEYS, 0, &mut bad_terms);
+        scan_forbidden_terms_in_val(&clean_fval, X1_FINDING_QUOTE_SKIP_KEYS, 0, &mut bad_terms);
 
         let mut benign_clean: Vec<String> = Vec::new();
         let mut seen_benign_norm: HashSet<String> = HashSet::new();
@@ -3030,26 +3321,68 @@ pub fn verify_cross_check_submission(
                 }
             }
 
-            let (general_pool, inr_pool) = derive_grounded_metric_pools(&entity_rows_for_grounding);
+            let (general_pool, inr_pool, unitless_mon_pool) =
+                derive_grounded_metric_pools(&entity_rows_for_grounding);
+            let check_scalar_metric = |mk: &str, fval: f64, inline_scale: Option<f64>| -> bool {
+                if fval.abs() <= 1e-6 {
+                    return true;
+                }
+                let eff_mult = inline_scale.or_else(|| col_name_inr_multiplier(mk));
+                match eff_mult {
+                    Some(mk_mult) => {
+                        if !inr_pool.is_empty() {
+                            metric_grounded_in_pool(fval * mk_mult, &inr_pool)
+                        } else if inline_scale.is_some() {
+                            // Inline scale word (e.g. "Rs 500 crore") requires explicit INR grounding.
+                            false
+                        } else {
+                            metric_grounded_in_pool(fval, &unitless_mon_pool)
+                        }
+                    }
+                    None => metric_grounded_in_pool(fval, &general_pool),
+                }
+            };
             for (mk, mv) in &clean_metrics {
                 if X1_METRIC_SKIP_KEYS.contains(&mk.to_ascii_lowercase().as_str()) {
                     continue;
                 }
                 if let Some(fval) = mv.as_f64().filter(|_| !mv.is_boolean()) {
-                    if fval.abs() <= 1e-6 {
-                        continue;
-                    }
-                    let ok_metric = match col_name_inr_multiplier(mk) {
-                        Some(mk_mult) if !inr_pool.is_empty() => {
-                            metric_grounded_in_pool(fval * mk_mult, &inr_pool)
-                        }
-                        _ => metric_grounded_in_pool(fval, &general_pool),
-                    };
-                    if !ok_metric {
+                    if !check_scalar_metric(mk, fval, None) {
                         metrics_failed = true;
                         errors.push(format!(
                             "{where_str}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent with the cited verified Stage 2 rows for this entity."
                         ));
+                    }
+                } else if let Some(s) = mv.as_str() {
+                    if let Some((fval, inline_scale)) = parse_metric_numeric_string(s) {
+                        if !check_scalar_metric(mk, fval, inline_scale) {
+                            metrics_failed = true;
+                            errors.push(format!(
+                                "{where_str}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent with the cited verified Stage 2 rows for this entity."
+                            ));
+                        }
+                    } else if is_quantitative_metric_key(mk)
+                        && s.bytes().any(|b| b.is_ascii_digit())
+                    {
+                        let toks: Vec<f64> = extract_numeric_tokens(s)
+                            .into_iter()
+                            .filter(|v| v.abs() > 1e-6)
+                            .collect();
+                        let scale_bits = extract_scale_multipliers_in_text(s);
+                        let inline_scale = (scale_bits.len() == 1)
+                            .then(|| scale_bits.iter().next().copied().map(f64::from_bits))
+                            .flatten()
+                            .filter(|m| *m > 1.0);
+                        let all_grounded = !toks.is_empty()
+                            && toks
+                                .iter()
+                                .all(|&tok| check_scalar_metric(mk, tok, inline_scale));
+                        if !all_grounded {
+                            metrics_failed = true;
+                            errors.push(format!(
+                                "{where_str}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent with the cited verified Stage 2 rows for this entity."
+                            ));
+                        }
                     }
                 }
             }
@@ -3077,12 +3410,12 @@ pub fn verify_cross_check_submission(
                                     "{where_str}.monetary_exposure_inr must be 0 when all cited rows record already-recovered amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite an unrecovered/outstanding balance row to claim exposure)."
                                 ));
                             } else {
-                                let (exp_gen, exp_inr) =
+                                let (_exp_gen, exp_inr, exp_unitless_mon) =
                                     derive_grounded_metric_pools(&exposure_eligible_rows);
                                 let exp_pool = if !exp_inr.is_empty() {
                                     &exp_inr
                                 } else {
-                                    &exp_gen
+                                    &exp_unitless_mon
                                 };
                                 if !metric_grounded_in_pool(exp_val, exp_pool) {
                                     metrics_failed = true;
@@ -3514,8 +3847,283 @@ mod tests {
                 .as_object()
                 .cloned()
                 .expect("obj");
-        let (g_dash, i_dash) = derive_grounded_metric_pools(&[&dash_row]);
+        let (g_dash, i_dash, u_dash) = derive_grounded_metric_pools(&[&dash_row]);
         assert!(!i_dash.contains(&0.0));
         assert!(!g_dash.contains(&0.0));
+        assert!(u_dash.is_empty());
+    }
+
+    #[test]
+    fn ec01_blocks_backslash_parser_differential_and_unscoped_github_allowlist() {
+        let proj_ctx = json!({
+            "seed_urls": [format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data/x.csv")],
+            "explicit_domains": ["github.com", "raw.githubusercontent.com", "github.com/orgC/repoC"]
+        });
+        let allowed = extract_allowed_domains(&proj_ctx);
+        assert!(!allowed.contains("github.com"));
+        assert!(!allowed.contains("raw.githubusercontent.com"));
+        assert!(allowed.contains("github.com/orgc/repoc"));
+        assert!(allowed.contains("raw.githubusercontent.com/orgc/repoc"));
+
+        // Backslash parser differential PoC must be rejected
+        let evil_gh = format!(
+            "https://raw.githubusercontent.com\\attacker\\evil\\main/orgA/repoA/{COMMIT_40}/data.csv"
+        );
+        assert!(check_official_public_record_url(&evil_gh, &allowed).is_err());
+        assert!(check_official_public_record_url(
+            "https://data.gov.in\\..\\internal/public.pdf",
+            &allowed
+        )
+        .is_err());
+
+        // Even if caller directly passes unscoped bare github.com, check_official_public_record_url rejects it
+        let bare_gh: BTreeSet<String> = ["github.com".to_string()].into_iter().collect();
+        assert!(
+            check_official_public_record_url("https://github.com/evil/repo", &bare_gh).is_err()
+        );
+    }
+
+    #[test]
+    fn ec02_ec09_reading_agreement_derives_sbe_column_sums_and_rejects_empty_or_huge_rows() {
+        // Production Hub shape: no first_column_sums/second_column_sums in context
+        let r1 = json!({
+            "printed_grand_total": {"be": 300.0},
+            "rows": [
+                {"page": 1, "label": "Road Works", "be": 100.0, "verbatim_quote": "1. Road Works 100.00"},
+                {"page": 1, "label": "Bridge Works", "be": 200.0, "verbatim_quote": "2. Bridge Works 200.00"}
+            ]
+        });
+        let r2 = r1.clone();
+        let res = verify_generalized_reading_agreement(
+            &r1,
+            &r2,
+            &json!({"document_type": "union_budget_sbe"}),
+        );
+        assert!(
+            res.accepted,
+            "identical SBE extractions without precomputed sums must pass: {:?}",
+            res.errors
+        );
+
+        // Divergent printed_grand_total rejected
+        let mut r2_bad_gt = r2.clone();
+        r2_bad_gt["printed_grand_total"]["be"] = json!(500.0);
+        assert!(
+            !verify_generalized_reading_agreement(
+                &r1,
+                &r2_bad_gt,
+                &json!({"document_type": "union_budget_sbe"}),
+            )
+            .accepted
+        );
+
+        // 0-row SBE submission rejected even when column_sums match
+        let empty = json!({"rows": [], "printed_grand_total": {"be": 300.0}});
+        let res_empty = verify_generalized_reading_agreement(
+            &empty,
+            &empty,
+            &json!({
+                "document_type": "union_budget_sbe",
+                "first_column_sums": {"be": 300.0},
+                "second_column_sums": {"be": 300.0}
+            }),
+        );
+        assert!(!res_empty.accepted, "0-row SBE submission must be rejected");
+
+        // >5000 rows rejected immediately
+        let huge: Vec<Value> = (0..=MAX_EXTRACTION_ROWS)
+            .map(|i| json!({"page": 1, "label": format!("R{i}"), "be": 1.0}))
+            .collect();
+        let res_huge = verify_generalized_reading_agreement(
+            &json!({"rows": huge}),
+            &r1,
+            &json!({"document_type": "audit_report"}),
+        );
+        assert!(!res_huge.accepted);
+        assert!(res_huge
+            .errors
+            .iter()
+            .any(|e| e.contains("exceeds maximum")));
+    }
+
+    #[test]
+    fn ec06_ec07_ec08_cross_check_grounding_and_neutrality_hardening() {
+        // EC-06: string-encoded fabricated anomaly_metrics rejected
+        let reading_mon = json!({
+            "reading_task_id": "r-1",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "entity_name": "Rural Road Agency",
+                    "label": "Road Scheme",
+                    "be": 100.0,
+                    "actual": 60.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Rural Road Agency BE 100.00 Actual 60.00 crore"
+                }]
+            }
+        });
+        let base_finding = |metrics: Value| {
+            json!({
+                "outcome": "finding",
+                "findings": [{
+                    "title": "Rural Road Agency unspent variance observation",
+                    "summary": "Budget estimate was Rs 100 crore and actual expenditure was Rs 60 crore for Rural Road Agency.",
+                    "severity": "medium",
+                    "entity_name": "Rural Road Agency",
+                    "monetary_exposure_inr": 400_000_000.0,
+                    "anomaly_metrics": metrics,
+                    "benign_explanations": [
+                        "Delayed tendering deferred road works into the next fiscal cycle.",
+                        "Pending utilisation certificates deferred tranche release."
+                    ],
+                    "evidence_quotes": [{
+                        "reading_task_id": "r-1",
+                        "document_sha256": SHA_A,
+                        "page": 1,
+                        "verbatim_quote": "Rural Road Agency BE 100.00 Actual 60.00 crore"
+                    }]
+                }]
+            })
+        };
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding(json!({"unspent_crore": 40.0, "fabricated_crore": "999.99"})),
+                std::slice::from_ref(&reading_mon),
+                &json!({})
+            )
+            .accepted
+        );
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding(json!({"unspent_crore": 40.0, "fake_pct": "88.8%"})),
+                std::slice::from_ref(&reading_mon),
+                &json!({})
+            )
+            .accepted
+        );
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding(json!({"unspent_crore": 40.0, "note_amt": "Rs 500 crore"})),
+                std::slice::from_ref(&reading_mon),
+                &json!({})
+            )
+            .accepted
+        );
+        assert!(verify_cross_check_submission(
+            &base_finding(json!({"be_crore": 100.0, "unspent_crore": "40.0", "status": "pending", "fiscal_year": "FY2024-25"})),
+            std::slice::from_ref(&reading_mon),
+            &json!({})
+        )
+        .accepted);
+
+        // EC-08: verbatim_quote & nested evidence_quotes inside metrics/anomaly_metrics must NOT skip neutrality scan
+        let bad_cleared = json!({
+            "outcome": "cleared",
+            "metrics": {
+                "summary": "All rows reviewed with no divergence found across reports.",
+                "verified_reading_ids": ["r-1"],
+                "verbatim_quote": "Corrupt officer stole public funds"
+            }
+        });
+        assert!(
+            !verify_cross_check_submission(
+                &bad_cleared,
+                std::slice::from_ref(&reading_mon),
+                &json!({})
+            )
+            .accepted
+        );
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding(json!({"unspent_crore": 40.0, "evidence_quotes": "corrupt thief"})),
+                std::slice::from_ref(&reading_mon),
+                &json!({})
+            )
+            .accepted
+        );
+
+        // EC-07: unitless non-monetary school row must NOT ground monetary_exposure_inr via count * 1e7 or year * 1e7
+        let reading_school = json!({
+            "reading_task_id": "r-school",
+            "document_sha256": SHA_A,
+            "source_url": "https://udiseplus.gov.in/rep.pdf",
+            "extraction": {
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "entity_name": "District Primary School",
+                    "label": "Single Teacher School",
+                    "schools_count": 1,
+                    "teachers": 1,
+                    "verbatim_quote": "District Primary School 2024 reports 1 teacher"
+                }]
+            }
+        });
+        let fake_exp_sub = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "District Primary School single-teacher staffing observation",
+                "summary": "District Primary School reports 1 teacher in the published 2024 record.",
+                "severity": "medium",
+                "entity_name": "District Primary School",
+                "monetary_exposure_inr": 10_000_000.0,
+                "anomaly_metrics": {"teachers": 1},
+                "benign_explanations": [
+                    "Recent teacher transfer pending replacement posting by district office.",
+                    "Temporary deputation during examination or census duty."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-school",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "District Primary School 2024 reports 1 teacher"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&fake_exp_sub, &[reading_school], &json!({})).accepted,
+            "non-monetary unitless row must reject fabricated 1*1e7 monetary_exposure_inr"
+        );
+    }
+
+    #[test]
+    fn ec22_source_discovery_bounds_table_pages_and_normalizes_dedup_urls() {
+        let base_item = |url: &str, sha: &str, tp: Value| {
+            json!({
+                "url": url,
+                "sha256": sha,
+                "byte_length": 4096,
+                "content_type": "application/pdf",
+                "title": "Official CAG Audit Report 2025",
+                "official_publisher": "CAG of India",
+                "relevance_quote": "Official CAG audit report for FY 2024-25",
+                "page_count": 20,
+                "table_pages": tp
+            })
+        };
+        let bad_tp = verify_source_discovery(
+            &json!([base_item(
+                "https://cag.gov.in/r1.pdf",
+                SHA_A,
+                json!([1, 200])
+            )]),
+            &json!({}),
+        );
+        assert!(!bad_tp.accepted, "table_pages > page_count must fail");
+
+        let sha_b = "b".repeat(64);
+        let dedup = verify_source_discovery(
+            &json!([
+                base_item("https://cag.gov.in/r1.pdf", SHA_A, json!([1, 5])),
+                base_item("HTTPS://CAG.GOV.IN.:443/r1.pdf", &sha_b, json!([1, 5]))
+            ]),
+            &json!({}),
+        );
+        assert!(dedup.accepted, "errors: {:?}", dedup.errors);
+        assert_eq!(dedup.sanitized.as_array().map(Vec::len), Some(1));
     }
 }

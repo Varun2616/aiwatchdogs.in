@@ -29,6 +29,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  resolveMissionDataUrl,
 } from './shared';
 import {
   P8_METHOD_URL,
@@ -92,12 +93,18 @@ export function SovereignLiesVisualiser({
   const flaggedTotalCr = p8?.flagged_total_inr_cr ?? 0;
 
   const topSchemes = safeArr<VisualSovereignLiesScheme>(p8?.top_schemes);
+  const isSchemesTruncated =
+    uniqueSchemesCovered > topSchemes.length && topSchemes.length > 0;
   const topLeads = safeArr<VisualSovereignLiesLead>(p8?.top_leads);
   const sgbAnchor = p8?.sgb_anchor_case ?? null;
-  const documentsUrl =
-    safeInternalPath(p8?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p8?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p8?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p8?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
 
   const tiers = useMemo(
     () => p8NormalizeTiers(p8?.by_jurisdiction_level),
@@ -908,7 +915,12 @@ export function SovereignLiesVisualiser({
           <h3>
             Tracked schemes ({fmtCount(filteredSchemes.length)}
             {filteredSchemes.length !== topSchemes.length
-              ? ` of ${fmtCount(topSchemes.length)}`
+              ? ` of ${isSchemesTruncated ? 'top ' : ''}${fmtCount(topSchemes.length)}`
+              : isSchemesTruncated
+                ? ` of ${fmtCount(uniqueSchemesCovered)}`
+                : ''}
+            {isSchemesTruncated && filteredSchemes.length !== topSchemes.length
+              ? ` · ${fmtCount(uniqueSchemesCovered)} total`
               : ''}
             )
           </h3>
@@ -1027,6 +1039,9 @@ export function SovereignLiesVisualiser({
             ) : (
               <div className="pv-empty-box">
                 No tracked schemes match the current filter combination.
+                {isSchemesTruncated
+                  ? ` Only the top ${fmtCount(topSchemes.length)} of ${fmtCount(uniqueSchemesCovered)} tracked schemes are loaded in this summary; use the task table below to search all schemes in this jurisdiction.`
+                  : ''}
               </div>
             )}
 

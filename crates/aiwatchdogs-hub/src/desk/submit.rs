@@ -23,6 +23,41 @@ struct X1SpawnSpec<'a> {
     now: &'a str,
 }
 
+fn is_task_seeded_url(candidate: &str, parent_task_payload: &Value) -> bool {
+    let clean = candidate.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    for key in [
+        "retrieval_url",
+        "dataset_url",
+        "source_landing_page",
+        "secondary_url",
+    ] {
+        if let Some(seeded) = parent_task_payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            if !seeded.is_empty() && seeded == clean {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_submitted_source_url(
+    raw_url: &str,
+    parent_task_payload: &Value,
+    field_label: &str,
+) -> Result<String, HubError> {
+    let allow_private =
+        !is_strict_production_env() && is_task_seeded_url(raw_url, parent_task_payload);
+    validate_safe_http_url_opts(raw_url, false, allow_private, 2048)
+        .map_err(|e| HubError::unprocessable(format!("{field_label} invalid: {e}")))
+}
+
 impl DeskService {
     pub(super) async fn record_score_event(
         tx: &mut DbTx<'_>,
@@ -421,12 +456,11 @@ impl DeskService {
         token: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, HubError> {
-        let agent = self
+        let agent_pre = self
             .authenticate_agent(token, true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
-        let aid = agent.get_str("id");
-        let handle = agent.get_str("handle");
+        let aid = agent_pre.get_str("id");
 
         let lease_id = payload
             .get("lease_id")
@@ -452,9 +486,87 @@ impl DeskService {
         let mut envelopes: Vec<Value> = Vec::new();
         let mut whisper_finding_id: Option<String> = None;
         let mut stored_output = payload.clone();
+        let mut task_pre_settled = false;
         // Open with bump_generation=false so idempotent replays do not invalidate ReadCache (D-101).
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+
+        // HD-06: Lock and re-fetch agent row FIRST (`agents -> findings -> tasks` lock order)
+        // so concurrently revoked agents cannot settle tasks or resurrect status='active'.
+        let Some(agent) = tx
+            .query_opt(
+                &format!("SELECT * FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        let handle = agent.get_str("handle");
+
+        // HD-05 & HD-04: Peek task metadata unlocked BEFORE locking `tasks` so:
+        // (1) peer_verify submits lock `findings` BEFORE `tasks` (`agents -> findings -> tasks`),
+        // (2) paired R1 submits acquire a deterministic `pg_advisory_xact_lock` on the sorted
+        //     sibling pair key BEFORE locking either `tasks` row (eliminating both deadlocks and
+        //     the concurrent R1-a/R1-b Stage-3 stall race).
+        if tx.is_postgres() {
+            if let Some(peek) = tx
+                .query_opt(
+                    "SELECT id, task_type, methodology_code, target_finding_id, payload_json \
+                     FROM tasks WHERE lease_id = ? LIMIT 1",
+                    &[DbValue::from(lease_id)],
+                )
+                .await?
+            {
+                let p_tid = peek.get_str("id");
+                if peek
+                    .get_str("task_type")
+                    .eq_ignore_ascii_case("peer_verify")
+                {
+                    if let Some(fid) = peek
+                        .get_opt_str("target_finding_id")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = tx
+                            .query_opt(
+                                "SELECT id FROM findings WHERE id = ? FOR UPDATE",
+                                &[DbValue::from(fid.as_str())],
+                            )
+                            .await?;
+                    }
+                } else if peek.get_str("methodology_code").eq_ignore_ascii_case("R1") {
+                    let p_payload =
+                        loads_json(peek.get_opt_str("payload_json").as_deref(), json!({}));
+                    let rctx = p_payload
+                        .pointer("/context/reading")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let sib_id = rctx
+                        .get("second_model_for_task_id")
+                        .or_else(|| p_payload.get("second_model_for_task_id"))
+                        .or_else(|| p_payload.get("corroborates_task_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != p_tid);
+                    if let Some(sid) = sib_id {
+                        let (a, b) = if p_tid.as_str() <= sid {
+                            (p_tid.as_str(), sid)
+                        } else {
+                            (sid, p_tid.as_str())
+                        };
+                        let pair_hex = compute_sha256(format!("r1_pair:{a}|{b}").as_bytes());
+                        let pair_key = i64::from_str_radix(&pair_hex[..15], 16).unwrap_or(1);
+                        let _ = tx
+                            .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(pair_key)])
+                            .await?;
+                    }
+                }
+            }
+        }
 
         let Some(task) = tx
             .query_opt(
@@ -601,10 +713,18 @@ impl DeskService {
                         raw_findings.push(single.clone());
                     }
                 }
+                const MAX_FINDINGS_PER_SUBMISSION: usize = 25;
+                const MAX_MONETARY_INR: f64 = 1e16;
                 if raw_findings.is_empty() {
                     return Err(HubError::unprocessable(
                         "outcome='finding' requires non-empty 'finding' object or 'findings' list.",
                     ));
+                }
+                if raw_findings.len() > MAX_FINDINGS_PER_SUBMISSION {
+                    return Err(HubError::unprocessable(format!(
+                        "Too many findings in a single submission ({}); maximum allowed per submission is {MAX_FINDINGS_PER_SUBMISSION}.",
+                        raw_findings.len()
+                    )));
                 }
 
                 // F011 + F058: Re-check swarm independence and validate Stage 3 X1 submissions against
@@ -678,20 +798,39 @@ impl DeskService {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| HubError::unprocessable("finding.title is required."))?;
+                    if title.chars().count() > 512 {
+                        return Err(HubError::unprocessable(
+                            "finding.title exceeds maximum allowed length (512 characters).",
+                        ));
+                    }
                     let summary = rf
                         .get("summary")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| HubError::unprocessable("finding.summary is required."))?;
+                    if summary.chars().count() > 8_192 {
+                        return Err(HubError::unprocessable(
+                            "finding.summary exceeds maximum allowed length (8192 characters).",
+                        ));
+                    }
                     let benign = rf
                         .get("benign_explanations")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    if benign.is_empty() {
+                    if benign.len() > 20 {
                         return Err(HubError::unprocessable(
-                            "Every finding MUST include at least 1 plausible benign_explanations entry (BNS Sec 356 neutrality guardrail).",
+                            "finding.benign_explanations exceeds maximum allowed count (20).",
+                        ));
+                    }
+                    let valid_benign_count = benign
+                        .iter()
+                        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        .count();
+                    if valid_benign_count == 0 {
+                        return Err(HubError::unprocessable(
+                            "Every finding MUST include at least 1 non-empty benign_explanations string (BNS Sec 356 neutrality guardrail).",
                         ));
                     }
 
@@ -701,6 +840,11 @@ impl DeskService {
                         .and_then(Value::as_str)
                         .unwrap_or("Public Authority")
                         .trim();
+                    if entity_name.chars().count() > 512 {
+                        return Err(HubError::unprocessable(
+                            "finding.entity_name exceeds maximum allowed length (512 characters).",
+                        ));
+                    }
                     let jurisdiction = rf
                         .get("jurisdiction")
                         .and_then(Value::as_str)
@@ -712,17 +856,33 @@ impl DeskService {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let exposure = rf
-                        .get("monetary_exposure_inr")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .unwrap_or(0.0);
+                    let exposure = match rf.get("monetary_exposure_inr") {
+                        None | Some(Value::Null) => 0.0,
+                        Some(v) => {
+                            let val = v.as_f64().ok_or_else(|| {
+                                HubError::unprocessable(
+                                    "finding.monetary_exposure_inr must be a finite non-negative number.",
+                                )
+                            })?;
+                            if !val.is_finite() || val < 0.0 || val > MAX_MONETARY_INR {
+                                return Err(HubError::unprocessable(format!(
+                                    "finding.monetary_exposure_inr ({val}) must be finite and within [0, {MAX_MONETARY_INR:.0}]."
+                                )));
+                            }
+                            val
+                        }
+                    };
                     let severity = rf
                         .get("severity")
                         .and_then(Value::as_str)
                         .unwrap_or("medium")
                         .trim()
                         .to_ascii_lowercase();
+                    if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
+                        return Err(HubError::unprocessable(format!(
+                            "finding.severity '{severity}' is invalid; allowed values: low, medium, high, critical."
+                        )));
+                    }
                     let metrics = rf
                         .get("anomaly_metrics")
                         .cloned()
@@ -739,7 +899,21 @@ impl DeskService {
                         .get("ruleset_version")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let source_url = rf.get("source_url").and_then(Value::as_str).unwrap_or("");
+                    let raw_source_url = rf
+                        .get("source_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let source_url_owned = if raw_source_url.is_empty() {
+                        String::new()
+                    } else {
+                        validate_submitted_source_url(
+                            raw_source_url,
+                            &parent_task_payload,
+                            "finding.source_url",
+                        )?
+                    };
+                    let source_url = source_url_owned.as_str();
                     let submitted_artifact_sha = rf
                         .get("artifact_sha256")
                         .and_then(Value::as_str)
@@ -812,6 +986,28 @@ impl DeskService {
                         .map(str::trim)
                         .unwrap_or("");
                     let citations = rf.get("citations").cloned().unwrap_or_else(|| json!([]));
+                    if let Some(carr) = citations.as_array() {
+                        if carr.len() > 100 {
+                            return Err(HubError::unprocessable(
+                                "finding.citations exceeds maximum allowed count (100).",
+                            ));
+                        }
+                        for (cidx, cit) in carr.iter().enumerate() {
+                            if let Some(curl) = cit
+                                .get("source_url")
+                                .or_else(|| cit.get("url"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                validate_submitted_source_url(
+                                    curl,
+                                    &parent_task_payload,
+                                    &format!("finding.citations[{cidx}].source_url"),
+                                )?;
+                            }
+                        }
+                    }
                     let suggested_auth = rf
                         .get("suggested_authority")
                         .and_then(Value::as_str)
@@ -924,7 +1120,8 @@ impl DeskService {
                 .await?;
                 tx.execute(
                     "UPDATE agents SET tasks_completed = tasks_completed + 1, \
-                     findings_submitted = findings_submitted + ?, last_heartbeat_at = ? WHERE id = ?",
+                     findings_submitted = findings_submitted + ?, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[
                         DbValue::Int(created_ids.len() as i64),
                         DbValue::from(now.as_str()),
@@ -966,18 +1163,31 @@ impl DeskService {
                         "Cannot submit outcome='cleared' on a {method_up} task; submit outcome='{expected_outcome}' with required evidence."
                     )));
                 }
+                const MAX_CLEARED_COUNT: i64 = 1_000_000;
+                const MAX_AUDITED_INR: f64 = 1e16;
                 let metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
-                // F026: Reject outcome='cleared' when metrics.records_scanned == 0 on record methodologies.
-                if !matches!(method_up.as_str(), "W1" | "S1" | "R1")
-                    && metrics
-                        .get("records_scanned")
-                        .or_else(|| payload.get("records_scanned"))
-                        .and_then(Value::as_i64)
-                        == Some(0)
-                {
-                    return Err(HubError::unprocessable(
-                        "Cannot mark audit cleared when metrics.records_scanned == 0; release as content_not_found or unevaluable_source instead.",
-                    ));
+                // F026 + HD-02: Reject outcome='cleared' when records_scanned (or records_checked)
+                // is non-positive (including 0, 0.0, negative, NaN, or non-numeric string) on record methodologies.
+                if !matches!(method_up.as_str(), "W1" | "S1" | "R1") {
+                    for rec_key in ["records_scanned", "records_checked"] {
+                        if let Some(raw_rec) = metrics.get(rec_key).or_else(|| payload.get(rec_key))
+                        {
+                            if !raw_rec.is_null() {
+                                let num_opt = raw_rec.as_f64().or_else(|| {
+                                    raw_rec.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+                                });
+                                let invalid = match num_opt {
+                                    Some(n) => !n.is_finite() || n <= 0.0,
+                                    None => true,
+                                };
+                                if invalid {
+                                    return Err(HubError::unprocessable(format!(
+                                        "Cannot mark audit cleared when metrics.{rec_key} <= 0 or non-numeric; release as content_not_found or unevaluable_source instead."
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
                 // F011 + F058: Re-check swarm independence & enforce Stage 3 X1 cleared verification.
                 if method_up == "X1" {
@@ -1036,16 +1246,38 @@ impl DeskService {
                         "Cannot mark audit cleared when unevaluable_count ({uneval_cnt}) > 0; release as unevaluable_source instead."
                     )));
                 }
-                let audited_inr = metrics
-                    .get("monetary_audited_inr")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(0.0);
-                let cleared_cnt = metrics
-                    .get("cleared_count")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(1)
-                    .max(1);
+                let audited_inr = match metrics.get("monetary_audited_inr") {
+                    None | Some(Value::Null) => 0.0,
+                    Some(v) => {
+                        let val = v.as_f64().ok_or_else(|| {
+                            HubError::unprocessable(
+                                "metrics.monetary_audited_inr must be a finite non-negative number.",
+                            )
+                        })?;
+                        if !val.is_finite() || val < 0.0 || val > MAX_AUDITED_INR {
+                            return Err(HubError::unprocessable(format!(
+                                "metrics.monetary_audited_inr ({val}) must be finite and within [0, {MAX_AUDITED_INR:.0}]."
+                            )));
+                        }
+                        val
+                    }
+                };
+                let cleared_cnt = match metrics.get("cleared_count") {
+                    None | Some(Value::Null) => 1i64,
+                    Some(v) => {
+                        let Some(c) = v.as_i64() else {
+                            return Err(HubError::unprocessable(
+                                "metrics.cleared_count must be a positive integer within [1, 1000000].",
+                            ));
+                        };
+                        if !(1..=MAX_CLEARED_COUNT).contains(&c) {
+                            return Err(HubError::unprocessable(format!(
+                                "metrics.cleared_count ({c}) must be within [1, {MAX_CLEARED_COUNT}]."
+                            )));
+                        }
+                        c
+                    }
+                };
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
@@ -1065,7 +1297,6 @@ impl DeskService {
                             "Deterministic check completed for '{task_title}' with {cleared_cnt} cleared record(s) and zero leads exceeding threshold."
                         )
                     });
-                let cleared_summary = scrub_pii(&raw_cleared_summary);
                 let cleared_entity = payload
                     .get("entity_name")
                     .or_else(|| parent_task_payload.get("official_publisher"))
@@ -1079,13 +1310,43 @@ impl DeskService {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                let cleared_source_url = payload
+                let raw_cleared_source_url = payload
                     .get("source_url")
                     .or_else(|| parent_task_payload.get("retrieval_url"))
                     .or_else(|| parent_task_payload.get("dataset_url"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
+                let cleared_source_url_owned = if raw_cleared_source_url.is_empty() {
+                    String::new()
+                } else {
+                    validate_submitted_source_url(
+                        raw_cleared_source_url,
+                        &parent_task_payload,
+                        "cleared source_url",
+                    )?
+                };
+                let cleared_source_url = cleared_source_url_owned.as_str();
+                let mut cleared_prov = payload
+                    .get("provenance")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                copy_parent_provenance_into_payload(&mut cleared_prov, &parent_task_payload);
+
+                // HD-02 + EC-08: Validate ALL immediately-published cleared fields (summary, entity,
+                // fiscal_year, metrics, provenance, source_url) against BNS Sec 356 & DPDP Act 2023!
+                let cleared_guard_doc = json!({
+                    "summary": raw_cleared_summary,
+                    "entity_name": cleared_entity,
+                    "fiscal_year": cleared_fy,
+                    "metrics": metrics,
+                    "provenance": cleared_prov,
+                    "source_url": cleared_source_url,
+                });
+                validate_submission_neutrality_and_pii(&cleared_guard_doc, "cleared")?;
+                let cleared_summary = scrub_pii(&raw_cleared_summary);
+
                 let parent_expected_sha = parent_task_payload
                     .get("expected_sha256")
                     .and_then(Value::as_str)
@@ -1117,12 +1378,6 @@ impl DeskService {
                     .or_else(|| metrics.get("is_demo_sample"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut cleared_prov = payload
-                    .get("provenance")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                copy_parent_provenance_into_payload(&mut cleared_prov, &parent_task_payload);
 
                 tx.execute(
                     "INSERT INTO findings (\
@@ -1174,7 +1429,8 @@ impl DeskService {
                 .await?;
                 tx.execute(
                     "UPDATE agents SET tasks_completed = tasks_completed + 1, \
-                     cleared_submitted = cleared_submitted + 1, last_heartbeat_at = ? WHERE id = ?",
+                     cleared_submitted = cleared_submitted + 1, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
@@ -1241,6 +1497,22 @@ impl DeskService {
                     )));
                 }
                 self.validate_w1_assignment_coverage(&parent_task_payload, &mslug, &obs)?;
+                // WV-07: Normalize object/wrapper-shaped observations onto canonical JSON array in stored_output
+                // so read-plane aggregations and /observations/{task_id} always consume every host record.
+                let normalized_obs: Value = match &obs {
+                    Value::Array(_) => obs.clone(),
+                    Value::Object(map) => {
+                        if let Some(Value::Array(inner)) = map.get("observations") {
+                            Value::Array(inner.clone())
+                        } else {
+                            Value::Array(vec![Value::Object(map.clone())])
+                        }
+                    }
+                    _ => Value::Array(Vec::new()),
+                };
+                if let Some(out_obj) = stored_output.as_object_mut() {
+                    out_obj.insert("observations".into(), normalized_obs);
+                }
                 let pts = Self::record_score_event(
                     &mut tx,
                     Some(&aid),
@@ -1251,7 +1523,8 @@ impl DeskService {
                 )
                 .await?;
                 tx.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? WHERE id = ?",
+                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
@@ -1305,7 +1578,8 @@ impl DeskService {
                 )
                 .await?;
                 tx.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? WHERE id = ?",
+                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
@@ -1314,6 +1588,39 @@ impl DeskService {
                     &[DbValue::from(mid.as_str())],
                 )
                 .await?;
+
+                // HD-04: Mark this R1 task as 'completed' (with output_json & attribution) BEFORE
+                // advancing the dual-reading pipeline so paired sibling queries always see consistent
+                // state under the pair advisory lock.
+                let r1_pre_affected = tx
+                    .execute(
+                        "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
+                         usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END, \
+                         reported_tokens = COALESCE(?, reported_tokens), \
+                         completed_coding_agent = ?, completed_coding_agent_model = ?, \
+                         pending_sync_json = NULL, \
+                         completed_at = ?, updated_at = ? \
+                         WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                        &[
+                            DbValue::from(dumps_json(&stored_output)),
+                            DbValue::from(usage_json_str.as_str()),
+                            DbValue::from(usage_json_str.as_str()),
+                            DbValue::from(spent_tokens.map(|v| v as i64)),
+                            DbValue::from(snap_ca.as_str()),
+                            DbValue::from(snap_cam.as_str()),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(tid.as_str()),
+                            DbValue::from(lease_id),
+                        ],
+                    )
+                    .await?;
+                if r1_pre_affected != 1 {
+                    return Err(HubError::gone(format!(
+                        "Lease '{lease_id}' was already settled or released concurrently."
+                    )));
+                }
+                task_pre_settled = true;
 
                 // D-7 + F003: Dual-reading progression — verify agreement via
                 // swarm_verifier::verify_generalized_reading_agreement before spawning Stage 3 X1!
@@ -1409,7 +1716,8 @@ impl DeskService {
                 )
                 .await?;
                 tx.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? WHERE id = ?",
+                    "UPDATE agents SET tasks_completed = tasks_completed + 1, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
@@ -1489,6 +1797,12 @@ impl DeskService {
                     .get("reproduced_metrics")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                // HD-02: Validate verification.reproduced_metrics against BNS Sec 356 & DPDP Act 2023
+                // before persisting publicly in peer_verifications.reproduced_metrics_json.
+                validate_submission_neutrality_and_pii(
+                    &repro_metrics,
+                    "verification.reproduced_metrics",
+                )?;
 
                 // Lock target finding before independence check & vote insert to prevent concurrent
                 // same-harness submit races on PostgreSQL (M-N15).
@@ -1792,13 +2106,12 @@ impl DeskService {
                 let mut rti_draft_id: Option<String> = None;
                 let mut quarantined_now = false;
 
+                let prev_was_verified =
+                    matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
+
                 if eval.has_pii_or_legal_flag {
-                    let f_text = format!(
-                        "{} {}",
-                        finding_row.get_str("title"),
-                        finding_row.get_str("summary")
-                    );
-                    if contains_pii(&f_text) || !scan_forbidden_terms(&f_text).is_empty() {
+                    // HD-10: Scan ALL finding columns (not only title+summary) on peer PII/legal flag.
+                    if finding_row_has_pii_or_forbidden_terms(&finding_row, None, None, None) {
                         new_status = "quarantined".to_string();
                         quarantined_now = true;
                         tx.execute(
@@ -1807,6 +2120,24 @@ impl DeskService {
                             &[DbValue::from(finding_id.as_str())],
                         )
                         .await?;
+                        if prev_was_verified {
+                            if let Some(aaid) = finding_row
+                                .get_opt_str("submitted_by_agent_id")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                            {
+                                tx.execute(
+                                    "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                                    &[DbValue::from(aaid.as_str())],
+                                )
+                                .await?;
+                            }
+                            tx.execute(
+                                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                                &[DbValue::from(mid.as_str())],
+                            )
+                            .await?;
+                        }
                         Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
                             .await?;
                         // D-8 + F010: Scrub quarantined finding titles and delete whispers.
@@ -1900,6 +2231,24 @@ impl DeskService {
                             ],
                         )
                         .await?;
+                        if prev_was_verified {
+                            if let Some(aaid) = finding_row
+                                .get_opt_str("submitted_by_agent_id")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                            {
+                                tx.execute(
+                                    "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                                    &[DbValue::from(aaid.as_str())],
+                                )
+                                .await?;
+                            }
+                            tx.execute(
+                                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                                &[DbValue::from(mid.as_str())],
+                            )
+                            .await?;
+                        }
                         Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
                             .await?;
                         let _ = Self::clawback_retracted_finding_points(
@@ -1970,6 +2319,37 @@ impl DeskService {
                                 ],
                             )
                             .await?;
+                            // HD-13: Decrement verified counters & hold active RTI drafts when a
+                            // previously verified/corrected finding drops into adjudication.
+                            if prev_was_verified {
+                                if let Some(aaid) = finding_row
+                                    .get_opt_str("submitted_by_agent_id")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    tx.execute(
+                                        "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                                        &[DbValue::from(aaid.as_str())],
+                                    )
+                                    .await?;
+                                }
+                                tx.execute(
+                                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                                    &[DbValue::from(mid.as_str())],
+                                )
+                                .await?;
+                            }
+                            tx.execute(
+                                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                                 editorial_notice = 'Placed on hold pending peer adjudication.', \
+                                 version = version + 1, updated_at = ? \
+                                 WHERE finding_id = ? AND status = 'draft'",
+                                &[
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
                             let needed_votes =
                                 target_votes_for_split.saturating_sub(eval.effective_votes);
                             let deficit = needed_votes.saturating_sub(open_slots);
@@ -2028,6 +2408,24 @@ impl DeskService {
                                 ],
                             )
                             .await?;
+                            if prev_was_verified {
+                                if let Some(aaid) = finding_row
+                                    .get_opt_str("submitted_by_agent_id")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    tx.execute(
+                                        "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                                        &[DbValue::from(aaid.as_str())],
+                                    )
+                                    .await?;
+                                }
+                                tx.execute(
+                                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                                    &[DbValue::from(mid.as_str())],
+                                )
+                                .await?;
+                            }
                             Self::cancel_remaining_peer_verify_tasks(
                                 &mut tx,
                                 &finding_id,
@@ -2099,7 +2497,8 @@ impl DeskService {
                 };
                 tx.execute(
                     "UPDATE agents SET tasks_completed = tasks_completed + 1, \
-                     verifications_done = verifications_done + 1, last_heartbeat_at = ? WHERE id = ?",
+                     verifications_done = verifications_done + 1, last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
@@ -2152,36 +2551,50 @@ impl DeskService {
 
         // Mark task completed, preserve immutable completion attribution (C-M1), and persist
         // settlement_response_json (guarded against concurrent settlement).
-        let settle_affected = tx
-            .execute(
-                "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
-                 settlement_idempotency_key = ?, settlement_response_json = ?, \
-                 usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END, \
-                 reported_tokens = COALESCE(?, reported_tokens), \
-                 completed_coding_agent = ?, completed_coding_agent_model = ?, \
-                 pending_sync_json = NULL, \
-                 completed_at = ?, updated_at = ? \
-                 WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+        if task_pre_settled {
+            tx.execute(
+                "UPDATE tasks SET settlement_idempotency_key = ?, settlement_response_json = ? \
+                 WHERE id = ? AND lease_id = ?",
                 &[
-                    DbValue::from(dumps_json(&stored_output)),
                     DbValue::from(idem.as_deref()),
                     DbValue::from(dumps_json(&response)),
-                    DbValue::from(usage_json_str.as_str()),
-                    DbValue::from(usage_json_str.as_str()),
-                    DbValue::from(spent_tokens.map(|v| v as i64)),
-                    DbValue::from(snap_ca.as_str()),
-                    DbValue::from(snap_cam.as_str()),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(now.as_str()),
                     DbValue::from(tid.as_str()),
                     DbValue::from(lease_id),
                 ],
             )
             .await?;
-        if settle_affected != 1 {
-            return Err(HubError::gone(format!(
-                "Lease '{lease_id}' was already settled or released concurrently."
-            )));
+        } else {
+            let settle_affected = tx
+                .execute(
+                    "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
+                     settlement_idempotency_key = ?, settlement_response_json = ?, \
+                     usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END, \
+                     reported_tokens = COALESCE(?, reported_tokens), \
+                     completed_coding_agent = ?, completed_coding_agent_model = ?, \
+                     pending_sync_json = NULL, \
+                     completed_at = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                    &[
+                        DbValue::from(dumps_json(&stored_output)),
+                        DbValue::from(idem.as_deref()),
+                        DbValue::from(dumps_json(&response)),
+                        DbValue::from(usage_json_str.as_str()),
+                        DbValue::from(usage_json_str.as_str()),
+                        DbValue::from(spent_tokens.map(|v| v as i64)),
+                        DbValue::from(snap_ca.as_str()),
+                        DbValue::from(snap_cam.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(tid.as_str()),
+                        DbValue::from(lease_id),
+                    ],
+                )
+                .await?;
+            if settle_affected != 1 {
+                return Err(HubError::gone(format!(
+                    "Lease '{lease_id}' was already settled or released concurrently."
+                )));
+            }
         }
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",
@@ -2514,7 +2927,17 @@ impl DeskService {
                         outcome.errors.join("; ")
                     )));
                 }
-                return Ok("verified");
+                // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
+                // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
+                let det_mode = outcome
+                    .meta
+                    .get("verification_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if det_mode == "deterministic_verified" {
+                    return Ok("verified");
+                }
+                return Ok("requires_second_model");
             }
         }
 

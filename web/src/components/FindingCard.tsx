@@ -1,7 +1,13 @@
 import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { VoteButtons } from './VoteButtons';
-import { ACTION_TAGS, FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../lib/tags';
+import {
+  ACTION_TAGS,
+  FINDING_TAGS,
+  getEditorialStatusTag,
+  getFindingTag,
+  getWorkTypeTag,
+} from '../lib/tags';
 import type { FindingItem } from '../types';
 import {
   extractAuditingGovernmentExamsMetrics,
@@ -58,11 +64,28 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       Boolean(finding.reproduction_summary?.quorum_stale) ||
       confirmCount < required);
 
-  const hasCorrections =
-    Boolean(finding.has_corrections) ||
-    Boolean(finding.editorial_status && finding.editorial_status !== 'none') ||
-    Boolean(finding.corrections && finding.corrections.length > 0);
   const isQuarantined = Boolean(finding.quarantined || finding.status === 'quarantined');
+  const rawEditorial = (finding.editorial_status || '').trim().toLowerCase();
+  const isNonCorrectedEditorial = Boolean(
+    rawEditorial && rawEditorial !== 'none' && rawEditorial !== 'corrected',
+  );
+  const editorialTag = getEditorialStatusTag(finding.editorial_status);
+  const showEditorialTag = Boolean(editorialTag && editorialTag.id !== sm.id);
+  const factualCorrections = (finding.corrections ?? []).filter((c) => {
+    const ct = (c.correction_type || '').trim().toLowerCase();
+    const es = (c.editorial_status || '').trim().toLowerCase();
+    if (ct === 'correction' || ct === 'amendment' || es === 'corrected') return true;
+    if (ct || es) return false;
+    return !isNonCorrectedEditorial;
+  });
+  const hasFactualCorrections =
+    !isQuarantined &&
+    sm.id !== 'corrected' &&
+    sm.id !== 'retracted' &&
+    sm.id !== 'withheld' &&
+    (editorialTag?.id === 'corrected' ||
+      factualCorrections.length > 0 ||
+      (!editorialTag && !isNonCorrectedEditorial && Boolean(finding.has_corrections)));
   const cardMetric = resolveFindingCardMetric(finding, FINDING_TAGS.withheld.label);
   const p7Record =
     finding.methodology_code === 'P7' && !isQuarantined
@@ -217,10 +240,15 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
               Anchor Case
             </span>
           )}
-          {hasCorrections && sm.id !== 'corrected' && (
+          {showEditorialTag && editorialTag && editorialTag.id !== 'corrected' && (
+            <span className={editorialTag.badgeClass} title={editorialTag.description}>
+              {editorialTag.label}
+            </span>
+          )}
+          {hasFactualCorrections && (
             <span className={FINDING_TAGS.corrected.badgeClass} title={FINDING_TAGS.corrected.description}>
-              {finding.corrections && finding.corrections.length > 0
-                ? `${FINDING_TAGS.corrected.label} (${finding.corrections.length})`
+              {factualCorrections.length > 0
+                ? `${FINDING_TAGS.corrected.label} (${factualCorrections.length})`
                 : FINDING_TAGS.corrected.label}
             </span>
           )}

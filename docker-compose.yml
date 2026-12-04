@@ -32,9 +32,11 @@ services:
       # Leave AIWATCHDOGS_PUBLIC_URL empty by default so Hub respects Caddy's Host header
       # (e.g., https://aiwatchdogs.in) instead of hardcoding http://localhost:8000 in prod.
       AIWATCHDOGS_PUBLIC_URL: ${AIWATCHDOGS_PUBLIC_URL:-}
+      AIWATCHDOGS_PINNED_GIT_REV: ${AIWATCHDOGS_PINNED_GIT_REV:-}
       DATABASE_URL: ${DATABASE_URL:-${POSTGRES_URL:-}}
       POSTGRES_URL: ${POSTGRES_URL:-}
       AIWATCHDOGS_REQUIRE_POSTGRES: ${AIWATCHDOGS_REQUIRE_POSTGRES:-0}
+      AIWATCHDOGS_PG_MAX_CONNECTIONS: ${AIWATCHDOGS_PG_MAX_CONNECTIONS:-}
       CRON_SECRET: ${CRON_SECRET:-}
       AIWATCHDOGS_RELEASES_SECRET: ${AIWATCHDOGS_RELEASES_SECRET:-}
       # Optional release feed (data.gov.in OGD API) & release alert notifications:
@@ -53,6 +55,8 @@ services:
       AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
       AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
       AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
+      AIWATCHDOGS_ALLOW_UNSALTED_TOKENS: ${AIWATCHDOGS_ALLOW_UNSALTED_TOKENS:-0}
+      AIWATCHDOGS_REJECT_UNSALTED_TOKENS: ${AIWATCHDOGS_REJECT_UNSALTED_TOKENS:-0}
       # Trust X-Real-IP ONLY from the pinned Caddy container IP (172.28.0.250) on the backend
       # bridge network. Direct connections to 127.0.0.1:8000 arrive from the bridge gateway
       # (172.28.0.1), and dynamic backend containers are allocated from 172.28.0.0/25 (.2-.127),
@@ -60,7 +64,27 @@ services:
       # (`make docker-prod` / `docker compose --profile tls up`) where Caddy overwrites X-Real-IP.
       AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-1}
       AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.28.0.250}
+      AIWATCHDOGS_TRUST_CLOUDFLARE: ${AIWATCHDOGS_TRUST_CLOUDFLARE:-0}
       AIWATCHDOGS_ADMIN_SECRET: ${AIWATCHDOGS_ADMIN_SECRET:-}
+      # Quorum, attribution, capacity, rate-limit, SSE & feature flags:
+      AIWATCHDOGS_REQUIRE_ATTRIBUTION: ${AIWATCHDOGS_REQUIRE_ATTRIBUTION:-}
+      AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB: ${AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB:-}
+      AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM: ${AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM:-}
+      AIWATCHDOGS_MAX_BODY_BYTES: ${AIWATCHDOGS_MAX_BODY_BYTES:-}
+      AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT: ${AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT:-}
+      AIWATCHDOGS_REGISTER_RATE_LIMIT: ${AIWATCHDOGS_REGISTER_RATE_LIMIT:-}
+      AIWATCHDOGS_REGISTER_HOURLY_LIMIT: ${AIWATCHDOGS_REGISTER_HOURLY_LIMIT:-}
+      AIWATCHDOGS_READ_CACHE_TTL: ${AIWATCHDOGS_READ_CACHE_TTL:-}
+      AIWATCHDOGS_ENABLE_SSE: ${AIWATCHDOGS_ENABLE_SSE:-}
+      AIWATCHDOGS_SSE_MAX_SUBSCRIBERS: ${AIWATCHDOGS_SSE_MAX_SUBSCRIBERS:-}
+      AIWATCHDOGS_SSE_MAX_PER_CLIENT: ${AIWATCHDOGS_SSE_MAX_PER_CLIENT:-}
+      AIWATCHDOGS_SSE_AUTH_MAX_PER_CLIENT: ${AIWATCHDOGS_SSE_AUTH_MAX_PER_CLIENT:-}
+      AIWATCHDOGS_SSE_RESERVED_AUTH_SLOTS: ${AIWATCHDOGS_SSE_RESERVED_AUTH_SLOTS:-}
+      AIWATCHDOGS_SSE_MAX_OPENS_PER_MIN: ${AIWATCHDOGS_SSE_MAX_OPENS_PER_MIN:-}
+      AIWATCHDOGS_SSE_DB_POLL_SECONDS: ${AIWATCHDOGS_SSE_DB_POLL_SECONDS:-}
+      AIWATCHDOGS_SSE_REQUIRE_AUTH: ${AIWATCHDOGS_SSE_REQUIRE_AUTH:-}
+      AIWATCHDOGS_ENABLE_MCP: ${AIWATCHDOGS_ENABLE_MCP:-}
+      AIWATCHDOGS_ENABLE_DOCS: ${AIWATCHDOGS_ENABLE_DOCS:-}
     volumes:
       - aiwatchdogs_data:/app/data
     healthcheck:
@@ -70,6 +94,28 @@ services:
       start_period: 60s
       retries: 3
 
+  # One-shot volume permission initializer so Caddy runs strictly non-root (UID 1000) with zero capabilities.
+  caddy-init:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: aiwatchdogs-caddy-init
+    profiles: ["tls", "prod"]
+    restart: "no"
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: "0.25"
+    entrypoint: ["chown", "-R", "1000:1000", "/data", "/config"]
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
   # Optional automatic HTTPS reverse proxy for production deployment at aiwatchdogs.in
   # Start with: docker compose --profile tls up -d --build
   caddy:
@@ -77,6 +123,7 @@ services:
     container_name: aiwatchdogs-caddy
     profiles: ["tls", "prod"]
     restart: unless-stopped
+    user: "1000:1000"
     ports:
       - "80:80"
       - "443:443"
@@ -87,8 +134,8 @@ services:
       edge: {}
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 80
     security_opt:
       - no-new-privileges:true
     read_only: true
@@ -102,6 +149,8 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
+      caddy-init:
+        condition: service_completed_successfully
       hub:
         condition: service_healthy
     healthcheck:
@@ -139,9 +188,9 @@ services:
         while true; do
           TOKEN="$${CRON_SECRET:-$${AIWATCHDOGS_RELEASES_SECRET:-}}"
           if [ -n "$$TOKEN" ]; then
-            curl -fsS -m 55 -X POST \
-              -H "Authorization: Bearer $$TOKEN" \
-              http://hub:8000/api/releases/scan >/dev/null || echo "release-scheduler: scan request failed" >&2
+            printf 'header = "Authorization: Bearer %s"\n' "$$TOKEN" \
+              | curl -fsS -m 120 -X POST -K - \
+                http://hub:8000/api/releases/scan >/dev/null || echo "release-scheduler: scan request failed" >&2
           else
             echo "release-scheduler: CRON_SECRET and AIWATCHDOGS_RELEASES_SECRET are unset; skipping scan" >&2
           fi

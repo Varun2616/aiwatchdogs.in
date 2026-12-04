@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::{FixedOffset, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -90,13 +91,6 @@ const ASSAM_APPR_2020_THRESHOLDS: &[ThresholdRule] = &[ThresholdRule {
     rule_anchor: "Assam Public Procurement Rules 2020 / Assam e-Procurement Open Tender reference threshold (subject to Assam DFP Rules)",
 }];
 
-static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
-    )
-    .expect("valid static regex")
-});
-
 static FY_YEAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(20\d{2})").expect("valid static regex"));
 
@@ -161,9 +155,7 @@ const GENERIC_JURISDICTIONS: &[&str] = &[
 ];
 
 fn neutralize_external_text(text: &str) -> String {
-    NEUTRAL_REPLACE_RE
-        .replace_all(text, "compliance-review")
-        .into_owned()
+    sanitize_external_neutrality_text(text)
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -1870,7 +1862,9 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         for (is_central_post, rows) in partitions {
             let all_group_event_dates: Vec<NaiveDate> = if is_central_post {
-                rows.iter().filter_map(|item| item.order_dt).collect()
+                rows.iter()
+                    .filter_map(|item| item.order_dt.or(item.tender_pub_dt))
+                    .collect()
             } else {
                 rows.iter()
                     .flat_map(|item| [item.order_dt, item.tender_pub_dt])
@@ -2589,13 +2583,23 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .iter()
             .take(5)
             .map(|&(idx, rec)| {
-                let cid = first_nonempty_str(rec, &["tender_id", "contract_id", "ocid"], "None");
+                let cid = neutralize_external_text(&first_nonempty_str(
+                    rec,
+                    &["tender_id", "contract_id", "ocid"],
+                    "None",
+                ));
                 let attr = extract_m3_award_attributions(rec);
                 let snippet = if attr.entries.len() > 1 {
                     let parts: Vec<String> = attr
                         .entries
                         .iter()
-                        .map(|(v, a)| format!("{v}: INR {}", format_commas_0(*a)))
+                        .map(|(v, a)| {
+                            format!(
+                                "{}: INR {}",
+                                neutralize_external_text(v),
+                                format_commas_0(*a)
+                            )
+                        })
                         .collect();
                     format!(
                         "Contract {cid}: awards=[{}], total_award_value=INR {}",
@@ -2604,7 +2608,8 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     )
                 } else if let Some((v, a)) = attr.entries.first() {
                     format!(
-                        "Contract {cid}: vendor={v}, award_value=INR {}",
+                        "Contract {cid}: vendor={}, award_value=INR {}",
+                        neutralize_external_text(v),
                         format_commas_0(*a)
                     )
                 } else {
@@ -2723,7 +2728,7 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             severity: severity_from_exposure(exposure_inr, hhi >= 0.50 || narrow_triggered),
             anomaly_metrics: metrics,
             rule_triggered: format!(
-                "CCI Bid-Rigging Indicators & OECD Concentration Metrics ({})",
+                "CCI Competition Assessment Indicators & OECD Concentration Metrics ({})",
                 rules_hit.join("; ")
             ),
             citations,
@@ -3861,5 +3866,59 @@ mod tests {
         let m3 = run_m3(&records, &Context::new()).expect("m3 f072");
         assert!(m3.leads.is_empty());
         assert_eq!(m3.unevaluable_count, 2);
+    }
+
+    #[test]
+    fn ec04_ec15_ec18_m2_tender_pub_dt_m3_neutral_rule_and_citations() {
+        // EC-15: Central tender post-10 Jul 2024 with ONLY tender_published_date (no order_date)
+        // Value 48L hugs the revised 50L ceiling (0.96x) and must resolve the post-Jul 2024 schedule!
+        let m2_recs: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Central PWD",
+                    "item_category": "Road Repair",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "FY2024-25",
+                    "tender_id": format!("T-{i}"),
+                    "tender_published_date": format!("2024-08-0{}", i + 1),
+                    "award_value_inr": 4_800_000.0,
+                    "vendor_name": format!("Vendor {i}")
+                }))
+            })
+            .collect();
+        let m2_out = run_m2(&m2_recs, &Context::new()).expect("m2 ec15");
+        assert_eq!(m2_out.leads.len(), 1);
+        assert!(
+            m2_out.leads[0]
+                .rule_triggered
+                .contains("Jul 2024 PPD revision"),
+            "must resolve post-Jul 2024 schedule from tender_published_date: {}",
+            m2_out.leads[0].rule_triggered
+        );
+
+        // EC-04 & EC-18: M3 rule_triggered has no "Bid-Rigging" and vendor citations neutralize siphoning/colluding
+        let m3_recs: Vec<Record> = (0..5)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "State Highway Dept",
+                    "item_category": "Bitumen",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "FY2024-25",
+                    "tender_id": format!("C-{i}"),
+                    "vendor_name": "Siphoning Colluding Traders",
+                    "award_value_inr": 2_000_000.0
+                }))
+            })
+            .collect();
+        let m3_out = crate::run_engine("M3", &m3_recs, &Context::new()).expect("run_engine M3");
+        assert_eq!(m3_out.leads.len(), 1);
+        assert!(!m3_out.leads[0].rule_triggered.contains("Bid-Rigging"));
+        for c in &m3_out.leads[0].citations {
+            let ex = c.excerpt.as_deref().unwrap_or("");
+            assert!(
+                aiwatchdogs_core::safety::scan_forbidden_terms(ex).is_empty(),
+                "citation excerpt must be neutral: {ex}"
+            );
+        }
     }
 }

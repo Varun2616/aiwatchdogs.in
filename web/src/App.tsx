@@ -328,6 +328,10 @@ function AppShell() {
 
   const headSeqRef = useRef(0);
   const swarmSeqRef = useRef(0);
+  const lastHeadSuccessAtRef = useRef<number | null>(null);
+  const lastSwarmSuccessAtRef = useRef<number | null>(null);
+  const lastHeadAttemptAtRef = useRef<number | null>(null);
+  const lastSwarmAttemptAtRef = useRef<number | null>(null);
   const savedScrollRef = useRef<{ y: number; pathname: string } | null>(null);
   const prevSelectedFindingIdRef = useRef<string | number | null>(null);
 
@@ -346,12 +350,15 @@ function AppShell() {
 
   const fetchSwarmLive = useCallback(async () => {
     const reqId = ++swarmSeqRef.current;
+    lastSwarmAttemptAtRef.current = Date.now();
     try {
       const snap = await api.getSwarmLive();
       if (reqId !== swarmSeqRef.current) return;
+      const now = Date.now();
+      lastSwarmSuccessAtRef.current = now;
       setSwarmLive(snap);
       setSwarmError(null);
-      setLastSwarmSuccessAt(Date.now());
+      setLastSwarmSuccessAt(now);
     } catch (err) {
       if (reqId !== swarmSeqRef.current) return;
       setSwarmError(err instanceof Error ? err.message : 'Live swarm telemetry unavailable');
@@ -364,12 +371,15 @@ function AppShell() {
 
   const fetchHead = useCallback(async () => {
     const reqId = ++headSeqRef.current;
+    lastHeadAttemptAtRef.current = Date.now();
     try {
       const data = await api.getHead();
       if (reqId !== headSeqRef.current) return;
+      const now = Date.now();
+      lastHeadSuccessAtRef.current = now;
       setHead(data);
       setHeadError(null);
-      setLastHeadSuccessAt(Date.now());
+      setLastHeadSuccessAt(now);
       setLiveWhispers((prev) => mergeWhispersNewestFirst(prev, data.whispers, 40));
     } catch (err) {
       if (reqId !== headSeqRef.current) return;
@@ -436,20 +446,31 @@ function AppShell() {
     [cleanPath, hash, navigate, pathname, search, selectedFindingId],
   );
 
-  // CDN-cached periodic refresh while visible on live routes (zero open SSE DB pollers)
+  // CDN-cached periodic refresh while visible on live routes (zero open SSE DB pollers).
+  // Also triggers an immediate refresh on route revisit or tab resume when data is >= 45s stale.
   useEffect(() => {
-    if (!needsLiveUpdates) return;
+    if (!needsLiveUpdates || !tabVisible) return;
+    const now = Date.now();
+    const swarmRefTs = lastSwarmSuccessAtRef.current ?? lastSwarmAttemptAtRef.current;
+    if (swarmRefTs != null && now - swarmRefTs >= 45_000) {
+      void fetchSwarmLive();
+    }
+    const headThreshold = lastHeadSuccessAtRef.current != null ? 90_000 : 45_000;
+    const headRefTs = lastHeadSuccessAtRef.current ?? lastHeadAttemptAtRef.current;
+    if (headRefTs != null && now - headRefTs >= headThreshold) {
+      void fetchHead();
+    }
     let ticks = 0;
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       ticks += 1;
-      fetchSwarmLive();
+      void fetchSwarmLive();
       if (ticks % 2 === 0) {
-        fetchHead();
+        void fetchHead();
       }
     }, 45_000);
     return () => window.clearInterval(interval);
-  }, [needsLiveUpdates, fetchSwarmLive, fetchHead]);
+  }, [needsLiveUpdates, tabVisible, fetchSwarmLive, fetchHead]);
 
   const sseStatus: SseStatus = computePollLiveStatus({
     needsLiveUpdates,

@@ -356,8 +356,7 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
     region: raw.region ? String(raw.region) : 'IN',
     status: raw.status ? String(raw.status) : 'active',
     is_active: raw.is_active !== undefined ? Boolean(raw.is_active) : raw.status === 'active',
-    heartbeat_age_seconds:
-      raw.heartbeat_age_seconds !== undefined ? Number(raw.heartbeat_age_seconds) : undefined,
+    heartbeat_age_seconds: optNum(raw.heartbeat_age_seconds) ?? undefined,
     last_heartbeat: String(raw.last_heartbeat_at || raw.last_heartbeat || raw.joined_at || ''),
     last_check_at: optStr(raw.last_check_at) ?? undefined,
     joined_at: String(raw.joined_at || ''),
@@ -466,6 +465,9 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
 }
 
 function normalizeCorrection(raw: Record<string, unknown>): FindingCorrection {
+  const evidenceUrls = asArray<unknown>(raw.evidence_urls)
+    .map((u) => optStr(u))
+    .filter((u): u is string => Boolean(u));
   return {
     id: raw.id as string | number | undefined,
     created_at: optStr(raw.created_at ?? raw.recorded_at ?? raw.timestamp) ?? undefined,
@@ -477,6 +479,8 @@ function normalizeCorrection(raw: Record<string, unknown>): FindingCorrection {
     summary: String(raw.summary || raw.reason || raw.note || raw.description || 'Editorial review notice recorded.'),
     source_discrepancy: optStr(raw.details ?? raw.source_discrepancy ?? raw.discrepancy) ?? undefined,
     source_evidence_url: optStr(raw.source_evidence_url) ?? undefined,
+    secondary_evidence_url: optStr(raw.secondary_evidence_url) ?? undefined,
+    evidence_urls: evidenceUrls.length > 0 ? evidenceUrls : undefined,
     rti_notice: optStr(raw.rti_notice ?? raw.rti_impact) ?? undefined,
   };
 }
@@ -614,6 +618,15 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
 
   const rawEditorial = optStr(raw.editorial_status);
   const editorialStatus = rawEditorial && rawEditorial !== 'none' ? rawEditorial : null;
+  const normalizedEditorial = editorialStatus ? editorialStatus.toLowerCase() : null;
+  const isNonCorrectedEditorial = Boolean(
+    normalizedEditorial && normalizedEditorial !== 'corrected',
+  );
+  const hasExplicitFactualCorrection = corrections.some((c) => {
+    const ct = (c.correction_type || '').trim().toLowerCase();
+    const es = (c.editorial_status || '').trim().toLowerCase();
+    return ct === 'correction' || ct === 'amendment' || es === 'corrected';
+  });
   const repro = asRecord(raw.reproduction_summary);
   const reproSummary =
     repro.computational_confirm_count !== undefined || repro.editorial_review_count !== undefined
@@ -643,8 +656,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     fiscal_year: String(raw.fiscal_year || 'Unrecorded'),
     fiscal_year_start: optStr(raw.fiscal_year_start),
     fiscal_year_end: optStr(raw.fiscal_year_end),
-    monetary_exposure_inr:
-      raw.monetary_exposure_inr != null ? Number(raw.monetary_exposure_inr) : null,
+    monetary_exposure_inr: optNum(raw.monetary_exposure_inr),
     amount_label: optStr(raw.amount_label ?? raw.amount_type),
     severity: String(raw.severity || 'medium'),
     status: statusStr,
@@ -652,7 +664,13 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     quarantined,
     quarantine_reason: optStr(raw.quarantine_notice ?? raw.quarantine_reason),
     correction_count: optNum(raw.correction_count) ?? corrections.length,
-    has_corrections: Boolean(raw.has_corrections || corrections.length > 0 || editorialStatus),
+    has_corrections: Boolean(
+      normalizedEditorial === 'corrected' ||
+        hasExplicitFactualCorrection ||
+        (!quarantined &&
+          !isNonCorrectedEditorial &&
+          (Boolean(raw.has_corrections) || corrections.length > 0)),
+    ),
     corrections,
     reproduction_summary: reproSummary,
     rule_triggered: String(raw.rule_triggered || ''),
@@ -707,13 +725,10 @@ export function normalizeRung(raw: Record<string, unknown>): MissionRung {
 }
 
 export function normalizeMission(raw: Record<string, unknown>): MissionItem {
-  const monetaryInr = Number(raw.monetary_audited_inr ?? 0);
+  const monetaryInr = optNum(raw.monetary_audited_inr) ?? 0;
   const monetaryCr =
-    raw.monetary_audited_inr_cr !== undefined
-      ? Number(raw.monetary_audited_inr_cr)
-      : monetaryInr > 0
-        ? monetaryInr / 1e7
-        : undefined;
+    optNum(raw.monetary_audited_inr_cr) ??
+    (monetaryInr > 0 ? monetaryInr / 1e7 : undefined);
   const workloadCr = optNum(raw.scan_workload_inr_crore ?? raw.scan_workload_inr_cr) ?? monetaryCr;
   const uniqueCr = optNum(raw.unique_coverage_inr_crore ?? raw.unique_coverage_inr_cr);
   const slug = String(raw.slug || '');
@@ -740,12 +755,12 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     priority: Number(raw.priority ?? 1),
     total_tasks: Number(raw.total_tasks ?? 0),
     completed_tasks: Number(raw.completed_tasks ?? 0),
-    claimed_tasks: raw.claimed_tasks !== undefined ? Number(raw.claimed_tasks) : undefined,
-    queued_tasks: raw.queued_tasks !== undefined ? Number(raw.queued_tasks) : undefined,
+    claimed_tasks: optNum(raw.claimed_tasks) ?? undefined,
+    queued_tasks: optNum(raw.queued_tasks) ?? undefined,
     peer_checks_total: optNum(raw.peer_checks_total) ?? undefined,
     peer_checks_done: optNum(raw.peer_checks_done) ?? undefined,
     peer_checks_open: optNum(raw.peer_checks_open) ?? undefined,
-    progress_pct: raw.progress_pct !== undefined ? Number(raw.progress_pct) : undefined,
+    progress_pct: optNum(raw.progress_pct) ?? undefined,
     reviews_required: optNum(raw.reviews_required) ?? undefined,
     reviews_done: optNum(raw.reviews_done) ?? undefined,
     reviews_remaining: optNum(raw.reviews_remaining) ?? undefined,
@@ -759,7 +774,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     has_reviews_remaining:
       raw.has_reviews_remaining !== undefined ? Boolean(raw.has_reviews_remaining) : undefined,
     verified_findings_count: Number(raw.verified_findings_count ?? 0),
-    peer_review_count: raw.peer_review_count !== undefined ? Number(raw.peer_review_count) : undefined,
+    peer_review_count: optNum(raw.peer_review_count) ?? undefined,
     cleared_count: Number(raw.cleared_findings_count ?? raw.cleared_count ?? 0),
     cleared_tasks_count: optNum(raw.cleared_scans_count ?? raw.cleared_tasks_count) ?? undefined,
     unevaluable_groups_count: optNum(raw.unevaluable_count ?? raw.unevaluable_groups_count) ?? undefined,
@@ -1090,8 +1105,7 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
     actor: raw.actor ? String(raw.actor) : null,
     methodology_code: raw.methodology_code ? String(raw.methodology_code) : undefined,
     finding_id: (raw.finding_id ?? null) as string | number | null,
-    monetary_exposure_inr_cr:
-      raw.monetary_exposure_inr_cr !== undefined ? Number(raw.monetary_exposure_inr_cr) : undefined,
+    monetary_exposure_inr_cr: optNum(raw.monetary_exposure_inr_cr) ?? undefined,
     is_demo_sample: Boolean(raw.is_demo_sample),
   };
 }
@@ -1541,7 +1555,7 @@ export const api = {
         coding_agent_model: optStr(m.coding_agent_model) ?? undefined,
         agents: Number(m.agents ?? m.agent_count ?? m.count ?? 0),
         tasks: Number(m.tasks ?? m.tasks_completed ?? 0),
-        share_pct: m.share_pct !== undefined ? Number(m.share_pct) : undefined,
+        share_pct: optNum(m.share_pct) ?? undefined,
       })),
       model_breakdown_total_tasks: optNum(raw.model_breakdown_total_tasks) ?? undefined,
       model_breakdown_total_agents: optNum(raw.model_breakdown_total_agents) ?? undefined,
@@ -1644,14 +1658,18 @@ export const api = {
         peer_verify_open: optNum(p.peer_verify_open) ?? undefined,
         findings_verified: Number(p.findings_verified ?? 0),
         findings_in_review: Number(p.findings_in_review ?? 0),
+        findings_cleared: optNum(p.findings_cleared) ?? undefined,
       },
     };
   },
 
   async getContributors(
     window: 'all' | 'week' | 'today' | 'hour' = 'all',
+    options?: { signal?: AbortSignal },
   ): Promise<AgentRecord[]> {
-    const raw = await fetchJson<unknown>(`/api/contributors?window=${window}`);
+    const raw = await fetchJson<unknown>(`/api/contributors?window=${window}`, {
+      signal: options?.signal,
+    });
     const list = Array.isArray(raw)
       ? raw
       : asArray<Record<string, unknown>>(
@@ -1715,13 +1733,26 @@ export const api = {
       task_id: optStr(item.task_id),
       task_status: optStr(item.task_status),
     }));
+    const feeds: ReleaseFeedStatus[] = asArray<Record<string, unknown>>(raw.feeds).map((f) => ({
+      id: String(f.id ?? ''),
+      name: String(f.name ?? ''),
+      publisher: String(f.publisher ?? ''),
+      category: String(f.category ?? ''),
+      source_url: String(f.source_url ?? ''),
+      enabled: Boolean(f.enabled ?? f.configured),
+      last_checked_at: optStr(f.last_checked_at),
+      last_ok_at: optStr(f.last_ok_at),
+      last_error: optStr(f.last_error),
+      last_new_count: optNum(f.last_new_count) ?? 0,
+      total_items: optNum(f.total_items) ?? 0,
+    }));
     return {
       items,
       total: Number(raw.total ?? 0),
       limit: Number(raw.limit ?? params.limit ?? 50),
       offset: Number(raw.offset ?? params.offset ?? 0),
       categories: asArray<ReleasesResponse['categories'][number]>(raw.categories),
-      feeds: asArray<ReleaseFeedStatus>(raw.feeds),
+      feeds,
     };
   },
 
@@ -2062,6 +2093,7 @@ export function deriveLiveSwarmSnapshot(
       peer_verify_open: missionsPeerVerifyOpen > 0 ? missionsPeerVerifyOpen : undefined,
       findings_verified: stats?.findings_verified ?? 0,
       findings_in_review: stats?.findings_peer_review ?? 0,
+      findings_cleared: stats?.findings_cleared,
     },
   };
 }

@@ -99,7 +99,11 @@
   color: var(--ink);
   border-color: var(--ink);
   background: var(--sunk);
-  outline: none;
+}
+
+.av-toggle--compact:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
 }
 
 .av-toggle-inline-label {
@@ -284,7 +288,11 @@
 .av-raw-exit:focus-visible {
   color: var(--x-000000);
   border-color: var(--x-000000);
-  outline: none;
+}
+
+.av-raw-exit:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
 }
 
 @media print {

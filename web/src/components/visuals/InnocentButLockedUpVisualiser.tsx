@@ -30,6 +30,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  resolveMissionDataUrl,
 } from './shared';
 import {
   P10_METHOD_URL,
@@ -110,13 +111,21 @@ export function InnocentButLockedUpVisualiser({
 
   const states = safeArr<VisualInnocentButLockedUpState>(p10?.states);
   const topCourts = safeArr<VisualInnocentButLockedUpCourt>(p10?.top_courts);
+  const isCourtsTruncated = courtsCovered > topCourts.length && topCourts.length > 0;
   const topPrisons = safeArr(p10?.top_prisons);
+  const visiblePrisons = topPrisons.slice(0, P10_INITIAL_PRISONS);
+  const isPrisonsTruncated =
+    prisonsNamed > visiblePrisons.length && visiblePrisons.length > 0;
   const topLeads = safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads);
   const anchorCase = p10?.anchor_case ?? null;
-  const documentsUrl =
-    safeInternalPath(p10?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p10?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p10?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p10?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
 
   const portals = useMemo(
     () => p10NormalizePortals(p10?.by_portal_category),
@@ -940,7 +949,12 @@ export function InnocentButLockedUpVisualiser({
           <h3>
             Courts &amp; statutory bodies covered ({fmtCount(filteredCourts.length)}
             {filteredCourts.length !== topCourts.length
-              ? ` of ${fmtCount(topCourts.length)}`
+              ? ` of ${isCourtsTruncated ? 'top ' : ''}${fmtCount(topCourts.length)}`
+              : isCourtsTruncated
+                ? ` of ${fmtCount(courtsCovered)}`
+                : ''}
+            {isCourtsTruncated && filteredCourts.length !== topCourts.length
+              ? ` · ${fmtCount(courtsCovered)} total`
               : ''}
             )
           </h3>
@@ -1052,6 +1066,9 @@ export function InnocentButLockedUpVisualiser({
             ) : (
               <div className="pv-empty-box">
                 No courts or statutory bodies match the current filter combination.
+                {isCourtsTruncated
+                  ? ` Only the top ${fmtCount(topCourts.length)} of ${fmtCount(courtsCovered)} courts are loaded in this summary; search the task table below for all courts in this State/UT.`
+                  : ''}
               </div>
             )}
 
@@ -1079,10 +1096,16 @@ export function InnocentButLockedUpVisualiser({
         )}
 
         {/* Named Prisons / Custody Facilities Strip */}
-        {topPrisons.length > 0 ? (
+        {visiblePrisons.length > 0 ? (
           <div className="pv-p10-prisons-strip" aria-label="Named prisons and custody facilities">
-            <span className="pv-p7-jur-label">Named prisons &amp; custody facilities:</span>
-            {topPrisons.slice(0, P10_INITIAL_PRISONS).map((pr) => (
+            <span className="pv-p7-jur-label">
+              Named prisons &amp; custody facilities
+              {isPrisonsTruncated
+                ? ` (top ${fmtCount(visiblePrisons.length)} of ${fmtCount(prisonsNamed)})`
+                : ''}
+              :
+            </span>
+            {visiblePrisons.map((pr) => (
               <button
                 key={`${pr.prison_name}-${pr.state_ut || ''}`}
                 type="button"

@@ -463,14 +463,15 @@ impl DeskService {
             true
         } else if prev_quar {
             if params.clear_quarantine {
-                let check_title = clean_updated_title
-                    .clone()
-                    .unwrap_or_else(|| row.get_str("title"));
-                let check_summary = clean_updated_summary
-                    .clone()
-                    .unwrap_or_else(|| row.get_str("summary"));
-                let text = format!("{check_title} {check_summary}");
-                if contains_pii(&text) || !scan_forbidden_terms(&text).is_empty() {
+                // HD-10: Scan ALL finding columns (including updated title/summary/metrics if provided),
+                // not just title+summary, before permitting un-quarantine.
+                let check_metrics_str = clean_updated_metrics.as_ref().map(dumps_json);
+                if finding_row_has_pii_or_forbidden_terms(
+                    &row,
+                    clean_updated_title.as_deref(),
+                    clean_updated_summary.as_deref(),
+                    check_metrics_str.as_deref(),
+                ) {
                     return Err(HubError::conflict(
                         "Cannot un-quarantine finding while stored content fails privacy/neutrality checks.",
                     ));
@@ -527,22 +528,30 @@ impl DeskService {
                     }
                     merged.insert(k.clone(), v.clone());
                 }
-                // F006: Recompute or prune stale UB1 derived keys (`revised_cut`, `rows_added`)
-                // when revised headline figures replace prior ones without re-supplying derived values.
+                // F006 + IO-06: Recompute or prune stale UB1 derived keys (`revised_cut`,
+                // `revised_cut_pct`, `rows_added`) when revised headline figures replace prior
+                // ones, decoupling `revised_cut_pct` recomputation from `!upd_obj.contains_key("revised_cut")`.
                 if is_ub1 && updated_ub1_figures {
                     if !upd_obj.contains_key("rows_added") {
                         merged.remove("rows_added");
                     }
-                    if updated_ub1_cut_inputs && !upd_obj.contains_key("revised_cut") {
+                    if updated_ub1_cut_inputs {
                         let be = merged.get("budget_estimate").and_then(Value::as_f64);
                         let re = merged.get("revised_estimate").and_then(Value::as_f64);
                         match (be, re) {
                             (Some(b), Some(r)) if b.is_finite() && r.is_finite() => {
-                                let cut = ((b - r) * 100.0).round() / 100.0;
-                                merged.insert("revised_cut".into(), json!(cut));
-                                if merged.contains_key("revised_cut_pct")
-                                    && !upd_obj.contains_key("revised_cut_pct")
-                                {
+                                let cut = if upd_obj.contains_key("revised_cut") {
+                                    merged
+                                        .get("revised_cut")
+                                        .and_then(Value::as_f64)
+                                        .filter(|v| v.is_finite())
+                                        .unwrap_or_else(|| ((b - r) * 100.0).round() / 100.0)
+                                } else {
+                                    let c = ((b - r) * 100.0).round() / 100.0;
+                                    merged.insert("revised_cut".into(), json!(c));
+                                    c
+                                };
+                                if !upd_obj.contains_key("revised_cut_pct") {
                                     if b > 0.0 {
                                         let cut_pct = (((cut / b) * 100.0) * 100.0).round() / 100.0;
                                         merged.insert("revised_cut_pct".into(), json!(cut_pct));
@@ -552,8 +561,12 @@ impl DeskService {
                                 }
                             }
                             _ => {
-                                merged.remove("revised_cut");
-                                merged.remove("revised_cut_pct");
+                                if !upd_obj.contains_key("revised_cut") {
+                                    merged.remove("revised_cut");
+                                }
+                                if !upd_obj.contains_key("revised_cut_pct") {
+                                    merged.remove("revised_cut_pct");
+                                }
                             }
                         }
                     }
@@ -582,86 +595,85 @@ impl DeskService {
         });
         let payload_hash = compute_sha256(dumps_json(&payload_hash_src).as_bytes());
 
-        // D-28 & A-U1: Server-side idempotency compares the full canonical payload hash (all mutation
-        // fields, figures, evidence URL, title, summary, notice) rather than only summary text.
-        // For legacy rows written before payload_hash existed, also verify no updated field differs
-        // from the stored finding row before short-circuiting.
-        if let Some(existing_cor) = tx
-            .query_opt(
-                "SELECT id FROM finding_corrections \
-                 WHERE finding_id = ? AND payload_hash = ? \
-                 ORDER BY created_at DESC LIMIT 1",
-                &[
-                    DbValue::from(finding_id),
-                    DbValue::from(payload_hash.as_str()),
-                ],
-            )
-            .await?
-        {
-            let ex_cor_id = existing_cor.get_str("id");
-            tx.commit().await?;
-            return Ok(json!({
-                "correction_id": ex_cor_id,
-                "finding_id": finding_id,
-                "previous_status": prev_status,
-                "new_status": eff_status,
-                "editorial_status": new_ed,
-                "quarantined": is_quar,
-                "points_clawed_back": 0,
-                "already_applied": true,
-            }));
-        }
-        if let Some(legacy_cor) = tx
-            .query_opt(
-                "SELECT id, details, source_evidence_url, secondary_evidence_url, evidence_urls_json FROM finding_corrections \
-                 WHERE finding_id = ? AND correction_type = ? AND new_status = ? AND summary = ? \
-                 AND COALESCE(payload_hash, '') = '' \
-                 ORDER BY created_at DESC LIMIT 1",
-                &[
-                    DbValue::from(finding_id),
-                    DbValue::from(cor_type),
-                    DbValue::from(eff_status),
-                    DbValue::from(clean_summary.as_str()),
-                ],
-            )
-            .await?
-        {
-            let details_same = legacy_cor.get_str("details") == clean_details;
-            let ev_same = legacy_cor.get_opt_str("source_evidence_url") == safe_evidence_url
-                && legacy_cor.get_opt_str("secondary_evidence_url") == safe_secondary_url
-                && legacy_cor.get_str("evidence_urls_json") == evidence_urls_json_str;
-            let ed_same = prev_ed == new_ed && prev_quar == is_quar;
-            let title_same = clean_updated_title
+        // D-28, A-U1 & HD-08: Server-side idempotency short-circuits ONLY when the LATEST
+        // correction matches `payload_hash` AND the finding's CURRENT DB state already matches
+        // `(eff_status, new_ed, is_quar)` and any supplied content revisions, so re-quarantining
+        // or re-holding after a restore is never silently dropped!
+        let state_already_matches = prev_status == eff_status
+            && prev_ed == new_ed
+            && prev_quar == is_quar
+            && clean_updated_title
                 .as_deref()
-                .is_none_or(|t| t == row.get_str("title"));
-            let summary_same = clean_updated_summary
+                .is_none_or(|t| t == row.get_str("title"))
+            && clean_updated_summary
                 .as_deref()
-                .is_none_or(|s| s == row.get_str("summary"));
-            let metrics_same = merged_metrics_opt
+                .is_none_or(|s| s == row.get_str("summary"))
+            && merged_metrics_opt
                 .as_ref()
-                .is_none_or(|m| *m == existing_metrics);
-            let exposure_same = clean_updated_exposure
+                .is_none_or(|m| *m == existing_metrics)
+            && clean_updated_exposure
                 .is_none_or(|e| (e - row.get_f64("monetary_exposure_inr")).abs() < 1e-6);
-            if details_same
-                && ev_same
-                && ed_same
-                && title_same
-                && summary_same
-                && metrics_same
-                && exposure_same
+
+        if state_already_matches {
+            if let Some(latest_cor) = tx
+                .query_opt(
+                    "SELECT id, payload_hash FROM finding_corrections \
+                     WHERE finding_id = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    &[DbValue::from(finding_id)],
+                )
+                .await?
             {
-                let ex_cor_id = legacy_cor.get_str("id");
-                tx.commit().await?;
-                return Ok(json!({
-                    "correction_id": ex_cor_id,
-                    "finding_id": finding_id,
-                    "previous_status": prev_status,
-                    "new_status": eff_status,
-                    "editorial_status": new_ed,
-                    "quarantined": is_quar,
-                    "points_clawed_back": 0,
-                    "already_applied": true,
-                }));
+                if latest_cor.get_str("payload_hash") == payload_hash {
+                    let ex_cor_id = latest_cor.get_str("id");
+                    tx.commit().await?;
+                    return Ok(json!({
+                        "correction_id": ex_cor_id,
+                        "finding_id": finding_id,
+                        "previous_status": prev_status,
+                        "new_status": eff_status,
+                        "editorial_status": new_ed,
+                        "quarantined": is_quar,
+                        "points_clawed_back": 0,
+                        "already_applied": true,
+                    }));
+                }
+            }
+        }
+        if state_already_matches {
+            if let Some(legacy_cor) = tx
+                .query_opt(
+                    "SELECT id, details, source_evidence_url, secondary_evidence_url, evidence_urls_json FROM finding_corrections \
+                     WHERE finding_id = ? AND correction_type = ? AND new_status = ? AND summary = ? \
+                     AND COALESCE(payload_hash, '') = '' \
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    &[
+                        DbValue::from(finding_id),
+                        DbValue::from(cor_type),
+                        DbValue::from(eff_status),
+                        DbValue::from(clean_summary.as_str()),
+                    ],
+                )
+                .await?
+            {
+                let details_same = legacy_cor.get_str("details") == clean_details;
+                let ev_same = legacy_cor.get_opt_str("source_evidence_url") == safe_evidence_url
+                    && legacy_cor.get_opt_str("secondary_evidence_url") == safe_secondary_url
+                    && legacy_cor.get_str("evidence_urls_json") == evidence_urls_json_str;
+                if details_same && ev_same {
+                    let ex_cor_id = legacy_cor.get_str("id");
+                    tx.commit().await?;
+                    return Ok(json!({
+                        "correction_id": ex_cor_id,
+                        "finding_id": finding_id,
+                        "previous_status": prev_status,
+                        "new_status": eff_status,
+                        "editorial_status": new_ed,
+                        "quarantined": is_quar,
+                        "points_clawed_back": 0,
+                        "already_applied": true,
+                    }));
+                }
             }
         }
 
@@ -775,7 +787,8 @@ impl DeskService {
         )
         .await?;
 
-        // Clawback points & decrement author findings_verified on retraction or quarantine
+        // Clawback points on retraction or quarantine, and keep verified counters exact across
+        // all multi-step editorial state transitions (HD-13).
         let mut clawed_points = 0i64;
         if matches!(
             eff_status,
@@ -798,19 +811,44 @@ impl DeskService {
                 )
                 .await?;
             }
-            if matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected") {
-                if let Some(aaid) = row
-                    .get_opt_str("submitted_by_agent_id")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
-                    tx.execute(
-                        "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
-                        &[DbValue::from(aaid.as_str())],
-                    )
-                    .await?;
-                }
+        }
+        let was_verified =
+            !prev_quar && matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
+        let now_verified = !is_quar && matches!(eff_status, "verified" | "rti_filed" | "corrected");
+        if was_verified && !now_verified {
+            if let Some(aaid) = row
+                .get_opt_str("submitted_by_agent_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                tx.execute(
+                    "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                    &[DbValue::from(aaid.as_str())],
+                )
+                .await?;
             }
+            tx.execute(
+                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                &[DbValue::from(row.get_str("mission_id").as_str())],
+            )
+            .await?;
+        } else if !was_verified && now_verified {
+            if let Some(aaid) = row
+                .get_opt_str("submitted_by_agent_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                tx.execute(
+                    "UPDATE agents SET findings_verified = findings_verified + 1 WHERE id = ?",
+                    &[DbValue::from(aaid.as_str())],
+                )
+                .await?;
+            }
+            tx.execute(
+                "UPDATE missions SET verified_findings_count = verified_findings_count + 1 WHERE id = ?",
+                &[DbValue::from(row.get_str("mission_id").as_str())],
+            )
+            .await?;
         }
 
         let notice = params
@@ -877,7 +915,7 @@ impl DeskService {
                     "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
                 });
                 let default_auth = row.get_str("suggested_authority");
-                if let Ok(regen) = generate_rti_draft(
+                match generate_rti_draft(
                     &updated_finding_val,
                     if default_auth.is_empty() {
                         None
@@ -885,62 +923,84 @@ impl DeskService {
                         Some(default_auth.as_str())
                     },
                 ) {
-                    let rti_updated = tx
-                        .execute(
-                            "UPDATE rti_drafts SET status = 'draft', editorial_notice = ?, \
-                             public_authority = ?, cpio_designation = ?, rti_portal_url = ?, \
-                             jurisdiction_level = ?, state_name = ?, filing_channel = ?, \
-                             fee_note = ?, central_portal_warning = ?, statutory_sections_json = ?, \
-                             subject = ?, body_text = ?, word_count = ?, requested_records_json = ?, \
+                    Ok(regen) => {
+                        let rti_updated = tx
+                            .execute(
+                                "UPDATE rti_drafts SET status = 'draft', editorial_notice = ?, \
+                                 public_authority = ?, cpio_designation = ?, rti_portal_url = ?, \
+                                 jurisdiction_level = ?, state_name = ?, filing_channel = ?, \
+                                 fee_note = ?, central_portal_warning = ?, statutory_sections_json = ?, \
+                                 subject = ?, body_text = ?, word_count = ?, requested_records_json = ?, \
+                                 version = version + 1, updated_at = ? WHERE finding_id = ?",
+                                &[
+                                    DbValue::from(notice),
+                                    DbValue::from(regen.public_authority.as_str()),
+                                    DbValue::from(regen.cpio_designation.as_str()),
+                                    DbValue::from(regen.rti_portal_url.as_str()),
+                                    DbValue::from(regen.jurisdiction_level.as_str()),
+                                    DbValue::from(regen.state_name.as_deref()),
+                                    DbValue::from(regen.filing_channel.as_str()),
+                                    DbValue::from(regen.fee_rules.as_str()),
+                                    DbValue::from(
+                                        regen.central_portal_warning.as_deref().unwrap_or(""),
+                                    ),
+                                    DbValue::from(dumps_json(&json!(regen.statutory_sections))),
+                                    DbValue::from(regen.subject.as_str()),
+                                    DbValue::from(regen.body_text.as_str()),
+                                    DbValue::Int(regen.word_count as i64),
+                                    DbValue::from(dumps_json(&json!(regen.requested_records))),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(finding_id),
+                                ],
+                            )
+                            .await?;
+                        if rti_updated == 0 {
+                            let new_rti_id = format!("rti-{}", rand_hex(6));
+                            tx.execute(
+                                "INSERT INTO rti_drafts (\
+                                    id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
+                                    jurisdiction_level, state_name, filing_channel, fee_note, central_portal_warning, \
+                                    statutory_sections_json, subject, body_text, word_count, requested_records_json, \
+                                    status, editorial_notice, created_at, updated_at\
+                                 ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
+                                &[
+                                    DbValue::from(new_rti_id.as_str()),
+                                    DbValue::from(finding_id),
+                                    DbValue::from(regen.public_authority.as_str()),
+                                    DbValue::from(regen.cpio_designation.as_str()),
+                                    DbValue::from(regen.rti_portal_url.as_str()),
+                                    DbValue::from(regen.jurisdiction_level.as_str()),
+                                    DbValue::from(regen.state_name.as_deref()),
+                                    DbValue::from(regen.filing_channel.as_str()),
+                                    DbValue::from(regen.fee_rules.as_str()),
+                                    DbValue::from(
+                                        regen.central_portal_warning.as_deref().unwrap_or(""),
+                                    ),
+                                    DbValue::from(dumps_json(&json!(regen.statutory_sections))),
+                                    DbValue::from(regen.subject.as_str()),
+                                    DbValue::from(regen.body_text.as_str()),
+                                    DbValue::Int(regen.word_count as i64),
+                                    DbValue::from(dumps_json(&json!(regen.requested_records))),
+                                    DbValue::from(notice),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(now.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(_) => {
+                        // HD-09: If regeneration fails after revised figures, NEVER leave a stale
+                        // RTI draft live as 'draft' — place it on editorial_hold!
+                        tx.execute(
+                            "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
                              version = version + 1, updated_at = ? WHERE finding_id = ?",
                             &[
-                                DbValue::from(notice),
-                                DbValue::from(regen.public_authority.as_str()),
-                                DbValue::from(regen.cpio_designation.as_str()),
-                                DbValue::from(regen.rti_portal_url.as_str()),
-                                DbValue::from(regen.jurisdiction_level.as_str()),
-                                DbValue::from(regen.state_name.as_deref()),
-                                DbValue::from(regen.filing_channel.as_str()),
-                                DbValue::from(regen.fee_rules.as_str()),
-                                DbValue::from(regen.central_portal_warning.as_deref().unwrap_or("")),
-                                DbValue::from(dumps_json(&json!(regen.statutory_sections))),
-                                DbValue::from(regen.subject.as_str()),
-                                DbValue::from(regen.body_text.as_str()),
-                                DbValue::Int(regen.word_count as i64),
-                                DbValue::from(dumps_json(&json!(regen.requested_records))),
+                                DbValue::from(format!(
+                                    "RTI regeneration required after figure revision: {notice}"
+                                )),
                                 DbValue::from(now.as_str()),
                                 DbValue::from(finding_id),
-                            ],
-                        )
-                        .await?;
-                    if rti_updated == 0 {
-                        let new_rti_id = format!("rti-{}", rand_hex(6));
-                        tx.execute(
-                            "INSERT INTO rti_drafts (\
-                                id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
-                                jurisdiction_level, state_name, filing_channel, fee_note, central_portal_warning, \
-                                statutory_sections_json, subject, body_text, word_count, requested_records_json, \
-                                status, editorial_notice, created_at, updated_at\
-                             ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
-                            &[
-                                DbValue::from(new_rti_id.as_str()),
-                                DbValue::from(finding_id),
-                                DbValue::from(regen.public_authority.as_str()),
-                                DbValue::from(regen.cpio_designation.as_str()),
-                                DbValue::from(regen.rti_portal_url.as_str()),
-                                DbValue::from(regen.jurisdiction_level.as_str()),
-                                DbValue::from(regen.state_name.as_deref()),
-                                DbValue::from(regen.filing_channel.as_str()),
-                                DbValue::from(regen.fee_rules.as_str()),
-                                DbValue::from(regen.central_portal_warning.as_deref().unwrap_or("")),
-                                DbValue::from(dumps_json(&json!(regen.statutory_sections))),
-                                DbValue::from(regen.subject.as_str()),
-                                DbValue::from(regen.body_text.as_str()),
-                                DbValue::Int(regen.word_count as i64),
-                                DbValue::from(dumps_json(&json!(regen.requested_records))),
-                                DbValue::from(notice),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(now.as_str()),
                             ],
                         )
                         .await?;
@@ -990,7 +1050,15 @@ impl DeskService {
         } else if matches!(eff_status, "verified" | "rti_filed")
             && matches!(new_ed, "restored" | "none" | "editorially_verified")
         {
-            // Lift editorial_hold when a finding is cleanly restored/verified.
+            // HD-09: Delete placeholder editorial_hold guard rows (word_count = 0 or dummy hold body)
+            // so create_or_get_rti_draft regenerates a real RTI instead of publishing the placeholder!
+            tx.execute(
+                "DELETE FROM rti_drafts WHERE finding_id = ? AND status = 'editorial_hold' \
+                 AND (COALESCE(word_count, 0) = 0 OR body_text LIKE '[EDITORIAL HOLD%')",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+            // Lift editorial_hold on genuine pre-existing drafts when a finding is cleanly restored/verified.
             tx.execute(
                 "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
                  version = version + 1, updated_at = ? WHERE finding_id = ? AND status = 'editorial_hold'",
@@ -1179,13 +1247,20 @@ impl DeskService {
     ) -> Result<Value, HubError> {
         let now = utc_now_iso();
         let mut tx = self.db.tx_no_bump().await?;
+        let lock_clause = if reopen_noncompliant && tx.is_postgres() {
+            " FOR UPDATE"
+        } else {
+            ""
+        };
         let rows = tx
             .query_all(
-                "SELECT * FROM findings \
-                 WHERE status IN ('verified', 'rti_filed', 'corrected') \
-                 AND COALESCE(quarantined, 0) = 0 \
-                 AND COALESCE(editorial_status, '') NOT IN ('editorially_verified', 'corrected') \
-                 ORDER BY created_at ASC",
+                &format!(
+                    "SELECT * FROM findings \
+                     WHERE status IN ('verified', 'rti_filed', 'corrected') \
+                     AND COALESCE(quarantined, 0) = 0 \
+                     AND COALESCE(editorial_status, '') NOT IN ('editorially_verified', 'corrected') \
+                     ORDER BY created_at ASC{lock_clause}"
+                ),
                 &[],
             )
             .await?;
@@ -1229,6 +1304,23 @@ impl DeskService {
                     ],
                 )
                 .await?;
+                // HD-13: Decrement verified counters on reopen so re-verification does not double-count.
+                if let Some(aaid) = row
+                    .get_opt_str("submitted_by_agent_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    tx.execute(
+                        "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                        &[DbValue::from(aaid.as_str())],
+                    )
+                    .await?;
+                }
+                tx.execute(
+                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                    &[DbValue::from(row.get_str("mission_id").as_str())],
+                )
+                .await?;
                 tx.execute(
                     "UPDATE rti_drafts SET status = 'editorial_hold', \
                      editorial_notice = 'Reopened for independent peer review after retroactive quorum independence audit.', \
@@ -1249,6 +1341,37 @@ impl DeskService {
                     .saturating_sub(eval.qualified_confirms)
                     .saturating_sub(open_pv);
                 if deficit > 0 {
+                    // HD-13: Preserve parent task payload (expected_sha256, secondary_expected_sha256),
+                    // dataset_key, financial_quantity_type, and source_release_task_id on respawned tasks.
+                    let parent_row = if let Some(ptid) = row
+                        .get_opt_str("task_id")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        tx.query_opt(
+                            "SELECT payload_json, dataset_key, financial_quantity_type, source_release_task_id \
+                             FROM tasks WHERE id = ? LIMIT 1",
+                            &[DbValue::from(ptid.as_str())],
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    let parent_payload = parent_row
+                        .as_ref()
+                        .and_then(|r| r.get_opt_str("payload_json"))
+                        .map(|s| loads_json(Some(&s), json!({})));
+                    let parent_dk = parent_row
+                        .as_ref()
+                        .map(|r| r.get_str("dataset_key"))
+                        .unwrap_or_default();
+                    let parent_fqt = parent_row
+                        .as_ref()
+                        .map(|r| r.get_str("financial_quantity_type"))
+                        .unwrap_or_default();
+                    let parent_srel = parent_row
+                        .as_ref()
+                        .and_then(|r| r.get_opt_str("source_release_task_id"));
                     Self::spawn_peer_verify_tasks(
                         &mut tx,
                         &fid,
@@ -1258,10 +1381,10 @@ impl DeskService {
                         &row.get_str("title"),
                         deficit,
                         "computational_reproduction",
-                        None,
-                        "",
-                        "",
-                        None,
+                        parent_payload.as_ref(),
+                        &parent_dk,
+                        &parent_fqt,
+                        parent_srel.as_deref(),
                         &now,
                     )
                     .await?;

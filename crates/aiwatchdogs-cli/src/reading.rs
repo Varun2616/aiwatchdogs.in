@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -16,19 +16,27 @@ use std::time::Duration;
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use tempfile::TempDir;
+use sha2::{Digest, Sha256};
+use tempfile::{Builder as TempfileBuilder, TempDir};
 use thiserror::Error;
 
-use crate::config::{atomic_write_text_0600, fallback_temp_agents_dir};
+use crate::config::{atomic_write_text_0600, current_process_uid, fallback_temp_agents_dir};
+use crate::identity::run_command_with_timeout;
 use crate::providers::{
     calculate_actual_cost_usd, call_llm_provider_with_usage, estimate_enrichment_cost_usd,
     extract_json_object, is_paid_provider, wrap_untrusted_data_block, BudgetTracker, ProviderError,
-    ProviderInfo,
+    ProviderInfo, SpendReservationGuard,
 };
 
 pub const DEFAULT_READING_MAX_OUTPUT_TOKENS: u32 = 8192;
 pub const MAX_READING_PROMPT_CHARS: usize = 95_000;
 pub const MAX_SCAN_RENDER_PAGES: usize = 20;
+const PDFTOPPM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PDFTOPPM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+static SAFE_FILENAME_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("valid SAFE_FILENAME_TASK_ID_RE")
+});
 
 static SAFE_DOC_TYPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,64}$").expect("valid SAFE_DOC_TYPE_RE"));
@@ -889,8 +897,10 @@ where
             ));
         }
 
-        let mut reconciled = false;
+        let mut res_guard =
+            SpendReservationGuard::new(budget_tracker, provider_cfg, reservation_id, est_cost);
         let mut parse_or_body_err: Option<String> = None;
+        res_guard.mark_dispatched();
         let call_res = call_llm_provider_with_usage(
             provider_cfg,
             &system_prompt,
@@ -914,14 +924,9 @@ where
                         usage.reported_cost_usd,
                         est_cost,
                     );
-                    total_cost += budget_tracker.reconcile_call(
-                        provider_cfg,
-                        reservation_id.as_deref(),
-                        est_cost,
-                        Some(actual),
-                        true,
-                    );
-                    reconciled = true;
+                    total_cost += res_guard.reconcile(Some(actual), true);
+                } else {
+                    res_guard.reconcile(Some(0.0), false);
                 }
                 text_opt
             }
@@ -929,21 +934,9 @@ where
                 if err.was_potentially_billed() && is_paid_provider(provider_cfg) {
                     let fallback_cost =
                         calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
-                    let _ = budget_tracker.reconcile_call(
-                        provider_cfg,
-                        reservation_id.as_deref(),
-                        est_cost,
-                        Some(fallback_cost),
-                        true,
-                    );
-                } else if reservation_id.is_some() {
-                    budget_tracker.reconcile_call(
-                        provider_cfg,
-                        reservation_id.as_deref(),
-                        est_cost,
-                        Some(0.0),
-                        false,
-                    );
+                    let _ = res_guard.reconcile(Some(fallback_cost), true);
+                } else {
+                    res_guard.reconcile(Some(0.0), false);
                 }
                 return Err(ReadingError::Transient(err));
             }
@@ -953,44 +946,22 @@ where
                 | ProviderError::InvalidEndpoint(_)
                 | ProviderError::UnknownProvider(_)),
             ) => {
-                if reservation_id.is_some() {
-                    budget_tracker.reconcile_call(
-                        provider_cfg,
-                        reservation_id.as_deref(),
-                        est_cost,
-                        Some(0.0),
-                        false,
-                    );
-                }
+                res_guard.reconcile(Some(0.0), false);
                 return Err(ReadingError::ExtractionFailed(err.to_string()));
             }
             Err(err) => {
                 if err.was_potentially_billed() && is_paid_provider(provider_cfg) {
                     let fallback_cost =
                         calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
-                    total_cost += budget_tracker.reconcile_call(
-                        provider_cfg,
-                        reservation_id.as_deref(),
-                        est_cost,
-                        Some(fallback_cost),
-                        true,
-                    );
-                    reconciled = true;
+                    total_cost += res_guard.reconcile(Some(fallback_cost), true);
+                } else {
+                    res_guard.reconcile(Some(0.0), false);
                 }
                 parse_or_body_err = Some(err.to_string());
                 None
             }
         };
-
-        if !reconciled && reservation_id.is_some() {
-            budget_tracker.reconcile_call(
-                provider_cfg,
-                reservation_id.as_deref(),
-                est_cost,
-                Some(0.0),
-                false,
-            );
-        }
+        drop(res_guard);
 
         let Some(text) = raw_text else {
             prev_errors = Some(vec![parse_or_body_err.unwrap_or_else(|| {
@@ -1049,21 +1020,248 @@ where
 // ============================================================================
 
 fn pdftoppm_available() -> bool {
-    Command::new("pdftoppm").arg("-v").output().is_ok()
+    let mut cmd = Command::new("pdftoppm");
+    cmd.arg("-v");
+    run_command_with_timeout(cmd, PDFTOPPM_PROBE_TIMEOUT, true).is_some()
+}
+
+/// Sanitize an untrusted remote `task.id` into a single strict filename component matching
+/// `^[A-Za-z0-9_-]{1,128}$` (preventing path traversal via `/`, `\`, `..`, or control chars).
+pub fn sanitize_task_id_filename_component(raw_task_id: &str, fallback: &str) -> String {
+    let trimmed = raw_task_id.trim();
+    if SAFE_FILENAME_TASK_ID_RE.is_match(trimmed) {
+        return trimmed.to_string();
+    }
+    let clean_fallback = if SAFE_FILENAME_TASK_ID_RE.is_match(fallback) {
+        fallback
+    } else {
+        "task"
+    };
+    if trimmed.is_empty() {
+        return clean_fallback.to_string();
+    }
+    let mut sanitized = String::with_capacity(trimmed.len().min(118));
+    let mut prev_us = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch == '_' {
+                if !prev_us && !sanitized.is_empty() {
+                    sanitized.push('_');
+                    prev_us = true;
+                }
+            } else {
+                sanitized.push(ch);
+                prev_us = false;
+            }
+        } else if !prev_us && !sanitized.is_empty() {
+            sanitized.push('_');
+            prev_us = true;
+        }
+        if sanitized.len() >= 110 {
+            break;
+        }
+    }
+    let prefix = sanitized.trim_matches('_');
+    let mut hasher = Sha256::new();
+    hasher.update(trimmed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let suffix = &digest[..8];
+    if prefix.is_empty() {
+        format!("{clean_fallback}-{suffix}")
+    } else {
+        format!("{prefix}-{suffix}")
+    }
+}
+
+/// Join a single safe child filename/directory component onto `parent`, rejecting path
+/// separators, traversal segments (`..`, `.`), absolute paths, or non-containment.
+pub fn safe_child_path(parent: &Path, child_name: &str) -> Result<PathBuf, String> {
+    if child_name.is_empty()
+        || child_name.contains('/')
+        || child_name.contains('\\')
+        || child_name.contains('\0')
+        || child_name == "."
+        || child_name == ".."
+    {
+        return Err(format!(
+            "Unsafe child path component rejected: {child_name:?}"
+        ));
+    }
+    let mut comps = Path::new(child_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(format!(
+                "Unsafe child path component rejected: {child_name:?}"
+            ));
+        }
+    }
+    let joined = parent.join(child_name);
+    if joined.parent() != Some(parent) {
+        return Err(format!(
+            "Child path escaped parent directory: {}",
+            joined.display()
+        ));
+    }
+    Ok(joined)
+}
+
+fn create_dir_0700_if_missing(dir: &Path) -> Result<bool, String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Refusing to render PNGs into symlink or non-directory: {}",
+                dir.display()
+            ));
+        }
+        return Ok(true);
+    }
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create parent dir {}: {e}", parent.display()))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(true),
+            Err(e) => Err(format!(
+                "Could not create PNG output dir {}: {e}",
+                dir.display()
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::create_dir(dir) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(true),
+            Err(e) => Err(format!(
+                "Could not create PNG output dir {}: {e}",
+                dir.display()
+            )),
+        }
+    }
+}
+
+fn move_private_png_atomically(
+    tmp_png: &Path,
+    out_dir: &Path,
+    final_png: &Path,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(final_png) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite symlink or non-regular target {}",
+                final_png.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp_png, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed setting 0600 on rendered PNG: {e}"))?;
+    }
+    match fs::rename(tmp_png, final_png) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Cross-device rename fallback (e.g. /tmp -> CWD on different filesystem):
+            // stage inside out_dir with 0600 and atomically persist onto final_png.
+            let bytes = fs::read(tmp_png)
+                .map_err(|e| format!("failed reading rendered PNG from temp dir: {e}"))?;
+            let mut staged = TempfileBuilder::new()
+                .prefix(".page-")
+                .suffix(".png.tmp")
+                .tempfile_in(out_dir)
+                .map_err(|e| {
+                    format!("failed creating staging PNG in {}: {e}", out_dir.display())
+                })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                staged
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("failed setting 0600 on staging PNG: {e}"))?;
+            }
+            staged
+                .write_all(&bytes)
+                .map_err(|e| format!("failed writing staging PNG: {e}"))?;
+            staged
+                .as_file()
+                .sync_all()
+                .map_err(|e| format!("failed syncing staging PNG: {e}"))?;
+            if let Ok(meta) = fs::symlink_metadata(final_png) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!(
+                        "refusing to overwrite symlink or non-regular target {}",
+                        final_png.display()
+                    ));
+                }
+            }
+            staged.persist(final_png).map_err(|e| {
+                format!(
+                    "failed persisting rendered PNG {}: {}",
+                    final_png.display(),
+                    e.error
+                )
+            })?;
+            Ok(())
+        }
+    }
 }
 
 /// Render selected PDF pages to private `0600` PNG files via Poppler's `pdftoppm`.
 ///
 /// - Caps rendered pages to `MAX_SCAN_RENDER_PAGES` (20).
-/// - Rejects symlink output directories before AND after creating them.
+/// - Renders inside a private `0700` `TempDir` with an explicit per-page child timeout + kill
+///   (never letting `pdftoppm` follow symlinks inside `out_dir`).
+/// - Sets `0600` permissions before atomically moving verified files into `out_dir`.
 /// - Passes `--` before file paths to guard against flag injection.
-/// - Enforces `0600` permissions on every rendered PNG file.
 pub fn render_pdf_pages_to_pngs(
     pdf_bytes: &[u8],
     pages: &[usize],
     out_dir: &Path,
     dpi: u32,
     max_pages: usize,
+) -> Result<BTreeMap<usize, String>, String> {
+    render_pdf_pages_to_pngs_with_timeout(
+        pdf_bytes,
+        pages,
+        out_dir,
+        dpi,
+        max_pages,
+        PDFTOPPM_PAGE_TIMEOUT,
+    )
+}
+
+/// Async wrapper around [`render_pdf_pages_to_pngs`] offloading `pdftoppm` onto Tokio's
+/// blocking thread pool so async CLI handlers never stall runtime workers.
+pub async fn render_pdf_pages_to_pngs_async(
+    pdf_bytes: Vec<u8>,
+    pages: Vec<usize>,
+    out_dir: PathBuf,
+    dpi: u32,
+    max_pages: usize,
+) -> Result<BTreeMap<usize, String>, String> {
+    tokio::task::spawn_blocking(move || {
+        render_pdf_pages_to_pngs(&pdf_bytes, &pages, &out_dir, dpi, max_pages)
+    })
+    .await
+    .map_err(|e| format!("Failed joining PDF scan render task: {e}"))?
+}
+
+fn render_pdf_pages_to_pngs_with_timeout(
+    pdf_bytes: &[u8],
+    pages: &[usize],
+    out_dir: &Path,
+    dpi: u32,
+    max_pages: usize,
+    page_timeout: Duration,
 ) -> Result<BTreeMap<usize, String>, String> {
     if pdf_bytes.is_empty() {
         return Err("Cannot render scan PNGs: PDF byte buffer is empty.".to_string());
@@ -1077,17 +1275,7 @@ pub fn render_pdf_pages_to_pngs(
                 .to_string(),
         );
     }
-    if let Ok(meta) = fs::symlink_metadata(out_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to render PNGs into symlink directory: {}",
-                out_dir.display()
-            ));
-        }
-    }
-    let existed = out_dir.exists();
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Could not create PNG output dir {}: {e}", out_dir.display()))?;
+    let _existed = create_dir_0700_if_missing(out_dir)?;
     let meta = fs::symlink_metadata(out_dir)
         .map_err(|e| format!("Could not stat PNG output dir {}: {e}", out_dir.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1096,11 +1284,19 @@ pub fn render_pdf_pages_to_pngs(
             out_dir.display()
         ));
     }
-    if !existed {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = current_process_uid() else {
+            return Err(
+                "Could not determine effective UID to verify PNG output dir ownership.".into(),
+            );
+        };
+        if meta.uid() != uid {
+            return Err(format!(
+                "Refusing to render PNGs into directory not owned by current user: {}",
+                out_dir.display()
+            ));
         }
     }
 
@@ -1120,42 +1316,72 @@ pub fn render_pdf_pages_to_pngs(
     }
 
     let tmp_dir = TempDir::new().map_err(|e| format!("Could not create temp dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Could not set 0700 on temp dir: {e}"))?;
+    }
     let tmp_pdf = tmp_dir.path().join("source.pdf");
     fs::write(&tmp_pdf, pdf_bytes).map_err(|e| format!("Could not write temp PDF: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_pdf, fs::Permissions::from_mode(0o600));
+    }
 
     let total_requested = unique_pages.len();
     let mut rendered = BTreeMap::new();
     let mut errors: Vec<String> = Vec::new();
     for pno in unique_pages {
-        let prefix = out_dir.join(format!("page-{pno:03}"));
-        let status = Command::new("pdftoppm")
-            .args([
-                "-png",
-                "-r",
-                &eff_dpi.to_string(),
-                "-f",
-                &pno.to_string(),
-                "-l",
-                &pno.to_string(),
-                "-singlefile",
-                "--",
-            ])
-            .arg(&tmp_pdf)
-            .arg(&prefix)
-            .output();
-
-        let out = match status {
-            Ok(o) => o,
+        let filename = format!("page-{pno:03}.png");
+        let final_png = match safe_child_path(out_dir, &filename) {
+            Ok(p) => p,
             Err(e) => {
-                errors.push(format!("page {pno}: failed launching pdftoppm: {e}"));
+                errors.push(format!("page {pno}: {e}"));
                 continue;
             }
         };
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if let Ok(existing_meta) = fs::symlink_metadata(&final_png) {
+            if existing_meta.file_type().is_symlink() || !existing_meta.file_type().is_file() {
+                errors.push(format!(
+                    "page {pno}: refusing to overwrite pre-existing symlink or non-regular file {}",
+                    final_png.display()
+                ));
+                continue;
+            }
+        }
+
+        // Render inside private 0700 tmp_dir so pdftoppm never opens paths in out_dir directly.
+        let tmp_prefix = tmp_dir.path().join(format!("page-{pno:03}"));
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-png",
+            "-r",
+            &eff_dpi.to_string(),
+            "-f",
+            &pno.to_string(),
+            "-l",
+            &pno.to_string(),
+            "-singlefile",
+            "--",
+        ])
+        .arg(&tmp_pdf)
+        .arg(&tmp_prefix);
+
+        let Some((status, _stdout, stderr_bytes)) =
+            run_command_with_timeout(cmd, page_timeout, true)
+        else {
             errors.push(format!(
-                "page {pno}: pdftoppm exited with {}{}",
-                out.status,
+                "page {pno}: pdftoppm failed to launch or timed out after {}s",
+                page_timeout.as_secs()
+            ));
+            continue;
+        };
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            errors.push(format!(
+                "page {pno}: pdftoppm exited with {status}{}",
                 if stderr.is_empty() {
                     String::new()
                 } else {
@@ -1164,26 +1390,25 @@ pub fn render_pdf_pages_to_pngs(
             ));
             continue;
         }
-        let png_path = prefix.with_extension("png");
-        match fs::symlink_metadata(&png_path) {
+        let tmp_png = tmp_prefix.with_extension("png");
+        match fs::symlink_metadata(&tmp_png) {
             Ok(pmeta) if !pmeta.file_type().is_symlink() && pmeta.file_type().is_file() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&png_path, fs::Permissions::from_mode(0o600));
+                if let Err(e) = move_private_png_atomically(&tmp_png, out_dir, &final_png) {
+                    errors.push(format!("page {pno}: {e}"));
+                    continue;
                 }
-                rendered.insert(pno, png_path.to_string_lossy().to_string());
+                rendered.insert(pno, final_png.to_string_lossy().to_string());
             }
             Ok(_) => {
                 errors.push(format!(
-                    "page {pno}: rendered path {} is a symlink or non-regular file",
-                    png_path.display()
+                    "page {pno}: rendered temp path {} is a symlink or non-regular file",
+                    tmp_png.display()
                 ));
             }
             Err(e) => {
                 errors.push(format!(
                     "page {pno}: pdftoppm produced no PNG at {}: {e}",
-                    png_path.display()
+                    tmp_png.display()
                 ));
             }
         }
@@ -1211,7 +1436,8 @@ pub fn render_pdf_pages_to_pngs(
 /// private per-user temp directory when CWD is read-only and `--out` was not explicitly supplied.
 ///
 /// Always normalizes bare filenames (e.g. `--out bundle.json`, whose `.parent()` is `""`)
-/// against the current working directory so downstream parent-directory operations succeed.
+/// against the current working directory so downstream parent-directory operations succeed,
+/// and guarantees `default_filename` is constrained to a single safe filename component.
 pub fn resolve_writable_bundle_target(
     requested_out: Option<&Path>,
     default_filename: &str,
@@ -1223,19 +1449,25 @@ pub fn resolve_writable_bundle_target(
         }
         return p.to_path_buf();
     }
+    let safe_default = if safe_child_path(&cwd, default_filename).is_ok() {
+        default_filename.to_string()
+    } else {
+        let stem = sanitize_task_id_filename_component(default_filename, "bundle");
+        format!("{stem}.json")
+    };
     // Probe actual writability via a temp probe file so read-only mounts/dirs switch to private temp dir
     // BEFORE render_pdf_pages_to_pngs writes any PNG files!
-    let probe = tempfile::Builder::new()
+    let probe = TempfileBuilder::new()
         .prefix(".awd-write-probe.")
         .tempfile_in(&cwd);
     if probe.is_ok() {
-        return cwd.join(default_filename);
+        return cwd.join(&safe_default);
     }
     fallback_temp_agents_dir()
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(fallback_temp_agents_dir)
-        .join(default_filename)
+        .join(&safe_default)
 }
 
 /// Write a coding-agent JSON bundle atomically without following symlinks, falling back to
@@ -1273,11 +1505,14 @@ pub fn write_bundle_safely(
                     ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
                 ) =>
         {
-            let fb = fallback_temp_agents_dir()
+            let fb_dir = fallback_temp_agents_dir()
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(fallback_temp_agents_dir)
-                .join(fallback_filename);
+                .unwrap_or_else(fallback_temp_agents_dir);
+            let fb = safe_child_path(&fb_dir, fallback_filename).unwrap_or_else(|_| {
+                let stem = sanitize_task_id_filename_component(fallback_filename, "bundle");
+                fb_dir.join(format!("{stem}.json"))
+            });
             atomic_write_text_0600(&fb, payload_text).map_err(|e| e.to_string())
         }
         Err(e) => Err(e.to_string()),
@@ -2409,5 +2644,75 @@ mod tests {
             !tmp.path().join("page-001.png").exists(),
             "partial PNGs should be cleaned up on failure"
         );
+    }
+
+    #[test]
+    fn cl01_sanitize_task_id_and_safe_child_path_block_traversal() {
+        let evil = "../../.ssh/authorized_keys";
+        let safe = sanitize_task_id_filename_component(evil, "reading");
+        assert!(
+            !safe.contains('/') && !safe.contains('\\') && !safe.contains(".."),
+            "CL-01: sanitized task_id must not contain traversal chars: {safe}"
+        );
+        assert!(safe
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert!(safe.len() <= 128);
+
+        assert_eq!(
+            sanitize_task_id_filename_component("tsk-normal_123", "reading"),
+            "tsk-normal_123"
+        );
+
+        let parent = Path::new("/tmp/safe-root");
+        assert!(safe_child_path(parent, "reading-bundle-tsk1.json").is_ok());
+        assert!(safe_child_path(parent, "../escape.json").is_err());
+        assert!(safe_child_path(parent, "sub/escape.json").is_err());
+        assert!(safe_child_path(parent, "..").is_err());
+        assert!(safe_child_path(parent, "").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cl02_render_pdf_pages_refuses_symlink_target_and_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        if !pdftoppm_available() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tmp");
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"DO-NOT-OVERWRITE").expect("write victim");
+
+        let out_dir = tmp.path().join("scans_sym");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let trap = out_dir.join("page-001.png");
+        std::os::unix::fs::symlink(&victim, &trap).expect("symlink trap");
+
+        let pdf = build_minimal_single_page_pdf("Page 1 content");
+        let err = render_pdf_pages_to_pngs(&pdf, &[1], &out_dir, 150, 5)
+            .expect_err("CL-02: pre-existing symlink page-001.png must be rejected");
+        assert!(
+            err.to_lowercase().contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"DO-NOT-OVERWRITE",
+            "CL-02: symlink target must remain untouched"
+        );
+
+        // Rendering into a clean directory creates 0700 dir and 0600 PNG.
+        let clean_dir = tmp.path().join("scans_clean");
+        let rendered =
+            render_pdf_pages_to_pngs(&pdf, &[1], &clean_dir, 150, 5).expect("clean render");
+        let png_path = Path::new(rendered.get(&1).expect("page 1"));
+        let dir_mode = fs::metadata(&clean_dir)
+            .expect("dmeta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let png_mode = fs::metadata(png_path).expect("pmeta").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "CL-02: scan dir must be 0700");
+        assert_eq!(png_mode, 0o600, "CL-02: rendered PNG must be 0600");
     }
 }

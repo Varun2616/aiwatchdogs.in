@@ -1,4 +1,4 @@
-import { themed, useTheme } from '../lib/theme';
+import { themed, themedTriplet, useTheme } from '../lib/theme';
 import {
   ArrowRight,
   Check,
@@ -673,13 +673,13 @@ export function LiveSwarmViewer({
         arcs.push({
           id: `peer-${a.slotIndex}-${b.slotIndex}`,
           d: `M ${a.coords.x} ${a.coords.y} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${b.coords.x} ${b.coords.y}`,
-          color: a.visual?.color ?? '#C85A32',
+          color: themed(a.visual?.color ?? '#C85A32', theme),
         });
         addedForRing += 1;
       }
     }
     return arcs;
-  }, [orbitItems, layout.hubX, layout.hubY, layout.isTwoRing]);
+  }, [orbitItems, layout.hubX, layout.hubY, layout.isTwoRing, theme]);
 
   const workingNow = useMemo(
     () => computeEffectiveWorkingNow(snapshot, nowMs),
@@ -819,6 +819,7 @@ export function LiveSwarmViewer({
               {orbitItems.map((item) => {
                 if (item.kind !== 'node' || !item.visual) return null;
                 const leased = item.node ? isNodeHoldingLease(item.node) : false;
+                const auraRgb = themedTriplet(item.visual.rgb, theme);
                 return (
                   <radialGradient
                     key={`aura-${item.slotIndex}`}
@@ -829,9 +830,9 @@ export function LiveSwarmViewer({
                   >
                     <stop
                       offset="0%"
-                      stopColor={`rgba(${item.visual.rgb}, ${leased ? 0.2 : 0.14})`}
+                      stopColor={`rgba(${auraRgb}, ${leased ? 0.2 : 0.14})`}
                     />
-                    <stop offset="100%" stopColor={`rgba(${item.visual.rgb}, 0)`} />
+                    <stop offset="100%" stopColor={`rgba(${auraRgb}, 0)`} />
                   </radialGradient>
                 );
               })}
@@ -953,7 +954,7 @@ export function LiveSwarmViewer({
                         />
                       </circle>
                       {leased && (
-                        <circle r="2.1" fill="#1FA319" opacity="0.72">
+                        <circle r="2.1" fill={themed('#1FA319', theme)} opacity="0.72">
                           <animateMotion
                             dur={`${(durSec * 1.35).toFixed(2)}s`}
                             begin={`-${(item.slotIndex * 0.75 + 0.9).toFixed(2)}s`}
@@ -1116,8 +1117,8 @@ export function LiveSwarmViewer({
                   style={{
                     left: `${item.coords.pctX}%`,
                     top: `${item.coords.pctY}%`,
-                    ['--lsv-role-color' as string]: visual.color,
-                    ['--lsv-role-rgb' as string]: visual.rgb,
+                    ['--lsv-role-color' as string]: themed(visual.color, theme),
+                    ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
                   aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
@@ -1126,7 +1127,7 @@ export function LiveSwarmViewer({
                   <div className="lsv-card-head">
                     <span
                       className={`lsv-role-dot${live ? ' is-pulsing' : ''}`}
-                      style={{ background: visual.color }}
+                      style={{ background: themed(visual.color, theme) }}
                       aria-hidden="true"
                     />
                     <GitHubAvatar
@@ -1172,7 +1173,10 @@ export function LiveSwarmViewer({
                       <span className="lsv-card-microbar" aria-hidden="true">
                         <span
                           className="lsv-card-microbar-fill"
-                          style={{ width: `${Math.max(8, pct)}%`, background: visual.color }}
+                          style={{
+                            width: `${Math.max(8, pct)}%`,
+                            background: themed(visual.color, theme),
+                          }}
                         />
                       </span>
                     )}
@@ -1223,14 +1227,17 @@ export function LiveSwarmViewer({
                 key={item.key}
                 type="button"
                 className={`lsv-mob-card${selected ? ' is-selected' : ''}`}
-                style={{ ['--lsv-role-color' as string]: visual.color }}
+                style={{
+                  ['--lsv-role-color' as string]: themed(visual.color, theme),
+                  ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
+                }}
                 aria-pressed={selected}
                 onClick={() => handleSelectNode(node)}
               >
                 <div className="lsv-card-head">
                   <span
                     className={`lsv-role-dot${live ? ' is-pulsing' : ''}`}
-                    style={{ background: visual.color }}
+                    style={{ background: themed(visual.color, theme) }}
                     aria-hidden="true"
                   />
                   <GitHubAvatar
@@ -1270,7 +1277,7 @@ export function LiveSwarmViewer({
           <span className="lsv-legend-item" role="listitem">
             <span
               className="lsv-legend-dot"
-              style={{ background: ROLE_VISUALS.auditor.color }}
+              style={{ background: themed(ROLE_VISUALS.auditor.color, theme) }}
               aria-hidden="true"
             />
             Auditor
@@ -1278,7 +1285,7 @@ export function LiveSwarmViewer({
           <span className="lsv-legend-item" role="listitem">
             <span
               className="lsv-legend-dot"
-              style={{ background: ROLE_VISUALS.peer_verifier.color }}
+              style={{ background: themed(ROLE_VISUALS.peer_verifier.color, theme) }}
               aria-hidden="true"
             />
             Verifier
@@ -1286,7 +1293,7 @@ export function LiveSwarmViewer({
           <span className="lsv-legend-item" role="listitem">
             <span
               className="lsv-legend-dot"
-              style={{ background: ROLE_VISUALS.adjudicator.color }}
+              style={{ background: themed(ROLE_VISUALS.adjudicator.color, theme) }}
               aria-hidden="true"
             />
             Adjudicator
@@ -1295,7 +1302,7 @@ export function LiveSwarmViewer({
             <span className="lsv-legend-item" role="listitem">
               <span
                 className="lsv-legend-dot"
-                style={{ background: ROLE_VISUALS.live_ready.color }}
+                style={{ background: themed(ROLE_VISUALS.live_ready.color, theme) }}
                 aria-hidden="true"
               />
               Ready
@@ -1362,8 +1369,8 @@ export function LiveSwarmViewer({
                     selected ? ' is-selected' : ''
                   }`}
                   style={{
-                    ['--lsv-role-color' as string]: visual.color,
-                    ['--lsv-role-rgb' as string]: visual.rgb,
+                    ['--lsv-role-color' as string]: themed(visual.color, theme),
+                    ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
                   aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
@@ -1372,7 +1379,7 @@ export function LiveSwarmViewer({
                   <div className="lsv-card-head">
                     <span
                       className="lsv-role-dot is-pulsing"
-                      style={{ background: visual.color }}
+                      style={{ background: themed(visual.color, theme) }}
                       aria-hidden="true"
                     />
                     <GitHubAvatar
@@ -1409,7 +1416,10 @@ export function LiveSwarmViewer({
                       <span className="lsv-card-microbar" aria-hidden="true">
                         <span
                           className="lsv-card-microbar-fill"
-                          style={{ width: `${Math.max(8, pct)}%`, background: visual.color }}
+                          style={{
+                            width: `${Math.max(8, pct)}%`,
+                            background: themed(visual.color, theme),
+                          }}
                         />
                       </span>
                     )}
@@ -1628,7 +1638,7 @@ export function LiveSwarmViewer({
                     <div className="lsv-roster-card-id">
                       <span
                         className={`lsv-role-dot${active ? ' is-pulsing' : ''}`}
-                        style={{ background: visual.color }}
+                        style={{ background: themed(visual.color, theme) }}
                       />
                       <GitHubAvatar
                         handle={cleanHandle}

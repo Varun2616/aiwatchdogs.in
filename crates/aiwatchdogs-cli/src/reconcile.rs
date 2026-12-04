@@ -22,9 +22,10 @@ use aiwatchdogs_hub::db::{
     dumps_json, loads_json, utc_now_iso, validate_postgres_url, Database, DbRow, DbValue,
 };
 use aiwatchdogs_hub::quorum::{
-    evaluate_pairwise_quorum, is_unsupported_engine_note, ParticipantIdentity, PeerVoteInput,
-    DEFAULT_REQUIRED_QUORUM,
+    evaluate_pairwise_quorum, is_unsupported_engine_note, meets_consensus_threshold,
+    ParticipantIdentity, PeerVoteInput, DEFAULT_REQUIRED_QUORUM,
 };
+use url::Url;
 
 pub const AUTHOR_VERIFIED_BONUS_POINTS: i64 = 20;
 
@@ -102,6 +103,20 @@ fn normalize_path_for_compare(path: &Path) -> PathBuf {
     } else {
         expanded
     }
+}
+
+/// Return `true` if `pg_url` targets a non-loopback PostgreSQL host (e.g. production Neon/RDS).
+pub fn is_non_loopback_postgres_url(pg_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(pg_url.trim()) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let low = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    !matches!(low.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 /// Return `true` if `db_path` resolves to a known production or default live SQLite DB path.
@@ -284,14 +299,10 @@ fn row_to_peer_vote_input(row: &DbRow) -> PeerVoteInput {
     }
 }
 
-/// Core reconciliation engine runnable directly against an open `Database` (read-only for preview, rw for apply).
-pub async fn reconcile_unsupported_votes(
-    db: &Database,
-    apply: bool,
+fn build_reconcile_votes_query(
     handle_filter: Option<&str>,
     finding_id_filter: Option<&str>,
-    require_github_verified: Option<bool>,
-) -> Result<Value, ReconcileError> {
+) -> (String, Vec<DbValue>) {
     let clean_handle = handle_filter
         .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -299,7 +310,6 @@ pub async fn reconcile_unsupported_votes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let req_gh = require_github_verified.unwrap_or_else(require_github_verified_quorum_env);
 
     let mut clauses = vec!["1=1".to_string()];
     let mut params: Vec<DbValue> = Vec::new();
@@ -324,6 +334,19 @@ pub async fn reconcile_unsupported_votes(
          ORDER BY pv.created_at ASC, pv.id ASC",
         clauses.join(" AND ")
     );
+    (select_pv_sql, params)
+}
+
+/// Core reconciliation engine runnable directly against an open `Database` (read-only for preview, rw for apply).
+pub async fn reconcile_unsupported_votes(
+    db: &Database,
+    apply: bool,
+    handle_filter: Option<&str>,
+    finding_id_filter: Option<&str>,
+    require_github_verified: Option<bool>,
+) -> Result<Value, ReconcileError> {
+    let req_gh = require_github_verified.unwrap_or_else(require_github_verified_quorum_env);
+    let (select_pv_sql, params) = build_reconcile_votes_query(handle_filter, finding_id_filter);
 
     if apply {
         let mut tx = db
@@ -626,47 +649,8 @@ async fn run_reconcile_body(
         let dc = qres.dispute_count;
         let cons = qres.consensus;
         let settled = is_editorially_settled(&old_status, &old_editorial);
-
-        let (new_status, new_editorial, new_quarantined) = if settled {
-            (old_status.clone(), old_editorial.clone(), old_quarantined)
-        } else {
-            let server_confirmed_pii_legal = if qres.has_pii_or_legal_flag {
-                server_confirms_pii_or_legal_violation(&frow).0
-            } else {
-                false
-            };
-
-            if qres.has_pii_or_legal_flag && server_confirmed_pii_legal {
-                ("quarantined".to_string(), "quarantined".to_string(), true)
-            } else {
-                let ne = if qres.has_pii_or_legal_flag && old_editorial == "none" {
-                    "under_review".to_string()
-                } else {
-                    old_editorial.clone()
-                };
-                let ns = if qc >= required && cons >= 0.75 && (dc == 0 || qc >= required.max(3)) {
-                    if old_status == "rti_filed" {
-                        "rti_filed".to_string()
-                    } else {
-                        "verified".to_string()
-                    }
-                } else if dc >= 2 && cons < 0.5 {
-                    if qres.all_fp {
-                        "retracted_false_positive".to_string()
-                    } else {
-                        "disputed".to_string()
-                    }
-                } else {
-                    "peer_review".to_string()
-                };
-                (ns, ne, old_quarantined)
-            }
-        };
-
         let was_verified =
             VERIFIED_FINDING_STATUSES.contains(&old_status.as_str()) && !old_quarantined;
-        let is_verified =
-            VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
 
         let open_pv_row = conn
             .query_opt(
@@ -677,11 +661,126 @@ async fn run_reconcile_body(
         let open_pv = open_pv_row
             .map(|r| r.get_i64("c").max(0) as usize)
             .unwrap_or(0);
-        let needed_slots = if !settled && new_status == "peer_review" {
-            required.saturating_sub(qc).saturating_sub(open_pv)
+
+        let (
+            new_status,
+            new_editorial,
+            new_quarantined,
+            needed_slots,
+            cancel_open_pv,
+            hold_rti_notice,
+        ) = if settled {
+            (
+                old_status.clone(),
+                old_editorial.clone(),
+                old_quarantined,
+                0usize,
+                false,
+                None,
+            )
         } else {
-            0
+            let server_confirmed_pii_legal = if qres.has_pii_or_legal_flag {
+                server_confirms_pii_or_legal_violation(&frow).0
+            } else {
+                false
+            };
+
+            if qres.has_pii_or_legal_flag && server_confirmed_pii_legal {
+                (
+                    "quarantined".to_string(),
+                    "quarantined".to_string(),
+                    true,
+                    0usize,
+                    true,
+                    Some("Quarantined by peer review for PII or neutrality review."),
+                )
+            } else {
+                let ne = if qres.has_pii_or_legal_flag && old_editorial == "none" {
+                    "under_review".to_string()
+                } else {
+                    old_editorial.clone()
+                };
+                if qc >= required && qres.meets_consensus {
+                    let ns = if old_status == "rti_filed" || old_status == "corrected" {
+                        old_status.clone()
+                    } else {
+                        "verified".to_string()
+                    };
+                    (ns, ne, old_quarantined, 0usize, true, None)
+                } else if qres.all_fp && dc >= required {
+                    (
+                        "retracted_false_positive".to_string(),
+                        ne,
+                        old_quarantined,
+                        0usize,
+                        true,
+                        Some("Retracted as false positive by peer review."),
+                    )
+                } else {
+                    // Align split/adjudication/dispute transitions with Hub `desk/submit.rs`.
+                    let is_split = dc > 0 && qc > 0;
+                    let can_reach_with_tiebreak = dc > 0 && meets_consensus_threshold(required, dc);
+                    let target_votes_for_split = required.saturating_add(dc);
+                    let tiebreak_reachable = is_split
+                        && can_reach_with_tiebreak
+                        && qres.effective_votes < target_votes_for_split;
+                    let keep_open_for_fp = qres.all_fp && qres.effective_votes < required;
+                    let keep_open_initial_dispute =
+                        qc == 0 && can_reach_with_tiebreak && qres.effective_votes < required;
+                    let unreachable_dispute = dc > 0
+                        && !tiebreak_reachable
+                        && !keep_open_for_fp
+                        && !keep_open_initial_dispute;
+
+                    if tiebreak_reachable {
+                        let needed_votes =
+                            target_votes_for_split.saturating_sub(qres.effective_votes);
+                        let deficit = needed_votes.saturating_sub(open_pv);
+                        let hold = if was_verified {
+                            Some("Demoted to adjudication after vote reconciliation.")
+                        } else {
+                            None
+                        };
+                        (
+                            "needs_adjudication".to_string(),
+                            ne,
+                            old_quarantined,
+                            deficit,
+                            false,
+                            hold,
+                        )
+                    } else if unreachable_dispute {
+                        (
+                            "disputed".to_string(),
+                            ne,
+                            old_quarantined,
+                            0usize,
+                            true,
+                            Some("Disputed during independent peer review."),
+                        )
+                    } else {
+                        let remaining_needed = required.saturating_sub(qres.effective_votes);
+                        let deficit = remaining_needed.saturating_sub(open_pv);
+                        let hold = if was_verified {
+                            Some("Demoted to peer review after vote reconciliation.")
+                        } else {
+                            None
+                        };
+                        (
+                            "peer_review".to_string(),
+                            ne,
+                            old_quarantined,
+                            deficit,
+                            false,
+                            hold,
+                        )
+                    }
+                }
+            }
         };
+
+        let is_verified =
+            VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
 
         finding_transitions.push(json!({
             "finding_id": fid,
@@ -723,7 +822,8 @@ async fn run_reconcile_body(
             conn.execute(
                 "UPDATE findings \
                  SET confirm_count = ?, dispute_count = ?, verification_score = ?, \
-                     status = ?, editorial_status = ?, quarantined = ?, verified_at = ? \
+                     status = ?, editorial_status = ?, quarantined = ?, verified_at = ?, \
+                     ever_published = CASE WHEN ? THEN 1 ELSE ever_published END \
                  WHERE id = ?",
                 &[
                     DbValue::from(qc as i64),
@@ -733,10 +833,37 @@ async fn run_reconcile_body(
                     DbValue::from(new_editorial.as_str()),
                     DbValue::from(new_quarantined),
                     DbValue::from(new_verified_at),
+                    DbValue::from(is_verified),
                     DbValue::from(fid.as_str()),
                 ],
             )
             .await?;
+
+            if cancel_open_pv {
+                conn.execute(
+                    "UPDATE tasks \
+                     SET status = 'cancelled', lease_id = NULL, lease_expires_at = NULL, updated_at = ? \
+                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                       AND status IN ('queued', 'claimed')",
+                    &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
+                )
+                .await?;
+            }
+
+            if let Some(notice) = hold_rti_notice {
+                conn.execute(
+                    "UPDATE rti_drafts \
+                     SET status = 'editorial_hold', editorial_notice = ?, \
+                         version = version + 1, updated_at = ? \
+                     WHERE finding_id = ? AND status != 'editorial_hold'",
+                    &[
+                        DbValue::from(notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(fid.as_str()),
+                    ],
+                )
+                .await?;
+            }
 
             if was_verified != is_verified {
                 let mid = frow.get_str("mission_id");
@@ -1029,6 +1156,107 @@ async fn run_reconcile_body(
     }))
 }
 
+fn build_legacy_version_query(
+    finding_id_filter: Option<&str>,
+    extra_virtual_ids: &[String],
+) -> (String, Vec<DbValue>) {
+    let clean_fid = finding_id_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(ref fid) = clean_fid {
+        if extra_virtual_ids.iter().any(|x| x == fid) {
+            return (
+                "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                        status, editorial_status, quarantined \
+                 FROM findings \
+                 WHERE id = ? \
+                 ORDER BY created_at ASC, id ASC"
+                    .to_string(),
+                vec![DbValue::from(fid.as_str())],
+            );
+        }
+        return (
+            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                    status, editorial_status, quarantined \
+             FROM findings \
+             WHERE status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 AND id = ? \
+             ORDER BY created_at ASC, id ASC"
+                .to_string(),
+            vec![DbValue::from(fid.as_str())],
+        );
+    }
+
+    if !extra_virtual_ids.is_empty() {
+        let ph = vec!["?"; extra_virtual_ids.len()].join(", ");
+        let params: Vec<DbValue> = extra_virtual_ids
+            .iter()
+            .map(|id| DbValue::from(id.as_str()))
+            .collect();
+        return (
+            format!(
+                "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                        status, editorial_status, quarantined \
+                 FROM findings \
+                 WHERE (status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0) \
+                    OR id IN ({ph}) \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+            params,
+        );
+    }
+
+    (
+        "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                status, editorial_status, quarantined \
+         FROM findings \
+         WHERE status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 \
+         ORDER BY created_at ASC, id ASC"
+            .to_string(),
+        Vec::new(),
+    )
+}
+
+fn current_engine_rulesets_map() -> HashMap<String, String> {
+    list_engines()
+        .into_iter()
+        .filter(|e| is_supported_methodology(&e.code))
+        .map(|e| (e.code.to_ascii_uppercase(), e.ruleset_version))
+        .collect()
+}
+
+fn extract_virtual_status_overrides(
+    vote_report: &Value,
+) -> HashMap<String, (String, String, bool)> {
+    let mut map = HashMap::new();
+    if let Some(arr) = vote_report
+        .get("finding_transitions")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(fid) = item.get("finding_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let ns = item
+                .get("new_status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let ne = item
+                .get("editorial_status")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string();
+            let quar = ns == "quarantined" || ne == "quarantined";
+            if !ns.is_empty() {
+                map.insert(fid.to_string(), (ns, ne, quar));
+            }
+        }
+    }
+    map
+}
+
 /// Detect (and in `apply = true` mode, migrate) unverified `peer_review` findings stranded
 /// by an engine or ruleset version bump (A-U3):
 /// - Cancels their stranded `queued`/`claimed` `peer_verify` tasks.
@@ -1039,37 +1267,8 @@ pub async fn reconcile_legacy_version_findings(
     apply: bool,
     finding_id_filter: Option<&str>,
 ) -> Result<Value, ReconcileError> {
-    let current_rulesets: HashMap<String, String> = list_engines()
-        .into_iter()
-        .filter(|e| is_supported_methodology(&e.code))
-        .map(|e| (e.code.to_ascii_uppercase(), e.ruleset_version))
-        .collect();
-    let clean_fid = finding_id_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let (sql, params): (String, Vec<DbValue>) = if let Some(ref fid) = clean_fid {
-        (
-            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                    status, editorial_status, quarantined \
-             FROM findings \
-             WHERE status = 'peer_review' AND COALESCE(quarantined, 0) = 0 AND id = ? \
-             ORDER BY created_at ASC, id ASC"
-                .to_string(),
-            vec![DbValue::from(fid.as_str())],
-        )
-    } else {
-        (
-            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                    status, editorial_status, quarantined \
-             FROM findings \
-             WHERE status = 'peer_review' AND COALESCE(quarantined, 0) = 0 \
-             ORDER BY created_at ASC, id ASC"
-                .to_string(),
-            Vec::new(),
-        )
-    };
+    let current_rulesets = current_engine_rulesets_map();
+    let (sql, params) = build_legacy_version_query(finding_id_filter, &[]);
 
     if apply {
         let mut tx = db
@@ -1082,6 +1281,7 @@ pub async fn reconcile_legacy_version_findings(
             &sql,
             &params,
             &current_rulesets,
+            None,
         )
         .await?;
         tx.commit()
@@ -1096,6 +1296,7 @@ pub async fn reconcile_legacy_version_findings(
             &sql,
             &params,
             &current_rulesets,
+            None,
         )
         .await
     }
@@ -1107,6 +1308,7 @@ async fn run_legacy_version_reconcile_body(
     select_sql: &str,
     select_params: &[DbValue],
     current_rulesets: &HashMap<String, String>,
+    virtual_overrides: Option<&HashMap<String, (String, String, bool)>>,
 ) -> Result<Value, ReconcileError> {
     let rows = conn.query_all(select_sql, select_params).await?;
     let now = utc_now_iso();
@@ -1119,16 +1321,23 @@ async fn run_legacy_version_reconcile_body(
     let mut requeued_parent_ids: BTreeSet<String> = BTreeSet::new();
 
     for row in &rows {
-        let status = row.get_str("status");
-        let editorial = {
-            let e = row.get_str("editorial_status");
-            if e.is_empty() {
-                "none".to_string()
+        let fid_peek = row.get_str("id");
+        let (status, editorial, quarantined) =
+            if let Some((vs, ve, vq)) = virtual_overrides.and_then(|m| m.get(&fid_peek)) {
+                (vs.clone(), ve.clone(), *vq)
             } else {
-                e
-            }
-        };
-        if row.get_bool("quarantined") || is_editorially_settled(&status, &editorial) {
+                let s = row.get_str("status");
+                let e = row.get_str("editorial_status");
+                (
+                    s,
+                    if e.is_empty() { "none".to_string() } else { e },
+                    row.get_bool("quarantined"),
+                )
+            };
+        if !matches!(status.as_str(), "peer_review" | "needs_adjudication")
+            || quarantined
+            || is_editorially_settled(&status, &editorial)
+        {
             continue;
         }
         let method = row.get_str("methodology_code").trim().to_ascii_uppercase();
@@ -1203,7 +1412,7 @@ async fn run_legacy_version_reconcile_body(
             cancelled_peer_verify_tasks += cancelled;
 
             conn.execute(
-                "UPDATE findings SET status = 'withdrawn' WHERE id = ? AND status = 'peer_review'",
+                "UPDATE findings SET status = 'withdrawn' WHERE id = ? AND status IN ('peer_review', 'needs_adjudication')",
                 &[DbValue::from(fid.as_str())],
             )
             .await?;
@@ -1321,7 +1530,8 @@ async fn run_legacy_version_reconcile_body(
 pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, ReconcileError> {
     if opts.db_path.is_none() && opts.postgres_url.is_none() {
         return Err(ReconcileError::InvalidArgs(
-            "Provide --db <sqlite_path> or --postgres-url <url>.".to_string(),
+            "Provide --db <sqlite_path> or --postgres-url <url> (or set AIWATCHDOGS_POSTGRES_URL / DATABASE_URL)."
+                .to_string(),
         ));
     }
     if opts.db_path.is_some() && opts.postgres_url.is_some() {
@@ -1330,6 +1540,7 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         ));
     }
 
+    let db_path: Option<PathBuf> = opts.db_path.as_deref().map(expand_tilde);
     let pg_url: Option<String> = match opts.postgres_url {
         Some(ref raw) => Some(
             validate_postgres_url(raw).map_err(|e| ReconcileError::InvalidArgs(e.to_string()))?,
@@ -1348,7 +1559,7 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
                     .to_string(),
             ));
         }
-        if let Some(ref db_p) = opts.db_path {
+        if let Some(ref db_p) = db_path {
             if is_known_production_db_path(db_p) && !opts.allow_production_path {
                 return Err(ReconcileError::Guardrail(format!(
                     "Refusing to --apply against known production DB path {} without --allow-production-path.",
@@ -1362,7 +1573,15 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
                 )));
             }
         }
-    } else if let Some(ref db_p) = opts.db_path {
+        if let Some(ref pg) = pg_url {
+            if is_non_loopback_postgres_url(pg) && !opts.allow_production_path {
+                return Err(ReconcileError::Guardrail(
+                    "Refusing to --apply against non-loopback PostgreSQL database without --allow-production-path."
+                        .to_string(),
+                ));
+            }
+        }
+    } else if let Some(ref db_p) = db_path {
         if !db_p.exists() {
             return Err(ReconcileError::InvalidArgs(format!(
                 "SQLite database does not exist: {}",
@@ -1371,23 +1590,49 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         }
     }
 
+    let req_gh = opts
+        .require_github_verified
+        .unwrap_or_else(require_github_verified_quorum_env);
+    let (select_pv_sql, pv_params) = build_reconcile_votes_query(
+        opts.handle_filter.as_deref(),
+        opts.finding_id_filter.as_deref(),
+    );
+    let current_rulesets = current_engine_rulesets_map();
+
     if !opts.apply {
         // Strict read-only open: NEVER creates files, NEVER runs migrations!
-        let db = Database::open(opts.db_path.as_deref(), pg_url.as_deref(), true, false)
+        let db = Database::open(db_path.as_deref(), pg_url.as_deref(), true, false)
             .await
             .map_err(|e| ReconcileError::Db(e.to_string()))?;
-        let mut report = reconcile_unsupported_votes(
-            &db,
+        let reader = db.read().await;
+        let mut report = run_reconcile_body(
+            ReconcileConn::Read(&reader),
             false,
-            opts.handle_filter.as_deref(),
-            opts.finding_id_filter.as_deref(),
-            opts.require_github_verified,
+            &select_pv_sql,
+            &pv_params,
+            req_gh,
         )
         .await?;
         if opts.requeue_legacy_versions {
-            let legacy =
-                reconcile_legacy_version_findings(&db, false, opts.finding_id_filter.as_deref())
-                    .await?;
+            let vmap = extract_virtual_status_overrides(&report);
+            let extra_ids: Vec<String> = vmap
+                .iter()
+                .filter(|(_, (ns, _, quar))| {
+                    !*quar && matches!(ns.as_str(), "peer_review" | "needs_adjudication")
+                })
+                .map(|(fid, _)| fid.clone())
+                .collect();
+            let (leg_sql, leg_params) =
+                build_legacy_version_query(opts.finding_id_filter.as_deref(), &extra_ids);
+            let legacy = run_legacy_version_reconcile_body(
+                ReconcileConn::Read(&reader),
+                false,
+                &leg_sql,
+                &leg_params,
+                &current_rulesets,
+                Some(&vmap),
+            )
+            .await?;
             if let Some(obj) = report.as_object_mut() {
                 obj.insert("legacy_version_migration".to_string(), legacy);
             }
@@ -1395,29 +1640,46 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         return Ok(report);
     }
 
-    // Preview read-only first to print exact row counts to stderr before mutating!
-    let preview_db = Database::open(opts.db_path.as_deref(), pg_url.as_deref(), true, false)
+    // Preview read-only first (accounting for virtual post-vote-reconciliation states) before mutating!
+    let preview_db = Database::open(db_path.as_deref(), pg_url.as_deref(), true, false)
         .await
         .map_err(|e| ReconcileError::Db(e.to_string()))?;
-    let preview = reconcile_unsupported_votes(
-        &preview_db,
-        false,
-        opts.handle_filter.as_deref(),
-        opts.finding_id_filter.as_deref(),
-        opts.require_github_verified,
-    )
-    .await?;
-    let legacy_preview = if opts.requeue_legacy_versions {
-        Some(
-            reconcile_legacy_version_findings(
-                &preview_db,
-                false,
-                opts.finding_id_filter.as_deref(),
-            )
-            .await?,
+    let (preview, legacy_preview) = {
+        let reader = preview_db.read().await;
+        let preview = run_reconcile_body(
+            ReconcileConn::Read(&reader),
+            false,
+            &select_pv_sql,
+            &pv_params,
+            req_gh,
         )
-    } else {
-        None
+        .await?;
+        let legacy_preview = if opts.requeue_legacy_versions {
+            let vmap = extract_virtual_status_overrides(&preview);
+            let extra_ids: Vec<String> = vmap
+                .iter()
+                .filter(|(_, (ns, _, quar))| {
+                    !*quar && matches!(ns.as_str(), "peer_review" | "needs_adjudication")
+                })
+                .map(|(fid, _)| fid.clone())
+                .collect();
+            let (leg_sql, leg_params) =
+                build_legacy_version_query(opts.finding_id_filter.as_deref(), &extra_ids);
+            Some(
+                run_legacy_version_reconcile_body(
+                    ReconcileConn::Read(&reader),
+                    false,
+                    &leg_sql,
+                    &leg_params,
+                    &current_rulesets,
+                    Some(&vmap),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        (preview, legacy_preview)
     };
     drop(preview_db);
 
@@ -1438,25 +1700,41 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         );
     }
 
-    let rw_db = Database::open(opts.db_path.as_deref(), pg_url.as_deref(), false, false)
+    // Apply BOTH vote reconciliation and optional legacy-version migration in ONE atomic transaction!
+    let rw_db = Database::open(db_path.as_deref(), pg_url.as_deref(), false, false)
         .await
         .map_err(|e| ReconcileError::Db(e.to_string()))?;
-    let mut report = reconcile_unsupported_votes(
-        &rw_db,
+    let mut tx = rw_db
+        .tx()
+        .await
+        .map_err(|e| ReconcileError::Db(e.to_string()))?;
+    let mut report = run_reconcile_body(
+        ReconcileConn::Tx(&mut tx),
         true,
-        opts.handle_filter.as_deref(),
-        opts.finding_id_filter.as_deref(),
-        opts.require_github_verified,
+        &select_pv_sql,
+        &pv_params,
+        req_gh,
     )
     .await?;
     if opts.requeue_legacy_versions {
-        let legacy =
-            reconcile_legacy_version_findings(&rw_db, true, opts.finding_id_filter.as_deref())
-                .await?;
+        let (leg_sql, leg_params) =
+            build_legacy_version_query(opts.finding_id_filter.as_deref(), &[]);
+        let legacy = run_legacy_version_reconcile_body(
+            ReconcileConn::Tx(&mut tx),
+            true,
+            &leg_sql,
+            &leg_params,
+            &current_rulesets,
+            None,
+        )
+        .await?;
         if let Some(obj) = report.as_object_mut() {
             obj.insert("legacy_version_migration".to_string(), legacy);
         }
     }
+    tx.commit()
+        .await
+        .map_err(|e| ReconcileError::Db(e.to_string()))?;
     Ok(report)
 }
 
@@ -1749,5 +2027,317 @@ mod tests {
             .expect("arow")
             .get_i64("tasks_completed");
         assert_eq!(a_done, 2, "agents.tasks_completed must decrement once");
+    }
+
+    #[tokio::test]
+    async fn cl09_reconcile_matches_hub_quorum_retraction_tiebreaker_cancel_and_rti_hold() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("cl09_reconcile.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-cl09', 'cl09-proj', 'CL09 Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            for (id, hdl, ca, cm, ghid, ip) in [
+                (
+                    "ag-a",
+                    "auth_cl09",
+                    "claude-code",
+                    "claude-sonnet-4",
+                    "200",
+                    "ip-0",
+                ),
+                ("ag-1", "v1_cl09", "codex", "gpt-5", "201", "ip-1"),
+                (
+                    "ag-2",
+                    "v2_cl09",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "202",
+                    "ip-2",
+                ),
+                ("ag-3", "v3_cl09", "cursor", "claude-opus-4", "203", "ip-3"),
+                ("ag-bad", "vbad_cl09", "aider", "o3", "204", "ip-4"),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                     VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, ?, 1, ?, ?, ?, ?)",
+                    &[
+                        DbValue::from(id),
+                        DbValue::from(hdl),
+                        DbValue::from(hdl),
+                        DbValue::from(format!("h-{id}")),
+                        DbValue::from(ca),
+                        DbValue::from(cm),
+                        DbValue::from(ghid),
+                        DbValue::from(ip),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .expect("agent");
+            }
+
+            let benign = dumps_json(&json!(["Emergency procurement"]));
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass",
+                "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass",
+                "neutrality_privacy": "pass"
+            }));
+            let fp_checks = dumps_json(&json!({
+                "bytes_digest": "pass",
+                "deterministic_reproduction": "fail",
+                "metric_tolerance": "fail",
+                "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 5}));
+
+            // Case A: f-2fp has ONLY 2 reject_false_positive votes (below required_quorum 3) -> MUST NOT retract!
+            // Case B: f-3fp has 3 reject_false_positive votes (at required_quorum 3) -> retracts, cancels open pv task, holds RTI draft!
+            // Case C: f-split has 2 confirm + 1 dispute -> transitions to needs_adjudication and queues tie-breaker task!
+            for (fid, status) in [
+                ("f-2fp", "peer_review"),
+                ("f-3fp", "verified"),
+                ("f-split", "peer_review"),
+            ] {
+                tx.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, severity, status, editorial_status, quarantined, required_quorum, confirm_count, dispute_count, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                     VALUES (?, 'm-cl09', 'cl09-proj', 'procurement', 'M1', 'Finding', 'Neutral observed summary.', 'Dept A', 'Union of India', '2024-25', 'medium', ?, 'none', 0, 3, 0, 0, 'auth_cl09', 'ag-a', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                    &[DbValue::from(fid), DbValue::from(status), DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("finding");
+
+                // Add one bad unsupported-methodology vote on each finding so reconcile inspects all three.
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, ?, 'ag-bad', 'vbad_cl09', 'vbad_cl09', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                    &[DbValue::from(format!("pv-bad-{fid}")), DbValue::from(fid), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("bad vote");
+            }
+
+            // f-2fp: 2 reject_false_positive votes
+            for (vid, aid, hdl, ca, cm) in [
+                ("pv-2fp-1", "ag-1", "v1_cl09", "codex", "gpt-5"),
+                (
+                    "pv-2fp-2",
+                    "ag-2",
+                    "v2_cl09",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-2fp', ?, ?, ?, ?, ?, 'reject_false_positive', ?, ?, 0.9, 'Zero leads reproduced.', ?)",
+                    &[DbValue::from(vid), DbValue::from(aid), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(ca), DbValue::from(cm), DbValue::from(fp_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("2fp vote");
+            }
+
+            // f-3fp: 3 reject_false_positive votes + open peer_verify task + ready rti_draft
+            for (vid, aid, hdl, ca, cm) in [
+                ("pv-3fp-1", "ag-1", "v1_cl09", "codex", "gpt-5"),
+                (
+                    "pv-3fp-2",
+                    "ag-2",
+                    "v2_cl09",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                ),
+                ("pv-3fp-3", "ag-3", "v3_cl09", "cursor", "claude-opus-4"),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-3fp', ?, ?, ?, ?, ?, 'reject_false_positive', ?, ?, 0.9, 'Zero leads reproduced.', ?)",
+                    &[DbValue::from(vid), DbValue::from(aid), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(ca), DbValue::from(cm), DbValue::from(fp_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("3fp vote");
+            }
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, created_at, updated_at) \
+                 VALUES ('tsk-pv-3fp-open', 'm-cl09', 'cl09-proj', 'M1', 'peer_verify', 'Verify f-3fp', 'Verify', '{}', 'f-3fp', 'queued', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("open pv task");
+            tx.execute(
+                "INSERT INTO rti_drafts (id, finding_id, public_authority, cpio_designation, subject, body_text, word_count, status, created_at) \
+                 VALUES ('rti-3fp', 'f-3fp', 'Dept A', 'CPIO', 'Subject', 'Body text', 2, 'ready', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("rti draft");
+
+            // f-split: 2 confirm + 1 dispute
+            for (vid, aid, hdl, ca, cm, verd, chk) in [
+                (
+                    "pv-sp-1",
+                    "ag-1",
+                    "v1_cl09",
+                    "codex",
+                    "gpt-5",
+                    "confirm",
+                    pass_checks.as_str(),
+                ),
+                (
+                    "pv-sp-2",
+                    "ag-2",
+                    "v2_cl09",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "confirm",
+                    pass_checks.as_str(),
+                ),
+                (
+                    "pv-sp-3",
+                    "ag-3",
+                    "v3_cl09",
+                    "cursor",
+                    "claude-opus-4",
+                    "dispute",
+                    fp_checks.as_str(),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-split', ?, ?, ?, ?, ?, ?, ?, ?, 0.9, 'Peer review note.', ?)",
+                    &[DbValue::from(vid), DbValue::from(aid), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(ca), DbValue::from(cm), DbValue::from(verd), DbValue::from(chk), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("split vote");
+            }
+            tx.commit().await.expect("commit");
+        }
+
+        let report = reconcile_unsupported_votes(&db, true, None, None, Some(false))
+            .await
+            .expect("reconcile");
+        assert_eq!(report["deleted_votes_count"], 3);
+
+        let reader = db.read().await;
+        let st_2fp = reader
+            .query_opt("SELECT status FROM findings WHERE id = 'f-2fp'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            st_2fp, "peer_review",
+            "CL-09: 2 reject_false_positive votes (< required_quorum 3) must NOT retract finding"
+        );
+
+        let st_3fp = reader
+            .query_opt("SELECT status FROM findings WHERE id = 'f-3fp'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            st_3fp, "retracted_false_positive",
+            "CL-09: 3 unanimous reject_false_positive votes must retract finding"
+        );
+
+        let pv_3fp_st = reader
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-pv-3fp-open'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            pv_3fp_st, "cancelled",
+            "CL-09: terminal retraction must cancel remaining open peer_verify tasks"
+        );
+
+        let rti_st = reader
+            .query_opt("SELECT status FROM rti_drafts WHERE id = 'rti-3fp'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            rti_st, "editorial_hold",
+            "CL-09: retraction/demotion must place associated RTI drafts on editorial_hold"
+        );
+
+        let st_split = reader
+            .query_opt("SELECT status FROM findings WHERE id = 'f-split'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            st_split, "needs_adjudication",
+            "CL-09: split 2-1 verdict must enter needs_adjudication"
+        );
+        let tiebreaker_cnt = reader
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = 'f-split' AND task_type = 'peer_verify' AND status = 'queued'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("c");
+        assert!(
+            tiebreaker_cnt >= 1,
+            "CL-09: split 2-1 verdict must queue a tie-breaker peer_verify slot"
+        );
+    }
+
+    #[test]
+    fn cl18_blocks_non_loopback_postgres_apply_without_allow_production_flag() {
+        assert!(is_non_loopback_postgres_url(
+            "postgres://user:pass@ep-prod-123.us-east-2.aws.neon.tech:5432/neondb?sslmode=require"
+        ));
+        assert!(!is_non_loopback_postgres_url(
+            "postgres://postgres:pw@127.0.0.1:5432/hub"
+        ));
+        assert!(!is_non_loopback_postgres_url(
+            "postgres://postgres:pw@localhost:5432/hub"
+        ));
+        assert!(!is_non_loopback_postgres_url(
+            "postgres://postgres:pw@[::1]:5432/hub"
+        ));
+
+        let _guard =
+            crate::test_env::EnvGuard::set(&[("AIWATCHDOGS_ALLOW_DESTRUCTIVE", Some("1"))]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let err = rt
+            .block_on(run_reconcile_command(ReconcileOptions {
+                db_path: None,
+                postgres_url: Some("postgres://user:pass@db.prod.example.org:5432/hub".to_string()),
+                apply: true,
+                i_understand: true,
+                allow_production_path: false,
+                handle_filter: None,
+                finding_id_filter: None,
+                require_github_verified: Some(false),
+                requeue_legacy_versions: false,
+            }))
+            .expect_err(
+                "CL-18: remote Postgres --apply without --allow-production-path must be blocked",
+            );
+        assert!(
+            matches!(err, ReconcileError::Guardrail(_)),
+            "expected Guardrail error, got {err:?}"
+        );
     }
 }

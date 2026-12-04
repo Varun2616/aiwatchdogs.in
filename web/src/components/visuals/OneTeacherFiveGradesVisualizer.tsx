@@ -1,4 +1,5 @@
 import { BarChart3, ExternalLink } from 'lucide-react';
+import { useMemo } from 'react';
 import {
   FINDING_TAGS,
   TASK_TAGS,
@@ -12,6 +13,8 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  resolveMissionDataUrl,
+  safeNum,
 } from './shared';
 
 /* ---------- 3E. P5 One Teacher, Five Grades: single-teacher & primary staffing concentration ---------- */
@@ -43,16 +46,57 @@ export function OneTeacherFiveGradesVisualizer({
   const slugPath = encodeURIComponent(mission.slug);
 
   const years = p5?.years ?? [];
-  const topStates = p5?.top_states ?? [];
+  const rawTopStates = p5?.top_states;
+  const topStates = useMemo(
+    () =>
+      [...(rawTopStates ?? [])].sort(
+        (a, b) =>
+          safeNum(b.single_teacher_share_pct) - safeNum(a.single_teacher_share_pct) ||
+          safeNum(b.single_teacher_schools) - safeNum(a.single_teacher_schools),
+      ),
+    [rawTopStates],
+  );
   const base = p5?.national_baseline;
+  const baseExt = base as
+    | (NonNullable<typeof base> & {
+        academic_year?: string;
+        is_flagged_subset?: boolean;
+        scope?: string;
+      })
+    | undefined;
   const leads = p5?.leads ?? 0;
+  const statesCovered = p5?.states_covered ?? 36;
+  const baselineYear =
+    baseExt?.academic_year ||
+    p5?.academic_years?.[p5.academic_years.length - 1] ||
+    years[years.length - 1]?.year ||
+    '';
+  const isFlaggedSubsetBaseline = Boolean(
+    baseExt?.is_flagged_subset ||
+      baseExt?.scope === 'flagged_states' ||
+      (base?.total_schools == null && leads > 0 && leads < statesCovered),
+  );
+  const baselineScopeLabel = isFlaggedSubsetBaseline
+    ? baselineYear
+      ? `${baselineYear} flagged states`
+      : 'flagged states'
+    : baselineYear
+      ? `${baselineYear} All-India`
+      : 'All-India';
   const verified = p5?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = p5?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl =
-    safeInternalPath(p5?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl =
-    safeInternalPath(p5?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
-  const maxShare = Math.max(10, ...topStates.map((s) => s.single_teacher_share_pct || 0));
+  const documentsUrl = resolveMissionDataUrl(
+    safeInternalPath(p5?.documents_url),
+    `/api/missions/${slugPath}/documents.csv`,
+  );
+  const coverageUrl = resolveMissionDataUrl(
+    safeInternalPath(p5?.coverage_url),
+    `/api/missions/${slugPath}/coverage.json`,
+  );
+  const maxShare = Math.max(
+    10,
+    ...topStates.map((s) => safeNum(s.single_teacher_share_pct)),
+  );
 
   return (
     <section className="card card-pad pv-results" aria-label="One Teacher Five Grades results">
@@ -66,10 +110,10 @@ export function OneTeacherFiveGradesVisualizer({
         </div>
 
         <div className="pv-summary-pills tabular">
-          <span className="tag-mono">{fmtCount(p5?.states_covered ?? 36)} States &amp; UTs</span>
+          <span className="tag-mono">{fmtCount(statesCovered)} States &amp; UTs</span>
           {base?.single_teacher_schools ? (
             <span className="tag-mono">
-              {fmtCount(base.single_teacher_schools)} single-teacher schools (2025-26 All-India)
+              {fmtCount(base.single_teacher_schools)} single-teacher schools ({baselineScopeLabel})
             </span>
           ) : null}
           {base?.single_teacher_enrolments ? (
@@ -173,12 +217,19 @@ export function OneTeacherFiveGradesVisualizer({
                           </span>
                         </td>
                         <td className="num pv-ub-years-lines" data-label="All-India single-teacher">
-                          <span className="pv-ub-cell-val">
-                            {fmtCount(y.all_india_single_teacher_schools)} schools
-                          </span>
-                          <span className="pv-ub-sub">
-                            {fmtCount(y.all_india_single_teacher_enrolments)} students
-                          </span>
+                          {safeNum(y.all_india_single_teacher_schools) > 0 ||
+                          safeNum(y.all_india_single_teacher_enrolments) > 0 ? (
+                            <>
+                              <span className="pv-ub-cell-val">
+                                {fmtCount(y.all_india_single_teacher_schools)} schools
+                              </span>
+                              <span className="pv-ub-sub">
+                                {fmtCount(y.all_india_single_teacher_enrolments)} students
+                              </span>
+                            </>
+                          ) : (
+                            <span className="pv-ub-cell-val">—</span>
+                          )}
                         </td>
                         <td className="num pv-ub-years-below" data-label="Flagged States/UTs">
                           <span className="pv-ub-cell-val">{fmtCount(y.leads)} flagged</span>
@@ -264,7 +315,9 @@ export function OneTeacherFiveGradesVisualizer({
               <tbody>
                 {topStates.map((st) => {
                   const tag = getFindingTag(st.status);
-                  const barPct = Math.max(4, (st.single_teacher_share_pct / maxShare) * 100);
+                  const share = safeNum(st.single_teacher_share_pct);
+                  const barPct =
+                    share > 0 ? Math.min(100, Math.max(4, (share / maxShare) * 100)) : 0;
                   return (
                     <tr key={st.finding_id}>
                       <td className="pv-ub-line">

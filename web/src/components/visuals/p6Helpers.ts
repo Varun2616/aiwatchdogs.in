@@ -34,13 +34,29 @@ export function p6NormalizeRecordedStatuses(byStatus?: Record<string, number> | 
     const n = Math.max(0, Number(rawVal) || 0);
     if (!n) continue;
     const key = rawKey.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    if (key === 'pending') pending += n;
-    else if (key === 'fully_implemented' || key === 'fulfilled' || key === 'fimp' || key === 'implemented') {
-      fulfilled += n;
-    } else if (key === 'partly_implemented' || key === 'partially_implemented' || key === 'partly_fulfilled') {
+    if (key === 'pending' || key.includes('pending')) pending += n;
+    else if (key === 'dropped' || key.includes('drop')) dropped += n;
+    else if (
+      key === 'not_fulfilled' ||
+      key === 'unfulfilled' ||
+      key === 'not_implemented' ||
+      key.includes('not_fulfil') ||
+      key.includes('unfulfil') ||
+      key.includes('not_implement')
+    ) {
+      other += n;
+    } else if (key.includes('partly') || key.includes('partial')) {
       partly += n;
-    } else if (key === 'dropped') dropped += n;
-    else other += n;
+    } else if (
+      key === 'fully_implemented' ||
+      key === 'fulfilled' ||
+      key === 'fimp' ||
+      key === 'implemented' ||
+      key.includes('fulfil') ||
+      key.includes('implement')
+    ) {
+      fulfilled += n;
+    } else other += n;
   }
 
   return {

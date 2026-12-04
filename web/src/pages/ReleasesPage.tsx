@@ -106,6 +106,8 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [exhausted, setExhausted] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
+  const itemsRef = useRef<ReleaseItem[]>([]);
+  itemsRef.current = items;
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const loadedCountRef = useRef(0);
@@ -138,13 +140,11 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         if (reqId !== seqRef.current) return;
         setData(res);
         if (preserveLoaded) {
-          setItems((prev) => {
-            const headIds = new Set(res.items.map((x) => x.id));
-            const tail = prev.filter((x) => !headIds.has(x.id));
-            const merged = [...res.items, ...tail];
-            setNextOffset(merged.length);
-            return merged;
-          });
+          const headIds = new Set(res.items.map((x) => x.id));
+          const tail = itemsRef.current.filter((x) => !headIds.has(x.id));
+          const merged = [...res.items, ...tail];
+          setItems(merged);
+          setNextOffset(merged.length);
           return;
         }
         setNextOffset(offset + res.items.length);

@@ -136,7 +136,7 @@ export function ProjectResultsVisualizer({
         onFilterTasks={onFilterTasks}
       />
     );
-  } else if (code === 'P1') {
+  } else if (code === 'P1' || code === 'M5') {
     content = (
       <LazyBudgetAuditVisualizer
         mission={mission}

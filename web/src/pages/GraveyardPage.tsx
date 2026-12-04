@@ -134,7 +134,15 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       if (nextProject) sp.set('project', nextProject);
       else sp.delete('project');
       const qs = sp.toString();
-      const nextUrl = `${pathname}${qs ? `?${qs}` : ''}${hash || ''}`;
+      const rawHash = (hash || '').replace(/^#/, '');
+      const hashParams = new URLSearchParams(rawHash);
+      let nextHash = hash || '';
+      if (hashParams.has('project')) {
+        hashParams.delete('project');
+        const cleanHash = hashParams.toString();
+        nextHash = cleanHash ? `#${cleanHash}` : '';
+      }
+      const nextUrl = `${pathname}${qs ? `?${qs}` : ''}${nextHash}`;
       const currentUrl = `${pathname}${searchRef.current}${hash || ''}`;
       if (nextUrl !== currentUrl) {
         navigate(nextUrl, { replace: true, preserveScroll: true });
@@ -148,6 +156,8 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
   const [loading, setLoading] = useState(true);
+  const entriesRef = useRef<GraveyardEntry[]>([]);
+  entriesRef.current = entries;
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
@@ -182,15 +192,14 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         if (reqId !== requestSeqRef.current) return;
         if (preserveLoaded) {
           // Refresh the head page without collapsing already loaded pagination pages.
-          setEntries((prev) => {
-            const byId = new Map(res.entries.map((x) => [x.id, x]));
-            const headIds = new Set(res.entries.map((x) => x.id));
-            const tail = prev.filter((x) => !headIds.has(x.id));
-            const merged = [...res.entries.map((x) => byId.get(x.id)!), ...tail];
-            setNextOffset(merged.length);
-            return merged;
-          });
+          const byId = new Map(res.entries.map((x) => [x.id, x]));
+          const headIds = new Set(res.entries.map((x) => x.id));
+          const tail = entriesRef.current.filter((x) => !headIds.has(x.id));
+          const merged = [...res.entries.map((x) => byId.get(x.id)!), ...tail];
+          setEntries(merged);
+          setNextOffset(merged.length);
           setTotal(res.total);
+          setHasMore(merged.length < res.total);
           if (res.projects.length > 0) setProjects(res.projects);
           return;
         }

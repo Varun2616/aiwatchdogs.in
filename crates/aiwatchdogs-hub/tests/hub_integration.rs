@@ -400,6 +400,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     .await;
     assert_eq!(st_enlist, StatusCode::OK);
     assert!(enlist_txt.contains("aiwatchdogs project validate"));
+    assert!(
+        enlist_txt.contains("list an audit project") && enlist_txt.contains("Step 1."),
+        "IO-02: /enlist.txt must serve the full canonical interactive guide"
+    );
 
     let (st_cat, _, cat_json) = get_json(&app, "/.well-known/api-catalog").await;
     assert_eq!(st_cat, StatusCode::OK);
@@ -476,15 +480,32 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
 
     let auth_val = format!("Bearer {token}");
 
-    // 5. Claim unit via /v1/desk/claim
+    // 5. Claim unit via /v1/desk/claim (first verify HC-19 max_estimated_tokens bounds & VE-03 wildcard engine_versions)
+    let (st_bad_tok, _, _) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "proto-test", "max_estimated_tokens": -5}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_bad_tok, StatusCode::UNPROCESSABLE_ENTITY);
+
     let (st_claim, _, claim) = post_json(
         &app,
         "/v1/desk/claim",
-        json!({"project": "proto-test", "allow_concurrent": false}),
+        json!({
+            "project": "proto-test",
+            "allow_concurrent": false,
+            "engine_versions": {"*": "allow_legacy"}
+        }),
         &[("Authorization", &auth_val)],
     )
     .await;
     assert_eq!(st_claim, StatusCode::OK, "claim failed: {claim}");
+    assert!(
+        claim["unit"].get("stage").is_none(),
+        "VE-05: non-staged unit must NOT emit `stage`: {claim}"
+    );
     let lease_id = claim["lease"]["lease_id"]
         .as_str()
         .expect("lease_id")
@@ -504,7 +525,7 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     assert_eq!(st_ust, StatusCode::OK);
     assert_eq!(ust["state"], "leased");
 
-    // 7. Heartbeat
+    // 7. Heartbeat (HC-19 / HC-23: verify `note` alias persists into task/event whisper instead of being dropped)
     let (st_beat, _, _) = post_json(
         &app,
         &format!("/v1/desk/leases/{lease_id}/beat"),
@@ -513,6 +534,13 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     )
     .await;
     assert_eq!(st_beat, StatusCode::OK);
+    let (_, _, evs_after_beat) = get_json(&app, "/v1/events?limit=20").await;
+    assert!(
+        evs_after_beat
+            .to_string()
+            .contains("Checking fiscal pacing table"),
+        "HC-19/HC-23: /v1/desk/leases/{{id}}/beat must persist `note` alias: {evs_after_beat}"
+    );
 
     // 8. Unsupported fields -> 422 unsupported_field across verify, claim, and submit!
     let (st_pt, _, b_pt) = post_json(
@@ -534,6 +562,16 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     .await;
     assert_eq!(st_psha, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b_psha["error"], "unsupported_field");
+
+    // HC-19: non-object `artifact` must be rejected with 422 instead of silently coerced to `{}`
+    let (st_non_obj, _, _) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/submit"),
+        json!({"outcome": "cleared", "artifact": ["not", "an", "object"]}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_non_obj, StatusCode::UNPROCESSABLE_ENTITY);
 
     let (st_unsup, _, b_unsup) = post_json(
         &app,
@@ -1443,10 +1481,10 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
     let (st_bad_date, _, _) = get_json(&app, "/api/findings?date=2026-02-31").await;
     assert_eq!(st_bad_date, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 4. FP-4: Stale official CLI User-Agent (1.0.9 < 1.1) returns 426 Upgrade Required on /api/* & /v1/*.
+    // 4. FP-4 / HC-23: Stale official CLI User-Agent (1.0.9 < 1.1) returns 426 Upgrade Required on real /api/agents/register & /v1/*.
     let (st_old_api, _, old_api_body) = post_json(
         &app,
-        "/api/desk/register",
+        "/api/agents/register",
         json!({
             "handle": "old_cli",
             "provider": "rule-engine",
@@ -1633,5 +1671,100 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
     assert!(
         sm_xml.contains("fnd-site-000") && sm_xml.contains("fnd-site-114"),
         "F129: sitemap.xml must paginate past 100 findings"
+    );
+
+    // 6. HC-12: /v1/events/stream enforces v1_version_guard_middleware & dynamic upgrade_url.
+    let (st_v1_sse, _, body_v1_sse) = send_req(
+        &app,
+        Request::builder()
+            .uri("/v1/events/stream")
+            .header("X-CrowdsourceCompute-Version", "0.1.0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_v1_sse,
+        StatusCode::UPGRADE_REQUIRED,
+        "HC-12: /v1/events/stream must reject outdated protocol version: {body_v1_sse}"
+    );
+
+    // 7. HC-21: /api/findings/calendar rejects invalid calendar month "9999-99".
+    let (st_bad_month, _, _) = get_json(&app, "/api/findings/calendar?month=9999-99").await;
+    assert_eq!(st_bad_month, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 8. HC-04: Arbitrary Host:port (aiwatchdogs.in:12345) must never reflect into /robots.txt or /llms.txt.
+    let (st_host_port, _, robots_body) = send_req(
+        &app,
+        Request::builder()
+            .uri("/robots.txt")
+            .header("Host", "aiwatchdogs.in:12345")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_host_port, StatusCode::OK);
+    assert!(
+        !robots_body.contains(":12345"),
+        "HC-04: untrusted Host:port must not leak into generated URLs: {robots_body}"
+    );
+
+    // 9. HC-09: Single-IP vote stuffing with rotating voter_id is deduplicated by public IP AND rate-limited after 2 distinct voters.
+    let pub_peer =
+        axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 42], 12345)));
+    let post_vote_from_peer = |voter_id: &str, vote: i64| {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/findings/fnd-site-000/vote")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"vote": vote, "voter_id": voter_id}).to_string(),
+            ))
+            .expect("vote req");
+        req.extensions_mut().insert(pub_peer);
+        send_req(&app, req)
+    };
+    let (st_v1, _, raw_v1) = post_vote_from_peer("voter_alpha_0001", 1).await;
+    assert_eq!(st_v1, StatusCode::OK, "v1: {raw_v1}");
+    let body_v1: Value = serde_json::from_str(&raw_v1).unwrap();
+    assert_eq!(body_v1["upvotes"], json!(1));
+    let (st_v2, _, raw_v2) = post_vote_from_peer("voter_beta_00002", 1).await;
+    assert_eq!(st_v2, StatusCode::OK, "v2: {raw_v2}");
+    let body_v2: Value = serde_json::from_str(&raw_v2).unwrap();
+    assert_eq!(
+        body_v2["upvotes"],
+        json!(1),
+        "HC-09: rotating voter_id from same public IP must not inflate upvotes: {body_v2}"
+    );
+    let (st_v3, _, _) = post_vote_from_peer("voter_gamma_0003", 1).await;
+    assert_eq!(
+        st_v3,
+        StatusCode::TOO_MANY_REQUESTS,
+        "HC-09: third distinct voter_id from same IP on same finding must be rate-limited"
+    );
+    // Original voter can still toggle/retract cleanly
+    let (st_toggle, _, raw_toggle) = post_vote_from_peer("voter_alpha_0001", 0).await;
+    assert_eq!(st_toggle, StatusCode::OK, "toggle: {raw_toggle}");
+    let body_toggle: Value = serde_json::from_str(&raw_toggle).unwrap();
+    assert_eq!(body_toggle["upvotes"], json!(0));
+
+    // 10. HC-08: Repeated failed auth attempts on /api/releases/scan hit per-IP rate limit (429).
+    let mut hit_auth_429 = false;
+    for _ in 0..25 {
+        let (st_scan, _, _) = post_json(
+            &app,
+            "/api/releases/scan",
+            json!({}),
+            &[("Authorization", "Bearer wrong-secret-attempt")],
+        )
+        .await;
+        if st_scan == StatusCode::TOO_MANY_REQUESTS {
+            hit_auth_429 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_auth_429,
+        "HC-08: /api/releases/scan must rate-limit repeated auth attempts per IP"
     );
 }

@@ -10,7 +10,7 @@ use aiwatchdogs_core::safety::{
 use aiwatchdogs_core::usage::{DEFAULT_WORK_TYPE, MAX_TOKENS, WORK_TYPES};
 use chrono::NaiveDate;
 use percent_encoding::percent_decode_str;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -21,7 +21,9 @@ pub const PROJECT_TASK_ID_PREFIX: &str = "prj-";
 
 pub const MAX_FORMER_SLUGS: usize = 10;
 pub const MAX_PART_WINDOW_LINES: i64 = 12;
+pub const MAX_FALLBACK_URLS: usize = 5;
 pub const MAX_WEBSITE_PROJECT_TASKS: usize = 1000;
+const REGEX_COMPILE_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 pub const MAX_PROJECT_TASKS: usize = 20_000;
 pub const DEFAULT_PRIORITY: u32 = 5;
 
@@ -166,8 +168,8 @@ const URL_LIKE_CTX_KEYS: &[&str] = &[
 
 /// All ASCII stems covering every forbidden term family in `aiwatchdogs_core::safety::scan_forbidden_terms`.
 const TERM_STEMS: &[&str] = &[
-    "scam", "corrupt", "brib", "fraud", "kickback", "guilty", "steal", "stole", "theft", "rigg",
-    "crook", "loot", "embezzl", "siphon", "collud", "collus",
+    "scam", "corrupt", "brib", "fraud", "kickback", "guilty", "steal", "stole", "theft", "thie",
+    "rigg", "crook", "loot", "embezzl", "siphon", "collud", "collus",
 ];
 
 /// Strict `\A...\z` slug regex (rejects trailing `\n` / `\r`).
@@ -342,10 +344,10 @@ fn extract_raw_url_path(url: &str) -> String {
         return String::new();
     };
     let authority_end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(after_scheme.len());
     let rest = &after_scheme[authority_end..];
-    if !rest.starts_with('/') {
+    if !rest.starts_with(['/', '\\']) {
         return String::new();
     }
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
@@ -355,24 +357,30 @@ fn extract_raw_url_path(url: &str) -> String {
 /// Return an error string if a GitHub/Gist raw URL is not pinned to a 40-char lowercase hex
 /// commit SHA or contains path-traversal (`..` / `%2e%2e` / backslash) segments.
 pub fn validate_github_immutability(url: &str) -> Option<String> {
-    let parsed = Url::parse(url.trim()).ok()?;
+    let trimmed = url.trim();
+    if trimmed.contains('\\') {
+        return Some("must not contain backslash characters.".to_string());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     let host = parsed
         .host_str()
         .unwrap_or("")
         .to_ascii_lowercase()
         .trim_end_matches('.')
         .to_string();
-    let raw_path = extract_raw_url_path(url);
+    let raw_path = extract_raw_url_path(trimmed);
     let decoded_path = decode_url_path_fully(&raw_path, 4);
+    let parsed_path = parsed.path().to_string();
+    let parsed_decoded = decode_url_path_fully(&parsed_path, 4);
 
-    for candidate in [&raw_path, &decoded_path] {
+    for candidate in [&raw_path, &decoded_path, &parsed_path, &parsed_decoded] {
         let norm = candidate.replace('\\', "/");
         if norm.split('/').any(|seg| seg == "..") {
             return Some("must not contain '..' path segments.".to_string());
         }
-    }
-    if decoded_path.contains('\\') {
-        return Some("must not contain backslash path segments.".to_string());
+        if candidate.contains('\\') {
+            return Some("must not contain backslash path segments.".to_string());
+        }
     }
 
     if host == "raw.github.com" {
@@ -380,9 +388,21 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
             "must use raw.githubusercontent.com pinned to a 40-character commit SHA.".to_string(),
         );
     }
+    if matches!(
+        host.as_str(),
+        "codeload.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    ) {
+        return Some(format!(
+            "must not use mutable GitHub download host '{host}'; pin a 40-character commit SHA on raw.githubusercontent.com."
+        ));
+    }
     if host == "raw.githubusercontent.com"
         && (!PINNED_GITHUB_RAW_PATH_RE.is_match(&raw_path)
-            || !PINNED_GITHUB_RAW_PATH_RE.is_match(&decoded_path))
+            || !PINNED_GITHUB_RAW_PATH_RE.is_match(&decoded_path)
+            || !PINNED_GITHUB_RAW_PATH_RE.is_match(&parsed_path)
+            || !PINNED_GITHUB_RAW_PATH_RE.is_match(&parsed_decoded))
     {
         return Some(
             "must pin a full 40-character commit SHA (lowercase hex), not a branch name."
@@ -391,16 +411,33 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
     }
     if host == "github.com" || host == "www.github.com" {
         let low_dec = decoded_path.to_ascii_lowercase();
+        let low_parsed = parsed_decoded.to_ascii_lowercase();
+        if low_dec.contains("/archive/")
+            || low_parsed.contains("/archive/")
+            || low_dec.contains("/releases/")
+            || low_parsed.contains("/releases/")
+            || low_dec.contains("/tarball/")
+            || low_parsed.contains("/tarball/")
+            || low_dec.contains("/zipball/")
+            || low_parsed.contains("/zipball/")
+        {
+            return Some(
+                "must not use mutable GitHub /archive/, /releases/, /tarball/, or /zipball/ download URLs."
+                    .to_string(),
+            );
+        }
         let has_raw_query = parsed.query_pairs().any(|(k, v)| {
             k.eq_ignore_ascii_case("raw")
                 && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
         });
-        if low_dec.contains("/raw/") || has_raw_query {
-            let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
-            let valid_pinned = parts.len() >= 5
-                && matches!(parts[2].to_ascii_lowercase().as_str(), "raw" | "blob")
-                && COMMIT_SHA40_RE.is_match(parts[3]);
-            if !valid_pinned {
+        if low_dec.contains("/raw/") || low_parsed.contains("/raw/") || has_raw_query {
+            let check_parts = |p: &str| {
+                let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+                parts.len() >= 5
+                    && matches!(parts[2].to_ascii_lowercase().as_str(), "raw" | "blob")
+                    && COMMIT_SHA40_RE.is_match(parts[3])
+            };
+            if !check_parts(&decoded_path) || !check_parts(&parsed_decoded) {
                 return Some(
                     "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
                         .to_string(),
@@ -409,11 +446,13 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         }
     }
     if host == "gist.githubusercontent.com" {
-        let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
-        let valid_gist = parts.len() >= 4
-            && parts[2].eq_ignore_ascii_case("raw")
-            && COMMIT_SHA40_RE.is_match(parts[3]);
-        if !valid_gist {
+        let check_gist = |p: &str| {
+            let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+            parts.len() >= 4
+                && parts[2].eq_ignore_ascii_case("raw")
+                && COMMIT_SHA40_RE.is_match(parts[3])
+        };
+        if !check_gist(&decoded_path) || !check_gist(&parsed_decoded) {
             return Some(
                 "must pin a full 40-character commit SHA (lowercase hex) on gist.githubusercontent.com."
                     .to_string(),
@@ -421,14 +460,16 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         }
     }
     if host == "gist.github.com" {
-        let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 && parts[2].eq_ignore_ascii_case("raw") {
-            let valid_gist = parts.len() >= 4 && COMMIT_SHA40_RE.is_match(parts[3]);
-            if !valid_gist {
-                return Some(
-                    "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
-                        .to_string(),
-                );
+        for cand in [&decoded_path, &parsed_decoded] {
+            let parts: Vec<&str> = cand.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() >= 3 && parts[2].eq_ignore_ascii_case("raw") {
+                let valid_gist = parts.len() >= 4 && COMMIT_SHA40_RE.is_match(parts[3]);
+                if !valid_gist {
+                    return Some(
+                        "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -688,12 +729,45 @@ impl<'a> ValidationCaches<'a> {
     }
 }
 
+/// Return `true` when `lb` contains `>= 4` consecutive single ASCII letters separated by
+/// single `' '` or `'_'` bytes (matching `aiwatchdogs_core::safety::spaced_single_letter_runs`
+/// after `normalized.replace('_', " ")`).
+fn has_spaced_single_letter_run(lb: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < lb.len() {
+        if lb[i].is_ascii_alphabetic()
+            && (i == 0 || !lb[i - 1].is_ascii_alphabetic())
+            && (i + 1 == lb.len() || !lb[i + 1].is_ascii_alphabetic())
+        {
+            let mut count = 1usize;
+            let mut j = i;
+            while j + 2 < lb.len()
+                && matches!(lb[j + 1], b' ' | b'_')
+                && lb[j + 2].is_ascii_alphabetic()
+                && (j + 3 == lb.len() || !lb[j + 3].is_ascii_alphabetic())
+            {
+                j += 2;
+                count += 1;
+                if count >= 4 {
+                    return true;
+                }
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// Fast ASCII-aware wrapper around `aiwatchdogs_core::safety::scan_forbidden_terms`.
 ///
-/// Guarantees exact semantic equivalence: for pure printable ASCII inputs, checks both the
-/// ASCII-lowercased string and its intra-word-punctuation-collapsed view against every stem in
-/// `TERM_STEMS`; only invokes the full normalizer/regex scan when a stem is present or the input
-/// contains non-ASCII or control bytes.
+/// Guarantees exact semantic equivalence: for pure printable ASCII inputs (without `\r` or other
+/// stripped control chars), checks the ASCII-lowercased string, spaced single-letter runs
+/// (`>= 4` single ASCII letters separated by `' '` or `'_'`), and the intra-word-punctuation-
+/// collapsed view (`[.\-_*/']`) against every stem in `TERM_STEMS`; invokes the full
+/// normalizer/regex scan whenever any stem or spaced run is present or the input contains
+/// non-ASCII or control bytes.
 fn scan_terms_fast(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -701,18 +775,19 @@ fn scan_terms_fast(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let is_plain_ascii = bytes
         .iter()
-        .all(|&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
+        .all(|&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n'));
     if is_plain_ascii {
         let lower = text.to_ascii_lowercase();
+        let lb = lower.as_bytes();
         let has_in_lower = TERM_STEMS.iter().any(|stem| lower.contains(stem));
-        if !has_in_lower {
-            let lb = lower.as_bytes();
+        if !has_in_lower && !has_spaced_single_letter_run(lb) {
             let mut has_intraword_punct = false;
             let mut i = 0usize;
             while i < lb.len() {
-                if matches!(lb[i], b'.' | b'-' | b'_' | b'*') {
+                if matches!(lb[i], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'') {
                     let mut j = i;
-                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*') {
+                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'')
+                    {
                         j += 1;
                     }
                     if i > 0
@@ -731,13 +806,14 @@ fn scan_terms_fast(text: &str) -> Vec<String> {
             if !has_intraword_punct {
                 return Vec::new();
             }
-            // Collapse intra-word [.\-_*] runs and check stems again before falling back.
+            // Collapse intra-word [.\-_*/'] runs and check stems again before falling back.
             let mut collapsed = String::with_capacity(lower.len());
             let mut k = 0usize;
             while k < lb.len() {
-                if matches!(lb[k], b'.' | b'-' | b'_' | b'*') {
+                if matches!(lb[k], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'') {
                     let mut j = k;
-                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*') {
+                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'')
+                    {
                         j += 1;
                     }
                     let prev_alpha = k > 0 && lb[k - 1].is_ascii_alphabetic();
@@ -940,6 +1016,7 @@ impl ScalarKey {
 fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
     let mut pairs: HashSet<(String, ScalarKey)> = HashSet::new();
     let mut bare: HashSet<ScalarKey> = HashSet::new();
+    let mut depth_exceeded = false;
 
     fn walk(
         item: &Value,
@@ -947,8 +1024,10 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
         depth: usize,
         pairs: &mut HashSet<(String, ScalarKey)>,
         bare: &mut HashSet<ScalarKey>,
+        depth_exceeded: &mut bool,
     ) {
         if depth > 32 {
+            *depth_exceeded = true;
             return;
         }
         match item {
@@ -969,12 +1048,12 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
                         pairs.insert((k.clone(), ScalarKey::Null));
                     }
-                    walk(v, Some(k.as_str()), depth + 1, pairs, bare);
+                    walk(v, Some(k.as_str()), depth + 1, pairs, bare, depth_exceeded);
                 }
             }
             Value::Array(arr) => {
                 for v in arr {
-                    walk(v, key, depth + 1, pairs, bare);
+                    walk(v, key, depth + 1, pairs, bare, depth_exceeded);
                 }
             }
             _ => {
@@ -996,11 +1075,21 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             pairs.insert((k.clone(), ScalarKey::Null));
         }
-        walk(v, Some(k.as_str()), 1, &mut pairs, &mut bare);
+        walk(
+            v,
+            Some(k.as_str()),
+            1,
+            &mut pairs,
+            &mut bare,
+            &mut depth_exceeded,
+        );
     }
 
     let mut dedup_items = Vec::with_capacity(pairs.len() + bare.len());
     let mut anchored_tags: Vec<String> = Vec::new();
+    if depth_exceeded {
+        anchored_tags.push("max_depth_exceeded".to_string());
+    }
     let mut check_person_anchored = |s: &str| {
         if PII_PARENTAGE_CODE_RE.is_match(s) || PII_PARENTAGE_WORD_RE.is_match(s) {
             anchored_tags.push("parentage_name".to_string());
@@ -1107,7 +1196,10 @@ fn validate_p1_context<'a>(
                             ));
                         }
                         Some(pat) => {
-                            if let Err(exc) = Regex::new(pat) {
+                            if let Err(exc) = RegexBuilder::new(pat)
+                                .size_limit(REGEX_COMPILE_SIZE_LIMIT_BYTES)
+                                .build()
+                            {
                                 errors.push(format!("{pwhere}.pattern is not a valid regex: {exc}"));
                             }
                         }
@@ -3442,6 +3534,36 @@ fn validate_p10_context<'a>(
     }
 }
 
+fn validate_archive_member_fields(
+    map: &Map<String, Value>,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) {
+    for mkey in ["archive_member", "secondary_archive_member"] {
+        let amem = map.get(mkey);
+        if !is_null_or_empty_str(amem) {
+            match amem.and_then(Value::as_str) {
+                Some(s) if s.chars().count() <= 260 => {
+                    let norm = s.replace('\\', "/");
+                    let bytes = norm.as_bytes();
+                    let has_drive_prefix =
+                        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+                    if s.contains('\0')
+                        || has_drive_prefix
+                        || norm.starts_with('/')
+                        || norm.split('/').any(|seg| seg == "..")
+                    {
+                        errors.push(format!(
+                            "{prefix}.{mkey} must be a safe relative archive path."
+                        ));
+                    }
+                }
+                _ => errors.push(format!("{prefix}.{mkey} must be <= 260 chars.")),
+            }
+        }
+    }
+}
+
 fn validate_common_record_selector<'a>(
     sel: &'a Map<String, Value>,
     prefix: &str,
@@ -3478,22 +3600,7 @@ fn validate_common_record_selector<'a>(
         errors.push(format!("{prefix}.match_value must be <= 160 chars."));
     }
     if check_archive_members {
-        for mkey in ["archive_member", "secondary_archive_member"] {
-            let amem = sel.get(mkey);
-            if !is_null_or_empty_str(amem) {
-                match amem.and_then(Value::as_str) {
-                    Some(s) if s.chars().count() <= 260 => {
-                        let norm = s.replace('\\', "/");
-                        if norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
-                            errors.push(format!(
-                                "{prefix}.{mkey} must be a safe relative archive path."
-                            ));
-                        }
-                    }
-                    _ => errors.push(format!("{prefix}.{mkey} must be <= 260 chars.")),
-                }
-            }
-        }
+        validate_archive_member_fields(sel, prefix, errors);
     }
     for &pkey in page_keys {
         if let Some(pval) = sel.get(pkey) {
@@ -4046,7 +4153,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
         }
 
-        for extra_url_key in ["dataset_url", "source_url"] {
+        for extra_url_key in [
+            "dataset_url",
+            "source_url",
+            "archive_url",
+            "secondary_archive_url",
+            "mirror_catalog_url",
+        ] {
             let extra_val = payload.get(extra_url_key);
             if !is_null_or_empty_str(extra_val) {
                 if !caches.is_https_val(extra_val) {
@@ -4054,11 +4167,47 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         "{where_}.payload.{extra_url_key} must be a public https:// link."
                     ));
                 } else if let Some(u) = extra_val.and_then(Value::as_str) {
-                    if let Some(clean_err) = validate_url_clean(u, extra_url_key == "source_url") {
+                    let allow_catalog =
+                        matches!(extra_url_key, "source_url" | "mirror_catalog_url");
+                    if let Some(clean_err) = validate_url_clean(u, allow_catalog) {
                         errors.push(format!("{where_}.payload.{extra_url_key} {clean_err}"));
                     }
                     if let Some(gh_err) = caches.github_immutability(u) {
                         errors.push(format!("{where_}.payload.{extra_url_key} {gh_err}"));
+                    }
+                }
+            }
+        }
+
+        for fb_key in ["fallback_urls", "secondary_fallback_urls"] {
+            if let Some(fb_val) = payload.get(fb_key).filter(|v| !v.is_null()) {
+                match fb_val.as_array() {
+                    None => errors.push(format!(
+                        "{where_}.payload.{fb_key} must be a list of at most {MAX_FALLBACK_URLS} public https:// URLs."
+                    )),
+                    Some(arr) if arr.len() > MAX_FALLBACK_URLS => errors.push(format!(
+                        "{where_}.payload.{fb_key} must contain at most {MAX_FALLBACK_URLS} URLs (got {}).",
+                        arr.len()
+                    )),
+                    Some(arr) => {
+                        for (fi, item) in arr.iter().enumerate() {
+                            if !caches.is_https_val(Some(item)) {
+                                errors.push(format!(
+                                    "{where_}.payload.{fb_key}[{fi}] must be a public https:// link."
+                                ));
+                            } else if let Some(u) = item.as_str() {
+                                if let Some(clean_err) = validate_url_clean(u, false) {
+                                    errors.push(format!(
+                                        "{where_}.payload.{fb_key}[{fi}] {clean_err}"
+                                    ));
+                                }
+                                if let Some(gh_err) = caches.github_immutability(u) {
+                                    errors.push(format!(
+                                        "{where_}.payload.{fb_key}[{fi}] {gh_err}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4114,6 +4263,9 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             ));
         }
 
+        // Validate top-level payload archive member selectors across ALL methodologies.
+        validate_archive_member_fields(payload, &format!("{where_}.payload"), &mut errors);
+
         let ctx_val = payload.get("context");
         let mut ctx_map: Option<&Map<String, Value>> = None;
         if let Some(cv) = ctx_val.filter(|v| !v.is_null()) {
@@ -4121,6 +4273,11 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 None => errors.push(format!("{where_}.payload.context must be an object.")),
                 Some(ctx) => {
                     ctx_map = Some(ctx);
+                    validate_archive_member_fields(
+                        ctx,
+                        &format!("{where_}.payload.context"),
+                        &mut errors,
+                    );
                     let mut forbidden_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
                         .iter()
                         .copied()
@@ -4239,6 +4396,110 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         errors.push(format!(
                             "{where_}.payload.context.source_landing_page must be a public https:// link."
                         ));
+                    }
+
+                    for ctx_url_key in [
+                        "url",
+                        "dataset_url",
+                        "source_url",
+                        "archive_url",
+                        "secondary_archive_url",
+                        "mirror_catalog_url",
+                    ] {
+                        let cval = ctx.get(ctx_url_key);
+                        if !is_null_or_empty_str(cval) {
+                            if !caches.is_https_val(cval) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.{ctx_url_key} must be a public https:// link."
+                                ));
+                            } else if let Some(u) = cval.and_then(Value::as_str) {
+                                let allow_catalog =
+                                    matches!(ctx_url_key, "source_url" | "mirror_catalog_url");
+                                if let Some(clean_err) = validate_url_clean(u, allow_catalog) {
+                                    errors.push(format!(
+                                        "{where_}.payload.context.{ctx_url_key} {clean_err}"
+                                    ));
+                                }
+                                if let Some(gh_err) = caches.github_immutability(u) {
+                                    errors.push(format!(
+                                        "{where_}.payload.context.{ctx_url_key} {gh_err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    for fb_key in ["fallback_urls", "secondary_fallback_urls"] {
+                        if let Some(fb_val) = ctx.get(fb_key).filter(|v| !v.is_null()) {
+                            match fb_val.as_array() {
+                                None => errors.push(format!(
+                                    "{where_}.payload.context.{fb_key} must be a list of at most {MAX_FALLBACK_URLS} public https:// URLs."
+                                )),
+                                Some(arr) if arr.len() > MAX_FALLBACK_URLS => errors.push(format!(
+                                    "{where_}.payload.context.{fb_key} must contain at most {MAX_FALLBACK_URLS} URLs (got {}).",
+                                    arr.len()
+                                )),
+                                Some(arr) => {
+                                    for (fi, item) in arr.iter().enumerate() {
+                                        if !caches.is_https_val(Some(item)) {
+                                            errors.push(format!(
+                                                "{where_}.payload.context.{fb_key}[{fi}] must be a public https:// link."
+                                            ));
+                                        } else if let Some(u) = item.as_str() {
+                                            if let Some(clean_err) = validate_url_clean(u, false) {
+                                                errors.push(format!(
+                                                    "{where_}.payload.context.{fb_key}[{fi}] {clean_err}"
+                                                ));
+                                            }
+                                            if let Some(gh_err) = caches.github_immutability(u) {
+                                                errors.push(format!(
+                                                    "{where_}.payload.context.{fb_key}[{fi}] {gh_err}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Reject foreign methodology-specific context blocks and loader-hijack keys (CP-11).
+                    for ctrl_key in ["allow_secondary_pages", "methodology"] {
+                        if ctx.get(ctrl_key).is_some_and(|v| !v.is_null()) {
+                            errors.push(format!(
+                                "{where_}.payload.context must not set internal loader key '{ctrl_key}'."
+                            ));
+                        }
+                    }
+                    const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
+                        ("budget_lines", "P1"),
+                        ("union_budget", UNION_BUDGET_METHODOLOGY),
+                        ("reading", READING_EXTRACTION_METHODOLOGY),
+                        ("discovery", SWARM_DISCOVERY_METHODOLOGY),
+                        ("cross_check", SWARM_CROSS_CHECK_METHODOLOGY),
+                        ("one_road_two_bills", ONE_ROAD_TWO_BILLS_METHODOLOGY),
+                        (
+                            "one_teacher_five_grades",
+                            ONE_TEACHER_FIVE_GRADES_METHODOLOGY,
+                        ),
+                        ("parliaments_to_do_list", PARLIAMENTS_TO_DO_LIST_METHODOLOGY),
+                        ("only_one_bid", ONLY_ONE_BID_METHODOLOGY),
+                        ("sovereign_lies", SOVEREIGN_LIES_METHODOLOGY),
+                        (
+                            "auditing_government_exams",
+                            AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+                        ),
+                        ("innocent_but_locked_up", INNOCENT_BUT_LOCKED_UP_METHODOLOGY),
+                    ];
+                    for &(blk_key, owner_code) in METHODOLOGY_CONTEXT_OWNERS {
+                        if ctx.get(blk_key).is_some_and(|v| !v.is_null())
+                            && code != Some(owner_code)
+                        {
+                            errors.push(format!(
+                                "{where_}.payload.context.{blk_key} is only permitted for methodology '{owner_code}' (task has '{}').",
+                                code.unwrap_or("")
+                            ));
+                        }
                     }
 
                     if code == Some("P1") {
@@ -4434,17 +4695,19 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             ));
         }
     };
-    for key in ["title", "summary", "authority"] {
+    for key in ["title", "summary", "authority", "jurisdiction"] {
         if let Some(s) = data.get(key).and_then(Value::as_str) {
             check_text(key, s, &mut errors);
         }
     }
-    for key in ["scope", "out_of_scope"] {
+    for key in ["scope", "out_of_scope", "statutory_anchors"] {
         if let Some(arr) = data.get(key).and_then(Value::as_array) {
             let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
             if !joined.is_empty() {
                 check_text(key, &joined.join(" "), &mut errors);
             }
+        } else if let Some(s) = data.get(key).and_then(Value::as_str) {
+            check_text(key, s, &mut errors);
         }
     }
     if let Some(pb) = posted_by.and_then(Value::as_object) {
@@ -4473,12 +4736,16 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
     fn scan_context_blobs<'a>(
         obj: &'a Value,
         prefix: &str,
+        is_ub1_task: bool,
         in_ub_printed_matcher: bool,
         depth: usize,
         caches: &mut ValidationCaches<'a>,
         errors: &mut Vec<String>,
     ) {
         if depth > 24 {
+            errors.push(format!(
+                "{prefix} exceeds maximum allowed JSON nesting depth (24)."
+            ));
             return;
         }
         match obj {
@@ -4495,19 +4762,36 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             Value::Object(map) => {
                 for (ck, cv) in map {
                     if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
-                        continue;
+                        let is_validated_https = match cv {
+                            Value::String(_) => caches.is_https_val(Some(cv)),
+                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
+                            Value::Null => true,
+                            _ => false,
+                        };
+                        if is_validated_https {
+                            continue;
+                        }
                     }
                     // Verbatim official printed Union Budget head names under
                     // union_budget.lines[*].estimates/actuals must match MoF PDFs verbatim
                     // (e.g. "Losses due to Frauds", "International Corruption Hunters Alliance").
-                    if in_ub_printed_matcher && ck == "name" {
+                    if is_ub1_task && in_ub_printed_matcher && ck == "name" {
                         continue;
                     }
-                    let child_ub = in_ub_printed_matcher
-                        || (matches!(ck.as_str(), "estimates" | "actuals")
-                            && prefix.contains(".union_budget.lines["));
+                    let child_ub = is_ub1_task
+                        && (in_ub_printed_matcher
+                            || (matches!(ck.as_str(), "estimates" | "actuals")
+                                && prefix.contains(".union_budget.lines[")));
                     let child_prefix = format!("{prefix}.{ck}");
-                    scan_context_blobs(cv, &child_prefix, child_ub, depth + 1, caches, errors);
+                    scan_context_blobs(
+                        cv,
+                        &child_prefix,
+                        is_ub1_task,
+                        child_ub,
+                        depth + 1,
+                        caches,
+                        errors,
+                    );
                 }
             }
             Value::Array(arr) => {
@@ -4516,6 +4800,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     scan_context_blobs(
                         item,
                         &child_prefix,
+                        is_ub1_task,
                         in_ub_printed_matcher,
                         depth + 1,
                         caches,
@@ -4529,6 +4814,12 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
 
     for (i, task_val) in tasks.iter().enumerate() {
         if let Some(task) = task_val.as_object() {
+            let proj_method = data.get("methodology_code").and_then(Value::as_str);
+            let task_code = task
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .or(proj_method);
+            let is_ub1_task = task_code == Some(UNION_BUDGET_METHODOLOGY);
             for fk in ["title", "instructions", "estimate_basis"] {
                 if let Some(s) = task.get(fk).and_then(Value::as_str) {
                     let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
@@ -4539,14 +4830,35 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     }
                 }
             }
-            if let Some(ctx_val) = task
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("context"))
-                .filter(|v| v.is_object())
-            {
-                let prefix = format!("tasks[{i}].payload.context");
-                scan_context_blobs(ctx_val, &prefix, false, 0, &mut caches, &mut errors);
+            if let Some(pl) = task.get("payload").and_then(Value::as_object) {
+                for pfk in [
+                    "artifact_title",
+                    "official_publisher",
+                    "mirror_name",
+                    "description",
+                    "known_caveats",
+                ] {
+                    if let Some(s) = pl.get(pfk).and_then(Value::as_str) {
+                        let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
+                        for term in terms {
+                            errors.push(format!(
+                                "tasks[{i}].payload.{pfk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                            ));
+                        }
+                    }
+                }
+                if let Some(ctx_val) = pl.get("context").filter(|v| v.is_object()) {
+                    let prefix = format!("tasks[{i}].payload.context");
+                    scan_context_blobs(
+                        ctx_val,
+                        &prefix,
+                        is_ub1_task,
+                        false,
+                        0,
+                        &mut caches,
+                        &mut errors,
+                    );
+                }
             }
         }
     }

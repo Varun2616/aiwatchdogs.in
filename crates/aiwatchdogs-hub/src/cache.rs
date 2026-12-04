@@ -20,9 +20,6 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
     "/api/graph",
     "/api/contributors",
     "/api/reading/backlog",
-    "/llms.txt",
-    "/index.md",
-    "/projects.md",
 ];
 
 const PROTECTED_CORE_PREFIXES: &[&str] = &["head:", "missions:", "mission:"];
@@ -32,6 +29,8 @@ fn is_protected_route(route: &str) -> bool {
         || PROTECTED_CORE_PREFIXES.iter().any(|p| route.starts_with(p))
 }
 
+const MAX_CACHE_TTL_SECONDS: f64 = 86_400.0;
+
 pub fn read_cache_ttl_from_env() -> Duration {
     let raw = std::env::var("AIWATCHDOGS_READ_CACHE_TTL").unwrap_or_default();
     let trimmed = raw.trim();
@@ -39,7 +38,9 @@ pub fn read_cache_ttl_from_env() -> Duration {
         return Duration::from_secs_f64(DEFAULT_TTL_SECONDS);
     }
     match trimmed.parse::<f64>() {
-        Ok(secs) if secs.is_finite() && secs >= 0.0 => Duration::from_secs_f64(secs),
+        Ok(secs) if secs.is_finite() && secs >= 0.0 => {
+            Duration::from_secs_f64(secs.min(MAX_CACHE_TTL_SECONDS))
+        }
         _ => Duration::from_secs_f64(DEFAULT_TTL_SECONDS),
     }
 }
@@ -113,9 +114,11 @@ impl<V: Clone> LruPartition<V> {
             .filter(|(k, v)| v.expires_at <= now || k.generation != generation)
             .map(|(k, _)| k.clone())
             .collect();
-        for k in stale {
-            self.map.remove(&k);
-            self.order.retain(|item| item != &k);
+        if !stale.is_empty() {
+            for k in &stale {
+                self.map.remove(k);
+            }
+            self.order.retain(|item| self.map.contains_key(item));
         }
         while self.map.len() > self.cap {
             if let Some(oldest) = self.order.pop_front() {
@@ -457,5 +460,40 @@ mod tests {
             assert_eq!(res, json!({"computed": 1}));
         }
         assert_eq!(compute_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hc04_hc21_llms_txt_flood_cannot_evict_core_and_prune_clears_stale() {
+        assert!(!is_protected_route("/llms.txt"));
+        assert!(!is_protected_route("/index.md"));
+        assert!(!is_protected_route("/projects.md"));
+        assert!(is_protected_route("/api/head"));
+        assert!(is_protected_route("/api/missions"));
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let cache = ReadCache::with_limits(Arc::clone(&gen), Some(Duration::from_secs(30)), 4, 4);
+        let _ = cache
+            .get_or_compute("/api/head", "", || async { Ok::<_, ()>(json!({"v": 1})) })
+            .await;
+        for i in 0..20 {
+            let _ = cache
+                .get_or_compute(
+                    "/llms.txt",
+                    &format!("https://origin-{i}.test"),
+                    || async move { Ok::<_, ()>(json!(format!("doc-{i}"))) },
+                )
+                .await;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&calls);
+        let v = cache
+            .get_or_compute("/api/head", "", || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(json!({"v": 2}))
+            })
+            .await
+            .expect("cached head");
+        assert_eq!(v, json!({"v": 1}));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

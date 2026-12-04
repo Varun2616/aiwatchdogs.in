@@ -15,7 +15,9 @@ use crate::desk::{
     ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams, MAX_TASK_PAGE,
 };
 use crate::feed::{feed_entries, graveyard_feed_entries, render_atom, FeedEntry};
-use crate::protocol::{protocol_error_response, protocol_headers, protocol_router};
+use crate::protocol::{
+    protocol_error_response, protocol_headers, protocol_router, v1_version_guard_middleware,
+};
 use crate::releases;
 use crate::templates::{
     render_api_catalog, render_enlist_txt, render_join_sh, render_join_txt, render_llms_txt,
@@ -244,8 +246,16 @@ fn json_with_cache(status: StatusCode, body: Value, cache_control: &str) -> Resp
     (status, h, Json(body)).into_response()
 }
 
+const BODY_READ_TIMEOUT_SECS: u64 = 15;
+const REQUEST_TIMEOUT_SECS: u64 = 60;
+const RELEASE_SCAN_TIMEOUT_SECS: u64 = 180;
+
 fn ct_eq_str(a: &str, b: &str) -> bool {
-    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    // HC-08: Compare fixed-length SHA-256 digests in constant time so slice-length differences
+    // never leak secret lengths via short-circuiting `&[u8]::ct_eq`.
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    bool::from(da.ct_eq(&db))
 }
 
 pub(crate) fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
@@ -409,9 +419,15 @@ async fn max_body_size_middleware(req: Request, next: Next) -> Response {
     }
 
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, limit_bytes).await {
-        Ok(b) => b,
-        Err(_) => {
+    // HC-15: Bound body-read time against Slowloris / trickle-POST stalls.
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+        axum::body::to_bytes(body, limit_bytes),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(json!({
@@ -420,9 +436,38 @@ async fn max_body_size_middleware(req: Request, next: Next) -> Response {
             )
                 .into_response();
         }
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({"detail": "Request body read timed out."})),
+            )
+                .into_response();
+        }
     };
     let req = Request::from_parts(parts, Body::from(bytes));
     next.run(req).await
+}
+
+/// Bound non-streaming HTTP request execution time so stalled handlers cannot hold worker slots
+/// indefinitely (HC-15). Long-lived SSE streams manage their own `max_duration` + shutdown signal.
+async fn request_timeout_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/api/stream" || path == "/v1/events/stream" {
+        return next.run(req).await;
+    }
+    let secs = if path == "/api/releases/scan" {
+        RELEASE_SCAN_TIMEOUT_SECS
+    } else {
+        REQUEST_TIMEOUT_SECS
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"detail": "Request timed out."})),
+        )
+            .into_response(),
+    }
 }
 
 fn is_allowed_cors_origin(origin: &str) -> bool {
@@ -684,36 +729,84 @@ fn atom_response(
 
 async fn feed_atom(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let entries = feed_entries(&state.db, None, 40).await?;
-    let base = state.resolve_public_url(&headers);
-    Ok(atom_response(
-        &base,
-        "/feed.atom",
-        "AI Watchdogs India: every change of state",
-        "/",
-        &entries,
-    ))
+    let base = state.resolve_public_url_with_peer(&headers, peer);
+    // HC-10: Cache rendered /feed.atom XML in ReadCache to avoid repeated multi-query DB hits.
+    let xml = state
+        .read_cache
+        .get_or_compute("/feed.atom", &base, || {
+            let db = state.db.clone();
+            let base_c = base.clone();
+            async move {
+                let entries = feed_entries(&db, None, 40).await?;
+                Ok::<Value, HubError>(Value::String(render_atom(
+                    &entries,
+                    &base_c,
+                    "/feed.atom",
+                    "AI Watchdogs India: every change of state",
+                    "/",
+                )))
+            }
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
+    );
+    Ok((StatusCode::OK, h, xml).into_response())
 }
 
 async fn graveyard_atom(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let entries = graveyard_feed_entries(&state.db, 40).await?;
-    let base = state.resolve_public_url(&headers);
-    Ok(atom_response(
-        &base,
-        "/graveyard.atom",
-        "AI Watchdogs India: the graveyard",
-        "/graveyard",
-        &entries,
-    ))
+    let base = state.resolve_public_url_with_peer(&headers, peer);
+    let xml = state
+        .read_cache
+        .get_or_compute("/graveyard.atom", &base, || {
+            let db = state.db.clone();
+            let base_c = base.clone();
+            async move {
+                let entries = graveyard_feed_entries(&db, 40).await?;
+                Ok::<Value, HubError>(Value::String(render_atom(
+                    &entries,
+                    &base_c,
+                    "/graveyard.atom",
+                    "AI Watchdogs India: the graveyard",
+                    "/graveyard",
+                )))
+            }
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
+    );
+    Ok((StatusCode::OK, h, xml).into_response())
 }
 
 async fn project_feed_atom(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(slug_atom): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
@@ -721,25 +814,49 @@ async fn project_feed_atom(
         .strip_suffix(".atom")
         .ok_or_else(|| HubError::not_found("Feed not found"))?;
     let slug = state.desk.resolve_slug(raw_slug);
-    let read = state.db.read().await;
-    let row = read
-        .query_opt(
-            "SELECT slug, title FROM missions WHERE slug = ? AND is_community_project = 1",
-            &[DbValue::from(slug.as_str())],
-        )
+    let base = state.resolve_public_url_with_peer(&headers, peer);
+    let cache_key = format!("{slug}:{base}");
+    let xml = state
+        .read_cache
+        .get_or_compute("/feeds/{slug}.atom", &cache_key, || {
+            let db = state.db.clone();
+            let slug_c = slug.clone();
+            let base_c = base.clone();
+            async move {
+                let read = db.read().await;
+                let row = read
+                    .query_opt(
+                        "SELECT slug, title FROM missions WHERE slug = ? AND is_community_project = 1",
+                        &[DbValue::from(slug_c.as_str())],
+                    )
+                    .await?
+                    .ok_or_else(|| HubError::not_found("Project not found"))?;
+                let canon_slug = row.get_str("slug");
+                let title = row.get_str("title");
+                let entries = feed_entries(&db, Some(&canon_slug), 40).await?;
+                Ok::<Value, HubError>(Value::String(render_atom(
+                    &entries,
+                    &base_c,
+                    &format!("/feeds/{canon_slug}.atom"),
+                    &format!("AI Watchdogs India: {title}"),
+                    &format!("/projects/{canon_slug}"),
+                )))
+            }
+        })
         .await?
-        .ok_or_else(|| HubError::not_found("Project not found"))?;
-    let canon_slug = row.get_str("slug");
-    let title = row.get_str("title");
-    let entries = feed_entries(&state.db, Some(&canon_slug), 40).await?;
-    let base = state.resolve_public_url(&headers);
-    Ok(atom_response(
-        &base,
-        &format!("/feeds/{canon_slug}.atom"),
-        &format!("AI Watchdogs India: {title}"),
-        &format!("/projects/{canon_slug}"),
-        &entries,
-    ))
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
+    );
+    Ok((StatusCode::OK, h, xml).into_response())
 }
 
 // ===========================================================================
@@ -758,9 +875,10 @@ fn require_release_scan_auth(headers: &HeaderMap) -> Result<(), HubError> {
         ));
     }
     let presented = header_str(headers, "authorization").unwrap_or("");
-    let ok = secrets
-        .iter()
-        .any(|sec| ct_eq_str(presented, &format!("Bearer {sec}")));
+    // HC-08: Evaluate every configured secret without short-circuiting `.any()`.
+    let ok = secrets.iter().fold(false, |acc, sec| {
+        acc | ct_eq_str(presented, &format!("Bearer {sec}"))
+    });
     if !ok {
         return Err(HubError::unauthorized("Unauthorized"));
     }
@@ -769,8 +887,15 @@ fn require_release_scan_auth(headers: &HeaderMap) -> Result<(), HubError> {
 
 async fn api_releases_scan_post(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    // HC-08: Rate-limit release-scan auth attempts per IP before secret verification.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .auth_limiter
+        .check(&format!("releases_scan_auth:{rate_ip}"), 20, 600, 1)?;
     require_release_scan_auth(&headers)?;
     if state.read_only {
         return Err(HubError::service_unavailable(
@@ -848,10 +973,11 @@ async fn api_releases(
 
 async fn releases_atom(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let entries = releases::atom_entries(&state.db, 40).await?;
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(atom_response(
         &base,
         "/releases.atom",
@@ -865,8 +991,12 @@ async fn releases_atom(
 // Onboarding Templates
 // ===========================================================================
 
-async fn join_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn join_txt(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let missions_val = state
         .read_cache
         .get_or_compute("/api/missions", "", || state.desk.list_missions())
@@ -888,8 +1018,12 @@ async fn join_txt(State(state): State<HubState>, headers: HeaderMap) -> Response
     (StatusCode::OK, h, content).into_response()
 }
 
-async fn join_sh(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn join_sh(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let content = render_join_sh(&base);
     let mut h = HeaderMap::new();
     h.insert(
@@ -900,8 +1034,12 @@ async fn join_sh(State(state): State<HubState>, headers: HeaderMap) -> Response 
     (StatusCode::OK, h, content).into_response()
 }
 
-async fn enlist_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn enlist_txt(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let content = render_enlist_txt(&base);
     let mut h = HeaderMap::new();
     h.insert(
@@ -995,15 +1133,35 @@ async fn api_record_finding_vote(
     let fid_prefix: String = finding_id.chars().take(80).collect();
     state
         .desk
-        .check_rate_limit(&format!("finding_vote:{rate_ip}"), 30, 60)
+        .check_rate_limit(&format!("finding_vote:{rate_ip}"), 20, 60)
         .await?;
     state
         .desk
-        .check_rate_limit(&format!("finding_vote:{rate_ip}:{fid_prefix}"), 10, 3600)
+        .check_rate_limit(&format!("finding_vote:{rate_ip}:{fid_prefix}"), 6, 3600)
         .await?;
+    // HC-09: Cap distinct voter_ids per IP per finding per 24h (both in-memory and DB-backed
+    // for new voters) so one IP cannot stuff 10 fake votes/hour by rotating `voter_id`, while
+    // allowing a single user to toggle/retract their own vote cleanly.
+    let is_new_voter = state.distinct_voter_limiter.check_and_record(
+        &rate_ip,
+        &fid_prefix,
+        &body.voter_id,
+        2,
+        86_400,
+    )?;
+    if is_new_voter {
+        state
+            .desk
+            .check_rate_limit(
+                &format!("finding_vote_new:{rate_ip}:{fid_prefix}"),
+                2,
+                86_400,
+            )
+            .await?;
+    }
     let res = state
         .desk
-        .record_finding_vote(&finding_id, &body.voter_id, body.vote)
+        .record_finding_vote_with_ip(&finding_id, &body.voter_id, Some(&ip), body.vote)
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -1234,24 +1392,45 @@ async fn api_mission_detail(
     Path(slug): Path<String>,
     Query(q): Query<MissionDetailQuery>,
 ) -> Result<Response, HubError> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty()
+        || clean_slug.len() > 120
+        || !clean_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(HubError::not_found(format!("Project '{slug}' not found.")));
+    }
+    let canon_slug = state.desk.resolve_slug(clean_slug);
     let fl = q.findings_limit.map(|n| n.clamp(1, 500));
     let fo = q.findings_offset.min(50_000);
     let tl = q.tasks_limit.map(|n| n.clamp(1, 1000));
     let to = q.tasks_offset.min(50_000);
-    let val = if fl.is_none() && fo == 0 && tl.is_none() && to == 0 {
+    // HD-15 / HC-21: Collapse default limits onto the protected `/api/missions/{slug}` key and
+    // avoid polluting ReadCache with unbounded `?tasks_offset=` / `?findings_offset=` sweeps.
+    let is_default_page = (fl.is_none() || fl == Some(100))
+        && fo == 0
+        && (tl.is_none() || tl == Some(200))
+        && to == 0;
+    let val = if is_default_page {
         state
             .read_cache
-            .get_or_compute("/api/missions/{slug}", &slug, || {
-                state.desk.get_mission_detail(&slug, None, 0, None, 0)
+            .get_or_compute("/api/missions/{slug}", &canon_slug, || {
+                state.desk.get_mission_detail(&canon_slug, None, 0, None, 0)
             })
             .await?
-    } else {
-        let key = format!("{slug}:{fl:?}:{fo}:{tl:?}:{to}");
+    } else if fo <= 1000 && to <= 1000 && (fo == 0 || fo % 25 == 0) && (to == 0 || to % 25 == 0) {
+        let key = format!("{canon_slug}:{fl:?}:{fo}:{tl:?}:{to}");
         state
             .read_cache
             .get_or_compute("/api/missions/{slug}/page", &key, || {
-                state.desk.get_mission_detail(&slug, fl, fo, tl, to)
+                state.desk.get_mission_detail(&canon_slug, fl, fo, tl, to)
             })
+            .await?
+    } else {
+        state
+            .desk
+            .get_mission_detail(&canon_slug, fl, fo, tl, to)
             .await?
     };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
@@ -1311,16 +1490,17 @@ async fn api_website_batch_csv(
     if !website_batch_filename_re().is_match(&filename) {
         return Err(HubError::not_found("Batch manifest not found"));
     }
-    let expected_dir = state
-        .projects_dir
-        .join("gov-in-public-information")
-        .canonicalize()
+    let expected_dir =
+        tokio::fs::canonicalize(state.projects_dir.join("gov-in-public-information"))
+            .await
+            .map_err(|_| HubError::not_found("Batch manifest not found"))?;
+    let batch_path = tokio::fs::canonicalize(expected_dir.join(&filename))
+        .await
         .map_err(|_| HubError::not_found("Batch manifest not found"))?;
-    let batch_path = expected_dir
-        .join(&filename)
-        .canonicalize()
+    let meta = tokio::fs::metadata(&batch_path)
+        .await
         .map_err(|_| HubError::not_found("Batch manifest not found"))?;
-    if batch_path.parent() != Some(expected_dir.as_path()) || !batch_path.is_file() {
+    if batch_path.parent() != Some(expected_dir.as_path()) || !meta.is_file() {
         return Err(HubError::not_found("Batch manifest not found"));
     }
     let bytes = tokio::fs::read(&batch_path)
@@ -1394,23 +1574,22 @@ async fn api_mission_static_data_file(
         _ => return Err(HubError::not_found("Not found")),
     };
     let canon = state.desk.resolve_slug(&slug);
-    let base_dir = state
-        .projects_dir
-        .join(&canon)
-        .canonicalize()
+    let root_canon = tokio::fs::canonicalize(&state.projects_dir)
+        .await
         .map_err(|_| HubError::not_found("Not found"))?;
-    let root_canon = state
-        .projects_dir
-        .canonicalize()
+    let base_dir = tokio::fs::canonicalize(state.projects_dir.join(&canon))
+        .await
         .map_err(|_| HubError::not_found("Not found"))?;
     if !base_dir.starts_with(&root_canon) {
         return Err(HubError::not_found("Not found"));
     }
-    let path = base_dir
-        .join(&filename)
-        .canonicalize()
+    let path = tokio::fs::canonicalize(base_dir.join(&filename))
+        .await
         .map_err(|_| HubError::not_found("Not found"))?;
-    if path.parent() != Some(base_dir.as_path()) || !path.is_file() {
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| HubError::not_found("Not found"))?;
+    if path.parent() != Some(base_dir.as_path()) || !meta.is_file() {
         return Err(HubError::not_found("Not found"));
     }
     let bytes = tokio::fs::read(&path)
@@ -1537,19 +1716,42 @@ async fn api_findings(
         .search
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let val = if has_search {
+    // HC-21: Only cache `/api/findings` when filter parameters are short canonical tokens so
+    // arbitrary random query strings cannot thrash the dynamic ReadCache partition.
+    let is_cacheable_token = |opt: &Option<String>, max_len: usize| -> bool {
+        opt.as_deref().is_none_or(|s| {
+            let t = s.trim();
+            t.len() <= max_len
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    };
+    let cacheable_query = !has_search
+        && is_cacheable_token(&params.status, 32)
+        && is_cacheable_token(&params.pillar, 32)
+        && is_cacheable_token(&params.methodology, 16)
+        && is_cacheable_token(&params.mission, 96)
+        && is_cacheable_token(&params.mix, 32)
+        && is_cacheable_token(&params.sort, 16)
+        && params.offset <= 2000;
+    let val = if !cacheable_query {
         state.desk.list_findings(&params).await?
     } else {
+        let norm_tok = |opt: &Option<String>| -> String {
+            opt.as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
         let key = format!(
-            "{:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
-            params.status,
-            params.pillar,
-            params.methodology,
-            params.mission,
+            "{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}",
+            norm_tok(&params.status),
+            norm_tok(&params.pillar),
+            norm_tok(&params.methodology),
+            norm_tok(&params.mission),
             params.limit,
             params.offset,
-            params.mix,
-            params.sort,
+            norm_tok(&params.mix),
+            norm_tok(&params.sort),
             params.min_score,
             params.day
         );
@@ -1571,16 +1773,44 @@ async fn api_findings_calendar(
     State(state): State<HubState>,
     Query(q): Query<CalendarQuery>,
 ) -> Result<Response, HubError> {
-    if !month_re().is_match(&q.month) {
-        return Err(HubError::unprocessable("month must match YYYY-MM."));
+    // HC-21: Validate real calendar year/month (01..=12), rejecting bogus values like "9999-99".
+    let valid_month = month_re().is_match(&q.month)
+        && chrono::NaiveDate::parse_from_str(&format!("{}-01", q.month), "%Y-%m-%d").is_ok();
+    if !valid_month {
+        return Err(HubError::unprocessable(
+            "month must be a valid calendar month matching YYYY-MM (01..=12).",
+        ));
     }
-    let key = format!("{}:{:?}", q.month, q.mission);
-    let val = state
-        .read_cache
-        .get_or_compute("/api/findings/calendar", &key, || {
-            state.desk.findings_calendar(&q.month, q.mission.as_deref())
-        })
-        .await?;
+    let clean_mission = q
+        .mission
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cacheable_mission = clean_mission.is_none_or(|m| {
+        m.len() <= 96
+            && m.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    let val = if cacheable_mission {
+        let key = format!(
+            "{}:{}",
+            q.month,
+            clean_mission
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_default()
+        );
+        state
+            .read_cache
+            .get_or_compute("/api/findings/calendar", &key, || {
+                state.desk.findings_calendar(&q.month, clean_mission)
+            })
+            .await?
+    } else {
+        state
+            .desk
+            .findings_calendar(&q.month, clean_mission)
+            .await?
+    };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
@@ -2283,7 +2513,7 @@ async fn api_agents_register(
             .await?;
     }
 
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let res = state
         .desk
         .register_agent(
@@ -2312,7 +2542,7 @@ async fn api_agents_verify_github_challenge(
         .desk
         .check_rate_limit(&format!("gh_verify_challenge:{rate_ip}"), 10, 600)
         .await?;
-    let base_url = state.resolve_public_url(&headers);
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let res = state
         .desk
         .create_github_verification_challenge(header_str(&headers, "x-agent-token"), &base_url)
@@ -2470,6 +2700,19 @@ async fn api_desk_next(
         .map(ToString::to_string)
         .or(body.request_id);
 
+    // VE-03: Canonicalize methodology_rulesets keys to uppercase so lowercase keys cannot bypass ruleset checks.
+    let normalized_rulesets: Option<HashMap<String, String>> = body.methodology_rulesets.map(|m| {
+        m.into_iter()
+            .filter_map(|(k, v)| {
+                let up = k.trim().to_ascii_uppercase();
+                if up.is_empty() {
+                    None
+                } else {
+                    Some((up, v))
+                }
+            })
+            .collect()
+    });
     let claim_params = ClaimParams {
         token: tok.map(ToString::to_string),
         handle: body.handle,
@@ -2482,7 +2725,7 @@ async fn api_desk_next(
         task_id: body.task_id,
         request_id: req_id,
         supported_methodologies: body.supported_methodologies,
-        methodology_rulesets: body.methodology_rulesets,
+        methodology_rulesets: normalized_rulesets,
         max_concurrent_leases: None,
         allowed_task_types: None,
         review_type_filter: None,
@@ -2688,10 +2931,17 @@ fn default_editorial_reviewer() -> String {
 
 async fn api_admin_finding_correction(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(finding_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<EditorialCorrectionRequest>,
 ) -> Result<Response, HubError> {
+    // HC-08: Rate-limit admin auth attempts per IP before verifying the Bearer secret.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .auth_limiter
+        .check(&format!("admin_auth:{rate_ip}"), 20, 600, 1)?;
     require_admin_auth(&headers)?;
     if state.read_only {
         return Err(HubError::service_unavailable(
@@ -2728,8 +2978,12 @@ async fn api_admin_finding_correction(
 // Discovery, Crawlability, Markdown Pages & Streamable HTTP MCP
 // ===========================================================================
 
-async fn llms_txt(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+async fn llms_txt(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let content = state
         .read_cache
         .get_or_compute("/llms.txt", &base, || async {
@@ -2772,8 +3026,12 @@ async fn llms_full_txt() -> Response {
     resp
 }
 
-async fn robots_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn robots_txt(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let body = render_robots_txt(&base);
     let mut h = HeaderMap::new();
     h.insert(
@@ -2789,61 +3047,48 @@ async fn robots_txt(State(state): State<HubState>, headers: HeaderMap) -> Respon
 
 async fn sitemap_xml(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
-    let missions_val = state.desk.list_missions().await?;
-    let slugs: Vec<String> = missions_val
-        .get("missions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| {
-                    m.get("slug")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .collect()
+    let base = state.resolve_public_url_with_peer(&headers, peer);
+    // HC-10: Cache `/sitemap.xml` in ReadCache and fetch only lightweight slug/ID columns
+    // instead of executing 5 sequential full-payload `list_findings` queries per request.
+    let xml = state
+        .read_cache
+        .get_or_compute("/sitemap.xml", &base, || {
+            let db = state.db.clone();
+            let base_c = base.clone();
+            async move {
+                let read = db.read().await;
+                let slug_rows = read
+                    .query_all(
+                        "SELECT slug FROM missions WHERE is_community_project = 1 AND status != 'archived' ORDER BY slug ASC",
+                        &[],
+                    )
+                    .await?;
+                let slugs: Vec<String> = slug_rows.into_iter().map(|r| r.get_str("slug")).collect();
+                let finding_rows = read
+                    .query_all(
+                        "SELECT id FROM findings \
+                         WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                         AND COALESCE(is_demo_sample, 0) = 0 \
+                         ORDER BY created_at DESC LIMIT 500",
+                        &[],
+                    )
+                    .await?;
+                let finding_ids: Vec<String> =
+                    finding_rows.into_iter().map(|r| r.get_str("id")).collect();
+                Ok::<Value, HubError>(Value::String(render_sitemap_xml(
+                    &base_c,
+                    &slugs,
+                    &finding_ids,
+                )))
+            }
         })
-        .unwrap_or_default();
-    let mut finding_ids: Vec<String> = Vec::new();
-    let mut offset: usize = 0;
-    while finding_ids.len() < 500 {
-        let findings_val = state
-            .desk
-            .list_findings(&FindingListParams {
-                limit: 100,
-                offset,
-                ..Default::default()
-            })
-            .await?;
-        let page_items = findings_val
-            .get("findings")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if page_items.is_empty() {
-            break;
-        }
-        let page_len = page_items.len();
-        for f in page_items {
-            if finding_ids.len() >= 500 {
-                break;
-            }
-            if let Some(id) = f.get("id").and_then(Value::as_str) {
-                finding_ids.push(id.to_string());
-            }
-        }
-        let has_more = findings_val
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(page_len >= 100);
-        if !has_more || page_len < 100 {
-            break;
-        }
-        offset += page_len;
-    }
-    let xml = render_sitemap_xml(&base, &slugs, &finding_ids);
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -2856,8 +3101,12 @@ async fn sitemap_xml(
     Ok((StatusCode::OK, h, xml).into_response())
 }
 
-async fn well_known_api_catalog(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn well_known_api_catalog(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let catalog = render_api_catalog(&base, state.enable_docs);
     let body = serde_json::to_string_pretty(&catalog).unwrap_or_else(|_| "{}".to_string());
     let mut h = HeaderMap::new();
@@ -2883,11 +3132,15 @@ fn mcp_disabled_response() -> Response {
     )
 }
 
-async fn well_known_mcp(State(state): State<HubState>, headers: HeaderMap) -> Response {
+async fn well_known_mcp(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
     if !is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let mut h = HeaderMap::new();
     if let Ok(link) = HeaderValue::from_str(&build_link_header(None)) {
         h.insert(header::LINK, link);
@@ -2899,11 +3152,15 @@ async fn well_known_mcp(State(state): State<HubState>, headers: HeaderMap) -> Re
     (StatusCode::OK, h, Json(render_mcp_discovery(&base))).into_response()
 }
 
-async fn mcp_get(State(state): State<HubState>, headers: HeaderMap) -> Response {
+async fn mcp_get(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
     if !is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     if prefers_markdown(header_str(&headers, "accept")) {
         return markdown_response(render_mcp_markdown(&base), "/mcp");
     }
@@ -2953,13 +3210,17 @@ async fn mcp_post(
         state.desk.check_rate_limits(&checks, 60).await?;
     }
 
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(handle_mcp_post(&state.desk, &state.read_cache, &base, &raw_body).await)
 }
 
 // Explicit `.md` routes
-async fn md_index(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+async fn md_index(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let md = state
         .read_cache
         .get_or_compute("/index.md", &base, || async {
@@ -2974,9 +3235,10 @@ async fn md_index(State(state): State<HubState>, headers: HeaderMap) -> Result<R
 
 async fn md_projects(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     let md = state
         .read_cache
         .get_or_compute("/projects.md", &base, || async {
@@ -2991,17 +3253,22 @@ async fn md_projects(
 
 async fn md_findings(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_findings_md(&state.desk, &base).await?,
         "/findings.md",
     ))
 }
 
-async fn md_live(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+async fn md_live(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_live_md(&state.desk, &base).await?,
         "/live.md",
@@ -3010,38 +3277,52 @@ async fn md_live(State(state): State<HubState>, headers: HeaderMap) -> Result<Re
 
 async fn md_leaderboard(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_leaderboard_md(&state.desk, &base).await?,
         "/leaderboard.md",
     ))
 }
 
-async fn md_how_it_works(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn md_how_it_works(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     markdown_response(render_how_it_works_md(&base), "/how-it-works.md")
 }
 
-async fn md_brief(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+async fn md_brief(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_brief_md(&state.desk, &base).await?,
         "/brief.md",
     ))
 }
 
-async fn md_changelog(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let base = state.resolve_public_url(&headers);
+async fn md_changelog(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     markdown_response(render_changelog_md(&base), "/changelog.md")
 }
 
 async fn md_graveyard(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_graveyard_md(&state.desk, &base).await?,
         "/graveyard.md",
@@ -3050,17 +3331,22 @@ async fn md_graveyard(
 
 async fn md_releases(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_releases_md(&state.desk, &base).await?,
         "/releases.md",
     ))
 }
 
-async fn md_back(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
-    let base = state.resolve_public_url(&headers);
+async fn md_back(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
     Ok(markdown_response(
         render_back_md(&state.desk, &base).await?,
         "/back.md",
@@ -3114,9 +3400,28 @@ fn is_unhashed_text_ext(path: &StdPath) -> bool {
     )
 }
 
-async fn serve_assets(State(state): State<HubState>, Path(file_path): Path<String>) -> Response {
-    let assets_root = match state.web_dist.join("assets").canonicalize() {
-        Ok(p) if p.is_dir() => p,
+async fn serve_assets(
+    State(state): State<HubState>,
+    method: Method,
+    headers: HeaderMap,
+    Path(file_path): Path<String>,
+) -> Response {
+    // HC-16: Use async tokio::fs canonicalization/metadata and stream assets without full-file heap buffering.
+    let dist_root = match state.canonical_web_dist.clone() {
+        Some(p) => p,
+        None => match tokio::fs::canonicalize(&state.web_dist).await {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"detail": "Asset not found"})),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let assets_root = match tokio::fs::canonicalize(dist_root.join("assets")).await {
+        Ok(p) if tokio::fs::metadata(&p).await.is_ok_and(|m| m.is_dir()) => p,
         _ => {
             return (
                 StatusCode::NOT_FOUND,
@@ -3125,8 +3430,13 @@ async fn serve_assets(State(state): State<HubState>, Path(file_path): Path<Strin
                 .into_response()
         }
     };
-    let candidate = match assets_root.join(&file_path).canonicalize() {
-        Ok(p) if p.is_file() && p.starts_with(&assets_root) => p,
+    let candidate = match tokio::fs::canonicalize(assets_root.join(&file_path)).await {
+        Ok(p)
+            if p.starts_with(&assets_root)
+                && tokio::fs::metadata(&p).await.is_ok_and(|m| m.is_file()) =>
+        {
+            p
+        }
         _ => {
             return (
                 StatusCode::NOT_FOUND,
@@ -3135,25 +3445,16 @@ async fn serve_assets(State(state): State<HubState>, Path(file_path): Path<Strin
                 .into_response()
         }
     };
-    match tokio::fs::read(&candidate).await {
-        Ok(bytes) => {
-            let mut h = HeaderMap::new();
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(mime_for_path(&candidate)),
-            );
-            h.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static(HASHED_ASSET_CACHE),
-            );
-            (StatusCode::OK, h, bytes).into_response()
-        }
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Asset not found"})),
-        )
-            .into_response(),
+    if let Some(resp) =
+        serve_static_file_with_range(&candidate, &method, &headers, Some(HASHED_ASSET_CACHE)).await
+    {
+        return resp;
     }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"detail": "Asset not found"})),
+    )
+        .into_response()
 }
 
 fn replace_or_collect_head_tag(
@@ -3459,6 +3760,37 @@ fn parse_single_byte_range(raw_header: &str, total_len: u64) -> ParsedByteRange 
     }
 }
 
+/// Stream up to `max_bytes` from an open `tokio::fs::File` in bounded 64 KiB chunks so large
+/// media assets (e.g. 3.6 MB MP4 videos) never allocate full-file heap buffers per request (HC-16).
+fn stream_file_range(mut file: tokio::fs::File, max_bytes: u64) -> Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut remaining = max_bytes;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            if tx.is_closed() {
+                break;
+            }
+            let to_read = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..to_read]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining = remaining.saturating_sub(n as u64);
+                    let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
 async fn serve_static_file_with_range(
     path: &StdPath,
     method: &Method,
@@ -3502,9 +3834,9 @@ async fn serve_static_file_with_range(
                     return Some((StatusCode::PARTIAL_CONTENT, h, Body::empty()).into_response());
                 }
                 file.seek(SeekFrom::Start(start)).await.ok()?;
-                let mut slice = Vec::with_capacity((len as usize).min(1024 * 1024));
-                file.take(len).read_to_end(&mut slice).await.ok()?;
-                return Some((StatusCode::PARTIAL_CONTENT, h, slice).into_response());
+                return Some(
+                    (StatusCode::PARTIAL_CONTENT, h, stream_file_range(file, len)).into_response(),
+                );
             }
             ParsedByteRange::Ignore => {}
         }
@@ -3516,9 +3848,7 @@ async fn serve_static_file_with_range(
     if *method == Method::HEAD {
         return Some((StatusCode::OK, h, Body::empty()).into_response());
     }
-    let mut all = Vec::with_capacity((total_len as usize).min(4 * 1024 * 1024));
-    file.read_to_end(&mut all).await.ok()?;
-    Some((StatusCode::OK, h, all).into_response())
+    Some((StatusCode::OK, h, stream_file_range(file, total_len)).into_response())
 }
 
 /// Return `true` iff `norm_path` (without leading/trailing slashes) matches a known React SPA route
@@ -3654,11 +3984,17 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         }
     }
 
-    // Direct static files inside `web/dist` (with RFC 9110 Range / 206 support for MP4 & media)
-    if let Ok(dist_canon) = state.web_dist.canonicalize() {
+    // Direct static files inside `web/dist` (with RFC 9110 Range / 206 streaming support for MP4 & media)
+    let dist_canon_opt = match state.canonical_web_dist.clone() {
+        Some(p) => Some(p),
+        None => tokio::fs::canonicalize(&state.web_dist).await.ok(),
+    };
+    if let Some(dist_canon) = dist_canon_opt {
         if !norm_path.is_empty() {
-            if let Ok(cand) = dist_canon.join(norm_path).canonicalize() {
-                if cand.is_file() && cand.starts_with(&dist_canon) {
+            if let Ok(cand) = tokio::fs::canonicalize(dist_canon.join(norm_path)).await {
+                if cand.starts_with(&dist_canon)
+                    && tokio::fs::metadata(&cand).await.is_ok_and(|m| m.is_file())
+                {
                     let ext = cand
                         .extension()
                         .and_then(|e| e.to_str())
@@ -3681,7 +4017,10 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 
         // SPA index.html with dynamic route-specific HTML-escaped OG metadata
         let index_path: PathBuf = dist_canon.join("index.html");
-        if index_path.is_file() {
+        if tokio::fs::metadata(&index_path)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
             if let Ok(raw_html) = tokio::fs::read_to_string(&index_path).await {
                 let known_route = is_known_spa_route(norm_path);
                 let resp_status = if known_route {
@@ -3807,7 +4146,15 @@ pub fn build_router(state: HubState) -> Router {
         .route("/api/head", get(api_head))
         .route("/api/events", get(api_events))
         .route("/api/stream", get(api_stream))
-        .route("/v1/events/stream", get(v1_events_stream))
+        // HC-12: Guard `/v1/events/stream` with the same v1_version_guard_middleware as all `/v1/*` routes!
+        .merge(
+            Router::new()
+                .route("/v1/events/stream", get(v1_events_stream))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    v1_version_guard_middleware,
+                )),
+        )
         .route("/api/missions", get(api_missions))
         .route("/api/missions/{slug}", get(api_mission_detail))
         .route(
@@ -3923,12 +4270,12 @@ pub fn build_router(state: HubState) -> Router {
         // Static assets from web/dist
         .route("/assets/{*file_path}", get(serve_assets))
         // Merge native crowdsourcecompute/1.0 protocol surface
-        .merge(protocol_router())
+        .merge(protocol_router(state.clone()))
         // SPA + dynamic .md + Accept: text/markdown + static fallback
         .fallback(spa_fallback);
 
     // Middleware layering (inner -> outer):
-    // CliVersion -> ReadOnly -> MaxBodySize -> CatchPanic -> CORS -> SecurityHeaders
+    // CliVersion -> ReadOnly -> MaxBodySize -> RequestTimeout -> CatchPanic -> CORS -> SecurityHeaders
     api_and_public
         .layer(middleware::from_fn(enforce_current_cli_middleware))
         .layer(middleware::from_fn_with_state(
@@ -3936,6 +4283,7 @@ pub fn build_router(state: HubState) -> Router {
             read_only_middleware,
         ))
         .layer(middleware::from_fn(max_body_size_middleware))
+        .layer(middleware::from_fn(request_timeout_middleware))
         .layer(CatchPanicLayer::custom(panic_json_response))
         .layer(build_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware))

@@ -2,7 +2,7 @@ import { Layers } from 'lucide-react';
 import { FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../../lib/tags';
 import type { FindingItem, MissionItem, ProjectVisualSummary } from '../../types';
 import { projectCodeFor, safeExternalUrl } from '../../utils';
-import { safeArr, safeNum } from './shared';
+import { isExcludedEditorialFinding, safeArr, safeNum } from './shared';
 
 /* ---------- 3A-0. Multi-Stage Swarm Audit Visualiser (S1 / R1 / X1 & general projects) ---------- */
 
@@ -29,7 +29,7 @@ export function SourceDiscoveryVisualizer({
   const clearedCount = safeNum(mission.cleared_count);
   const sourcesList = safeArr(mission.project_sources);
   const visibleFindings = safeArr(findings)
-    .filter((f) => !f.quarantined)
+    .filter((f) => !isExcludedEditorialFinding(f))
     .slice(0, 10);
 
   const stageLabel =

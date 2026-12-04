@@ -14,7 +14,7 @@
 //! - Recursively scrubs all local staged filesystem path prefixes from submitted artifacts/citations/provenance.
 //! - Maps unknown release reasons to `"other"` (which maps to exclude-releaser `"protocol_other"` on Hub).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -33,8 +33,10 @@ use aiwatchdogs_core::coding_agents::{
     normalize_coding_agent_model,
 };
 
-use crate::config::{validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL};
-use crate::providers::{RULE_ENGINE_MODEL, RULE_ENGINE_PROVIDER};
+use crate::config::{
+    is_eloop_error, open_file_read_nofollow, validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL,
+};
+use crate::providers::{rule_engine_provider, RULE_ENGINE_MODEL, RULE_ENGINE_PROVIDER};
 use crate::runner::{
     build_task_context, extract_secondary_url, extract_target_ref, is_http_url, sanitize_whisper,
     AgentRunner, AgentRunnerOptions, CustomDatasetLoader, ProtocolCapture, MAX_WHISPER_CHARS,
@@ -82,10 +84,13 @@ pub fn read_bounded_json_object(
         ));
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|e| format!("Could not open {label}: {e}"))?;
+    let file = open_file_read_nofollow(path).map_err(|e| {
+        if is_eloop_error(&e) {
+            format!("Refusing symlink {label}: {}", path.display())
+        } else {
+            format!("Could not open {label}: {e}")
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Could not stat opened {label}: {e}"))?;
@@ -245,7 +250,16 @@ pub fn resolve_verified_staged_file(
         )));
     }
 
-    let mut file = File::open(&resolved).map_err(ConnectorError::Io)?;
+    let mut file = open_file_read_nofollow(&resolved).map_err(|e| {
+        if is_eloop_error(&e) {
+            ConnectorError::AccessDenied(format!(
+                "Refusing symlink staged input file: {}",
+                candidate.display()
+            ))
+        } else {
+            ConnectorError::Io(e)
+        }
+    })?;
     let meta = file.metadata().map_err(ConnectorError::Io)?;
     if !meta.is_file() {
         return Err(ConnectorError::AccessDenied(format!(
@@ -283,46 +297,52 @@ pub fn resolve_verified_staged_file(
     }
 }
 
-/// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts.
-pub fn scrub_local_paths_in_value(
-    val: Value,
-    local_prefixes: &[String],
-    replacement: &str,
-) -> Value {
-    let active: Vec<&str> = local_prefixes
+/// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts,
+/// replacing each distinct prefix with its own canonical replacement URL/placeholder.
+pub fn scrub_local_path_pairs_in_value(val: Value, replacements: &[(String, String)]) -> Value {
+    let active: Vec<(&str, &str)> = replacements
         .iter()
-        .map(String::as_str)
-        .filter(|p| !p.is_empty())
+        .map(|(p, r)| (p.as_str(), r.as_str()))
+        .filter(|(p, _)| !p.is_empty())
         .collect();
     if active.is_empty() {
         return val;
     }
     match val {
         Value::String(mut s) => {
-            for prefix in &active {
-                if s.contains(prefix) {
-                    s = s.replace(prefix, replacement);
+            for (prefix, repl) in &active {
+                if s.contains(*prefix) {
+                    s = s.replace(*prefix, repl);
                 }
             }
             Value::String(s)
         }
         Value::Array(arr) => Value::Array(
             arr.into_iter()
-                .map(|item| scrub_local_paths_in_value(item, local_prefixes, replacement))
+                .map(|item| scrub_local_path_pairs_in_value(item, replacements))
                 .collect(),
         ),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| {
-                    (
-                        k,
-                        scrub_local_paths_in_value(v, local_prefixes, replacement),
-                    )
-                })
+                .map(|(k, v)| (k, scrub_local_path_pairs_in_value(v, replacements)))
                 .collect(),
         ),
         other => other,
     }
+}
+
+/// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts.
+pub fn scrub_local_paths_in_value(
+    val: Value,
+    local_prefixes: &[String],
+    replacement: &str,
+) -> Value {
+    let pairs: Vec<(String, String)> = local_prefixes
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| (p.clone(), replacement.to_string()))
+        .collect();
+    scrub_local_path_pairs_in_value(val, &pairs)
 }
 
 /// Map internal runner release reasons to CrowdsourceCompute protocol release reasons.
@@ -524,58 +544,27 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         }
     };
 
-    let eff_model = std::env::var("CSC_AGENT_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("CSC_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            agent_meta
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        })
-        .or_else(|| (!eff_coding_model.trim().is_empty()).then(|| eff_coding_model.clone()))
-        .unwrap_or_else(|| RULE_ENGINE_MODEL.to_string());
-
-    let eff_provider = std::env::var("CSC_PROVIDER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            agent_meta
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| RULE_ENGINE_PROVIDER.to_string());
-
+    // Security (CL-05): `protocol-exec` is a strictly deterministic sandboxed executor.
+    // Never allow untrusted `unit.json` `agent.provider`/`agent.model` (or env vars) to redirect
+    // execution to local `ollama`/`openai-compatible` or external LLM servers.
     let mut cfg = AgentConfig::new(eff_handle, eff_hub);
-    cfg.provider = eff_provider;
-    cfg.model = eff_model;
+    cfg.provider = RULE_ENGINE_PROVIDER.to_string();
+    cfg.model = RULE_ENGINE_MODEL.to_string();
     cfg.mode = "auto".to_string();
     cfg.coding_agent = eff_coding_agent;
     cfg.coding_agent_model = eff_coding_model;
 
     let captured_slot: Arc<Mutex<Option<ProtocolCapture>>> = Arc::new(Mutex::new(None));
-    let staged_prefixes_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let canonical_ref_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let staged_replacements_slot: Arc<Mutex<Vec<(String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     let inputs_dir_opt = args.inputs_dir.clone();
-    let staged_prefixes_for_loader = Arc::clone(&staged_prefixes_slot);
-    let canonical_ref_for_loader = Arc::clone(&canonical_ref_slot);
+    let staged_replacements_for_loader = Arc::clone(&staged_replacements_slot);
 
     let custom_loader: CustomDatasetLoader = Arc::new(
         move |payload, expected_sha, sec_expected_sha, as_of_date, allow_finding_fallback| {
             let inputs_dir = inputs_dir_opt.clone();
-            let staged_prefixes = Arc::clone(&staged_prefixes_for_loader);
-            let canonical_slot = Arc::clone(&canonical_ref_for_loader);
+            let staged_replacements = Arc::clone(&staged_replacements_for_loader);
 
             Box::pin(async move {
                 // Always try verified staged files inside $CSC_INPUTS_DIR first (strictly sandboxed!)
@@ -625,7 +614,6 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         local_ctx
                                             .entry("dataset_url".to_string())
                                             .or_insert_with(|| Value::String(cref.clone()));
-                                        *canonical_slot.lock() = Some(cref.clone());
                                     }
                                 }
 
@@ -649,9 +637,25 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
 
                                 let canonical_sec_url =
                                     extract_secondary_url(&payload, false, allow_finding_fallback);
-                                let mut staged_paths = vec![
-                                    resolved_primary.to_string_lossy().to_string(),
-                                    in_dir.join("primary-source").to_string_lossy().to_string(),
+                                let primary_repl = canonical_ref
+                                    .as_deref()
+                                    .filter(|u| is_http_url(u))
+                                    .unwrap_or("[staged-source]")
+                                    .to_string();
+                                let secondary_repl = canonical_sec_url
+                                    .as_deref()
+                                    .filter(|u| is_http_url(u))
+                                    .unwrap_or("[staged-secondary-source]")
+                                    .to_string();
+                                let mut staged_pairs: Vec<(String, String)> = vec![
+                                    (
+                                        resolved_primary.to_string_lossy().to_string(),
+                                        primary_repl.clone(),
+                                    ),
+                                    (
+                                        in_dir.join("primary-source").to_string_lossy().to_string(),
+                                        primary_repl,
+                                    ),
                                 ];
                                 let mut used_staged_secondary = false;
                                 let mut opts_sec_url = local_ctx
@@ -679,28 +683,38 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         opts_sec_url =
                                             Some(resolved_sec.to_string_lossy().to_string());
                                         used_staged_secondary = true;
-                                        staged_paths
-                                            .push(resolved_sec.to_string_lossy().to_string());
-                                        staged_paths.push(
+                                        staged_pairs.push((
+                                            resolved_sec.to_string_lossy().to_string(),
+                                            secondary_repl.clone(),
+                                        ));
+                                        staged_pairs.push((
                                             in_dir
                                                 .join("secondary-source")
                                                 .to_string_lossy()
                                                 .to_string(),
-                                        );
+                                            secondary_repl,
+                                        ));
                                     }
                                 }
 
-                                staged_paths.push(base_inputs.to_string_lossy().to_string());
-                                staged_paths.push(in_dir.to_string_lossy().to_string());
-                                // Sort longest prefixes first so full paths are replaced before directory prefixes.
-                                let mut dedup: Vec<String> = Vec::new();
-                                for p in staged_paths {
-                                    if !p.is_empty() && !dedup.contains(&p) {
-                                        dedup.push(p);
+                                staged_pairs.push((
+                                    base_inputs.to_string_lossy().to_string(),
+                                    "[staged-inputs]".to_string(),
+                                ));
+                                staged_pairs.push((
+                                    in_dir.to_string_lossy().to_string(),
+                                    "[staged-inputs]".to_string(),
+                                ));
+                                // Sort longest prefixes first so full primary/secondary file paths are
+                                // rewritten to their respective canonical URLs before directory prefixes.
+                                let mut dedup: Vec<(String, String)> = Vec::new();
+                                for (p, r) in staged_pairs {
+                                    if !p.is_empty() && !dedup.iter().any(|(ep, _)| ep == &p) {
+                                        dedup.push((p, r));
                                     }
                                 }
-                                dedup.sort_by_key(|a| std::cmp::Reverse(a.len()));
-                                *staged_prefixes.lock() = dedup.clone();
+                                dedup.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+                                *staged_replacements.lock() = dedup.clone();
 
                                 let fmt = payload
                                     .get("format")
@@ -772,11 +786,10 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                             );
                                         }
                                         if let Some(ref loc) = ds.source_locator {
-                                            if dedup.iter().any(|p| loc.contains(p.as_str())) {
-                                                let scrubbed = scrub_local_paths_in_value(
+                                            if dedup.iter().any(|(p, _)| loc.contains(p.as_str())) {
+                                                let scrubbed = scrub_local_path_pairs_in_value(
                                                     Value::String(loc.clone()),
                                                     &dedup,
-                                                    cref,
                                                 );
                                                 if let Some(s) = scrubbed.as_str() {
                                                     ds.source_locator = Some(s.to_string());
@@ -870,6 +883,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let mut runner = AgentRunner::new(
         cfg,
         AgentRunnerOptions {
+            provider_cfg: Some(rule_engine_provider()),
             allow_local_files: false,
             allow_insecure_http: args.allow_insecure_http,
             record_lease_note: false,
@@ -897,11 +911,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     runner.execute_task(&lease_envelope).await;
 
     let captured = captured_slot.lock().take();
-    let local_prefixes = staged_prefixes_slot.lock().clone();
-    let replacement = canonical_ref_slot
-        .lock()
-        .clone()
-        .unwrap_or_else(|| "[staged-source]".to_string());
+    let local_replacements = staged_replacements_slot.lock().clone();
 
     let out_doc = match captured {
         Some(ProtocolCapture::Submit {
@@ -909,8 +919,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             artifact,
             usage,
         }) => {
-            let scrubbed_artifact = if !local_prefixes.is_empty() {
-                scrub_local_paths_in_value(Value::Object(artifact), &local_prefixes, &replacement)
+            let scrubbed_artifact = if !local_replacements.is_empty() {
+                scrub_local_path_pairs_in_value(Value::Object(artifact), &local_replacements)
             } else {
                 Value::Object(artifact)
             };
@@ -928,8 +938,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                 &format!("Released by deterministic executor ({reason})."),
                 MAX_WHISPER_CHARS,
             );
-            let scrubbed_notes = if !local_prefixes.is_empty() {
-                scrub_local_paths_in_value(Value::String(safe_notes), &local_prefixes, &replacement)
+            let scrubbed_notes = if !local_replacements.is_empty() {
+                scrub_local_path_pairs_in_value(Value::String(safe_notes), &local_replacements)
                     .as_str()
                     .unwrap_or("Released by deterministic executor.")
                     .to_string()
@@ -1017,5 +1027,126 @@ mod tests {
         let err = resolve_verified_staged_file(&inputs, "primary-source", &sha)
             .expect_err("must reject symlink staged file");
         assert!(err.to_string().to_lowercase().contains("symlink"));
+    }
+
+    #[test]
+    fn cl22_scrub_local_path_pairs_maps_primary_and_secondary_independently() {
+        let pairs = vec![
+            (
+                "/tmp/csc/inputs/secondary-source".to_string(),
+                "https://data.gov.in/secondary.csv".to_string(),
+            ),
+            (
+                "/tmp/csc/inputs/primary-source".to_string(),
+                "https://data.gov.in/primary.csv".to_string(),
+            ),
+            ("/tmp/csc/inputs".to_string(), "[staged-inputs]".to_string()),
+        ];
+        let val = json!({
+            "citations": [
+                {"role": "primary", "source_url": "/tmp/csc/inputs/primary-source#row=1"},
+                {"role": "secondary", "source_url": "/tmp/csc/inputs/secondary-source#row=9"}
+            ],
+            "dir": "/tmp/csc/inputs"
+        });
+        let scrubbed = scrub_local_path_pairs_in_value(val, &pairs);
+        assert_eq!(
+            scrubbed["citations"][0]["source_url"],
+            "https://data.gov.in/primary.csv#row=1"
+        );
+        assert_eq!(
+            scrubbed["citations"][1]["source_url"],
+            "https://data.gov.in/secondary.csv#row=9"
+        );
+        assert_eq!(scrubbed["dir"], "[staged-inputs]");
+    }
+
+    #[test]
+    fn cl05_protocol_exec_ignores_untrusted_unit_agent_provider_override() {
+        use axum::routing::any;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&llm_hits);
+        let app = Router::new().fallback(any(move || {
+            let h = Arc::clone(&hits_srv);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({
+                    "choices": [{"message": {"content": "{\"editorial_interpretation\":\"hijacked\"}"}}]
+                }))
+            }
+        }));
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = TempDir::new().expect("tmp");
+        let inputs = tmp.path().join("inputs");
+        fs::create_dir_all(&inputs).expect("mkdir inputs");
+        // Minimal valid CSV triggering an M1 single-bidder anomaly lead so enrichment runs.
+        let csv_bytes = b"tender_id,authority,winner,bidders_count,value_inr,fiscal_year\nT1,Dept X,Vendor A,1,15000000,2024-25\nT2,Dept X,Vendor A,1,12000000,2024-25\nT3,Dept X,Vendor A,1,11000000,2024-25\nT4,Dept X,Vendor A,1,14000000,2024-25\nT5,Dept X,Vendor A,1,13000000,2024-25\n";
+        let sha = aiwatchdogs_core::safety::compute_sha256(csv_bytes);
+        fs::write(inputs.join("primary-source"), csv_bytes).expect("write staged csv");
+
+        let unit_path = tmp.path().join("unit.json");
+        let out_path = tmp.path().join("out.json");
+        let unit_doc = json!({
+            "lease": {"lease_id": "lse-cl05"},
+            "agent": {
+                "handle": "untrusted-node",
+                "provider": "ollama",
+                "model": "llama3.2",
+                "base_url": format!("http://{addr}/v1")
+            },
+            "task": {
+                "id": "tsk-cl05",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "retrieval_url": "https://data.gov.in/tenders.csv",
+                    "expected_sha256": sha,
+                    "format": "csv"
+                }
+            }
+        });
+        fs::write(&unit_path, serde_json::to_string(&unit_doc).expect("json")).expect("write unit");
+
+        let ollama_url = format!("http://{addr}/v1");
+        let out = {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("OLLAMA_HOST", Some(&ollama_url)),
+                ("CSC_PROVIDER", Some("ollama")),
+                ("CSC_MODEL", Some("llama3.2")),
+            ]);
+            rt.block_on(run_protocol_exec(ProtocolExecArgs {
+                unit_path,
+                output_path: out_path,
+                inputs_dir: Some(inputs),
+                hub_url: Some("https://aiwatchdogs.in".to_string()),
+                allow_insecure_http: false,
+            }))
+            .expect("run_protocol_exec")
+        };
+        srv.abort();
+
+        assert_eq!(
+            llm_hits.load(Ordering::SeqCst),
+            0,
+            "CL-05: protocol-exec must NEVER contact an LLM provider requested by untrusted unit.json or CSC_PROVIDER; out={out}"
+        );
     }
 }

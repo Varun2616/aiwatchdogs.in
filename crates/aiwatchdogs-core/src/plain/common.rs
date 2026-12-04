@@ -278,7 +278,7 @@ pub fn fmt_num(value: Option<&Value>, digits: usize) -> String {
 
 /// Format rupees in reader-friendly Indian units: `₹2.61 crore`, `₹4.5 lakh`, `₹12,500`.
 pub fn fmt_inr_f64(n: f64) -> String {
-    if !n.is_finite() || n <= 0.0 {
+    if !n.is_finite() || n < 0.5 {
         return String::new();
     }
     if n >= 1e7 {
@@ -430,7 +430,32 @@ pub fn fiscal_year(finding: &Value) -> String {
     }
 }
 
-/// Extract the first sentence from `text` (splitting at `. ` after `[a-z0-9)]` before `[A-Z]`).
+const SENTENCE_ABBREVS: &[&str] = &[
+    "govt", "dept", "no", "nos", "sr", "sl", "dr", "mr", "mrs", "ms", "smt", "shri", "st", "sec",
+    "art", "para", "rs", "cr", "vs", "v", "fig", "vol", "ltd", "pvt", "dist", "addl", "asst", "dy",
+    "spl", "hon", "gen", "min", "prof", "pt", "pp", "p",
+];
+
+fn ends_with_sentence_abbrev(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1].is_ascii_alphabetic() {
+        start -= 1;
+    }
+    if start == bytes.len() {
+        return false;
+    }
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let word = &prefix[start..];
+    SENTENCE_ABBREVS
+        .iter()
+        .any(|abbr| word.eq_ignore_ascii_case(abbr))
+}
+
+/// Extract the first sentence from `text` (splitting at `. ` after `[a-z0-9)]` before `[A-Z]`,
+/// skipping common official/title abbreviations such as `Govt.`, `Dept.`, `No.`, `Dr.`, `Rs.`).
 pub fn first_sentence(text: &str) -> String {
     let cleaned = clean_str(text);
     let bytes = cleaned.as_bytes();
@@ -441,6 +466,9 @@ pub fn first_sentence(text: &str) -> String {
             if (prev.is_ascii_lowercase() || prev.is_ascii_digit() || prev == b')')
                 && next.is_ascii_uppercase()
             {
+                if ends_with_sentence_abbrev(&cleaned[..i]) {
+                    continue;
+                }
                 return cleaned[..=i].to_string();
             }
         }

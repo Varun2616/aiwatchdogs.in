@@ -171,16 +171,23 @@ async fn main() -> anyhow::Result<()> {
         "AI Watchdogs India Hub listening"
     );
 
+    // HC-15: Signal SSEBroker to close active SSE streams immediately on SIGINT/SIGTERM so
+    // graceful shutdown does not stall waiting up to 300s for open live streams.
+    let shutdown_broker = state.broker.clone();
+    let shutdown_reaper = reaper_handle;
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_broker.shutdown();
+        if let Some(handle) = shutdown_reaper {
+            handle.abort();
+        }
+    })
     .await?;
 
-    if let Some(handle) = reaper_handle {
-        handle.abort();
-    }
     tracing::info!("AI Watchdogs India Hub stopped cleanly.");
     Ok(())
 }
