@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
 use url::Url;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 31;
+pub const LATEST_SCHEMA_VERSION: i64 = 32;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -3078,6 +3078,8 @@ impl Database {
                 }
             }
         }
+        // 2b. Clear stale duplicate registration_key_hash values before adding unique index
+        deduplicate_registration_key_hashes(&mut tx).await?;
         // 3. Create all indexes idempotently
         for stmt in &stmts {
             let up = stmt.to_ascii_uppercase();
@@ -3093,8 +3095,8 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v31_audit_remediation_typed_nulls_and_indices"),
-                DbValue::from("rust-schema-v31"),
+                DbValue::from("v32_audit_remediation_stale_quorum_and_indices"),
+                DbValue::from("rust-schema-v32"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -3102,6 +3104,38 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Ensure pre-existing rows never violate `uq_agents_registration_key_hash` on upgrade.
+async fn deduplicate_registration_key_hashes(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    let dup_hashes = tx
+        .query_all(
+            "SELECT registration_key_hash FROM agents \
+             WHERE registration_key_hash IS NOT NULL AND TRIM(registration_key_hash) != '' \
+             GROUP BY registration_key_hash HAVING COUNT(*) > 1",
+            &[],
+        )
+        .await?;
+    for dup in dup_hashes {
+        let rkh = dup.get_str("registration_key_hash");
+        let rows = tx
+            .query_all(
+                "SELECT id FROM agents WHERE registration_key_hash = ? \
+                 ORDER BY CASE WHEN revoked_at IS NULL AND status != 'revoked' THEN 0 ELSE 1 END ASC, \
+                 joined_at DESC, id DESC",
+                &[DbValue::from(rkh.as_str())],
+            )
+            .await?;
+        for stale_row in rows.into_iter().skip(1) {
+            let sid = stale_row.get_str("id");
+            tx.execute(
+                "UPDATE agents SET registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
+                &[DbValue::from(sid.as_str())],
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Extract an immediate parent task reference from a `just-released` task payload JSON.
@@ -3398,5 +3432,173 @@ mod tests {
                 "bind_pg_query must disable persistent named statements for PgBouncer compatibility"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v31_to_v32_upgrade_adds_m5_columns_and_dedups_registration_key_hash() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 32) };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("hub_v31.db");
+
+        // Build a pre-v32 (v31) database missing the M5 columns and registration_key_hash unique index.
+        {
+            let v31_sql: String = SCHEMA_V29_SQL
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.starts_with("secondary_evidence_url ")
+                        && !t.starts_with("evidence_urls_json ")
+                        && !t.starts_with("stale ")
+                        && !t.starts_with("superseded_by_correction_id ")
+                        && !t.contains("uq_agents_registration_key_hash")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let conn = rusqlite::Connection::open(&db_file).expect("open raw v31");
+            conn.execute_batch(&v31_sql).expect("init v31 schema");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
+                 VALUES (31, 'v31_audit_remediation_typed_nulls_and_indices', 'rust-schema-v31', '2026-12-03T00:00:00Z')",
+                [],
+            )
+            .expect("insert v31 migration");
+            conn.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('m-v32', 'm-v32', 'V32 Test', 'desc', 'procurement', 'M1', 'Union of India', 'Ministry', '2026-12-03T00:00:00Z')",
+                [],
+            )
+            .expect("insert mission");
+            for (aid, handle, status, revoked_at, joined_at) in [
+                (
+                    "agt-dup-revoked",
+                    "dup-revoked",
+                    "revoked",
+                    Some("2026-12-01T12:00:00Z"),
+                    "2026-12-01T00:00:00Z",
+                ),
+                (
+                    "agt-dup-older",
+                    "dup-older",
+                    "active",
+                    None,
+                    "2026-12-02T00:00:00Z",
+                ),
+                (
+                    "agt-dup-newest",
+                    "dup-newest",
+                    "active",
+                    None,
+                    "2026-12-03T00:00:00Z",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, revoked_at, registration_key_hash, registration_token_sealed, joined_at, last_heartbeat_at) \
+                     VALUES (?1, ?2, ?2, 'rule-engine', 'm', ?3, ?4, ?5, 'sha256:dup-key', 'sealed-tok', ?6, ?6)",
+                    rusqlite::params![
+                        aid,
+                        handle,
+                        format!("tok-{aid}"),
+                        status,
+                        revoked_at,
+                        joined_at
+                    ],
+                )
+                .expect("insert agent");
+            }
+            conn.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, created_at) \
+                 VALUES ('f-v32', 'm-v32', 'm-v32', 'procurement', 'Title', 'Summary', 'M1', 'Dept', 'Union of India', '2024-25', 'dup-newest', 'agt-dup-newest', '2026-12-03T00:00:00Z')",
+                [],
+            )
+            .expect("insert finding");
+            conn.execute(
+                "INSERT INTO finding_corrections (id, finding_id, correction_type, summary, created_at) \
+                 VALUES ('cor-v32', 'f-v32', 'clarification', 'Old correction', '2026-12-03T00:00:00Z')",
+                [],
+            )
+            .expect("insert correction");
+            conn.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, created_at) \
+                 VALUES ('pv-v32', 'f-v32', 'agt-dup-older', 'c-1', 'dup-older', 'confirm', '2026-12-03T00:00:00Z')",
+                [],
+            )
+            .expect("insert peer_verification");
+        }
+
+        // Now open through Database::open (and check that 31 < LATEST_SCHEMA_VERSION triggers Postgres upgrade too).
+        let db = Database::open(Some(&db_file), None, false, false)
+            .await
+            .expect("upgrade v31 -> v32");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+
+        let read = db.read().await;
+        let pv_row = read
+            .query_opt(
+                "SELECT COALESCE(pv.stale, 0) AS stale, pv.superseded_by_correction_id \
+                 FROM peer_verifications pv WHERE pv.id = 'pv-v32'",
+                &[],
+            )
+            .await
+            .expect("query peer_verifications.stale")
+            .expect("pv row");
+        assert_eq!(pv_row.get_i64("stale"), 0);
+        assert_eq!(pv_row.get_str("superseded_by_correction_id"), "");
+
+        let cor_row = read
+            .query_opt(
+                "SELECT secondary_evidence_url, evidence_urls_json \
+                 FROM finding_corrections WHERE id = 'cor-v32'",
+                &[],
+            )
+            .await
+            .expect("query finding_corrections new columns")
+            .expect("cor row");
+        assert_eq!(cor_row.get_opt_str("secondary_evidence_url"), None);
+        assert_eq!(cor_row.get_str("evidence_urls_json"), "[]");
+
+        let newest = read
+            .query_opt(
+                "SELECT registration_key_hash, registration_token_sealed FROM agents WHERE id = 'agt-dup-newest'",
+                &[],
+            )
+            .await
+            .expect("newest")
+            .expect("newest row");
+        assert_eq!(
+            newest.get_opt_str("registration_key_hash").as_deref(),
+            Some("sha256:dup-key")
+        );
+        assert_eq!(
+            newest.get_opt_str("registration_token_sealed").as_deref(),
+            Some("sealed-tok")
+        );
+
+        for cleared_id in ["agt-dup-revoked", "agt-dup-older"] {
+            let cleared = read
+                .query_opt(
+                    "SELECT registration_key_hash, registration_token_sealed FROM agents WHERE id = ?",
+                    &[DbValue::from(cleared_id)],
+                )
+                .await
+                .expect("cleared query")
+                .expect("cleared row");
+            assert_eq!(cleared.get_opt_str("registration_key_hash"), None);
+            assert_eq!(cleared.get_opt_str("registration_token_sealed"), None);
+        }
+
+        // Confirm uq_agents_registration_key_hash now rejects duplicates.
+        let mut tx = db.tx().await.expect("tx");
+        let dup_err = tx
+            .execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, registration_key_hash, joined_at, last_heartbeat_at) \
+                 VALUES ('agt-dup-4', 'dup-4', 'dup-4', 'rule-engine', 'm', 'tok-4', 'sha256:dup-key', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect_err("uq_agents_registration_key_hash must reject duplicate");
+        assert!(
+            dup_err.is_integrity(),
+            "expected integrity error, got {dup_err:?}"
+        );
     }
 }
