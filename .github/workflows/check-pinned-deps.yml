@@ -109,7 +109,13 @@ jobs:
               return (int(m_v.group(1)), int(m_v.group(2))) if m_v else None
 
           upstream_rusqlite_ver = parse_ver_tuple(upstream_rusqlite)
-          rusqlite_unblocked = upstream_rusqlite_ver is not None and upstream_rusqlite_ver >= (0, 41)
+          locked_sqlite_sys_ver = parse_ver_tuple(locked_sqlite_sys)
+          local_needs_sqlite_upgrade = locked_sqlite_sys_ver is None or locked_sqlite_sys_ver < (0, 39)
+          rusqlite_unblocked = (
+              local_needs_sqlite_upgrade
+              and upstream_rusqlite_ver is not None
+              and upstream_rusqlite_ver >= (0, 41)
+          )
 
           drift = cargo_rev != upstream_sha
           summary_lines = [
@@ -120,7 +126,7 @@ jobs:
               f"- Upstream `main` HEAD: `{upstream_sha}` ({upstream_date}) — {upstream_msg}",
               f"- Upstream latest release tag: `{latest_tag}`",
               f"- Locked local `rusqlite` / `libsqlite3-sys`: `{locked_rusqlite}` / `{locked_sqlite_sys}`",
-              f"- Upstream `rusqlite` requirement: `{upstream_rusqlite}` (needs `>= 0.41` to unblock RUSTSEC-2026-0459)",
+              f"- Upstream `rusqlite` requirement: `{upstream_rusqlite}`",
           ]
           if rusqlite_unblocked:
               summary_lines.append("")

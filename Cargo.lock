@@ -718,7 +718,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 [[package]]
 name = "crowdsourcecompute"
 version = "2.0.0"
-source = "git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev=1776200a8a7d19270f272adf7466c3e14cf02840#1776200a8a7d19270f272adf7466c3e14cf02840"
+source = "git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev=d0c1aaf6fecb7f4654f17ad21c9fe5a83103b46b#d0c1aaf6fecb7f4654f17ad21c9fe5a83103b46b"
 dependencies = [
  "aes-gcm",
  "axum",
