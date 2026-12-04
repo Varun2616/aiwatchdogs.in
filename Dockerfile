@@ -50,6 +50,7 @@ RUN mkdir -p \
     && rm -rf crates/*/src
 
 COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
+COPY web/public/enlist.txt ./web/public/enlist.txt
 COPY crates/ ./crates/
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
