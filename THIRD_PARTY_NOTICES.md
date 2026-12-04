@@ -10,7 +10,7 @@ third-party open-source software and font assets listed below.
 
 | Ecosystem | Locked Packages | Primary Licenses | Source of Truth |
 |---|---:|---|---|
-| **Rust (`Cargo.lock`)** | 399 external crates (+ 6 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
+| **Rust (`Cargo.lock`)** | 364 external crates (+ 6 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
 | **Web / npm (`web/package-lock.json`)** | 78 packages (3 direct runtime, 6 direct dev) | MIT, MPL-2.0, Apache-2.0, ISC, BSD-3-Clause | [`web/package-lock.json`](./web/package-lock.json) |
 | **Bundled Web Fonts (`web/public/fonts/`)** | 3 `.woff2` font files | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL.txt`](./web/public/fonts/OFL.txt) |
 
@@ -129,29 +129,27 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ---
 
-## 2. Rust Dependencies (`Cargo.lock` — 399 External Crates)
+## 2. Rust Dependencies (`Cargo.lock` — 364 External Crates)
 
 ### License Distribution
 
 | License Expression | Crate Count |
 |---|---:|
-| `MIT OR Apache-2.0` | 222 |
-| `MIT` | 64 |
-| `Apache-2.0 OR MIT` | 31 |
+| `MIT OR Apache-2.0` | 200 |
+| `MIT` | 62 |
+| `Apache-2.0 OR MIT` | 23 |
 | `Unicode-3.0` | 18 |
-| `MIT/Apache-2.0` | 15 |
+| `MIT/Apache-2.0` | 13 |
 | `MPL-2.0` | 5 |
 | `ISC` | 4 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 3 |
 | `BSD-3-Clause` | 3 |
 | `Unlicense OR MIT` | 3 |
+| `Zlib OR Apache-2.0 OR MIT` | 3 |
 | `Apache-2.0` | 2 |
-| `Apache-2.0 OR BSL-1.0 OR MIT` | 2 |
 | `Apache-2.0 OR ISC OR MIT` | 2 |
 | `BSD-2-Clause OR Apache-2.0 OR MIT` | 2 |
-| `CDLA-Permissive-2.0` | 2 |
-| `MIT AND BSD-3-Clause` | 2 |
 | `Unlicense/MIT` | 2 |
 | `Zlib` | 2 |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 |
@@ -159,13 +157,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | `Apache-2.0 / MIT` | 1 |
 | `Apache-2.0 AND ISC` | 1 |
 | `Apache-2.0 OR BSL-1.0` | 1 |
+| `Apache-2.0 OR BSL-1.0 OR MIT` | 1 |
 | `Apache-2.0/MIT` | 1 |
 | `BSD-3-Clause/MIT` | 1 |
 | `CC0-1.0 OR MIT-0 OR Apache-2.0` | 1 |
+| `CDLA-Permissive-2.0` | 1 |
+| `MIT AND BSD-3-Clause` | 1 |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 1 |
 | `MIT OR Apache-2.0 OR Zlib` | 1 |
 | `MIT OR Zlib OR Apache-2.0` | 1 |
-| `Zlib OR Apache-2.0 OR MIT` | 1 |
 
 ### Notable Weak-Copyleft (`MPL-2.0`) Crates
 
@@ -186,7 +186,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `aes` | `0.8.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `aes` | `0.9.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `aes-gcm` | `0.10.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/AEADs |
-| `ahash` | `0.8.15` | `MIT OR Apache-2.0` | https://github.com/tkaitchuck/ahash |
 | `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | https://github.com/BurntSushi/aho-corasick |
 | `alloc-no-stdlib` | `2.0.4` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `alloc-stdlib` | `0.2.4` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
@@ -199,19 +198,14 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `anstyle-wincon` | `3.0.11` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
 | `async-compression` | `0.4.54` | `MIT OR Apache-2.0` | https://github.com/Nullus157/async-compression |
-| `async-trait` | `0.1.92` | `MIT OR Apache-2.0` | https://github.com/dtolnay/async-trait |
 | `atoi` | `2.0.0` | `MIT` | https://github.com/pacman82/atoi-rs |
 | `atomic-waker` | `1.1.2` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/atomic-waker |
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | https://github.com/cuviper/autocfg |
-| `axum` | `0.7.9` | `MIT` | https://github.com/tokio-rs/axum |
 | `axum` | `0.8.9` | `MIT` | https://github.com/tokio-rs/axum |
-| `axum-core` | `0.4.5` | `MIT` | https://github.com/tokio-rs/axum |
 | `axum-core` | `0.5.6` | `MIT` | https://github.com/tokio-rs/axum |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `base64` | `0.23.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
-| `base64ct` | `1.8.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
-| `block-buffer` | `0.10.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `block-buffer` | `0.12.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `block-padding` | `0.4.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `brotli-decompressor` | `5.0.3` | `BSD-3-Clause/MIT` | https://github.com/dropbox/rust-brotli-decompressor |
@@ -235,7 +229,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `compression-codecs` | `0.4.49` | `MIT OR Apache-2.0` | https://github.com/Nullus157/async-compression |
 | `compression-core` | `0.4.34` | `MIT OR Apache-2.0` | https://github.com/Nullus157/async-compression |
 | `const-oid` | `0.10.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
-| `const-oid` | `0.9.6` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/const-oid |
 | `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://codeberg.org/cesarb/constant_time_eq |
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
 | `core_detect` | `1.0.0` | `MIT/Apache-2.0` | https://github.com/thomcc/core_detect |
@@ -258,10 +251,8 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `csv-core` | `0.1.13` | `Unlicense/MIT` | https://github.com/BurntSushi/rust-csv |
 | `ctr` | `0.9.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-modes |
 | `ctutils` | `0.4.8` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
-| `der` | `0.7.10` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/der |
 | `derive_more` | `2.1.1` | `MIT` | https://github.com/JelteF/derive_more |
 | `derive_more-impl` | `2.1.1` | `MIT` | https://github.com/JelteF/derive_more |
-| `digest` | `0.10.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `digest` | `0.11.3` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `dirs` | `7.0.0` | `MIT OR Apache-2.0` | https://codeberg.org/dirs/dirs-rs |
 | `dirs-sys` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/dirs-dev/dirs-sys-rs |
@@ -275,7 +266,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `encoding_rs` | `0.8.44` | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | https://github.com/hsivonen/encoding_rs |
 | `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent |
 | `errno` | `0.3.15` | `MIT OR Apache-2.0` | https://github.com/lambda-fairy/rust-errno |
-| `etcetera` | `0.8.0` | `MIT OR Apache-2.0` | https://github.com/lunacookies/etcetera |
+| `etcetera` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/lunacookies/etcetera |
 | `event-listener` | `5.4.2` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/event-listener |
 | `fallible-iterator` | `0.3.0` | `MIT/Apache-2.0` | https://github.com/sfackler/rust-fallible-iterator |
 | `fallible-streaming-iterator` | `0.1.9` | `MIT/Apache-2.0` | https://github.com/sfackler/fallible-streaming-iterator |
@@ -283,9 +274,9 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `filetime` | `0.2.30` | `MIT/Apache-2.0` | https://github.com/alexcrichton/filetime |
 | `find-msvc-tools` | `0.1.16` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
-| `flume` | `0.11.1` | `Apache-2.0/MIT` | https://github.com/zesterer/flume |
+| `flume` | `0.12.0` | `Apache-2.0/MIT` | https://github.com/zesterer/flume |
 | `fnv` | `1.0.7` | `Apache-2.0 / MIT` | https://github.com/servo/rust-fnv |
-| `foldhash` | `0.1.5` | `Zlib` | https://github.com/orlp/foldhash |
+| `foldhash` | `0.2.0` | `Zlib` | https://github.com/orlp/foldhash |
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `fs2` | `0.4.3` | `MIT/Apache-2.0` | https://github.com/danburkert/fs2-rs |
 | `futures-channel` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/futures-rs |
@@ -303,18 +294,14 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `ghash` | `0.5.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `h2` | `0.4.21` | `MIT` | https://github.com/hyperium/h2 |
-| `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
-| `hashbrown` | `0.15.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
-| `hashlink` | `0.10.0` | `MIT OR Apache-2.0` | https://github.com/kyren/hashlink |
-| `hashlink` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/kyren/hashlink |
+| `hashlink` | `0.11.1` | `MIT OR Apache-2.0` | https://github.com/djc/hashlink |
+| `hashlink` | `0.12.2` | `MIT OR Apache-2.0` | https://github.com/djc/hashlink |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/KokaKiwi/rust-hex |
-| `hkdf` | `0.12.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/KDFs/ |
 | `hkdf` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/KDFs/ |
-| `hmac` | `0.12.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/MACs |
 | `hmac` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/MACs |
-| `home` | `0.5.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cargo |
 | `html5ever` | `0.40.1` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | https://github.com/hyperium/http |
 | `http-body` | `1.1.0` | `MIT` | https://github.com/hyperium/http-body |
@@ -346,9 +333,8 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | `lazy_static` | `1.5.1` | `MIT OR Apache-2.0` | https://github.com/rust-lang-nursery/lazy-static.rs |
 | `libc` | `0.2.191` | `MIT OR Apache-2.0` | https://github.com/rust-lang/libc |
-| `libm` | `0.2.16` | `MIT` | https://github.com/rust-lang/compiler-builtins |
 | `libredox` | `0.1.25` | `MIT` | https://gitlab.redox-os.org/redox-os/libredox.git |
-| `libsqlite3-sys` | `0.30.1` | `MIT` | https://github.com/rusqlite/rusqlite |
+| `libsqlite3-sys` | `0.40.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/sunfishcode/linux-raw-sys |
 | `litemap` | `0.8.3` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `lock_api` | `0.4.14` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
@@ -357,9 +343,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `lru-slab` | `0.1.3` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/Ralith/lru-slab |
 | `markup5ever` | `0.40.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `matchers` | `0.2.0` | `MIT` | https://github.com/hawkw/matchers |
-| `matchit` | `0.7.3` | `MIT AND BSD-3-Clause` | https://github.com/ibraheemdev/matchit |
 | `matchit` | `0.8.4` | `MIT AND BSD-3-Clause` | https://github.com/ibraheemdev/matchit |
-| `md-5` | `0.10.6` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `md-5` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `mime` | `0.3.18` | `MIT OR Apache-2.0` | https://github.com/hyperium/mime |
@@ -371,10 +355,9 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `nix` | `0.32.0` | `MIT` | https://github.com/nix-rust/nix |
 | `nom` | `8.0.0` | `MIT` | https://github.com/rust-bakery/nom |
 | `nu-ansi-term` | `0.50.3` | `MIT` | https://github.com/nushell/nu-ansi-term |
-| `num-bigint-dig` | `0.8.6` | `MIT/Apache-2.0` | https://github.com/dignifiedquire/num-bigint |
-| `num-integer` | `0.1.47` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-integer |
-| `num-iter` | `0.1.46` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-iter |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-traits |
+| `objc2-core-foundation` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 |
+| `objc2-system-configuration` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | https://github.com/matklad/once_cell |
 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | https://github.com/polyfill-rs/once_cell_polyfill |
 | `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
@@ -382,7 +365,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `parking` | `2.2.1` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/parking |
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
-| `pem-rfc7468` | `0.7.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url/ |
 | `phf` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_codegen` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
@@ -390,10 +372,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
-| `pkcs1` | `0.7.5` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/pkcs1 |
-| `pkcs8` | `0.10.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/pkcs8 |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/pkg-config-rs |
-| `plain` | `0.2.3` | `MIT/Apache-2.0` | https://github.com/randomites/plain |
 | `polyval` | `0.6.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `ppv-lite86` | `0.2.21` | `MIT OR Apache-2.0` | https://github.com/cryptocorrosion/cryptocorrosion |
@@ -415,15 +394,14 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `rayon` | `1.12.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon |
 | `redox_syscall` | `0.5.18` | `MIT` | https://gitlab.redox-os.org/redox-os/syscall |
-| `redox_syscall` | `0.9.5` | `MIT` | https://gitlab.redox-os.org/redox-os/kernel |
 | `redox_users` | `0.5.3` | `MIT` | https://gitlab.redox-os.org/redox-os/users |
 | `regex` | `1.13.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
-| `rsa` | `0.9.10` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/RSA |
-| `rusqlite` | `0.32.1` | `MIT` | https://github.com/rusqlite/rusqlite |
+| `rsqlite-vfs` | `0.2.0` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
+| `rusqlite` | `0.43.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `rustc-hash` | `2.1.3` | `Apache-2.0 OR MIT` | https://github.com/rust-lang/rustc-hash |
 | `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/djc/rustc-version-rs |
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/rustix |
@@ -443,13 +421,11 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `serde_path_to_error` | `0.1.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/path-to-error |
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
 | `servo_arc` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |
-| `sha1` | `0.10.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
-| `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `sha1` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sha2` | `0.11.3` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sharded-slab` | `0.1.7` | `MIT` | https://github.com/hawkw/sharded-slab |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | https://github.com/comex/rust-shlex |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | https://github.com/vorner/signal-hook |
-| `signature` | `2.2.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/traits/tree/master/signature |
 | `simd-adler32` | `0.3.10` | `MIT` | https://github.com/mcountryman/simd-adler32 |
 | `simdutf8` | `0.1.5` | `MIT OR Apache-2.0` | https://github.com/rusticstuff/simdutf8 |
 | `siphasher` | `1.0.4` | `MIT OR Apache-2.0` | https://github.com/jedisct1/rust-siphash |
@@ -457,14 +433,14 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `smallvec` | `1.16.6` | `MIT OR Apache-2.0` | https://github.com/smallvec/smallvec |
 | `socket2` | `0.6.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/socket2 |
 | `spin` | `0.9.9` | `MIT` | https://github.com/mvdnes/spin-rs.git |
-| `spki` | `0.7.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats/tree/master/spki |
-| `sqlx` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-core` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-macros` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-macros-core` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-mysql` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-postgres` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
-| `sqlx-sqlite` | `0.8.6` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlite-wasm-rs` | `0.6.3` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
+| `sqlx` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-core` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-macros` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-macros-core` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-mysql` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-postgres` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `sqlx-sqlite` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
 | `string_cache` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
 | `string_cache_codegen` | `0.11.2` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
@@ -518,7 +494,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check |
 | `want` | `0.3.2` | `MIT` | https://github.com/seanmonstar/want |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasi |
-| `wasite` | `0.1.0` | `Apache-2.0 OR BSL-1.0 OR MIT` | https://github.com/ardaku/wasite |
 | `wasm-bindgen` | `0.2.130` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen |
 | `wasm-bindgen-futures` | `0.4.80` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures |
 | `wasm-bindgen-macro` | `0.2.130` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro |
@@ -528,10 +503,9 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys |
 | `web-time` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/daxpedda/web-time |
 | `web_atoms` | `0.3.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
-| `webpki-roots` | `0.26.11` | `CDLA-Permissive-2.0` | https://github.com/rustls/webpki-roots |
 | `webpki-roots` | `1.0.12` | `CDLA-Permissive-2.0` | https://github.com/rustls/webpki-roots |
 | `weezl` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/image-rs/weezl |
-| `whoami` | `1.6.1` | `Apache-2.0 OR BSL-1.0 OR MIT` | https://github.com/ardaku/whoami |
+| `whoami` | `2.1.3` | `Apache-2.0 OR BSL-1.0 OR MIT` | https://github.com/ardaku/whoami |
 | `winapi` | `0.3.9` | `MIT/Apache-2.0` | https://github.com/retep998/winapi-rs |
 | `winapi-i686-pc-windows-gnu` | `0.4.0` | `MIT/Apache-2.0` | https://github.com/retep998/winapi-rs |
 | `winapi-x86_64-pc-windows-gnu` | `0.4.0` | `MIT/Apache-2.0` | https://github.com/retep998/winapi-rs |
@@ -543,25 +517,16 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.101.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows-sys` | `0.48.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows-targets` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_aarch64_gnullvm` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_gnullvm` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_aarch64_msvc` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_msvc` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_i686_gnu` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_i686_gnu` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_i686_gnullvm` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_i686_msvc` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_i686_msvc` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_x86_64_gnu` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_x86_64_gnu` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_x86_64_gnullvm` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_x86_64_gnullvm` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
-| `windows_x86_64_msvc` | `0.48.5` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows_x86_64_msvc` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `writeable` | `0.6.4` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `xattr` | `1.7.0` | `MIT OR Apache-2.0` | https://github.com/Stebalien/xattr |
@@ -580,7 +545,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `zlib-rs` | `0.6.9` | `Zlib` | https://github.com/trifectatechfoundation/zlib-rs |
 | `zmij` | `1.0.23` | `MIT` | https://github.com/dtolnay/zmij |
 | `zopfli` | `0.8.4` | `Apache-2.0` | https://github.com/zopfli-rs/zopfli |
-
 ---
 
 ## 3. Web / npm Dependencies (`web/package-lock.json` — 78 Locked Packages)

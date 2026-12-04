@@ -56,7 +56,7 @@ make run-swarm
 ├── crates/
 │   ├── aiwatchdogs-core/
 │   │   ├── src/models.rs            # Shared domain structs & provenance models
-│   │   ├── src/safety.rs            # Verhoeff Aadhaar/PAN/EPIC/Luhn PII scrubber, BNS 356 linter, HMAC-SHA256
+│   │   ├── src/safety.rs            # Verhoeff Aadhaar/PAN/EPIC/Luhn PII scrubber & BNS 356 linter (crypto/SSRF via crowdsourcecompute::crypto)
 │   │   └── src/rti.rs               # Jurisdiction-aware RTI Act 2005 Sec 6(1) <=500-word draft generator
 │   ├── aiwatchdogs-connectors/
 │   │   ├── src/loader.rs            # Fail-closed digest-verifying CSV/JSON/OCDS/XLSX/PDF loader
@@ -70,7 +70,7 @@ make run-swarm
 │   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
 │   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
 │   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1, R1, S1/X1 verifiers
-│   ├── aiwatchdogs-hub/             # Native Axum + Tokio Hub, dual PG/SQLite WAL, 3-of-3 quorum, /v1/* protocol
+│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v32, 3-of-3 quorum & React SPA host built on crowdsourcecompute v2.0.0 (`db`, `cache`, `net`, `quorum`, `sse`)
 │   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
 ├── projects/                        # 29 active project manifests (P1–P29) + pinned SHA-256 document indexes
 ├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite
@@ -134,7 +134,7 @@ Examples needed: State-specific Procurement Act thresholds (Assam PPR 2020, Karn
 
 ## 4. Fork, Branch & Pull Request Workflow
 
-All code, dataset connectors, methodology updates, and documentation changes are contributed through **[`aiwatchdogsindia/aiwatchdogs.in`](https://github.com/aiwatchdogsindia/aiwatchdogs.in)**:
+All Indian civic-audit code, dataset connectors, methodology updates, frontend views, and documentation changes are contributed through **[`aiwatchdogsindia/aiwatchdogs.in`](https://github.com/aiwatchdogsindia/aiwatchdogs.in)**. Shared OS/engine improvements (dual PostgreSQL/SQLite storage, fail-closed crypto, SSRF validation, read cache, SSE broker, rate limiting, and `crowdsourcecompute/1.0` protocol primitives) belong in **[`aiwatchdogsindia/crowdsourcecompute`](https://github.com/aiwatchdogsindia/crowdsourcecompute)** first and are picked up here via the `Cargo.toml` rev pin.
 
 * **Browse open work or propose ideas:** [Issues](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues) · [Discussions](https://github.com/aiwatchdogsindia/aiwatchdogs.in/discussions) · [Pull Requests](https://github.com/aiwatchdogsindia/aiwatchdogs.in/pulls)
 
