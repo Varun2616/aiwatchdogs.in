@@ -2101,6 +2101,145 @@ pub fn find_saved_config_and_path(
     Ok(saved.map(|c| (c, resolved_path)))
 }
 
+/// Find the best existing saved credential for `hub_url` when joining without `--handle`, so
+/// launching a second AI coding agent (Antigravity, Claude Code, Codex, Muse Code, Cursor, ...)
+/// on the same machine ALWAYS reuses the contributor's single existing profile instead of minting
+/// a hyphenated duplicate (`piyush-bodaa`) or random fallback handle.
+///
+/// Priority:
+/// 1. Saved `aiwatchdogs` config matching `authoritative_gh` (exact or separator-folded canonical key)
+///    bound to `hub_url` with a non-empty token.
+/// 2. Best saved `aiwatchdogs` config bound to `hub_url` with a non-empty token (preferring
+///    non-fallback, non-numeric-clone handles, then most recently modified).
+/// 3. Cross-CLI saved `crowdsourcecompute` default token (`~/.config/crowdsourcecompute/tokens/<hub_key>-default.json`)
+///    for `hub_url`, if present and valid.
+pub fn find_best_saved_config_for_hub(
+    hub_url: &str,
+    authoritative_gh: Option<&str>,
+) -> Option<(AgentConfig, Option<PathBuf>)> {
+    let target_origin = normalize_hub_origin(hub_url);
+    if target_origin.is_empty() {
+        return None;
+    }
+    let auth_canon = authoritative_gh
+        .map(aiwatchdogs_core::canonical_handle_key)
+        .filter(|s| !s.is_empty());
+
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    for dir in [get_agents_dir(), fallback_temp_agents_dir()] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") && p.is_file() {
+                    candidate_files.push(p);
+                }
+            }
+        }
+    }
+    let def_path = default_config_path();
+    if def_path.is_file() {
+        candidate_files.push(def_path);
+    }
+
+    let mut matched: Vec<(AgentConfig, PathBuf, std::time::SystemTime)> = Vec::new();
+    for path in candidate_files {
+        let Ok(Some(cfg)) = load_config(&path) else {
+            continue;
+        };
+        let h = clean_handle(Some(&cfg.handle));
+        if h.is_empty() || cfg.api_token.trim().is_empty() {
+            continue;
+        }
+        if !config_matches_hub_origin(&cfg, hub_url) {
+            continue;
+        }
+        let mtime = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        matched.push((cfg, path, mtime));
+    }
+
+    // 1. Exact or canonical match for authoritative GitHub username
+    if let Some(ref want_canon) = auth_canon {
+        let mut gh_matches: Vec<_> = matched
+            .iter()
+            .filter(|(c, _, _)| aiwatchdogs_core::canonical_handle_key(&c.handle) == *want_canon)
+            .cloned()
+            .collect();
+        gh_matches.sort_by(|a, b| {
+            let a_exact = authoritative_gh.is_some_and(|g| clean_handle(Some(&a.0.handle)) == g);
+            let b_exact = authoritative_gh.is_some_and(|g| clean_handle(Some(&b.0.handle)) == g);
+            b_exact.cmp(&a_exact).then_with(|| b.2.cmp(&a.2))
+        });
+        if let Some((cfg, path, _)) = gh_matches.into_iter().next() {
+            return Some((cfg, Some(path)));
+        }
+    }
+
+    // 2. If no authoritative GitHub handle was detected (e.g. sandbox without `gh`), pick the
+    //    cleanest existing saved profile for this hub instead of creating a new one.
+    if auth_canon.is_none() && !matched.is_empty() {
+        matched.sort_by(|a, b| {
+            let score = |h: &str| -> (u8, u8, u8) {
+                let clean = clean_handle(Some(h));
+                let not_generic = u8::from(!aiwatchdogs_core::is_generic_agent_handle(&clean));
+                let not_fallback = u8::from(!crate::identity::is_fallback_handle(&clean));
+                let not_num_clone = u8::from(!clean.rsplit_once('-').is_some_and(|(_, tail)| {
+                    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                }));
+                (not_generic, not_fallback, not_num_clone)
+            };
+            score(&b.0.handle)
+                .cmp(&score(&a.0.handle))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        if let Some((cfg, path, _)) = matched.into_iter().next() {
+            return Some((cfg, Some(path)));
+        }
+    }
+
+    // 3. Cross-CLI reuse: check saved `crowdsourcecompute` default token for the exact same hub
+    //    (`~/.config/crowdsourcecompute/tokens/<sha256(hub)[..12]>-default.json`).
+    let mut hasher = Sha256::new();
+    hasher.update(target_origin.as_bytes());
+    let hub_key = &hex::encode(hasher.finalize())[..12];
+    if let Some(home) = home_dir_live() {
+        let csc_dir = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("crowdsourcecompute")
+            .join("tokens");
+        let csc_default = csc_dir.join(format!("{hub_key}-default.json"));
+        if let Ok(f) = open_file_read_nofollow(&csc_default) {
+            let mut raw = String::new();
+            let _ = f.take(65_536).read_to_string(&mut raw);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let csc_h = clean_handle(v.get("handle").and_then(|x| x.as_str()));
+                let csc_tok = v
+                    .get("api_token")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !csc_h.is_empty() && !csc_tok.is_empty() {
+                    let matches_auth = auth_canon
+                        .as_deref()
+                        .is_none_or(|ac| aiwatchdogs_core::canonical_handle_key(&csc_h) == ac);
+                    if matches_auth {
+                        let mut cfg = AgentConfig::new(csc_h, target_origin);
+                        cfg.api_token = csc_tok.to_string();
+                        return Some((cfg, None));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 // ============================================================================
 // Atomic file-locked daily paid-provider spend ledger
 // ============================================================================

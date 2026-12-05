@@ -51,10 +51,17 @@ pub const GENERIC_AGENT_HANDLES: &[&str] = &[
     "roo-code",
     "hermes",
     "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "pi-agent",
     "chatgpt",
     "openai",
     "anthropic",
     "google",
+    "deepseek",
+    "qwen",
+    "perplexity",
     "aider",
     "devin",
     "kiro",
@@ -63,6 +70,63 @@ pub const GENERIC_AGENT_HANDLES: &[&str] = &[
     "crowdsourcecompute",
     "crowdsourcecompute-cli",
     "rule-engine",
+];
+
+/// Unambiguous AI coding-agent / LLM product tokens used to reject compound handles like
+/// `civic-claude-code-ba4a`, `civic-codex-a4cf5e`, `piyush-claude`, or `codex-2` without
+/// false-positiving on real human usernames.
+const UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
+    "claude",
+    "claudecode",
+    "codex",
+    "cursor",
+    "gemini",
+    "antigravity",
+    "copilot",
+    "windsurf",
+    "opencode",
+    "cline",
+    "hermes",
+    "aider",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "qwen",
+    "grok",
+    "perplexity",
+    "sonnet",
+    "opus",
+    "haiku",
+    "gpt",
+    "musecode",
+    "kilocode",
+    "roocode",
+    "commandcode",
+    "crowdsourcecompute",
+];
+
+const UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS: &[&str] = &[
+    "claude-code",
+    "codex-cli",
+    "gemini-cli",
+    "github-copilot",
+    "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "roo-code",
+    "rule-engine",
+    "pi-agent",
+    "zed-ai",
+];
+
+const AI_HANDLE_FALLBACK_PREFIXES: &[&str] =
+    &["civic", "agent", "bot", "ai", "swarm", "worker", "node"];
+
+const AI_HANDLE_GENERIC_SUFFIXES: &[&str] = &[
+    "cli", "agent", "bot", "worker", "node", "pro", "flash", "mini", "max", "code", "ai", "dev",
+    "run", "runner", "swarm", "audit", "auditor", "reader", "verifier", "checker",
 ];
 
 /// Canonical task release reasons for which the Hub excludes/cools down the releasing
@@ -169,9 +233,101 @@ pub fn is_reserved_handle(handle: &str) -> bool {
             .any(|h| h.replace('-', "") == collapsed)
 }
 
-/// Return `true` if `handle` (normalizing `_`/`-` variants and collapsed forms) is a generic AI/tool name.
+/// Canonical separator-stripped handle key (`piyush-bodaa` -> `piyushbodaa`) used to prevent
+/// accidental duplicate profiles for the same human contributor across different AI agents.
+pub fn canonical_handle_key(handle: &str) -> String {
+    handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect()
+}
+
+fn is_numeric_or_hex_suffix(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 8
+        && tok.bytes().all(|b| b.is_ascii_hexdigit())
+        && tok.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_unambiguous_ai_token(tok: &str) -> bool {
+    UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS.contains(&tok)
+}
+
+fn is_unambiguous_ai_pair(a: &str, b: &str) -> bool {
+    let pair = format!("{a}-{b}");
+    UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS.contains(&pair.as_str())
+}
+
+/// Return `true` if `handle` is an AI-agent-derived compound handle (`civic-claude-code-ba4a`,
+/// `civic-codex-a4cf5e`, `civic-gemini-53d9`, `piyush-claude`, `codex-2`, etc.).
+/// One contributor must keep one personal/GitHub handle across all AI coding agents they run.
+pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
+    let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = norm.split(['-', '_']).filter(|s| !s.is_empty()).collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+
+    // Pattern A: auto-fallback prefix (`civic-*`, `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`)
+    // containing an unambiguous AI agent token anywhere in the remaining segments.
+    if AI_HANDLE_FALLBACK_PREFIXES.contains(&tokens[0]) {
+        for i in 1..tokens.len() {
+            if is_unambiguous_ai_token(tokens[i]) {
+                return true;
+            }
+            if i + 1 < tokens.len() && is_unambiguous_ai_pair(tokens[i], tokens[i + 1]) {
+                return true;
+            }
+        }
+    }
+
+    // Pattern B: leading AI agent token/pair followed only by digits/hex or generic agent role suffixes.
+    let rest_after_lead = if is_unambiguous_ai_pair(tokens[0], tokens[1]) {
+        Some(&tokens[2..])
+    } else if is_unambiguous_ai_token(tokens[0]) {
+        Some(&tokens[1..])
+    } else {
+        None
+    };
+    if let Some(rest) = rest_after_lead {
+        if !rest.is_empty()
+            && rest.iter().all(|t| {
+                is_numeric_or_hex_suffix(t)
+                    || AI_HANDLE_GENERIC_SUFFIXES.contains(t)
+                    || (t.len() == 2 && t.starts_with('v') && t.as_bytes()[1].is_ascii_digit())
+            })
+        {
+            return true;
+        }
+    }
+
+    // Pattern C: `<person>-<ai-agent>` (optionally followed by a short numeric/hex suffix).
+    let mut end = tokens.len();
+    while end > 1 && is_numeric_or_hex_suffix(tokens[end - 1]) {
+        end -= 1;
+    }
+    if end >= 2 {
+        if is_unambiguous_ai_token(tokens[end - 1]) {
+            return true;
+        }
+        if end >= 3 && is_unambiguous_ai_pair(tokens[end - 2], tokens[end - 1]) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Return `true` if `handle` (normalizing `_`/`-` variants, collapsed forms, or compound AI-agent
+/// suffixes/prefixes) is a generic AI/tool name rather than a personal contributor handle.
 pub fn is_generic_agent_handle(handle: &str) -> bool {
-    let raw = handle.trim().to_ascii_lowercase();
+    let raw = handle.trim().trim_start_matches('@').to_ascii_lowercase();
     if raw.is_empty() {
         return false;
     }
@@ -182,6 +338,7 @@ pub fn is_generic_agent_handle(handle: &str) -> bool {
         || GENERIC_AGENT_HANDLES
             .iter()
             .any(|h| h.replace('-', "") == collapsed)
+        || is_ai_agent_derived_handle(&raw)
 }
 
 /// Return `true` if `handle` matches `HANDLE_RE` syntax alone (2-32 lowercase chars).
@@ -244,7 +401,21 @@ mod tests {
         assert!(is_generic_agent_handle("github_copilot"));
         assert!(is_generic_agent_handle("rule_engine"));
         assert!(is_generic_agent_handle("devin"));
+        assert!(is_generic_agent_handle("civic-claude-code-ba4a"));
+        assert!(is_generic_agent_handle("civic-codex-a4cf5e"));
+        assert!(is_generic_agent_handle("civic-gemini-53d9"));
+        assert!(is_generic_agent_handle("civic-antigravity-b3a4"));
+        assert!(is_generic_agent_handle("civic-ss-claude"));
+        assert!(is_generic_agent_handle("piyush-claude"));
+        assert!(is_generic_agent_handle("piyush-codex-2"));
+        assert!(is_generic_agent_handle("piyush-muse-code"));
+        assert!(is_generic_agent_handle("codex-2"));
         assert!(!is_generic_agent_handle("piyush_audit"));
+        assert!(!is_generic_agent_handle("piyushbodaa"));
+        assert!(!is_generic_agent_handle("civic-node-a1b2"));
+        assert!(!is_generic_agent_handle("dabeeruhlaq12-cell"));
+        assert!(!is_generic_agent_handle("jules-smith"));
+        assert_eq!(canonical_handle_key("piyush-bodaa"), "piyushbodaa");
     }
 
     #[test]

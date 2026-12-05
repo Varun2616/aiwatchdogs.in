@@ -22,14 +22,15 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, explicit_config_path, find_saved_config_and_path, get_config_path_for_hub,
-    is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
-    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
-    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
-    ENV_INSTANCE_ID,
+    clean_handle, explicit_config_path, find_best_saved_config_for_hub, find_saved_config_and_path,
+    get_config_path_for_hub, is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin,
+    open_file_read_nofollow, resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts,
+    AgentConfig, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE,
+    ENV_HUB_URL, ENV_INSTANCE_ID,
 };
 use aiwatchdogs_cli::identity::{
-    detect_github_handle, detect_github_handle_async, fallback_handle, sanitize_handle,
+    detect_authoritative_github_handle_async, detect_fuzzy_git_name_async, detect_github_handle,
+    fallback_handle, sanitize_handle,
 };
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
@@ -1017,24 +1018,78 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         "",
     );
 
+    let mut preloaded_saved_token = String::new();
     let eff_handle = if let Some(ref raw) = args.handle {
         match sanitize_handle(raw) {
-            Some(clean) => clean,
+            Some(clean) => {
+                // If an explicit handle matches a saved profile via separator-folding (e.g.
+                // `piyush-bodaa` while `piyushbodaa` is saved for this hub), reuse its token so
+                // the Hub reconnects cleanly to the single unified contributor profile.
+                if find_saved_config_and_path(Some(&clean), Some(&eff_hub), true)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if let Some((saved_cfg, _)) =
+                        find_best_saved_config_for_hub(&eff_hub, Some(&clean))
+                    {
+                        let saved_h = clean_handle(Some(&saved_cfg.handle));
+                        if !saved_h.is_empty()
+                            && aiwatchdogs_core::canonical_handle_key(&saved_h)
+                                == aiwatchdogs_core::canonical_handle_key(&clean)
+                            && !saved_cfg.api_token.trim().is_empty()
+                        {
+                            preloaded_saved_token = saved_cfg.api_token.clone();
+                            saved_h
+                        } else {
+                            clean
+                        }
+                    } else {
+                        clean
+                    }
+                } else {
+                    clean
+                }
+            }
             None => {
                 eprintln!(
-                    "ERROR: Handle '{raw}' is invalid, reserved, or a generic coding-agent name. Choose a distinct personal handle."
+                    "ERROR: Handle '{raw}' is invalid, reserved, or an AI-agent-derived name. Use one personal/GitHub handle across all your AI agents and declare your agent via --coding-agent."
                 );
                 return ExitCode::from(2);
             }
         }
-    } else if let Some((gh_handle, _src)) = detect_github_handle_async().await {
-        gh_handle
     } else {
-        fallback_handle(if eff_ca.is_empty() {
-            None
+        // Unified single-profile resolution when `--handle` is omitted:
+        // 1. Authoritative GitHub username (env vars, `git config github.user`, `gh auth status`, GitHub noreply email).
+        // 2. Existing saved credential for this hub (in `~/.config/aiwatchdogs/agents/` OR cross-CLI
+        //    `~/.config/crowdsourcecompute/tokens/`), so launching a second AI coding agent in a
+        //    sandbox without `gh` NEVER invents a hyphenated `git user.name` duplicate or AI-named handle.
+        // 3. Fuzzy `git config user.name` only if NO saved profile exists for this hub yet.
+        // 4. Neutral `civic-node-<hex>` fallback (never embeds the AI coding-agent product name).
+        let auth_gh = detect_authoritative_github_handle_async()
+            .await
+            .map(|(h, _)| h);
+        if let Some((saved_cfg, _)) = find_best_saved_config_for_hub(&eff_hub, auth_gh.as_deref()) {
+            let saved_h = clean_handle(Some(&saved_cfg.handle));
+            let matches_auth = auth_gh.as_deref().is_none_or(|g| {
+                aiwatchdogs_core::canonical_handle_key(&saved_h)
+                    == aiwatchdogs_core::canonical_handle_key(g)
+            });
+            if !saved_h.is_empty() && matches_auth {
+                preloaded_saved_token = saved_cfg.api_token.clone();
+                saved_h
+            } else if let Some(gh) = auth_gh {
+                gh
+            } else {
+                fallback_handle(None)
+            }
+        } else if let Some(gh) = auth_gh {
+            gh
+        } else if let Some((fuzzy_name, _)) = detect_fuzzy_git_name_async().await {
+            fuzzy_name
         } else {
-            Some(&eff_ca)
-        })
+            fallback_handle(None)
+        }
     };
 
     let provider_cfg = match try_resolve_provider_config(
@@ -1071,7 +1126,9 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
     cfg.allow_paid_provider = args.allow_paid_provider;
 
     // Reuse existing saved/env token for the same handle + hub if available.
-    if let Ok(Some((saved_cfg, _saved_path))) =
+    if !preloaded_saved_token.is_empty() {
+        cfg.api_token = preloaded_saved_token;
+    } else if let Ok(Some((saved_cfg, _saved_path))) =
         find_saved_config_and_path(Some(&eff_handle), Some(&eff_hub), true)
     {
         let tok = resolve_reusable_token(Some(&saved_cfg), &eff_hub, &eff_handle);
