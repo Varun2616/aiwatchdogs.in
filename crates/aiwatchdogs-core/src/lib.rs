@@ -19,9 +19,12 @@ pub use coding_agents::{
     normalize_coding_agent_model,
 };
 pub use constants::{
-    is_generic_agent_handle, is_reserved_handle, is_skip_reason_excluding_releaser,
+    is_deterministic_skip_release_reason, is_generic_agent_handle, is_poison_pill_release_reason,
+    is_reserved_handle, is_skip_reason_excluding_releaser, is_transient_cooldown_release_reason,
     is_valid_handle, is_valid_handle_syntax, GENERIC_AGENT_HANDLES, HANDLE_RE, RESERVED_HANDLES,
+    TASK_CAPABILITY_SKIP_REASONS, TASK_POISON_PILL_RELEASE_REASONS,
     TASK_RELEASE_REASONS_NON_EXCLUDING, TASK_SKIP_REASONS_EXCLUDE_RELEASER,
+    TASK_TRANSIENT_COOLDOWN_REASONS,
 };
 pub use models::{
     clamp_nonneg_finite, AuditLead, AuditLeadCandidate, Citation, EngineRunResult,

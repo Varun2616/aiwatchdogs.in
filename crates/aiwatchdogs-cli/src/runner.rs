@@ -2476,7 +2476,7 @@ impl HubClient {
         map
     }
 
-    async fn sleep_or_stop(
+    pub async fn sleep_or_stop(
         delay_secs: f64,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(), HubError> {
@@ -2789,6 +2789,7 @@ pub struct AgentRunnerOptions {
     pub keepalive_interval: f64,
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
+    pub yield_to_ai: bool,
     pub record_lease_note: bool,
     pub allow_legacy_ruleset: bool,
     pub instance_id: Option<String>,
@@ -2810,6 +2811,7 @@ impl Default for AgentRunnerOptions {
             keepalive_interval: LEASE_KEEPALIVE_INTERVAL_SECONDS,
             enable_document_reading: false,
             enable_swarm_tasks: false,
+            yield_to_ai: false,
             record_lease_note: true,
             allow_legacy_ruleset: false,
             instance_id: None,
@@ -2829,6 +2831,7 @@ pub struct AgentRunner {
     pub allow_local_files: bool,
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
+    pub yield_to_ai: bool,
     pub allow_legacy_ruleset: bool,
     pub poll_interval: f64,
     pub request_timeout: f64,
@@ -2847,6 +2850,8 @@ pub struct AgentRunner {
     task_output_tokens: u64,
     empty_retry_after: Option<f64>,
     open_ai_tasks: usize,
+    last_queue_hint: Option<String>,
+    last_total_open: Option<usize>,
     custom_dataset_loader: Option<CustomDatasetLoader>,
     protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
@@ -2906,6 +2911,7 @@ impl AgentRunner {
             allow_local_files: opts.allow_local_files,
             enable_document_reading: opts.enable_document_reading,
             enable_swarm_tasks: opts.enable_swarm_tasks,
+            yield_to_ai: opts.yield_to_ai,
             allow_legacy_ruleset: opts.allow_legacy_ruleset,
             poll_interval: opts.poll_interval.max(0.1),
             request_timeout: opts.request_timeout.clamp(1.0, 300.0),
@@ -2923,6 +2929,8 @@ impl AgentRunner {
             task_output_tokens: 0,
             empty_retry_after: None,
             open_ai_tasks: 0,
+            last_queue_hint: None,
+            last_total_open: None,
             custom_dataset_loader: opts.custom_dataset_loader,
             protocol_capture: opts.protocol_capture,
         })
@@ -2936,6 +2944,18 @@ impl AgentRunner {
 
     pub fn get_active_lease(&self) -> Option<String> {
         self.active_lease_id.lock().clone()
+    }
+
+    pub fn last_queue_hint(&self) -> Option<&str> {
+        self.last_queue_hint.as_deref()
+    }
+
+    pub fn last_empty_retry_after(&self) -> Option<f64> {
+        self.empty_retry_after
+    }
+
+    pub fn last_total_open(&self) -> Option<usize> {
+        self.last_total_open
     }
 
     fn set_active_lease(&self, lease_id: Option<String>) {
@@ -3586,7 +3606,7 @@ impl AgentRunner {
         .await
     }
 
-    async fn claim_next_with_cancel(
+    pub async fn claim_next_with_cancel(
         &mut self,
         preferred_mission: Option<&str>,
         task_id: Option<&str>,
@@ -3665,12 +3685,25 @@ impl AgentRunner {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(0);
+            self.last_total_open = resp
+                .headers
+                .get("x-aiw-total-open")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            self.last_queue_hint = resp
+                .headers
+                .get("x-aiw-queue-hint")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             self.emit(
                 "queue_empty",
                 &json!({
                     "handle": self.config.handle,
                     "retry_after_seconds": self.empty_retry_after,
                     "open_ai_tasks": self.open_ai_tasks,
+                    "total_open": self.last_total_open,
+                    "queue_hint": self.last_queue_hint,
                 }),
             );
             return Ok(None);
@@ -6611,10 +6644,13 @@ impl AgentRunner {
                         self.emit("claim_refused", &json!({"detail": raw_body}));
                         break;
                     }
-                    if consecutive_claim_429 < MAX_CLAIM_429_BACKOFFS {
-                        consecutive_claim_429 += 1;
+                    if consecutive_claim_429 < MAX_CLAIM_429_BACKOFFS
+                        || (continuous && target_task_id.is_none())
+                    {
+                        consecutive_claim_429 = consecutive_claim_429.saturating_add(1);
+                        let exp_shift = (consecutive_claim_429.saturating_sub(1)).min(5) as i32;
                         let base_wait = retry_after.unwrap_or_else(|| {
-                            (5.0 * 2.0_f64.powi((consecutive_claim_429 - 1) as i32))
+                            (5.0 * 2.0_f64.powi(exp_shift))
                                 .max(self.poll_interval)
                                 .min(MAX_RATE_LIMIT_WAIT_SECONDS)
                         });
@@ -6659,6 +6695,52 @@ impl AgentRunner {
                     );
                     break;
                 }
+                Err(HubError::HttpStatus { status, detail, .. })
+                    if continuous && target_task_id.is_none() && status >= 500 =>
+                {
+                    consecutive_claim_429 = consecutive_claim_429.saturating_add(1);
+                    let delay = (10.0
+                        * 2.0_f64.powi((consecutive_claim_429.saturating_sub(1)).min(3) as i32))
+                    .min(EMPTY_QUEUE_MAX_WAIT_SECONDS);
+                    self.emit(
+                        "hub_retry",
+                        &json!({
+                            "what": "claim",
+                            "reason": format!("http_{status}: {detail}"),
+                            "delay": delay,
+                        }),
+                    );
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
+                Err(HubError::Transport(msg)) if continuous && target_task_id.is_none() => {
+                    consecutive_claim_429 = consecutive_claim_429.saturating_add(1);
+                    let delay = (10.0
+                        * 2.0_f64.powi((consecutive_claim_429.saturating_sub(1)).min(3) as i32))
+                    .min(EMPTY_QUEUE_MAX_WAIT_SECONDS);
+                    self.emit(
+                        "hub_retry",
+                        &json!({
+                            "what": "claim",
+                            "reason": format!("network: {msg}"),
+                            "delay": delay,
+                        }),
+                    );
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
 
@@ -6672,9 +6754,11 @@ impl AgentRunner {
                     && !self.can_run_document_reading()
                     && !waiting_for_daily_reset
                 {
-                    // CL-12: In continuous daemon mode, emit once and continue polling for future
-                    // deterministic / peer_verify tasks instead of terminating immediately.
-                    if !continuous || target_task_id.is_some() {
+                    // CL-12: In continuous daemon mode without `--yield-to-ai`, emit once and
+                    // continue polling for deterministic / peer_verify tasks. When `--yield-to-ai`
+                    // is set (or in one-shot mode), exit immediately with `ai_tasks_waiting` so an
+                    // AI coding agent seamlessly pivots back to `aiwatchdogs swarm-claim`.
+                    if !continuous || self.yield_to_ai || target_task_id.is_some() {
                         summary.stopped_reason = "ai_tasks_waiting".to_string();
                         self.emit(
                             "ai_tasks_waiting",
@@ -6865,6 +6949,26 @@ impl AgentRunner {
                 break;
             }
             if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
+                if continuous && target_task_id.is_none() {
+                    let delay = 60.0;
+                    self.emit(
+                        "backoff_cooldown",
+                        &json!({
+                            "reason": "unsupported_task_type_loop",
+                            "count": consecutive_unsupported_skips,
+                            "delay": delay,
+                        }),
+                    );
+                    consecutive_unsupported_skips = 0;
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
                 summary.stopped_reason = "unsupported_task_type_loop".to_string();
                 self.emit(
                     "unsupported_task_type_loop",
@@ -6873,11 +6977,51 @@ impl AgentRunner {
                 break;
             }
             if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES {
+                if continuous && target_task_id.is_none() {
+                    let delay = 45.0;
+                    self.emit(
+                        "backoff_cooldown",
+                        &json!({
+                            "reason": "sources_unreachable",
+                            "count": source_failures,
+                            "delay": delay,
+                        }),
+                    );
+                    source_failures = 0;
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
                 summary.stopped_reason = "sources_unreachable".to_string();
                 self.emit("sources_unreachable", &json!({"failures": source_failures}));
                 break;
             }
             if consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS {
+                if continuous && target_task_id.is_none() {
+                    let delay = 60.0;
+                    self.emit(
+                        "backoff_cooldown",
+                        &json!({
+                            "reason": "consecutive_errors",
+                            "count": consecutive_task_errors,
+                            "delay": delay,
+                        }),
+                    );
+                    consecutive_task_errors = 0;
+                    if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
+                        .await
+                        .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
                 summary.stopped_reason = "consecutive_errors".to_string();
                 self.emit(
                     "consecutive_errors",
@@ -7471,8 +7615,8 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.1.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.2.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
@@ -8286,6 +8430,58 @@ mod tests {
             "CL-12: continuous mode must keep polling on ai_tasks_waiting instead of exiting after poll 1"
         );
         assert_eq!(summary.stopped_reason, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn yield_to_ai_exits_continuous_loop_immediately_when_ai_tasks_waiting() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/desk/next",
+            post(|| async {
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert("x-aiw-open-ai-tasks", "3".parse().unwrap());
+                hdrs.insert(
+                    "x-aiw-queue-hint",
+                    "3 AI swarm task(s) waiting".parse().unwrap(),
+                );
+                (StatusCode::NO_CONTENT, hdrs).into_response()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("yield_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.provider = "rule-engine".to_string();
+
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                poll_interval: 0.1,
+                yield_to_ai: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(0), true, None, None, false, false, None)
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert_eq!(summary.stopped_reason, "ai_tasks_waiting");
+        assert_eq!(runner.last_queue_hint(), Some("3 AI swarm task(s) waiting"));
     }
 
     #[tokio::test]

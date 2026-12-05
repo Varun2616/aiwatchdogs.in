@@ -1,5 +1,143 @@
 use super::*;
 
+pub(super) const TRANSIENT_COOLDOWN_SECONDS: i64 = 600;
+pub(super) const DETERMINISTIC_SKIP_TTL_SECONDS: i64 = 86_400;
+pub(super) const POISON_PILL_DISTINCT_HANDLES: usize = 3;
+pub(super) const POISON_PILL_MAX_ATTEMPTS: i64 = 25;
+pub(super) const POISON_PILL_MAX_EXPIRIES: i64 = 15;
+
+/// Return `true` iff `cand_handle_norm` is currently within an active cooldown or non-expired
+/// exclusion on `row`.
+///
+/// Precedence:
+/// 1. Explicit per-handle timestamp in `handle_cooldowns_json` (either `{"until": ISO, ...}` or
+///    raw ISO string): active iff `until > now_dt`; if expired, overrides any legacy entry in
+///    `excluded_handles_json`.
+/// 2. Legacy plain-string entry in `excluded_handles_json` (without a `handle_cooldowns_json`
+///    entry): treated as active for `DETERMINISTIC_SKIP_TTL_SECONDS` (24h) from `row.updated_at`
+///    so stale historical exclusions never permanently lock out active contributors.
+pub(super) fn is_handle_blocked_on_task_row(
+    row: &DbRow,
+    cand_handle_norm: &str,
+    now_dt: DateTime<Utc>,
+) -> bool {
+    if cand_handle_norm.is_empty() {
+        return false;
+    }
+    let cd_val = loads_json(
+        row.get_opt_str("handle_cooldowns_json").as_deref(),
+        json!({}),
+    );
+    if let Some(map) = cd_val.as_object() {
+        for (k, v) in map {
+            if norm_attr(k) == cand_handle_norm {
+                let until_opt = v
+                    .as_str()
+                    .or_else(|| v.get("until").and_then(Value::as_str));
+                if let Some(until) = until_opt {
+                    return !is_timestamp_expired(until, now_dt);
+                }
+            }
+        }
+    }
+
+    let excl = loads_json(
+        row.get_opt_str("excluded_handles_json").as_deref(),
+        json!([]),
+    );
+    let in_legacy_excl = excl.as_array().is_some_and(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .any(|h| norm_attr(h) == cand_handle_norm)
+    });
+    if !in_legacy_excl {
+        return false;
+    }
+    if let Some(upd) = row
+        .get_opt_str("updated_at")
+        .and_then(|s| parse_iso_utc(&s))
+    {
+        if (now_dt - upd).num_seconds() > DETERMINISTIC_SKIP_TTL_SECONDS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Insert or refresh a bounded TTL entry for `handle_norm` in `handle_cooldowns_json`,
+/// pruning already-expired entries and capping at 100 entries.
+pub(super) fn upsert_handle_cooldown_json(
+    raw_json: Option<&str>,
+    handle_norm: &str,
+    until_iso: &str,
+    reason: &str,
+    kind: &str,
+    now_dt: DateTime<Utc>,
+) -> String {
+    let mut map = loads_json(raw_json, json!({}))
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    // Prune expired entries so the JSON stays compact.
+    map.retain(|k, v| {
+        if norm_attr(k) == handle_norm {
+            return false;
+        }
+        v.as_str()
+            .or_else(|| v.get("until").and_then(Value::as_str))
+            .is_some_and(|u| !is_timestamp_expired(u, now_dt))
+    });
+    map.insert(
+        handle_norm.to_string(),
+        json!({
+            "until": until_iso,
+            "reason": reason,
+            "kind": kind,
+        }),
+    );
+    while map.len() > 100 {
+        let oldest_key = map
+            .iter()
+            .min_by(|a, b| {
+                let ua = a.1.get("until").and_then(Value::as_str).unwrap_or("");
+                let ub = b.1.get("until").and_then(Value::as_str).unwrap_or("");
+                ua.cmp(ub)
+            })
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+    dumps_json(&Value::Object(map))
+}
+
+pub(super) fn append_distinct_handle_list(
+    raw_json: Option<&str>,
+    handle_norm: &str,
+    cap: usize,
+) -> Vec<String> {
+    let mut list: Vec<String> = loads_json(raw_json, json!([]))
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(norm_attr)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    list.retain(|h| h != handle_norm);
+    list.push(handle_norm.to_string());
+    if list.len() > cap {
+        let drop_n = list.len() - cap;
+        list.drain(0..drop_n);
+    }
+    list
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Atomic Lease Desk
@@ -140,7 +278,9 @@ impl DeskService {
         let expired = tx
             .query_all(
                 &format!(
-                    "SELECT id, lease_id, claimed_by_agent_id, instance_id, lease_expires_at FROM tasks \
+                    "SELECT id, lease_id, claimed_by_agent_id, claimed_by_handle, instance_id, \
+                     lease_expires_at, handle_cooldowns_json, attempt_count, retry_count, last_release_note \
+                     FROM tasks \
                      WHERE status = 'claimed' AND lease_expires_at IS NOT NULL \
                      AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
                      ORDER BY lease_expires_at ASC, id ASC \
@@ -159,23 +299,76 @@ impl DeskService {
             let tid = row.get_str("id");
             let lid = row.get_opt_str("lease_id");
             let aid = row.get_opt_str("claimed_by_agent_id");
+            let c_handle = row.get_str("claimed_by_handle");
             let iid = row.get_opt_str("instance_id");
+            let next_retry = row.get_i64("retry_count") + 1;
+            let att_cnt = row.get_i64("attempt_count");
+            let updated_cd = if !c_handle.trim().is_empty() {
+                let cd_until =
+                    iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                upsert_handle_cooldown_json(
+                    row.get_opt_str("handle_cooldowns_json").as_deref(),
+                    &norm_attr(&c_handle),
+                    &cd_until,
+                    "lease_expired",
+                    "transient",
+                    now_dt,
+                )
+            } else {
+                row.get_opt_str("handle_cooldowns_json")
+                    .unwrap_or_else(|| "{}".to_string())
+            };
+            let should_retire =
+                att_cnt >= POISON_PILL_MAX_ATTEMPTS || next_retry >= POISON_PILL_MAX_EXPIRIES;
+            let next_status = if should_retire { "retired" } else { "queued" };
+            let next_avail: Option<String> = if !should_retire && next_retry >= 4 {
+                let delay_s = (60i64 * (1i64 << (next_retry - 4).min(5))).min(1800);
+                Some(iso_utc(now_dt + ChronoDuration::seconds(delay_s)))
+            } else {
+                None
+            };
+            let next_note = if should_retire {
+                format!(
+                    "[auto-retired: poison-pill after {att_cnt} attempts / {next_retry} lease expiries]"
+                )
+            } else {
+                row.get_str("last_release_note")
+            };
             let affected = if let Some(ref l) = lid {
                 tx.execute(
-                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                    "UPDATE tasks SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, handle_cooldowns_json = ?, available_at = COALESCE(?, available_at), \
+                     last_release_note = ?, retry_count = ?, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id = ?",
-                    &[DbValue::from(now), DbValue::from(tid.as_str()), DbValue::from(l.as_str())],
+                    &[
+                        DbValue::from(next_status),
+                        DbValue::from(updated_cd.as_str()),
+                        DbValue::from(next_avail.as_deref()),
+                        DbValue::from(next_note.as_str()),
+                        DbValue::Int(next_retry),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                        DbValue::from(l.as_str()),
+                    ],
                 )
                 .await?
             } else {
                 tx.execute(
-                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                    "UPDATE tasks SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, handle_cooldowns_json = ?, available_at = COALESCE(?, available_at), \
+                     last_release_note = ?, retry_count = ?, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id IS NULL",
-                    &[DbValue::from(now), DbValue::from(tid.as_str())],
+                    &[
+                        DbValue::from(next_status),
+                        DbValue::from(updated_cd.as_str()),
+                        DbValue::from(next_avail.as_deref()),
+                        DbValue::from(next_note.as_str()),
+                        DbValue::Int(next_retry),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                    ],
                 )
                 .await?
             };
@@ -225,7 +418,9 @@ impl DeskService {
         let expired = tx
             .query_all(
                 &format!(
-                    "SELECT id, lease_id, instance_id, lease_expires_at FROM tasks \
+                    "SELECT id, lease_id, claimed_by_handle, instance_id, lease_expires_at, \
+                     handle_cooldowns_json, attempt_count, retry_count, last_release_note \
+                     FROM tasks \
                      WHERE claimed_by_agent_id = ? AND status = 'claimed' \
                      AND lease_expires_at IS NOT NULL \
                      AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
@@ -243,23 +438,76 @@ impl DeskService {
             }
             let tid = row.get_str("id");
             let lid = row.get_opt_str("lease_id");
+            let c_handle = row.get_str("claimed_by_handle");
             let iid = row.get_opt_str("instance_id");
+            let next_retry = row.get_i64("retry_count") + 1;
+            let att_cnt = row.get_i64("attempt_count");
+            let updated_cd = if !c_handle.trim().is_empty() {
+                let cd_until =
+                    iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                upsert_handle_cooldown_json(
+                    row.get_opt_str("handle_cooldowns_json").as_deref(),
+                    &norm_attr(&c_handle),
+                    &cd_until,
+                    "lease_expired",
+                    "transient",
+                    now_dt,
+                )
+            } else {
+                row.get_opt_str("handle_cooldowns_json")
+                    .unwrap_or_else(|| "{}".to_string())
+            };
+            let should_retire =
+                att_cnt >= POISON_PILL_MAX_ATTEMPTS || next_retry >= POISON_PILL_MAX_EXPIRIES;
+            let next_status = if should_retire { "retired" } else { "queued" };
+            let next_avail: Option<String> = if !should_retire && next_retry >= 4 {
+                let delay_s = (60i64 * (1i64 << (next_retry - 4).min(5))).min(1800);
+                Some(iso_utc(now_dt + ChronoDuration::seconds(delay_s)))
+            } else {
+                None
+            };
+            let next_note = if should_retire {
+                format!(
+                    "[auto-retired: poison-pill after {att_cnt} attempts / {next_retry} lease expiries]"
+                )
+            } else {
+                row.get_str("last_release_note")
+            };
             let affected = if let Some(ref l) = lid {
                 tx.execute(
-                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                    "UPDATE tasks SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, handle_cooldowns_json = ?, available_at = COALESCE(?, available_at), \
+                     last_release_note = ?, retry_count = ?, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id = ?",
-                    &[DbValue::from(now), DbValue::from(tid.as_str()), DbValue::from(l.as_str())],
+                    &[
+                        DbValue::from(next_status),
+                        DbValue::from(updated_cd.as_str()),
+                        DbValue::from(next_avail.as_deref()),
+                        DbValue::from(next_note.as_str()),
+                        DbValue::Int(next_retry),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                        DbValue::from(l.as_str()),
+                    ],
                 )
                 .await?
             } else {
                 tx.execute(
-                    "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                    "UPDATE tasks SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, handle_cooldowns_json = ?, available_at = COALESCE(?, available_at), \
+                     last_release_note = ?, retry_count = ?, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id IS NULL",
-                    &[DbValue::from(now), DbValue::from(tid.as_str())],
+                    &[
+                        DbValue::from(next_status),
+                        DbValue::from(updated_cd.as_str()),
+                        DbValue::from(next_avail.as_deref()),
+                        DbValue::from(next_note.as_str()),
+                        DbValue::Int(next_retry),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                    ],
                 )
                 .await?
             };
@@ -561,6 +809,7 @@ impl DeskService {
             }
             let mut sql = format!(
                 "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, \
+                 t.handle_cooldowns_json, t.updated_at, \
                  t.target_finding_id, t.payload_json, t.source_release_task_id \
                  FROM tasks t \
                  JOIN missions m ON m.id = t.mission_id \
@@ -643,7 +892,7 @@ impl DeskService {
                         || (!allow_legacy_ruleset && params.methodology_rulesets.is_some())));
             if !needs_row_inspection {
                 let count_sql = sql.replacen(
-                    "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, t.target_finding_id, t.payload_json, t.source_release_task_id",
+                    "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, t.handle_cooldowns_json, t.updated_at, t.target_finding_id, t.payload_json, t.source_release_task_id",
                     "SELECT COUNT(*) AS c",
                     1,
                 );
@@ -683,15 +932,8 @@ impl DeskService {
 
                     if let Some(ref cand) = caller_identity {
                         let cand_handle = norm_attr(&cand.handle);
-                        let excl = loads_json(
-                            row.get_opt_str("excluded_handles_json").as_deref(),
-                            json!([]),
-                        );
-                        if excl.as_array().is_some_and(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .any(|h| norm_attr(h) == cand_handle)
-                        }) {
+                        let now_dt_chk = parse_iso_utc(&now).unwrap_or_else(Utc::now);
+                        if is_handle_blocked_on_task_row(&row, &cand_handle, now_dt_chk) {
                             continue;
                         }
                     }
@@ -769,6 +1011,207 @@ impl DeskService {
             }
         }
         eligible
+    }
+
+    /// Produce a concise, bounded diagnostic breakdown when a claim returns empty so coding
+    /// agents and CLIs immediately understand *why* 0 tasks were eligible (e.g. GitHub
+    /// verification required for peer_verify, transient cooldown, or awaiting cross-harness peers).
+    pub async fn diagnose_empty_queue(
+        &self,
+        params: &ClaimParams,
+        opts: &ClaimFilterOptions,
+    ) -> Value {
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let caller = if let Some(tok) = params
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.authenticate_agent(Some(tok), false)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let read = self.db.read().await;
+        let require_gh_quorum = require_github_verified_quorum();
+        let caller_identity = caller.as_ref().map(|agent| ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: agent.get_str("handle"),
+            coding_agent: params
+                .coding_agent
+                .as_deref()
+                .map(normalize_coding_agent)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent.get_str("coding_agent")),
+            coding_agent_model: params
+                .coding_agent_model
+                .as_deref()
+                .map(normalize_coding_agent_model)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent.get_str("coding_agent_model")),
+            github_verified: agent.get_bool("github_verified"),
+            github_user_id: agent.get_str("github_user_id"),
+            registered_ip_hash: agent.get_str("registered_ip_hash"),
+        });
+
+        let total_open_sql = format!(
+            "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status = 'queued' AND m.status = 'active' \
+             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+        );
+        let total_open = read
+            .query_opt(&total_open_sql, &[])
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        let delayed_sql = format!(
+            "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status = 'queued' AND m.status = 'active' \
+             AND t.available_at IS NOT NULL AND REPLACE(t.available_at, '+00:00', 'Z') > ? \
+             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+        );
+        let delayed_backoff = read
+            .query_opt(&delayed_sql, &[DbValue::from(now.as_str())])
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        let sample_sql = format!(
+            "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, \
+             t.handle_cooldowns_json, t.updated_at, t.target_finding_id, t.payload_json, \
+             t.source_release_task_id \
+             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status = 'queued' AND m.status = 'active' \
+             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             ORDER BY m.priority ASC, t.id ASC LIMIT 300"
+        );
+        let rows = read
+            .query_all(&sample_sql, &[DbValue::from(now.as_str())])
+            .await
+            .unwrap_or_default();
+
+        let mut peer_verify_needs_github = 0i64;
+        let mut in_cooldown_or_excluded = 0i64;
+        let mut swarm_independence_blocked = 0i64;
+        let mut peer_independence_blocked = 0i64;
+        let mut filtered_out = 0i64;
+
+        let cand_handle = caller_identity
+            .as_ref()
+            .map(|c| norm_attr(&c.handle))
+            .unwrap_or_default();
+
+        for row in rows {
+            let ttype = row.get_str("task_type").to_ascii_lowercase();
+            let method = row.get_str("methodology_code").to_ascii_uppercase();
+            if ttype == "peer_verify" {
+                if require_gh_quorum && caller_identity.as_ref().is_some_and(|c| !c.github_verified)
+                {
+                    peer_verify_needs_github += 1;
+                    continue;
+                }
+                if !cand_handle.is_empty()
+                    && is_handle_blocked_on_task_row(&row, &cand_handle, now_dt)
+                {
+                    in_cooldown_or_excluded += 1;
+                    continue;
+                }
+                if let (Some(fid), Some(cand)) = (
+                    row.get_opt_str("target_finding_id"),
+                    caller_identity.as_ref(),
+                ) {
+                    if !Self::read_peer_verify_eligible(&read, &fid, cand, require_gh_quorum, &now)
+                        .await
+                    {
+                        peer_independence_blocked += 1;
+                        continue;
+                    }
+                }
+                filtered_out += 1;
+                continue;
+            }
+            if !cand_handle.is_empty() && is_handle_blocked_on_task_row(&row, &cand_handle, now_dt)
+            {
+                in_cooldown_or_excluded += 1;
+                continue;
+            }
+            let payload = loads_json(row.get_opt_str("payload_json").as_deref(), json!({}));
+            if matches!(method.as_str(), "R1" | "X1") {
+                if let Some(ref cand) = caller_identity {
+                    if !Self::read_swarm_eligible(
+                        &read,
+                        &row.get_str("id"),
+                        &method,
+                        &payload,
+                        &row,
+                        cand,
+                    )
+                    .await
+                    {
+                        swarm_independence_blocked += 1;
+                        continue;
+                    }
+                }
+            }
+            let _ = opts;
+            filtered_out += 1;
+        }
+
+        let hint = if total_open == 0 {
+            "No open tasks currently queued; waiting for new releases or spawned tasks.".to_string()
+        } else if peer_verify_needs_github > 0 {
+            format!(
+                "{peer_verify_needs_github} peer_verify task(s) are open but require GitHub verification (`aiwatchdogs verify-github`); also {swarm_independence_blocked} awaiting cross-harness peer, {in_cooldown_or_excluded} in cooldown."
+            )
+        } else if delayed_backoff > 0
+            && in_cooldown_or_excluded == 0
+            && swarm_independence_blocked == 0
+        {
+            format!(
+                "{delayed_backoff} open task(s) are in brief retry backoff and will unlock automatically."
+            )
+        } else if in_cooldown_or_excluded > 0
+            && in_cooldown_or_excluded >= swarm_independence_blocked
+        {
+            format!(
+                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle; waiting for cooldown expiry or fresh work."
+            )
+        } else if swarm_independence_blocked > 0 || peer_independence_blocked > 0 {
+            format!(
+                "{} open task(s) require an independent peer (distinct handle/harness/model); waiting for newly released or peer-spawned tasks.",
+                swarm_independence_blocked + peer_independence_blocked
+            )
+        } else if filtered_out > 0 && !params.swarm_tasks && !params.document_reading {
+            format!(
+                "{filtered_out} AI swarm (S1/R1/X1) task(s) are open — switch to `aiwatchdogs swarm-claim --wait`."
+            )
+        } else {
+            format!(
+                "{total_open} open task(s) exist on Hub; none currently match this agent's filters/eligibility."
+            )
+        };
+
+        json!({
+            "total_open_units": total_open,
+            "eligible_open_units": 0,
+            "peer_verify_needs_github": peer_verify_needs_github,
+            "in_cooldown_or_excluded": in_cooldown_or_excluded,
+            "delayed_backoff": delayed_backoff,
+            "swarm_independence_blocked": swarm_independence_blocked,
+            "peer_independence_blocked": peer_independence_blocked,
+            "filtered_out": filtered_out,
+            "hint": hint,
+        })
     }
 
     async fn read_peer_verify_eligible(
@@ -885,7 +1328,7 @@ impl DeskService {
             }
             if let Ok(Some(up_row)) = read
                 .query_opt(
-                    "SELECT t.claimed_by_handle, \
+                    "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
                      COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
                      COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
                      a.github_verified, a.github_user_id, a.registered_ip_hash \
@@ -897,6 +1340,14 @@ impl DeskService {
                 )
                 .await
             {
+                if method == "R1"
+                    && up_row
+                        .get_str("up_method")
+                        .trim()
+                        .eq_ignore_ascii_case("S1")
+                {
+                    continue;
+                }
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
                     continue;
@@ -1247,19 +1698,9 @@ impl DeskService {
         let cand_harness = norm_harness(&candidate.coding_agent);
         let cand_model = norm_model(&candidate.coding_agent_model);
 
-        // Check excluded handles list
-        let excl = loads_json(
-            task_row.get_opt_str("excluded_handles_json").as_deref(),
-            json!([]),
-        );
-        if let Some(arr) = excl.as_array() {
-            if arr
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|h| norm_attr(h) == cand_handle)
-            {
-                return Ok(false);
-            }
+        // Check active TTL-bounded cooldowns & legacy exclusions
+        if is_handle_blocked_on_task_row(task_row, &cand_handle, Utc::now()) {
+            return Ok(false);
         }
 
         // Collect all upstream task references (R1 -r2 second-reader, S1->R1, R1/S1->X1)
@@ -1281,7 +1722,7 @@ impl DeskService {
             let up_row_opt = tx
                 .query_opt(
                     &format!(
-                        "SELECT t.claimed_by_handle, \
+                        "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
                          COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
                          COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
                          a.github_verified, a.github_user_id, a.registered_ip_hash \
@@ -1308,6 +1749,17 @@ impl DeskService {
                 }
                 continue;
             };
+            // Stage 1 (S1) only discovers a SHA-256-pinned official URL; do not block Stage 2 Pass 1 (R1)
+            // on S1 attribution. Paired Pass 2 (R1-b / R1-r2), Stage 3 (X1), and 3-of-3 peer_verify remain
+            // strictly pairwise-independent.
+            if method == "R1"
+                && up_row
+                    .get_str("up_method")
+                    .trim()
+                    .eq_ignore_ascii_case("S1")
+            {
+                continue;
+            }
             {
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
@@ -1510,6 +1962,24 @@ impl DeskService {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| agent.get_str("coding_agent_model"));
+        let mut eff_registered_ip_hash = agent.get_str("registered_ip_hash");
+        if eff_registered_ip_hash.trim().is_empty() {
+            if let Some(ref raw_ip) = params.client_ip {
+                if let Ok(hashed) = compute_client_ip_hash(raw_ip) {
+                    if !hashed.is_empty() {
+                        let _ = tx
+                            .execute(
+                                "UPDATE agents SET registered_ip_hash = ? \
+                                 WHERE id = ? AND COALESCE(TRIM(registered_ip_hash), '') = ''",
+                                &[DbValue::from(hashed.as_str()), DbValue::from(aid.as_str())],
+                            )
+                            .await;
+                        tx.mark_mutated();
+                        eff_registered_ip_hash = hashed;
+                    }
+                }
+            }
+        }
         let candidate_id = ParticipantIdentity {
             source_label: "candidate".into(),
             handle: handle.clone(),
@@ -1517,7 +1987,7 @@ impl DeskService {
             coding_agent_model: coding_agent_model.clone(),
             github_verified: agent.get_bool("github_verified"),
             github_user_id: agent.get_str("github_user_id"),
-            registered_ip_hash: agent.get_str("registered_ip_hash"),
+            registered_ip_hash: eff_registered_ip_hash,
         };
 
         // HD-18: Unconditionally reclaim ALL expired leases belonging to this agent so an expired
@@ -1703,7 +2173,9 @@ impl DeskService {
 
             'phases: for phase in phase_order {
                 let mut base_sql = format!(
-                    "SELECT t.*, m.priority AS _claim_sort_prio, COALESCE(t.available_at, t.created_at) AS _claim_sort_avail \
+                    "SELECT t.*, m.priority AS _claim_sort_prio, \
+                     CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END AS _claim_fresh_rank, \
+                     COALESCE(t.available_at, t.created_at) AS _claim_sort_avail \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.status = 'queued' AND m.status = 'active' \
                      AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
@@ -1789,38 +2261,49 @@ impl DeskService {
                 // HD-05: Scan candidate batches UNLOCKED so rejected/unchosen rows never hold PostgreSQL
                 // row locks (preventing 204 starvation) and lock `findings` BEFORE locking only the single
                 // chosen `tasks` row (`agents -> findings -> tasks` lock order, eliminating 40P01 deadlocks).
-                let mut cursor: Option<(i64, String, String, String)> = None;
+                let mut cursor: Option<(i64, i64, String, String, String)> = None;
                 for _ in 0..MAX_CLAIM_SCAN_BATCHES {
                     let mut qparams = base_params.clone();
-                    let cursor_sql = if let Some((c_prio, ref c_avail, ref c_created, ref c_id)) =
-                        cursor
+                    let cursor_sql = if let Some((
+                        c_prio,
+                        c_fresh,
+                        ref c_avail,
+                        ref c_created,
+                        ref c_id,
+                    )) = cursor
                     {
                         qparams.push(DbValue::Int(c_prio));
                         qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::Int(c_fresh));
+                        qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::Int(c_fresh));
                         qparams.push(DbValue::from(c_avail.as_str()));
                         qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::Int(c_fresh));
                         qparams.push(DbValue::from(c_avail.as_str()));
                         qparams.push(DbValue::from(c_created.as_str()));
                         qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::Int(c_fresh));
                         qparams.push(DbValue::from(c_avail.as_str()));
                         qparams.push(DbValue::from(c_created.as_str()));
                         qparams.push(DbValue::from(c_id.as_str()));
-                        " AND (m.priority > ? OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) > ?) OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at > ?) OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at = ? AND t.id > ?))"
+                        " AND (m.priority > ? OR (m.priority = ? AND CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at = ? AND t.id > ?))"
                     } else {
                         ""
                     };
                     qparams.push(DbValue::Int(CLAIM_BATCH_SIZE as i64));
                     let sql = format!(
-                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ?"
+                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, CASE WHEN t.attempt_count = 0 THEN 0 ELSE 1 END ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ?"
                     );
 
                     let candidates = tx.query_all(&sql, &qparams).await?;
                     let fetched_len = candidates.len();
-                    let mut next_cursor: Option<(i64, String, String, String)> = None;
+                    let mut next_cursor: Option<(i64, i64, String, String, String)> = None;
                     for row in candidates {
                         let cand_tid = row.get_str("id");
                         next_cursor = Some((
                             row.get_i64("_claim_sort_prio"),
+                            row.get_i64("_claim_fresh_rank"),
                             row.get_str("_claim_sort_avail"),
                             row.get_str("created_at"),
                             cand_tid.clone(),
@@ -2154,20 +2637,10 @@ impl DeskService {
             }
         }
 
-        // Excluded releaser handles check
-        let excl = loads_json(
-            row.get_opt_str("excluded_handles_json").as_deref(),
-            json!([]),
-        );
+        // TTL-bounded per-handle cooldowns & legacy exclusion check
         let cand_h = norm_attr(&candidate.handle);
-        if let Some(arr) = excl.as_array() {
-            if arr
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|h| norm_attr(h) == cand_h)
-            {
-                return Ok(false);
-            }
+        if is_handle_blocked_on_task_row(row, &cand_h, Utc::now()) {
+            return Ok(false);
         }
 
         // Peer verify independence + GitHub verification gate + review_type filter + ruleset check
@@ -2801,6 +3274,7 @@ impl DeskService {
         }
 
         let tid = task.get_str("id");
+        let norm_h = handle.to_ascii_lowercase();
         let mut excluded: Vec<String> = loads_json(
             task.get_opt_str("excluded_handles_json").as_deref(),
             json!([]),
@@ -2814,26 +3288,119 @@ impl DeskService {
         })
         .unwrap_or_default();
 
-        if is_skip_reason_excluding_releaser(&clean_reason) {
-            let norm_h = handle.to_ascii_lowercase();
+        let is_transient = is_transient_cooldown_release_reason(&clean_reason);
+        let is_poison = is_poison_pill_release_reason(&clean_reason);
+        let is_det_skip = is_deterministic_skip_release_reason(&clean_reason);
+
+        let updated_cooldowns_json = if is_transient {
+            // Short 10-minute cooldown (NOT permanent excluded_handles_json!) so transient
+            // .gov.in/network glitches stop tight spin-loops without locking out contributors.
+            let cd_until = iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+            upsert_handle_cooldown_json(
+                task.get_opt_str("handle_cooldowns_json").as_deref(),
+                &norm_h,
+                &cd_until,
+                &clean_reason,
+                "transient",
+                now_dt,
+            )
+        } else if is_det_skip || is_skip_reason_excluding_releaser(&clean_reason) {
+            let skip_until =
+                iso_utc(now_dt + ChronoDuration::seconds(DETERMINISTIC_SKIP_TTL_SECONDS));
             excluded.retain(|h| h.to_ascii_lowercase() != norm_h);
-            excluded.push(norm_h);
+            excluded.push(norm_h.clone());
             // FIFO 50-entry cap
             if excluded.len() > 50 {
                 let drop_n = excluded.len() - 50;
                 excluded.drain(0..drop_n);
             }
+            upsert_handle_cooldown_json(
+                task.get_opt_str("handle_cooldowns_json").as_deref(),
+                &norm_h,
+                &skip_until,
+                &clean_reason,
+                "skip",
+                now_dt,
+            )
+        } else {
+            task.get_opt_str("handle_cooldowns_json")
+                .unwrap_or_else(|| "{}".to_string())
+        };
+
+        let mut permanent_fail_handles: Vec<String> = loads_json(
+            task.get_opt_str("permanent_fail_handles_json").as_deref(),
+            json!([]),
+        )
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(norm_attr)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+        if is_poison {
+            permanent_fail_handles = append_distinct_handle_list(
+                task.get_opt_str("permanent_fail_handles_json").as_deref(),
+                &norm_h,
+                50,
+            );
         }
+
+        let att_cnt = task.get_i64("attempt_count");
+        let hit_poison_quorum =
+            is_poison && permanent_fail_handles.len() >= POISON_PILL_DISTINCT_HANDLES;
+        let hit_attempt_cap = (is_poison || is_transient) && att_cnt >= POISON_PILL_MAX_ATTEMPTS;
+        let auto_retired = hit_poison_quorum || hit_attempt_cap;
+
+        let next_status = if auto_retired { "retired" } else { "queued" };
+        let next_available_at: Option<String> =
+            if !auto_retired && (is_transient || is_poison) && att_cnt >= 4 {
+                let delay_s = (60i64 * (1i64 << (att_cnt - 4).min(5))).min(1800);
+                Some(iso_utc(now_dt + ChronoDuration::seconds(delay_s)))
+            } else {
+                None
+            };
+        let eff_release_note = if auto_retired {
+            let prefix = if hit_poison_quorum {
+                format!(
+                    "[auto-retired: poison-pill consensus ({} distinct handles, reason={})]",
+                    permanent_fail_handles.len(),
+                    clean_reason
+                )
+            } else {
+                format!(
+                    "[auto-retired: poison-pill max attempts ({att_cnt}, reason={clean_reason})]"
+                )
+            };
+            if clean_notes.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {clean_notes}")
+                    .chars()
+                    .take(1000)
+                    .collect()
+            }
+        } else {
+            clean_notes.clone()
+        };
 
         let rel_affected = tx
             .execute(
-                "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                "UPDATE tasks SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                  lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                 instance_id = NULL, excluded_handles_json = ?, last_release_note = ?, updated_at = ? \
+                 instance_id = NULL, excluded_handles_json = ?, handle_cooldowns_json = ?, \
+                 permanent_fail_handles_json = ?, available_at = COALESCE(?, available_at), \
+                 last_release_note = ?, updated_at = ? \
                  WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                 &[
+                    DbValue::from(next_status),
                     DbValue::from(dumps_json(&json!(excluded))),
-                    DbValue::from(clean_notes.as_str()),
+                    DbValue::from(updated_cooldowns_json.as_str()),
+                    DbValue::from(dumps_json(&json!(permanent_fail_handles))),
+                    DbValue::from(next_available_at.as_deref()),
+                    DbValue::from(eff_release_note.as_str()),
                     DbValue::from(now.as_str()),
                     DbValue::from(tid.as_str()),
                     DbValue::from(lease_id),
@@ -2861,7 +3428,9 @@ impl DeskService {
             true,
         )
         .await?;
-        Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+        if !auto_retired {
+            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+        }
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
 
         let mut envelopes = Vec::new();
@@ -2870,14 +3439,19 @@ impl DeskService {
         ev_map.insert("task_id".into(), json!(tid));
         ev_map.insert("mission_slug".into(), json!(task.get_str("mission_slug")));
         ev_map.insert("reason".into(), json!(clean_reason));
-        if !clean_notes.is_empty() {
-            ev_map.insert("release_note".into(), json!(clean_notes));
+        ev_map.insert("auto_retired".into(), json!(auto_retired));
+        if !eff_release_note.is_empty() {
+            ev_map.insert("release_note".into(), json!(eff_release_note));
         }
         if let Ok(env) = self
             .broker
             .persist_event(
                 &mut tx,
-                "task_released",
+                if auto_retired {
+                    "task_auto_retired"
+                } else {
+                    "task_released"
+                },
                 ev_map,
                 Some(&now),
                 task.get_opt_str("target_finding_id").as_deref(),
@@ -2894,9 +3468,10 @@ impl DeskService {
         Ok(json!({
             "task_id": tid,
             "lease_id": lease_id,
-            "status": "released",
+            "status": if auto_retired { "retired" } else { "released" },
+            "auto_retired": auto_retired,
             "reason": clean_reason,
-            "release_note": if clean_notes.is_empty() { Value::Null } else { json!(clean_notes) },
+            "release_note": if eff_release_note.is_empty() { Value::Null } else { json!(eff_release_note) },
         }))
     }
 

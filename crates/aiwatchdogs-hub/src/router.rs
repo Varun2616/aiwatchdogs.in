@@ -2844,6 +2844,7 @@ async fn api_desk_next(
         instance_id: eff_instance_id,
         coding_agent: body.coding_agent,
         coding_agent_model: body.coding_agent_model,
+        client_ip: Some(ip),
     };
 
     let claimed = state.desk.claim_next_task(claim_params.clone()).await?;
@@ -2852,7 +2853,7 @@ async fn api_desk_next(
         None => {
             let mut h = HeaderMap::new();
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            h.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
             if !body.document_reading && !body.swarm_tasks {
                 let open_ai = state
                     .desk
@@ -2860,6 +2861,25 @@ async fn api_desk_next(
                     .await;
                 if let Ok(hv) = HeaderValue::from_str(&open_ai.to_string()) {
                     h.insert(HeaderName::from_static("x-aiw-open-ai-tasks"), hv);
+                }
+            }
+            let diag = state
+                .desk
+                .diagnose_empty_queue(&claim_params, &Default::default())
+                .await;
+            if let Some(tot) = diag.get("total_open_units").and_then(Value::as_i64) {
+                if let Ok(hv) = HeaderValue::from_str(&tot.to_string()) {
+                    h.insert(HeaderName::from_static("x-aiw-total-open"), hv);
+                }
+            }
+            if let Some(hint) = diag.get("hint").and_then(Value::as_str) {
+                let safe_hint: String = hint
+                    .chars()
+                    .filter(|c| *c >= ' ' && *c <= '~')
+                    .take(240)
+                    .collect();
+                if let Ok(hv) = HeaderValue::from_str(&safe_hint) {
+                    h.insert(HeaderName::from_static("x-aiw-queue-hint"), hv);
                 }
             }
             Ok((StatusCode::NO_CONTENT, h).into_response())

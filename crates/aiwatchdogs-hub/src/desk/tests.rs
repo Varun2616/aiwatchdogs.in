@@ -6778,3 +6778,379 @@ async fn issue192_admin_reset_and_reconnect_401_vs_409() {
         "admin reset must clear stale challenges"
     );
 }
+
+#[tokio::test]
+async fn v34_s1_to_r1_pass1_unblocked_while_r1_pair_and_x1_stay_strictly_independent() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    let s1_task = json!({
+        "id": "s1-unblock-1",
+        "type": "find_sources",
+        "title": "Discover official CAG report",
+        "instructions": "Find official CAG audit report PDFs from cag.gov.in.",
+        "dataset_key": "s1-unblock-ds",
+        "financial_quantity_type": "budget_and_treasury_expenditure",
+        "estimated_tokens": 20000,
+        "estimate_basis": "Portal discovery",
+        "payload": {
+            "official_publisher": "CAG of India",
+            "source_landing_page": "https://cag.gov.in/en/audit-report",
+            "context": {
+                "discovery": {
+                    "audit_question": "Locate official CAG Bihar 2026 audit report PDFs on cag.gov.in.",
+                    "seed_urls": ["https://cag.gov.in/en/audit-report"],
+                    "allowed_domains": ["cag.gov.in"]
+                }
+            }
+        }
+    });
+    write_manifest(&pdir, "s1-unblock-pipe", "S1", vec![s1_task]);
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let tok_a1 = register_test_agent(
+        &desk,
+        "agy_discoverer",
+        "Antigravity",
+        "Gemini 4 Neon",
+        "10.10.0.1",
+    )
+    .await;
+    let tok_a2 = register_test_agent(
+        &desk,
+        "agy_peer_same_harness",
+        "Antigravity",
+        "Gemini 4 Hydrogen",
+        "10.10.0.2",
+    )
+    .await;
+    let tok_b = register_test_agent(&desk, "codex_reader", "Codex", "gpt-5.4", "10.10.0.3").await;
+    let tok_c = register_test_agent(
+        &desk,
+        "claude_crosscheck",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.10.0.4",
+    )
+    .await;
+
+    // 1. Agent A1 (Antigravity) completes S1 discovery -> spawns paired R1-a and R1-b.
+    let s1_claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a1.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("S1 claim");
+    desk.submit_task(
+        &json!({
+            "lease_id": s1_claim["lease_id"].as_str().unwrap(),
+            "outcome": "source_discovery",
+            "discovery": {
+                "discovered_sources": [{
+                    "title": "CAG Bihar Report 5 of 2026",
+                    "url": "https://cag.gov.in/uploads/download_audit_report/2026/bihar-5.pdf",
+                    "sha256": TEST_SHA,
+                    "byte_length": 102400,
+                    "content_type": "application/pdf",
+                    "official_publisher": "CAG of India",
+                    "relevance_quote": "Report No. 5 of 2026 on Urban Local Bodies in Bihar.",
+                    "document_type": "cag_audit_report"
+                }]
+            }
+        }),
+        Some(&tok_a1),
+        None,
+    )
+    .await
+    .expect("S1 submit");
+
+    // 2. Agent A1 (the S1 discoverer itself!) MUST be able to claim R1 Pass 1 cleanly without self-starving.
+    let r1_a = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a1.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("S1 discoverer must be able to claim Stage 2 Pass 1 (R1-a)");
+    assert_eq!(r1_a["task"]["methodology_code"], json!("R1"));
+
+    let r1_ext = json!({
+        "document_sha256": TEST_SHA,
+        "page": 1,
+        "rows": [{
+            "label": "Unspent ULB Grants",
+            "page": 1,
+            "be": 250.0,
+            "re": 200.0,
+            "actual": 120.0,
+            "quote": "Unspent ULB Grants 250.00 200.00 120.00"
+        }]
+    });
+    desk.submit_task(
+        &json!({
+            "lease_id": r1_a["lease_id"].as_str().unwrap(),
+            "outcome": "reading_extraction",
+            "extraction": r1_ext
+        }),
+        Some(&tok_a1),
+        None,
+    )
+    .await
+    .expect("R1-a submit by S1 discoverer must succeed");
+
+    // 3. Pass 2 (R1-b) MUST still block BOTH Agent A1 (same handle) AND Agent A2 (same Antigravity harness)!
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a1.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "R1 Pass 1 author must be blocked from Pass 2"
+    );
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a2.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "Same coding-agent harness (Antigravity) must be blocked from R1 Pass 2"
+    );
+
+    // 4. Independent Agent B (Codex) completes R1 Pass 2 -> spawns X1.
+    let r1_b = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_b.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Independent Codex agent claims R1 Pass 2");
+    let r1_b_sub = desk
+        .submit_task(
+            &json!({
+                "lease_id": r1_b["lease_id"].as_str().unwrap(),
+                "outcome": "reading_extraction",
+                "extraction": r1_ext
+            }),
+            Some(&tok_b),
+            None,
+        )
+        .await
+        .expect("R1-b submit");
+    assert!(r1_b_sub["spawned_cross_check_task_id"].as_str().is_some());
+
+    // 5. Stage 3 X1 MUST block both A1 and B, and allow independent Agent C (Claude Code).
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a1.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "S1/R1 author must remain blocked from X1"
+    );
+    let x1_c = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            preferred_mission: Some("s1-unblock-pipe".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Independent 3rd agent claims X1");
+    assert_eq!(x1_c["task"]["methodology_code"], json!("X1"));
+}
+
+#[tokio::test]
+async fn v34_transient_cooldown_poison_pill_auto_retire_fresh_first_and_ip_backfill() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "hygiene-proj",
+        "M1",
+        vec![
+            sample_task("t-broken", "Broken source task", 1000, json!({})),
+            sample_task("t-fresh", "Fresh task", 1000, json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let t1 = register_test_agent(
+        &desk,
+        "hyg_one",
+        "Antigravity",
+        "Gemini 4 Neon",
+        "10.20.0.1",
+    )
+    .await;
+    let t2 = register_test_agent(&desk, "hyg_two", "Codex", "gpt-5.4", "10.20.0.2").await;
+    let t3 = register_test_agent(
+        &desk,
+        "hyg_three",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.20.0.3",
+    )
+    .await;
+    let t4 = register_test_agent(&desk, "hyg_four", "Cursor", "sonnet-4", "").await;
+
+    // 1. Legacy agent with empty registered_ip_hash gets backfilled automatically on claim!
+    let c_backfill = desk
+        .claim_next_task(ClaimParams {
+            token: Some(t4.clone()),
+            preferred_mission: Some("hygiene-proj".into()),
+            task_id: Some("t-broken".into()),
+            client_ip: Some("203.0.113.44".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("t4 claim");
+    let ip_after = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT registered_ip_hash FROM agents WHERE handle = 'hyg_four'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("registered_ip_hash");
+    assert!(
+        !ip_after.is_empty(),
+        "empty registered_ip_hash must be backfilled on claim"
+    );
+
+    // 2. Transient `network_error` uses handle_cooldowns_json (NOT permanent excluded_handles_json).
+    let rel_tr = desk
+        .release_task(
+            c_backfill["lease_id"].as_str().unwrap(),
+            "network_error",
+            Some("502 gateway"),
+            Some(&t4),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_tr["auto_retired"], json!(false));
+    let row_after_tr = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT excluded_handles_json, handle_cooldowns_json FROM tasks WHERE id = ?",
+            &[DbValue::from(c_backfill["task"]["id"].as_str().unwrap())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after_tr.get_str("excluded_handles_json"), "[]");
+    assert!(row_after_tr
+        .get_str("handle_cooldowns_json")
+        .contains("hyg_four"));
+
+    // 3. Fresh untouched `t-fresh` (attempt_count=0) MUST be claimed before retried `t-broken`!
+    let next_for_t1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(t1.clone()),
+            preferred_mission: Some("hygiene-proj".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("t1 claims fresh task");
+    assert!(
+        next_for_t1["task"]["id"]
+            .as_str()
+            .unwrap()
+            .ends_with("t-fresh"),
+        "fresh untouched task must be prioritized ahead of retried task"
+    );
+
+    // 4. Three distinct handles releasing `t-broken` with `content_not_found` auto-retires it!
+    for (idx, tok) in [&t1, &t2, &t3].iter().enumerate() {
+        let c = desk
+            .claim_next_task(ClaimParams {
+                token: Some((*tok).clone()),
+                preferred_mission: Some("hygiene-proj".into()),
+                task_id: Some("t-broken".into()),
+                max_concurrent_leases: Some(4),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("claim t-broken");
+        let rel = desk
+            .release_task(
+                c["lease_id"].as_str().unwrap(),
+                "content_not_found",
+                Some("Missing PDF content"),
+                Some(tok),
+            )
+            .await
+            .unwrap();
+        if idx < 2 {
+            assert_eq!(rel["auto_retired"], json!(false));
+        } else {
+            assert_eq!(rel["auto_retired"], json!(true));
+            assert_eq!(rel["status"], json!("retired"));
+        }
+    }
+
+    // 5. Verify `t-broken` is retired and empty-queue diagnostics return clear structured JSON.
+    let status_after = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status FROM tasks WHERE id = ?",
+            &[DbValue::from(c_backfill["task"]["id"].as_str().unwrap())],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status");
+    assert_eq!(status_after, "retired");
+
+    let diag = desk
+        .diagnose_empty_queue(
+            &ClaimParams {
+                token: Some(t4.clone()),
+                preferred_mission: Some("hygiene-proj".into()),
+                ..Default::default()
+            },
+            &ClaimFilterOptions::default(),
+        )
+        .await;
+    assert_eq!(diag["eligible_open_units"], json!(0));
+    assert!(diag["hint"].as_str().is_some_and(|s| !s.is_empty()));
+}

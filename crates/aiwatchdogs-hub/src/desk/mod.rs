@@ -17,7 +17,8 @@ use crate::sse::SSEBroker;
 use crate::HubError;
 use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
 use aiwatchdogs_core::constants::{
-    is_generic_agent_handle, is_reserved_handle, is_skip_reason_excluding_releaser,
+    is_deterministic_skip_release_reason, is_generic_agent_handle, is_poison_pill_release_reason,
+    is_reserved_handle, is_skip_reason_excluding_releaser, is_transient_cooldown_release_reason,
     is_valid_handle_syntax,
 };
 use aiwatchdogs_core::plain::render_plain_finding;
@@ -103,6 +104,7 @@ pub struct ClaimParams {
     pub instance_id: Option<String>,
     pub coding_agent: Option<String>,
     pub coding_agent_model: Option<String>,
+    pub client_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

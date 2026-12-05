@@ -1409,6 +1409,7 @@ pub fn export_csc_manifest_with_limit(
             max_concurrent_per_agent,
             release_cooldown_s: 3600,
             unleased_grace_s: 1800,
+            ..LeaseDefaults::default()
         },
         scoring: ScoringConfig::default(),
         units,

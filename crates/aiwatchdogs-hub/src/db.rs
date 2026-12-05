@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 33;
+pub const LATEST_SCHEMA_VERSION: i64 = 34;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -208,6 +208,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     target_finding_id TEXT,
     source_release_task_id TEXT,
     excluded_handles_json TEXT NOT NULL DEFAULT '[]',
+    handle_cooldowns_json TEXT NOT NULL DEFAULT '{}',
+    permanent_fail_handles_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'queued',
     claimed_by_agent_id TEXT REFERENCES agents(id),
     claimed_by_handle TEXT,
@@ -668,6 +670,16 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "last_release_note", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "pending_sync_json", "TEXT"),
     ("tasks", "instance_id", "TEXT"),
+    (
+        "tasks",
+        "handle_cooldowns_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    ),
+    (
+        "tasks",
+        "permanent_fail_handles_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
     ("lease_attributions", "instance_id", "TEXT"),
     ("findings", "plain_brief", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "plain_detail", "TEXT NOT NULL DEFAULT ''"),
@@ -827,14 +839,47 @@ impl Database {
         }
         // 3b. Backfill structured source_release_task_id for just-released child tasks
         backfill_source_release_task_ids(&mut tx).await?;
+        // 3c. One-time v34 queue-hygiene migration: retire zombie poison-pill tasks (>= 25 failed attempts)
+        // and clear stale permanent legacy excluded_handles_json on still-queued tasks so contributors
+        // locked out by prior transient errors are immediately unblocked.
+        let already_v34 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 34 LIMIT 1",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !already_v34 {
+            let now_v34 = utc_now_iso();
+            let _ = tx
+                .execute(
+                    "UPDATE tasks SET status = 'retired', \
+                     last_release_note = CASE WHEN COALESCE(TRIM(last_release_note), '') = '' \
+                       THEN '[auto-retired: poison-pill cleanup (v34)]' \
+                       ELSE '[auto-retired: poison-pill cleanup (v34)] ' || last_release_note END, \
+                     updated_at = ? \
+                     WHERE status = 'queued' AND attempt_count >= 25",
+                    &[DbValue::from(now_v34.as_str())],
+                )
+                .await;
+            let _ = tx
+                .execute(
+                    "UPDATE tasks SET excluded_handles_json = '[]', updated_at = ? \
+                     WHERE status = 'queued' AND COALESCE(TRIM(excluded_handles_json), '[]') != '[]'",
+                    &[DbValue::from(now_v34.as_str())],
+                )
+                .await;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v33_multi_agent_instances"),
-                DbValue::from("rust-schema-v33"),
+                DbValue::from("v34_relentless_queue_hygiene_and_cooldowns"),
+                DbValue::from("rust-schema-v34"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1432,7 +1477,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 33);
+        assert_eq!(LATEST_SCHEMA_VERSION, 34);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");

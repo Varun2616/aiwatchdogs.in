@@ -65,8 +65,8 @@ pub const GENERIC_AGENT_HANDLES: &[&str] = &[
     "rule-engine",
 ];
 
-/// Canonical task release reasons for which the Hub excludes the releasing
-/// handle from reclaiming the same task (preventing reclaim loops and burned retries).
+/// Canonical task release reasons for which the Hub excludes/cools down the releasing
+/// handle from immediately reclaiming the same task (preventing spin-loops and burned retries).
 pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "released",
     "other",
@@ -77,6 +77,7 @@ pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "source_http_forbidden",
     "source_403", // older CLIs (read-claim / swarm-claim)
     "source_unavailable",
+    "source_unreachable",
     "source_integrity_failed",
     "statement_seems_false",
     "invalid_unit",
@@ -87,7 +88,49 @@ pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "unsupported_methodology",
     "out_of_time",
     "network_error",
+    "execution_error",
     "protocol_other",
+    "missing_prerequisite",
+    "exhausted",
+    "reduced",
+];
+
+/// Transient release reasons that apply a short per-handle cooldown (default 10m) rather than
+/// a long exclusion so temporary `.gov.in`/network glitches never permanently lock out contributors.
+pub const TASK_TRANSIENT_COOLDOWN_REASONS: &[&str] = &[
+    "network_error",
+    "network_timeout",
+    "source_unavailable",
+    "source_unreachable",
+    "out_of_time",
+    "other",
+    "protocol_other",
+    "released",
+    "execution_error",
+];
+
+/// Deterministic unworkable-source/content release reasons that apply a 24h per-handle exclusion
+/// and count toward multi-contributor poison-pill auto-retirement (3 distinct handles).
+pub const TASK_POISON_PILL_RELEASE_REASONS: &[&str] = &[
+    "content_not_found",
+    "source_http_forbidden",
+    "source_403",
+    "digest_mismatch",
+    "source_integrity_failed",
+    "unreadable_source",
+    "unevaluable_source",
+    "invalid_unit",
+    "policy_blocked",
+    "statement_seems_false",
+];
+
+/// Capability/ruleset skip reasons that apply a 24h per-handle exclusion without retiring the task
+/// for other capable contributors.
+pub const TASK_CAPABILITY_SKIP_REASONS: &[&str] = &[
+    "ruleset_mismatch",
+    "unsupported_task_type",
+    "unsupported_methodology",
+    "reading_verification_failed",
     "missing_prerequisite",
     "exhausted",
     "reduced",
@@ -147,10 +190,31 @@ pub fn is_valid_handle(handle: &str) -> bool {
     HANDLE_RE.is_match(handle) && !is_reserved_handle(handle) && !is_generic_agent_handle(handle)
 }
 
-/// Return `true` if `reason` should exclude the releasing handle from immediately reclaiming the task.
+/// Return `true` if `reason` should exclude/cool down the releasing handle from immediately reclaiming the task.
 pub fn is_skip_reason_excluding_releaser(reason: &str) -> bool {
     let norm = reason.trim().to_ascii_lowercase();
     TASK_SKIP_REASONS_EXCLUDE_RELEASER.contains(&norm.as_str())
+}
+
+/// Return `true` if `reason` is a transient failure that should use a short per-handle cooldown
+/// instead of a long/permanent handle exclusion.
+pub fn is_transient_cooldown_release_reason(reason: &str) -> bool {
+    let norm = reason.trim().to_ascii_lowercase();
+    TASK_TRANSIENT_COOLDOWN_REASONS.contains(&norm.as_str())
+}
+
+/// Return `true` if `reason` indicates a deterministic unworkable source/unit that should count
+/// toward multi-contributor poison-pill auto-retirement.
+pub fn is_poison_pill_release_reason(reason: &str) -> bool {
+    let norm = reason.trim().to_ascii_lowercase();
+    TASK_POISON_PILL_RELEASE_REASONS.contains(&norm.as_str())
+}
+
+/// Return `true` if `reason` is a deterministic/capability skip (24h TTL exclusion).
+pub fn is_deterministic_skip_release_reason(reason: &str) -> bool {
+    let norm = reason.trim().to_ascii_lowercase();
+    TASK_POISON_PILL_RELEASE_REASONS.contains(&norm.as_str())
+        || TASK_CAPABILITY_SKIP_REASONS.contains(&norm.as_str())
 }
 
 #[cfg(test)]
