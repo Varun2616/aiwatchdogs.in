@@ -47,7 +47,8 @@ use aiwatchdogs_cli::reading::{
 use aiwatchdogs_cli::reconcile::{run_reconcile_command, ReconcileOptions};
 use aiwatchdogs_cli::runner::{
     extract_as_of_date, extract_expected_secondary_sha256, extract_expected_sha256,
-    extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions, HubClient, RunSummary,
+    extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions, HubClient, HubError,
+    RunSummary,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
@@ -181,6 +182,9 @@ struct JoinArgs {
     no_save: bool,
     #[arg(long, default_value_t = false)]
     continuous: bool,
+    /// In --continuous deterministic mode, exit immediately with `ai_tasks_waiting` when AI swarm tasks arrive so coding agents can switch to `swarm-claim`.
+    #[arg(long, default_value_t = false)]
+    yield_to_ai: bool,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
     #[arg(long, default_value_t = false)]
@@ -250,6 +254,9 @@ struct RunArgs {
     max_tasks: Option<u64>,
     #[arg(long, default_value_t = false)]
     continuous: bool,
+    /// In --continuous deterministic mode, exit immediately with `ai_tasks_waiting` when AI swarm tasks arrive so coding agents can switch to `swarm-claim`.
+    #[arg(long, default_value_t = false)]
+    yield_to_ai: bool,
     #[arg(long)]
     max_usd: Option<f64>,
     #[arg(long)]
@@ -502,6 +509,15 @@ struct SwarmClaimArgs {
     out: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     render_scans: bool,
+    /// Keep polling with bounded backoff when no swarm task is immediately eligible until one arrives (Ctrl+C to stop).
+    #[arg(long, default_value_t = false)]
+    wait: bool,
+    /// Optional timeout in seconds for --wait (0 = wait indefinitely).
+    #[arg(long, default_value_t = 0)]
+    wait_timeout: u64,
+    /// Automatically release & skip R1 tasks whose remote source fails download/SHA-256 up to N times.
+    #[arg(long, default_value_t = 5)]
+    max_skip_retries: usize,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
     #[arg(long, default_value_t = false)]
@@ -749,13 +765,30 @@ fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
             let delay = data.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
             eprintln!("[retry] {what}: {reason} (waiting {delay:.1}s)");
         }
+        "backoff_cooldown" => {
+            let reason = data
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("transient");
+            let delay = data.get("delay").and_then(Value::as_f64).unwrap_or(30.0);
+            eprintln!(
+                "[backoff_cooldown] {reason}; pausing {delay:.0}s and continuing relentlessly"
+            );
+        }
         "queue_empty" => {
             let open_ai = data
                 .get("open_ai_tasks")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let hint = data
+                .get("queue_hint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if open_ai > 0 {
                 eprintln!("[queue_empty] no deterministic tasks available ({open_ai} AI swarm task(s) waiting)");
+            } else if let Some(h) = hint {
+                eprintln!("[queue_empty] no eligible tasks right now ({h})");
             } else {
                 eprintln!("[queue_empty] no open tasks right now");
             }
@@ -1088,6 +1121,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             allow_local_files: args.allow_local_files,
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
+            yield_to_ai: args.yield_to_ai,
             record_lease_note: !args.no_save,
             allow_legacy_ruleset: args.allow_legacy_ruleset,
             instance_id: args.instance_id.clone(),
@@ -1451,6 +1485,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             allow_local_files: args.allow_local_files,
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
+            yield_to_ai: args.yield_to_ai,
             record_lease_note: config_path.is_some(),
             allow_legacy_ruleset: args.allow_legacy_ruleset,
             instance_id: args.instance_id.clone(),
@@ -3648,296 +3683,437 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         }
     };
 
-    let lease_opt = match runner
-        .claim_next(
-            args.project.as_deref(),
-            args.task_id.as_deref(),
-            Some(true),
-            Some(true),
-            methods,
-        )
-        .await
-    {
-        Ok(opt) => opt,
-        Err(e) => {
-            eprintln!("ERROR: Failed claiming swarm task: {e}");
-            return ExitCode::from(1);
+    let cancel_rx = spawn_signal_cancel();
+    let started = std::time::Instant::now();
+    let clamp_wait_delay = |raw_delay: f64| -> Option<f64> {
+        if args.wait_timeout == 0 {
+            return Some(raw_delay);
+        }
+        let rem = (args.wait_timeout as f64) - started.elapsed().as_secs_f64();
+        if rem <= 0.05 {
+            None
+        } else {
+            Some(raw_delay.min(rem))
         }
     };
+    let max_skips = args.max_skip_retries.max(1);
+    let mut consecutive_skips: usize = 0;
+    let mut empty_polls: u32 = 0;
+    let mut err_strikes: u32 = 0;
 
-    let Some(lease) = lease_opt else {
-        if let Some(tid) = args
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            eprintln!("ERROR: Targeted swarm task '{tid}' could not be claimed (HTTP 204).");
-            return ExitCode::from(1);
+    loop {
+        if *cancel_rx.borrow() {
+            eprintln!("[swarm-claim] interrupted; stopping cleanly.");
+            return ExitCode::SUCCESS;
         }
-        println!("No S1/R1/X1 swarm tasks currently queued.");
-        return ExitCode::SUCCESS;
-    };
-
-    let lease_id = lease
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
-    let raw_task_id = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
-    let safe_task_id = sanitize_task_id_filename_component(raw_task_id, "swarm");
-    let method = task
-        .get("methodology_code")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    let payload = task
-        .get("payload")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let default_name = format!("swarm-bundle-{safe_task_id}.json");
-    let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
-
-    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    let mut pages_meta: Option<ReadingPagesOutput> = None;
-    let mut doc_sha: Option<String> = None;
-    let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
-
-    if method == "R1" {
-        let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
-            // CL-20: Fail cleanly and release lease instead of emitting an empty R1 bundle.
-            let _ = runner
-                .release(
-                    &lease_id,
-                    "unevaluable_source",
-                    Some("Missing R1 document URL"),
-                    None,
-                    1,
-                    1,
-                )
-                .await;
-            eprintln!("ERROR: Claimed R1 swarm task is missing document URL; lease released.");
-            return ExitCode::from(1);
-        };
-        let expected_sha = extract_expected_sha256(&payload, None);
-        let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
-        let as_of_date = extract_as_of_date(&payload, None, true);
-        match runner
-            .load_task_dataset(
-                &payload,
-                (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
-                (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
-                as_of_date.as_deref(),
-                true,
-                Some("R1"),
+        let lease_opt = match runner
+            .claim_next_with_cancel(
+                args.project.as_deref(),
+                args.task_id.as_deref(),
+                Some(true),
+                Some(true),
+                methods.clone(),
+                Some(cancel_rx.clone()),
             )
             .await
         {
-            Ok(ds) => {
-                doc_sha = Some(ds.sha256.clone());
-                let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-                let pages_out = match extract_records_to_reading_pages(
-                    &ds.records,
-                    table_pages.as_deref(),
-                    target_pages.as_deref(),
-                    200,
-                    25,
-                ) {
-                    Ok(out) => out,
-                    Err(msg) => {
-                        let _ = runner
-                            .release(
-                                &lease_id,
-                                "reading_verification_failed",
-                                Some(&msg),
-                                None,
-                                1,
-                                1,
-                            )
-                            .await;
-                        eprintln!("ERROR: {msg}");
-                        return ExitCode::from(1);
-                    }
-                };
-                if args.render_scans {
-                    let pdf_bytes = match load_pdf_bytes_for_scan_render(
-                        &target_ref,
-                        ds.retrieval_url.as_deref(),
-                        &ds.sha256,
-                        args.allow_local_files,
-                    )
-                    .await
-                    {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = runner
-                                .release(
-                                    &lease_id,
-                                    "execution_error",
-                                    Some(&format!("Scan rendering failed: {e}")),
-                                    None,
-                                    1,
-                                    1,
-                                )
-                                .await;
-                            eprintln!("ERROR: --render-scans failed: {e}");
-                            return ExitCode::from(1);
-                        }
-                    };
-                    let parent_dir = target_path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    let scan_dir =
-                        match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                let _ = runner
-                                    .release(&lease_id, "execution_error", Some(&e), None, 1, 1)
-                                    .await;
-                                eprintln!(
-                                    "ERROR: --render-scans rejected unsafe scan directory: {e}"
-                                );
-                                return ExitCode::from(1);
-                            }
-                        };
-                    let pnums = select_pages_to_render_scans(
-                        &pages_out.pages,
-                        table_pages.as_deref(),
-                        target_pages.as_deref(),
-                    );
-                    match render_pdf_pages_to_pngs_async(
-                        pdf_bytes,
-                        pnums,
-                        scan_dir,
-                        200,
-                        MAX_SCAN_RENDER_PAGES,
-                    )
-                    .await
-                    {
-                        Ok(pngs) if !pngs.is_empty() => {
-                            rendered_pngs = pngs;
-                        }
-                        Ok(_) => {
-                            let msg = "Scan rendering produced 0 page images.";
-                            let _ = runner
-                                .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
-                                .await;
-                            eprintln!("ERROR: --render-scans failed: {msg}");
-                            return ExitCode::from(1);
-                        }
-                        Err(e) => {
-                            let _ = runner
-                                .release(
-                                    &lease_id,
-                                    "execution_error",
-                                    Some(&format!("Scan rendering failed: {e}")),
-                                    None,
-                                    1,
-                                    1,
-                                )
-                                .await;
-                            eprintln!("ERROR: --render-scans failed: {e}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                }
-                page_texts = pages_out.pages.clone();
-                pages_meta = Some(pages_out);
+            Ok(opt) => {
+                err_strikes = 0;
+                opt
             }
-            Err(err) => {
-                let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
-                let _ = runner
-                    .release(&lease_id, reason, Some(&safe_note), None, 1, 1)
-                    .await;
-                eprintln!("ERROR: Could not load swarm document ({reason}): {err}");
+            Err(HubError::HttpStatus {
+                status: 429,
+                retry_after,
+                raw_body,
+                ..
+            }) if args.wait && args.task_id.is_none() => {
+                err_strikes = err_strikes.saturating_add(1);
+                let raw_delay = retry_after
+                    .unwrap_or_else(|| (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0));
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
+                    eprintln!("ERROR: Rate limited while waiting for swarm task: {raw_body}");
+                    return ExitCode::from(1);
+                };
+                eprintln!(
+                    "[swarm-claim] Hub busy/rate-limited ({raw_body}); retrying in {delay:.0}s"
+                );
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                    .await
+                    .is_err()
+                {
+                    return ExitCode::SUCCESS;
+                }
+                continue;
+            }
+            Err(HubError::HttpStatus { status, detail, .. })
+                if args.wait && args.task_id.is_none() && status >= 500 =>
+            {
+                err_strikes = err_strikes.saturating_add(1);
+                let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
+                    eprintln!("ERROR: Transient Hub HTTP {status}: {detail}");
+                    return ExitCode::from(1);
+                };
+                eprintln!(
+                    "[swarm-claim] transient Hub HTTP {status} ({detail}); retrying in {delay:.0}s"
+                );
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                    .await
+                    .is_err()
+                {
+                    return ExitCode::SUCCESS;
+                }
+                continue;
+            }
+            Err(HubError::Transport(msg)) if args.wait && args.task_id.is_none() => {
+                err_strikes = err_strikes.saturating_add(1);
+                let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
+                    eprintln!("ERROR: Transient network error: {msg}");
+                    return ExitCode::from(1);
+                };
+                eprintln!("[swarm-claim] transient network error ({msg}); retrying in {delay:.0}s");
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                    .await
+                    .is_err()
+                {
+                    return ExitCode::SUCCESS;
+                }
+                continue;
+            }
+            Err(HubError::Stopped) => {
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("ERROR: Failed claiming swarm task: {e}");
                 return ExitCode::from(1);
             }
-        }
-    }
+        };
 
-    // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
-    // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
-    let verified_readings: Vec<Value> = lease
-        .get("verified_readings")
-        .or_else(|| payload.get("verified_readings"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let task_type_low = task
-        .get("task_type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let mut finding_detail: Option<Value> = lease
-        .get("finding_detail")
-        .filter(|v| v.is_object())
-        .cloned()
-        .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
-
-    if method == "X1" && task_type_low == "peer_verify" {
-        let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
-            v.get("verifications").is_none() || v.get("title").and_then(Value::as_str).is_none()
-        });
-        if needs_fetch {
-            if let Some(fid) = task
-                .get("target_finding_id")
-                .or_else(|| payload.get("finding_id"))
-                .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
-                .and_then(Value::as_str)
+        let Some(lease) = lease_opt else {
+            if let Some(tid) = args
+                .task_id
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Ok(Some(fetched)) = runner.fetch_finding(fid).await {
-                    finding_detail = Some(Value::Object(fetched));
+                eprintln!("ERROR: Targeted swarm task '{tid}' could not be claimed (HTTP 204).");
+                return ExitCode::from(1);
+            }
+            let hint = runner.last_queue_hint().map(ToString::to_string);
+            if !args.wait {
+                println!("No S1/R1/X1 swarm tasks currently queued.");
+                if let Some(h) = hint {
+                    eprintln!("Queue hint: {h}");
+                }
+                return ExitCode::SUCCESS;
+            }
+            let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
+            let raw_delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
+            let Some(delay) = clamp_wait_delay(raw_delay) else {
+                println!("No S1/R1/X1 swarm tasks currently queued (wait timeout reached).");
+                if let Some(h) = hint {
+                    eprintln!("Queue hint: {h}");
+                }
+                return ExitCode::SUCCESS;
+            };
+            if empty_polls.is_multiple_of(5) {
+                if let Some(ref h) = hint {
+                    eprintln!("[swarm-claim] waiting ({delay:.0}s): {h}");
+                } else {
+                    eprintln!("[swarm-claim] waiting ({delay:.0}s) for eligible S1/R1/X1 tasks...");
+                }
+            }
+            empty_polls = empty_polls.saturating_add(1);
+            if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                .await
+                .is_err()
+            {
+                return ExitCode::SUCCESS;
+            }
+            continue;
+        };
+
+        empty_polls = 0;
+
+        let lease_id = lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
+        let raw_task_id = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
+        let safe_task_id = sanitize_task_id_filename_component(raw_task_id, "swarm");
+        let method = task
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let payload = task
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let default_name = format!("swarm-bundle-{safe_task_id}.json");
+        let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
+
+        let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+        let mut pages_meta: Option<ReadingPagesOutput> = None;
+        let mut doc_sha: Option<String> = None;
+        let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
+        // (release_reason, safe_note, is_local_client_error)
+        let mut skip_err: Option<(String, String, bool)> = None;
+
+        if method == "R1" {
+            if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
+                let expected_sha = extract_expected_sha256(&payload, None);
+                let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
+                let as_of_date = extract_as_of_date(&payload, None, true);
+                match runner
+                    .load_task_dataset(
+                        &payload,
+                        (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
+                        (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
+                        as_of_date.as_deref(),
+                        true,
+                        Some("R1"),
+                    )
+                    .await
+                {
+                    Ok(ds) => {
+                        doc_sha = Some(ds.sha256.clone());
+                        let (table_pages, target_pages) = extract_reading_page_hints(&payload);
+                        match extract_records_to_reading_pages(
+                            &ds.records,
+                            table_pages.as_deref(),
+                            target_pages.as_deref(),
+                            200,
+                            25,
+                        ) {
+                            Ok(pages_out) => {
+                                if args.render_scans {
+                                    match load_pdf_bytes_for_scan_render(
+                                        &target_ref,
+                                        ds.retrieval_url.as_deref(),
+                                        &ds.sha256,
+                                        args.allow_local_files,
+                                    )
+                                    .await
+                                    {
+                                        Ok(pdf_bytes) => {
+                                            let parent_dir = target_path
+                                                .parent()
+                                                .filter(|p| !p.as_os_str().is_empty())
+                                                .unwrap_or_else(|| Path::new("."));
+                                            match safe_child_path(
+                                                parent_dir,
+                                                &format!("scans-{safe_task_id}"),
+                                            ) {
+                                                Ok(scan_dir) => {
+                                                    let pnums = select_pages_to_render_scans(
+                                                        &pages_out.pages,
+                                                        table_pages.as_deref(),
+                                                        target_pages.as_deref(),
+                                                    );
+                                                    match render_pdf_pages_to_pngs_async(
+                                                        pdf_bytes,
+                                                        pnums,
+                                                        scan_dir,
+                                                        200,
+                                                        MAX_SCAN_RENDER_PAGES,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(pngs) if !pngs.is_empty() => {
+                                                            rendered_pngs = pngs;
+                                                        }
+                                                        Ok(_) => {
+                                                            skip_err = Some((
+                                                                "execution_error".to_string(),
+                                                                "Scan rendering produced 0 page images."
+                                                                    .to_string(),
+                                                                true,
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            skip_err = Some((
+                                                                "execution_error".to_string(),
+                                                                format!(
+                                                                    "Scan rendering failed: {e}"
+                                                                ),
+                                                                true,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    skip_err = Some((
+                                                        "execution_error".to_string(),
+                                                        format!(
+                                                            "--render-scans rejected unsafe scan directory: {e}"
+                                                        ),
+                                                        true,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            skip_err = Some((
+                                                "execution_error".to_string(),
+                                                format!("Scan rendering failed: {e}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if skip_err.is_none() {
+                                    page_texts = pages_out.pages.clone();
+                                    pages_meta = Some(pages_out);
+                                }
+                            }
+                            Err(msg) => {
+                                skip_err =
+                                    Some(("reading_verification_failed".to_string(), msg, false));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
+                        skip_err = Some((reason.to_string(), safe_note, false));
+                    }
+                }
+            } else {
+                // CL-20: Fail cleanly and release lease instead of emitting an empty R1 bundle.
+                skip_err = Some((
+                    "unevaluable_source".to_string(),
+                    "Missing R1 document URL".to_string(),
+                    false,
+                ));
+            }
+        }
+
+        if let Some((reason, note, is_local_error)) = skip_err {
+            let _ = runner
+                .release(&lease_id, &reason, Some(&note), None, 1, 1)
+                .await;
+            if is_local_error {
+                eprintln!(
+                    "ERROR: Local tooling/environment error on {raw_task_id} ({reason}: {note}); released lease {lease_id} and stopping instead of cycling through the queue."
+                );
+                return ExitCode::from(1);
+            }
+            consecutive_skips += 1;
+            eprintln!(
+                "[swarm-claim] skipped {raw_task_id} ({reason}: {note}); released lease {lease_id} ({consecutive_skips}/{max_skips})"
+            );
+            if args.task_id.is_some() {
+                eprintln!("ERROR: Targeted swarm task '{raw_task_id}' failed ({reason}): {note}");
+                return ExitCode::from(1);
+            }
+            if consecutive_skips >= max_skips {
+                if !args.wait {
+                    eprintln!(
+                        "ERROR: Could not load swarm document after {consecutive_skips} consecutive skipped tasks (latest {raw_task_id}: {reason}: {note})"
+                    );
+                    return ExitCode::from(1);
+                }
+                let Some(delay) = clamp_wait_delay(15.0) else {
+                    println!("No loadable swarm tasks found before wait timeout.");
+                    return ExitCode::SUCCESS;
+                };
+                consecutive_skips = 0;
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                    .await
+                    .is_err()
+                {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            continue;
+        }
+
+        // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
+        // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
+        let verified_readings: Vec<Value> = lease
+            .get("verified_readings")
+            .or_else(|| payload.get("verified_readings"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let task_type_low = task
+            .get("task_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut finding_detail: Option<Value> = lease
+            .get("finding_detail")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
+
+        if method == "X1" && task_type_low == "peer_verify" {
+            let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
+                v.get("verifications").is_none() || v.get("title").and_then(Value::as_str).is_none()
+            });
+            if needs_fetch {
+                if let Some(fid) = task
+                    .get("target_finding_id")
+                    .or_else(|| payload.get("finding_id"))
+                    .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(Some(fetched)) = runner.fetch_finding(fid).await {
+                        finding_detail = Some(Value::Object(fetched));
+                    }
                 }
             }
         }
+
+        let bundle = build_coding_agent_swarm_bundle_with_meta(
+            &lease,
+            &page_texts,
+            doc_sha.as_deref(),
+            &rendered_pngs,
+            &verified_readings,
+            finding_detail.as_ref(),
+            pages_meta.as_ref(),
+        );
+        let bundle_text =
+            serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
+
+        let written_path = match write_bundle_safely(
+            &target_path,
+            &bundle_text,
+            &default_name,
+            args.out.is_none(),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = runner
+                    .release(
+                        &lease_id,
+                        "execution_error",
+                        Some("Failed writing swarm bundle"),
+                        None,
+                        1,
+                        1,
+                    )
+                    .await;
+                eprintln!("ERROR: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+        println!("Claimed swarm lease: {lease_id} (stage: {method})");
+        println!("Swarm bundle:        {}", written_path.display());
+        return ExitCode::SUCCESS;
     }
-
-    let bundle = build_coding_agent_swarm_bundle_with_meta(
-        &lease,
-        &page_texts,
-        doc_sha.as_deref(),
-        &rendered_pngs,
-        &verified_readings,
-        finding_detail.as_ref(),
-        pages_meta.as_ref(),
-    );
-    let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
-
-    let written_path = match write_bundle_safely(
-        &target_path,
-        &bundle_text,
-        &default_name,
-        args.out.is_none(),
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = runner
-                .release(
-                    &lease_id,
-                    "execution_error",
-                    Some("Failed writing swarm bundle"),
-                    None,
-                    1,
-                    1,
-                )
-                .await;
-            eprintln!("ERROR: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    println!("Claimed swarm lease: {lease_id} (stage: {method})");
-    println!("Swarm bundle:        {}", written_path.display());
-    ExitCode::SUCCESS
 }
 
 async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {

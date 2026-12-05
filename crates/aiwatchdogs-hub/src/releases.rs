@@ -1279,7 +1279,7 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
     if !queued.is_empty() {
         let cnt = tx
             .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status != 'retired'",
+                "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status NOT IN ('retired', 'quarantined')",
                 &[DbValue::from(mission_id.as_str())],
             )
             .await?

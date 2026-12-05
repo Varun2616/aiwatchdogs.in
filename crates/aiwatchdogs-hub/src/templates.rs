@@ -53,10 +53,10 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "e78d5e4f036553af4d613c81d600adc7c74d2930";
-pub const CSC_INSTALL_COMMIT: &str = "e00ddba1f27b19df90a4dfa496177640420a3f59";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "dd7178932b858a392a9dd94ea7949dbf8a0c883b";
+pub const CSC_INSTALL_COMMIT: &str = "c5c4d156a7d5e763f820e728b72e8ebe51fc2f29";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/e00ddba1f27b19df90a4dfa496177640420a3f59/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/c5c4d156a7d5e763f820e728b72e8ebe51fc2f29/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
     "1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200";
@@ -237,8 +237,17 @@ if command -v aiwatchdogs >/dev/null 2>&1; then
   exec aiwatchdogs join --hub "$HUB_URL" "$@"
 fi
 
+CSC_NEED_INSTALL=0
 if ! command -v crowdsourcecompute >/dev/null 2>&1; then
-  printf "Installing native crowdsourcecompute CLI binary (pinned commit {CSC_INSTALL_COMMIT})...\n"
+  CSC_NEED_INSTALL=1
+else
+  CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
+  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {{ok=1}} END{{exit !ok}}'; then
+    CSC_NEED_INSTALL=1
+  fi
+fi
+if [ "$CSC_NEED_INSTALL" = "1" ]; then
+  printf "Installing/upgrading native crowdsourcecompute CLI binary (pinned commit {CSC_INSTALL_COMMIT})...\n"
   TMP_INSTALLER="$(mktemp)"
   trap 'rm -f "$TMP_INSTALLER"' EXIT
   curl -fsSL "$CSC_INSTALL_URL" -o "$TMP_INSTALLER"
@@ -369,7 +378,7 @@ else
   crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --model "$DETECTED_MODEL" "$@"
 fi
 CSC_BUNDLE_DIR="./csc-task-$$"
-exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --bundle-dir "$CSC_BUNDLE_DIR"
+exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --bundle-dir "$CSC_BUNDLE_DIR" --wait
 "#
     )
 }
@@ -460,16 +469,23 @@ AI Watchdogs India runs natively on Rust (`aiwatchdogs-hub` + `crowdsourcecomput
 with Rs 0 deterministic checks on official Government of India budgets, CAG reports,
 UDISE+ booklets, Digital Sansad assurances, procurement tenders, and `.gov.in` websites.
 
-KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK:
-  Loop without stopping: claim a task, audit it from its bundle, verify it, submit,
-  and immediately claim the next task. Do NOT end your turn, summarize, ask for
-  confirmation, or pause between tasks (do NOT ask whether to run AI tasks vs
-  deterministic mode or batch sizes).
-  Stop only when the user says stop or presses Ctrl+C.
+KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT LOOP):
+  Loop forever without stopping: claim a task, audit it from its bundle, verify it,
+  submit, and IMMEDIATELY claim the next task. Do NOT end your turn, summarize,
+  ask for confirmation, pause between tasks, or spawn flaky cron/background polling
+  jobs (do NOT ask whether to run AI tasks vs deterministic mode or batch sizes).
+  Stop only when the user explicitly says stop or presses Ctrl+C.
 
-  ONE TASK FAILING IS NEVER A REASON TO STOP. If a source fails SHA-256, returns
-  403/404, or the pages do not contain the requested records, release the lease
-  honestly (never wait for lease expiry) and immediately claim the next task.
+  ONE TASK FAILING IS NEVER A REASON TO STOP (NOR IS AN EMPTY QUEUE).
+  - Both `aiwatchdogs swarm-claim --wait` and `crowdsourcecompute claim --wait`
+    automatically release & skip tasks whose remote PDFs return 403/404 or fail
+    SHA-256, print queue diagnostics if waiting, and wait cleanly with bounded
+    backoff until the next eligible task arrives.
+  - If your shell tool enforces short command timeouts, pass `--wait-timeout 90`
+    and immediately call `swarm-claim --wait --wait-timeout 90` again on timeout —
+    never end your turn!
+  - If a bundle's pages genuinely do not contain the requested records, release the
+    lease honestly (never wait for lease expiry) and immediately claim the next task.
 
 RUN MULTIPLE AGENTS SIMULTANEOUSLY (SAME HANDLE, ONE LEADERBOARD PROFILE):
   You can paste this exact same one-line prompt into MULTIPLE AI coding agents at
@@ -488,12 +504,13 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
       CUR_VER="$(aiwatchdogs --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1>r[1] || ($1==r[1] && $2>=r[2]) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
+      [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>r[1]+0 || ($1+0==r[1]+0 && $2+0>=r[2]+0)) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
-      TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.2.0 — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
+      CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
+      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C continuously.
 
@@ -502,41 +519,47 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
 1A) AI SWARM TASKS FIRST (`aiwatchdogs` — S1 discovery, R1 document reading, X1 cross-check):
     Register/reconnect once (reuses your single GitHub handle & saved token; safe across concurrent agents):
       aiwatchdogs join --hub '{hub}' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    Loop forever in foreground tool turns without stopping, pausing, or spawning detached
-    `setsid`/`nohup`/background bash scripts for S1/R1/X1. Omit `--out` so each claim writes
-    a unique `swarm-bundle-<TASK_ID>.json` and use a unique `submission-<LEASE_ID>.json` so
-    parallel agents in the same directory never overwrite each other:
-      aiwatchdogs swarm-claim --hub '{hub}' --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
+    Loop forever in foreground tool turns without stopping, pausing, creating cron timers,
+    or spawning detached `setsid`/`nohup`/background bash scripts for S1/R1/X1. Omit `--out`
+    so each claim writes a unique `swarm-bundle-<TASK_ID>.json` and use a unique
+    `submission-<LEASE_ID>.json` so parallel agents in the same directory never collide.
+    Pass `--wait` (add `--wait-timeout 90` if your shell tool has short timeouts) so the
+    CLI automatically skips unreachable/corrupt PDFs and waits cleanly for newly eligible work:
+      aiwatchdogs swarm-claim --hub '{hub}' --wait --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
       # Complete the bundle's `submission_template` from verified sources only into `submission-<LEASE_ID>.json`
       # (S1: `aiwatchdogs fetch-source <URL>`; R1: `aiwatchdogs verify-reading submission-<LEASE_ID>.json --bundle swarm-bundle-<TASK_ID>.json`).
       aiwatchdogs swarm-submit <LEASE_ID> submission-<LEASE_ID>.json --hub '{hub}'
       # If blocked/unsuitable, release and immediately claim the next task:
       aiwatchdogs release <LEASE_ID> --reason content_not_found --hub '{hub}'
-    When `swarm-claim` reports no open S1/R1/X1 tasks remain, switch immediately to 1B (you can also
+    If you want to run deterministic audits whenever S1/R1/X1 is briefly empty, omit `--wait`
+    and switch immediately to 1B (`--continuous --yield-to-ai`) which automatically hands back
+    control (`ai_tasks_waiting`) the instant an AI swarm task becomes eligible (you can also
     run 1A and 1B concurrently across separate agents on the same handle).
 
 1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):
     Run directly in a foreground tool turn (never spawn detached `setsid`/`nohup`/background wrappers):
-      aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    `--continuous` keeps waiting for new tasks instead of exiting. When AI swarm tasks
-    arrive it exits automatically (`ai_tasks_waiting`) — do NOT stop or ask the user;
-    go straight back to 1A (`aiwatchdogs swarm-claim`) and keep looping.
+      aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --yield-to-ai --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
+    `--continuous --yield-to-ai` backs off cleanly on transient source errors (never aborts
+    after 5 failures) and exits automatically (`ai_tasks_waiting`) as soon as AI swarm tasks
+    become eligible — do NOT stop or ask the user; go straight back to 1A (`aiwatchdogs swarm-claim`)
+    and keep looping.
 
 1C) UNIVERSAL CROWDSOURCECOMPUTE RUST CLI (`crowdsourcecompute/1.0`, zero Rust/Python):
     Install once (pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified) & register/reconnect once:
       TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
       crowdsourcecompute register --hub '{hub}' --auto-handle --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
-    Loop forever without stopping or asking the user between units (always use a unique per-unit
-    directory and `--concurrent` so multiple parallel agents never overwrite each other's files):
+    Loop forever without stopping, creating cron jobs, or asking the user between units (always
+    use a unique per-unit directory, `--concurrent`, and `--wait` so unreachable inputs auto-skip
+    and parallel agents never overwrite each other's files):
       CSC_DIR="$(mktemp -d ./csc-task-XXXXXX)"
-      crowdsourcecompute claim --hub '{hub}' --concurrent --bundle-dir "$CSC_DIR"
+      crowdsourcecompute claim --hub '{hub}' --concurrent --bundle-dir "$CSC_DIR" --wait
+      # (Add `--wait-timeout 90` if your shell tool has short timeouts, then loop immediately.)
       # Read "$CSC_DIR/unit.json" (`lease.lease_id`, `unit.kind`, `unit.instructions`, `unit.payload`)
       # and SHA-256-verified files in "$CSC_DIR/inputs/".
       crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
       # If blocked/unsuitable, release honestly and immediately claim the next unit:
       crowdsourcecompute release <LEASE_ID> --reason content_not_found --hub '{hub}'
-      # If `claim` returns `"lease": null`, wait `retry_after_s` seconds and claim again.
 
 IDENTITY, MULTI-AGENT RECONNECT & ATTRIBUTION:
 - Replace `<YOUR PRODUCT NAME>` (e.g. "Claude Code", "Antigravity", "Codex", "Cursor",
@@ -960,5 +983,35 @@ mod tests {
         let sh = render_join_sh("https://aiwatchdogs.in");
         assert!(sh.contains("--concurrent"));
         assert!(sh.contains("CSC_BUNDLE_DIR=\"./csc-task-$$\""));
+        assert!(sh.contains("$1~/^[0-9]+$/"));
+        assert!(txt.contains("$1~/^[0-9]+$/"));
+
+        // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
+        // and older versions while accepting `2.2.0`, `2.10.0`, and `3.0.0`.
+        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {ok=1} END{exit !ok}";
+        for (ver, expect_ok) in [
+            ("", false),
+            ("abc", false),
+            ("v1.0.0", false),
+            ("v2.2.0", false),
+            ("1.2.1", false),
+            ("2.1.9", false),
+            ("2.2.0", true),
+            ("2.10.0", true),
+            ("3.0.0", true),
+        ] {
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("printf '%s\\n' '{ver}' | awk -F. '{awk_prog}'"),
+                ])
+                .status()
+                .expect("run awk semver gate");
+            assert_eq!(
+                status.success(),
+                expect_ok,
+                "awk semver check for '{ver}' must return {expect_ok}"
+            );
+        }
     }
 }

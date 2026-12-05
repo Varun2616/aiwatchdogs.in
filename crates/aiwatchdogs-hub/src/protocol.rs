@@ -1178,7 +1178,8 @@ async fn v1_verify(
         ));
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) = state
         .desk
         .check_rate_limit(&format!("gh_verify_confirm:{rate_ip}"), 15, 600)
@@ -1225,7 +1226,8 @@ async fn v1_rotate_token(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) = state
         .desk
         .check_rate_limit(&format!("agent_rotate:{rate_ip}"), 10, 60)
@@ -1254,7 +1256,8 @@ async fn v1_revoke_token(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) = state
         .desk
         .check_rate_limit(&format!("agent_revoke:{rate_ip}"), 10, 60)
@@ -1465,7 +1468,8 @@ async fn v1_claim(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) =
         enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "claim", 240, 600)
             .await
@@ -1725,6 +1729,7 @@ async fn v1_claim(
         instance_id: eff_instance_id,
         coding_agent: req.harness,
         coding_agent_model: req.model,
+        client_ip: Some(client_ip),
     };
     let filter_opts = ClaimFilterOptions {
         primary_methodologies: primary_methods,
@@ -1742,11 +1747,20 @@ async fn v1_claim(
     };
 
     let Some(claimed) = claimed else {
-        // B-ARCH-2 + F052: Report open units matching ALL caller filters, ruleset & independence checks.
+        // B-ARCH-2 + F052: Report open units matching ALL caller filters, ruleset & independence checks
+        // along with structured diagnostics explaining why no unit could be claimed right now.
         let open_units = state
             .desk
             .count_open_tasks_matching_claim(&claim_params, &filter_opts)
             .await;
+        let diagnostics = state
+            .desk
+            .diagnose_empty_queue(&claim_params, &filter_opts)
+            .await;
+        let total_open_units = diagnostics
+            .get("total_open_units")
+            .and_then(Value::as_i64)
+            .unwrap_or(open_units);
         let mut h = protocol_headers(Some("no-store"));
         h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
         if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
@@ -1755,9 +1769,14 @@ async fn v1_claim(
         return (
             StatusCode::OK,
             h,
-            Json(
-                json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_units}),
-            ),
+            Json(json!({
+                "lease": null,
+                "unit": null,
+                "retry_after_s": 15,
+                "open_units": open_units,
+                "total_open_units": total_open_units,
+                "diagnostics": diagnostics,
+            })),
         )
             .into_response();
     };
@@ -2021,7 +2040,8 @@ async fn v1_beat(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) =
         enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "beat", 300, 600).await
     {
@@ -2109,7 +2129,8 @@ async fn v1_submit(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) =
         enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "submit", 240, 600)
             .await
@@ -2378,7 +2399,8 @@ async fn v1_release(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) =
         enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "release", 120, 300)
             .await
@@ -2450,7 +2472,8 @@ async fn v1_usage(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     if let Err(e) =
         enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "usage", 120, 300)
             .await
@@ -2523,7 +2546,8 @@ async fn v1_head(
                      SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
                      SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END) AS leased_c, \
                      SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
-                     FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE m.status = 'active' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 );
                 let row = r
                     .query_opt(

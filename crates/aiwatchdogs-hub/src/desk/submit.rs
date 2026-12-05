@@ -3173,7 +3173,7 @@ impl DeskService {
             }
             if let Some(up_row) = tx
                 .query_opt(
-                    "SELECT t.claimed_by_handle, \
+                    "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
                      COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
                      COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
                      a.github_verified, a.github_user_id, a.registered_ip_hash \
@@ -3185,6 +3185,19 @@ impl DeskService {
                 )
                 .await?
             {
+                // Stage 1 (S1) only discovers a SHA-256-pinned official URL; allow Stage 2 Pass 1
+                // (`R1-a` / `slot == 1`) without S1 conflict, while keeping Pass 2 (`R1-b` / `slot == 2`
+                // / `-r2`), tie-breakers (`-r3`), Stage 3 (`X1`), and 3-of-3 `peer_verify` strictly
+                // pairwise-independent against S1 and all upstream passes.
+                if method == "R1"
+                    && super::leases::is_r1_pass1_task(&tid, &payload)
+                    && up_row
+                        .get_str("up_method")
+                        .trim()
+                        .eq_ignore_ascii_case("S1")
+                {
+                    continue;
+                }
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
                     continue;
