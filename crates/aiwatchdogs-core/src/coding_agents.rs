@@ -351,6 +351,8 @@ fn model_env_vars_for_agent(canonical_agent: &str) -> &'static [&'static str] {
         "Cursor" => &["CURSOR_MODEL"],
         "Aider" => &["AIDER_MODEL"],
         "Antigravity" => &["ANTIGRAVITY_MODEL", "AGY_MODEL"],
+        "Grok Build" => &["GROK_MODEL", "XAI_MODEL"],
+        "Muse Code" => &["MUSE_MODEL"],
         "Cline" => &["CLINE_MODEL"],
         "Windsurf" => &["WINDSURF_MODEL"],
         "GitHub Copilot" => &["COPILOT_MODEL"],
@@ -547,6 +549,31 @@ mod tests {
         assert_eq!(
             detect_coding_agent_model_with_lookup(Some("Gemini CLI"), "", &gemini_env),
             ""
+        );
+
+        // Active Antigravity, Grok Build, and Muse Code resolve their scoped model env vars
+        let grok_env = env_map(&[
+            ("OPENAI_MODEL", "gpt-5.4"),
+            ("GROK_MODEL", "Composer"),
+            ("MUSE_MODEL", "muse-ember-1.0"),
+            ("ANTIGRAVITY_MODEL", "Gemini 4 Neon"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Grok Build"), "", &grok_env),
+            "Composer"
+        );
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Muse Code"), "", &grok_env),
+            "muse-ember-1.0"
+        );
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Antigravity"), "", &grok_env),
+            "Gemini 4 Neon"
+        );
+        let xai_env = env_map(&[("XAI_MODEL", "grok-4")]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Grok Build"), "", &xai_env),
+            "grok-4"
         );
 
         // Explicit AIWATCHDOGS_CODING_AGENT_MODEL always wins regardless of active agent

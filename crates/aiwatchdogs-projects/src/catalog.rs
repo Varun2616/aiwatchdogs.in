@@ -1299,7 +1299,7 @@ pub fn export_csc_manifest_with_limit(
             command: None,
             timeout_s: 120,
             quorum_size: 3,
-            distinct_fields: vec!["handle".into(), "harness".into(), "model".into()],
+            distinct_fields: vec!["harness".into(), "model".into()],
             require_exact_spans: false,
             required_extraction_fields: Vec::new(),
             stages: vec![
@@ -1340,7 +1340,7 @@ pub fn export_csc_manifest_with_limit(
             command: None,
             timeout_s: 120,
             quorum_size: 3,
-            distinct_fields: vec!["handle".into(), "harness".into(), "model".into()],
+            distinct_fields: vec!["harness".into(), "model".into()],
             require_exact_spans: false,
             required_extraction_fields: Vec::new(),
             stages: Vec::new(),

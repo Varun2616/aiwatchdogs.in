@@ -620,14 +620,84 @@ impl DeskService {
                     };
                     let upgrade_hash = upgraded_hash.as_deref().unwrap_or("");
 
+                    let ex_ca = ex.get_str("coding_agent");
+                    let ex_cam = ex.get_str("coding_agent_model");
+
+                    // Enforce immutable instance_id -> (coding_agent, coding_agent_model) binding
+                    // once non-empty so a single instance_id cannot silently mutate its identity.
+                    let existing_inst = if let Some(ref iid) = req_instance_id {
+                        let scoped_iid: String =
+                            format!("{ex_id}::{iid}").chars().take(128).collect();
+                        tx.query_opt(
+                            "SELECT instance_id, coding_agent, coding_agent_model \
+                             FROM agent_instances \
+                             WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
+                            &[
+                                DbValue::from(ex_id.as_str()),
+                                DbValue::from(iid.as_str()),
+                                DbValue::from(scoped_iid.as_str()),
+                            ],
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    if let Some(ref mi) = existing_inst {
+                        let bound_ca = mi.get_str("coding_agent");
+                        let bound_cam = mi.get_str("coding_agent_model");
+                        let bound_h = norm_harness(&bound_ca);
+                        let bound_m = norm_model(&bound_cam);
+                        if !coding_agent.is_empty()
+                            && !bound_h.is_empty()
+                            && norm_harness(&coding_agent) != bound_h
+                        {
+                            return Err(HubError::conflict(format!(
+                                "instance_id '{}' is already bound to coding_agent '{}' (model '{}'); use a distinct AIWATCHDOGS_INSTANCE_ID for each AI agent harness/model.",
+                                mi.get_str("instance_id"),
+                                bound_ca,
+                                bound_cam
+                            )));
+                        }
+                        if !coding_agent_model.is_empty()
+                            && !bound_m.is_empty()
+                            && norm_model(&coding_agent_model) != bound_m
+                        {
+                            return Err(HubError::conflict(format!(
+                                "instance_id '{}' is already bound to coding_agent '{}' (model '{}'); use a distinct AIWATCHDOGS_INSTANCE_ID for each AI agent harness/model.",
+                                mi.get_str("instance_id"),
+                                bound_ca,
+                                bound_cam
+                            )));
+                        }
+                    }
+
+                    // Never borrow an existing agent's model string across a DIFFERENT harness.
+                    let harness_changed = !coding_agent.is_empty()
+                        && !ex_ca.trim().is_empty()
+                        && norm_harness(&coding_agent) != norm_harness(&ex_ca);
+                    let (agent_ca_next, agent_cam_next) = if !coding_agent.is_empty() {
+                        let next_cam = if !coding_agent_model.is_empty() {
+                            coding_agent_model.clone()
+                        } else if !harness_changed {
+                            ex_cam.clone()
+                        } else {
+                            String::new()
+                        };
+                        (coding_agent.clone(), next_cam)
+                    } else if !coding_agent_model.is_empty() {
+                        (ex_ca.clone(), coding_agent_model.clone())
+                    } else {
+                        (ex_ca.clone(), ex_cam.clone())
+                    };
+
                     tx.execute(
                         "UPDATE agents SET \
                            display_name = ?, provider = ?, model = ?, mode = ?, region = ?, \
                            capabilities_json = ?, status = 'active', last_heartbeat_at = ?, \
                            registration_key_hash = NULL, registration_token_sealed = NULL, \
                            api_token_hash = CASE WHEN ? != '' THEN ? ELSE api_token_hash END, \
-                           coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END, \
-                           coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END, \
+                           coding_agent = ?, \
+                           coding_agent_model = ?, \
                            registered_ip_hash = CASE WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ? ELSE registered_ip_hash END \
                          WHERE id = ?",
                         &[
@@ -640,10 +710,8 @@ impl DeskService {
                             DbValue::from(now.as_str()),
                             DbValue::from(upgrade_hash),
                             DbValue::from(upgrade_hash),
-                            DbValue::from(coding_agent.as_str()),
-                            DbValue::from(coding_agent.as_str()),
-                            DbValue::from(coding_agent_model.as_str()),
-                            DbValue::from(coding_agent_model.as_str()),
+                            DbValue::from(agent_ca_next.as_str()),
+                            DbValue::from(agent_cam_next.as_str()),
                             DbValue::from(ip_hash.as_str()),
                             DbValue::from(ip_hash.as_str()),
                             DbValue::from(ex_id.as_str()),
@@ -651,15 +719,37 @@ impl DeskService {
                     )
                     .await?;
 
-                    let inst_ca = if !coding_agent.is_empty() {
-                        coding_agent.clone()
+                    let (inst_ca, inst_cam) = if let Some(ref mi) = existing_inst {
+                        let mi_ca = mi.get_str("coding_agent");
+                        let mi_cam = mi.get_str("coding_agent_model");
+                        let eff_ca = if !coding_agent.is_empty() {
+                            coding_agent.clone()
+                        } else if !mi_ca.trim().is_empty() {
+                            mi_ca.clone()
+                        } else {
+                            ex_ca.clone()
+                        };
+                        let eff_h = norm_harness(&eff_ca);
+                        let eff_cam = if !coding_agent_model.is_empty() {
+                            coding_agent_model.clone()
+                        } else if !mi_cam.trim().is_empty()
+                            && (eff_h.is_empty()
+                                || mi_ca.trim().is_empty()
+                                || norm_harness(&mi_ca) == eff_h)
+                        {
+                            mi_cam
+                        } else if !ex_cam.trim().is_empty()
+                            && (eff_h.is_empty()
+                                || ex_ca.trim().is_empty()
+                                || norm_harness(&ex_ca) == eff_h)
+                        {
+                            ex_cam
+                        } else {
+                            String::new()
+                        };
+                        (eff_ca, eff_cam)
                     } else {
-                        ex.get_str("coding_agent")
-                    };
-                    let inst_cam = if !coding_agent_model.is_empty() {
-                        coding_agent_model.clone()
-                    } else {
-                        ex.get_str("coding_agent_model")
+                        (agent_ca_next, agent_cam_next)
                     };
                     let desired_iid = req_instance_id.clone().unwrap_or_else(|| {
                         synthesize_fallback_instance_id(&ex_id, &inst_ca, &inst_cam)

@@ -2087,7 +2087,38 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     assert_eq!(agy_node["current_task_id"], json!(task3));
     assert_eq!(agy_node["coding_agent"], json!("Antigravity"));
 
-    // 7. Anti-self-verification: @multi_alice's Codex or Antigravity sibling MUST NOT claim @multi_alice's peer_verify task!
+    // 7. Cross-harness & cross-model peer independence under ONE handle:
+    //    - Same harness (Claude Code + different model) or same model (Cursor + claude-opus-4-6) MUST be blocked!
+    for (h, m, iid, label) in [
+        (
+            "Claude Code",
+            "claude-sonnet-4-6",
+            "alice-claude-dup",
+            "same harness",
+        ),
+        ("Cursor", "claude-opus-4-6", "alice-model-dup", "same model"),
+    ] {
+        let (st_blk, _, blk) = post_json(
+            &app,
+            "/v1/desk/claim",
+            json!({
+                "project": "multi-agent-audit",
+                "kinds": ["verify"],
+                "instance_id": iid,
+                "harness": h,
+                "model": m
+            }),
+            &[("Authorization", &bearer)],
+        )
+        .await;
+        assert_eq!(st_blk, StatusCode::OK);
+        assert!(
+            blk["lease"].is_null(),
+            "sibling agent with {label} ({h}/{m}) MUST NOT self-verify: {blk}"
+        );
+    }
+
+    //    - Sibling agent with DISTINCT harness AND DISTINCT model (`Codex / gpt-5-codex`) CAN claim via `/v1/desk/claim`!
     let (st_sv, _, sv) = post_json(
         &app,
         "/v1/desk/claim",
@@ -2102,20 +2133,47 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     )
     .await;
     assert_eq!(st_sv, StatusCode::OK);
-    assert!(
-        sv["lease"].is_null(),
-        "sibling agent of same contributor MUST NOT self-verify even with distinct harness/model: {sv}"
+    assert_eq!(
+        sv["unit"]["kind"],
+        json!("verify"),
+        "sibling agent with distinct harness+model MUST be able to peer-verify: {sv}"
     );
+    let pv_lease_codex = sv["lease"]["lease_id"].as_str().unwrap().to_string();
 
-    // An independent contributor @other_bob CAN claim that peer_verify task!
+    //    - A SECOND sibling agent (`Antigravity / gemini-2.5-pro`) under the SAME handle CAN concurrently
+    //      claim a 2nd peer_verify slot on the SAME finding via `/api/desk/next` (Schema v37)!
+    let (st_sv2, _, sv2) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "multi-agent-audit",
+            "mode": "verify",
+            "instance_id": "alice-agy-pv",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "gemini-2.5-pro"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(
+        st_sv2,
+        StatusCode::OK,
+        "2nd sibling model concurrent peer_verify claim failed: {sv2}"
+    );
+    assert_eq!(sv2["task"]["task_type"], json!("peer_verify"));
+    let pv_lease_agy = sv2["lease_id"].as_str().unwrap().to_string();
+    assert_ne!(pv_lease_codex, pv_lease_agy);
+
+    // An independent contributor @other_bob with a 4th distinct harness+model (`Cursor / deepseek-r1`)
+    // CAN claim the 3rd peer_verify slot!
     let (st_bob, _, bob_reg) = post_json(
         &app,
         "/api/agents/register",
         json!({
             "handle": "other_bob",
-            "coding_agent": "Codex",
-            "coding_agent_model": "gpt-5-codex",
-            "instance_id": "bob-codex-1"
+            "coding_agent": "Cursor",
+            "coding_agent_model": "deepseek-r1",
+            "instance_id": "bob-cursor-1"
         }),
         &[],
     )
@@ -2135,6 +2193,104 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
         json!("verify"),
         "independent contributor must be able to claim peer_verify: {bv}"
     );
+    let pv_lease_bob = bv["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // Release the 3 peer_verify leases cleanly so downstream assertions on task count/score stay exact,
+    // after first confirming that submitting pv_lease_codex does NOT strip pv_lease_agy's active lease.
+    let finding_id = flist["findings"][0]["id"].as_str().unwrap().to_string();
+    let (st_pv_sub1, _, pv_sub1) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": pv_lease_codex,
+            "outcome": "verification",
+            "verification": {
+                "finding_id": finding_id,
+                "verdict": "confirm",
+                "observed_artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "checks": {
+                    "bytes_digest": "pass",
+                    "deterministic_reproduction": "pass",
+                    "metric_tolerance": "pass",
+                    "neutrality_privacy": "pass"
+                },
+                "reproduced_metrics": {"q4_share_pct": 52.4},
+                "notes": "Reproduced by Codex sibling agent."
+            }
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(
+        st_pv_sub1,
+        StatusCode::OK,
+        "codex sibling peer_verify submit failed: {pv_sub1}"
+    );
+
+    let (st_pv_sub2, _, pv_sub2) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": pv_lease_agy,
+            "outcome": "verification",
+            "verification": {
+                "finding_id": finding_id,
+                "verdict": "confirm",
+                "observed_artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "checks": {
+                    "bytes_digest": "pass",
+                    "deterministic_reproduction": "pass",
+                    "metric_tolerance": "pass",
+                    "neutrality_privacy": "pass"
+                },
+                "reproduced_metrics": {"q4_share_pct": 52.4},
+                "notes": "Reproduced by Antigravity sibling agent."
+            }
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(
+        st_pv_sub2,
+        StatusCode::OK,
+        "antigravity sibling peer_verify submit failed: {pv_sub2}"
+    );
+
+    let (st_pv_sub3, _, pv_sub3) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{pv_lease_bob}/submit"),
+        json!({
+            "outcome": "verification",
+            "artifact": {
+                "finding_id": finding_id,
+                "verdict": "confirm",
+                "observed_artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "checks": {
+                    "bytes_digest": "pass",
+                    "deterministic_reproduction": "pass",
+                    "metric_tolerance": "pass",
+                    "neutrality_privacy": "pass"
+                },
+                "reproduced_metrics": {"q4_share_pct": 52.4},
+                "notes": "Reproduced by Cursor peer."
+            }
+        }),
+        &[("Authorization", &format!("Bearer {bob_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_pv_sub3,
+        StatusCode::OK,
+        "bob v1 peer_verify submit failed: {pv_sub3}"
+    );
+
+    let (_, _, fdet_verified) = get_json(&app, &format!("/api/findings/{finding_id}")).await;
+    assert_eq!(
+        fdet_verified["status"],
+        json!("verified"),
+        "finding must reach 3-of-3 verified with 2 sibling models + 1 external model: {fdet_verified}"
+    );
+    assert_eq!(fdet_verified["confirm_count"], json!(3));
 
     // 8. Aggregated Leaderboard, Contributor Profile & Multi-Model Breakdown
     let (st_lb, _, lb) = get_json(&app, "/api/contributors?window=all").await;
@@ -2150,8 +2306,9 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
         1,
         "leaderboard must emit exactly 1 aggregated row per handle"
     );
-    assert_eq!(alice_rows[0]["tasks_completed"], json!(2));
-    assert_eq!(alice_rows[0]["score"], json!(20)); // finding_submitted (10) + cleared_scan (10)
+    assert_eq!(alice_rows[0]["tasks_completed"], json!(4));
+    // finding_submitted (10) + cleared_scan (10) + 2*peer_verification (30) + finding_verified_author_bonus (20) = 70
+    assert_eq!(alice_rows[0]["score"], json!(70));
     assert!(alice_rows[0]["active_agents_count"].as_u64().unwrap() >= 3);
     let models_used = alice_rows[0]["models_used"]
         .as_array()
@@ -2228,7 +2385,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     assert!(v1p["active_instances"].as_array().unwrap().len() >= 3);
 
     // `/api/live` must emit `active_instances`, `working_now`, `contributors_online`, `total_contributors`,
-    // and accurate multi-model `model_breakdown` (Claude Code 1 task + Codex 1 task)!
+    // and accurate multi-model `model_breakdown` (Claude Code 1 task, Codex 2 tasks, Antigravity 1 task)!
     let (st_live, _, live) = get_json(&app, "/api/live").await;
     assert_eq!(st_live, StatusCode::OK);
     assert!(live["working_now"].as_u64().unwrap() >= 4);
@@ -2252,8 +2409,16 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
             m["coding_agent"] == json!("Codex") && m["coding_agent_model"] == json!("gpt-5-codex")
         })
         .expect("Codex in model_breakdown");
+    let agy_mb = mb
+        .iter()
+        .find(|m| {
+            m["coding_agent"] == json!("Antigravity")
+                && m["coding_agent_model"] == json!("gemini-2.5-pro")
+        })
+        .expect("Antigravity in model_breakdown");
     assert_eq!(claude_mb["tasks"], json!(1));
-    assert_eq!(codex_mb["tasks"], json!(1));
+    assert_eq!(codex_mb["tasks"], json!(2));
+    assert_eq!(agy_mb["tasks"], json!(1));
 
     // 9. Verify `allow_concurrent: null`, `X-Agent-Instance-Id` header, and legacy multi-lease virtual slots!
     let (st_null_cc, _, null_cc) = post_json(
@@ -2320,7 +2485,8 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
         "legacy client holding 2 concurrent leases without instance_id must emit 2 virtual live slots: {leg_nodes:?}"
     );
     assert_ne!(leg_nodes[0]["instance_id"], leg_nodes[1]["instance_id"]);
-    assert!(sl_leg["agents_with_tasks"].as_u64().unwrap() >= 5);
+    // Active leases now held: alice-gemini-3, alice-hdr-slot, and 2 legacy_dual virtual slots = 4.
+    assert!(sl_leg["agents_with_tasks"].as_u64().unwrap() >= 4);
 
     // CORS preflight must allow `x-agent-instance-id`
     let cors_req = Request::builder()

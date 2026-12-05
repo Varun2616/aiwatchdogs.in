@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 36;
+pub const LATEST_SCHEMA_VERSION: i64 = 37;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -556,7 +556,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug ON tasks(mission_slug);
 CREATE INDEX IF NOT EXISTS idx_tasks_target_finding ON tasks(target_finding_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_source_release_task_id ON tasks(source_release_task_id) WHERE source_release_task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_available_at ON tasks(status, available_at);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding ON tasks(target_finding_id, claimed_by_handle) WHERE status = 'claimed' AND target_finding_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_claim_request ON tasks(claimed_by_agent_id, claim_request_id) WHERE status = 'claimed' AND claim_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
 CREATE INDEX IF NOT EXISTS idx_findings_mission ON findings(mission_slug);
@@ -900,14 +899,35 @@ impl Database {
             let now_v36 = utc_now_iso();
             apply_v36_release_items_hygiene_migration(&mut tx, &now_v36).await?;
         }
+        // v37 idempotent migration: allow sibling AI agents (distinct harness/model/instance_id)
+        // under the same contributor handle to hold concurrent peer_verify leases on the same
+        // finding without hitting the legacy handle-only `uq_tasks_active_claim_finding` index.
+        let already_v37 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 37 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v37 {
+            tx.execute("DROP INDEX IF EXISTS uq_tasks_active_claim_finding", &[])
+                .await?;
+        }
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding_v37 \
+             ON tasks(target_finding_id, claimed_by_handle, instance_id) \
+             WHERE status = 'claimed' AND target_finding_id IS NOT NULL AND instance_id IS NOT NULL",
+            &[],
+        )
+        .await?;
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v36_release_items_manual_only_and_protocol_hygiene"),
-                DbValue::from("rust-schema-v36"),
+                DbValue::from("v37_same_handle_multi_agent_peer_verify_index"),
+                DbValue::from("rust-schema-v37"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1767,7 +1787,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 36);
+        assert_eq!(LATEST_SCHEMA_VERSION, 37);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -1993,8 +2013,8 @@ mod tests {
 
         let db = Database::open(Some(&db_path), None, false, false)
             .await
-            .expect("upgrade v35 -> v36");
-        assert_eq!(db.schema_version().await, 36);
+            .expect("upgrade v35 -> v37");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
 
         let read = db.read().await;
         for rid in ["rel-rbi-hist", "rel-rbi-orphan"] {
@@ -2038,5 +2058,82 @@ mod tests {
             assert_eq!(row.get_str("handle_cooldowns_json"), "{}");
             assert_eq!(row.get_opt_str("available_at"), None);
         }
+    }
+
+    #[tokio::test]
+    async fn v36_to_v37_migration_replaces_active_claim_finding_index_for_same_handle_multi_agent()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v36.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 37;
+                 DROP INDEX IF EXISTS uq_tasks_active_claim_finding_v37;
+                 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding
+                   ON tasks(target_finding_id, claimed_by_handle)
+                   WHERE status = 'claimed' AND target_finding_id IS NOT NULL;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v37', 'v37-proj', 'V37 Test', 'desc', 'budget', 'M1', 'Union of India', 'Ministry', '2026-12-05T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, joined_at, last_heartbeat_at)
+                   VALUES ('agt-v37', 'piyushbodaa', 'Piyush', 'rule-engine', 'deterministic-v1', 'hmac:v37', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z');",
+            )
+            .expect("seed v36 schema");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v36 -> v37");
+        assert_eq!(db.schema_version().await, 37);
+
+        // Idempotent re-bootstrap succeeds cleanly
+        db.bootstrap_schema().await.expect("idempotent v37");
+
+        // Verify PostgreSQL SQL translation succeeds for both DDL statements
+        assert!(
+            translate_sql_for_postgres("DROP INDEX IF EXISTS uq_tasks_active_claim_finding")
+                .is_some()
+        );
+        assert!(translate_sql_for_postgres(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding_v37 \
+             ON tasks(target_finding_id, claimed_by_handle, instance_id) \
+             WHERE status = 'claimed' AND target_finding_id IS NOT NULL AND instance_id IS NOT NULL"
+        )
+        .is_some());
+
+        // Two distinct instances under the SAME handle CAN concurrently hold claimed peer_verify tasks for one finding
+        let mut tx = db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, claimed_by_agent_id, claimed_by_handle, lease_id, instance_id, created_at, updated_at) \
+             VALUES ('tsk-pv-1', 'mis-v37', 'v37-proj', 'M1', 'peer_verify', 'PV 1', 'inst', 'fnd-shared', 'claimed', 'agt-v37', 'piyushbodaa', 'lse-1', 'inst-claude-1', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[],
+        )
+        .await
+        .expect("insert first peer_verify claim");
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, claimed_by_agent_id, claimed_by_handle, lease_id, instance_id, created_at, updated_at) \
+             VALUES ('tsk-pv-2', 'mis-v37', 'v37-proj', 'M1', 'peer_verify', 'PV 2', 'inst', 'fnd-shared', 'claimed', 'agt-v37', 'piyushbodaa', 'lse-2', 'inst-grok-2', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[],
+        )
+        .await
+        .expect("insert second concurrent sibling peer_verify claim under same handle");
+        // Same instance_id claiming a second peer_verify slot on the same finding MUST still be rejected!
+        let dup_err = tx
+            .execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, claimed_by_agent_id, claimed_by_handle, lease_id, instance_id, created_at, updated_at) \
+                 VALUES ('tsk-pv-3', 'mis-v37', 'v37-proj', 'M1', 'peer_verify', 'PV 3', 'inst', 'fnd-shared', 'claimed', 'agt-v37', 'piyushbodaa', 'lse-3', 'inst-claude-1', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+                &[],
+            )
+            .await;
+        assert!(
+            dup_err.is_err(),
+            "same instance_id must not hold two concurrent peer_verify leases on the same finding"
+        );
+        tx.commit().await.expect("commit");
     }
 }

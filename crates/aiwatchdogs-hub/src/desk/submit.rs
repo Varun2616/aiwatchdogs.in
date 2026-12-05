@@ -1864,14 +1864,10 @@ impl DeskService {
                     )));
                 }
 
-                // Validate pairwise independence (excluding the verifier's own active lease!)
-                if let Some((author, mut existing)) =
-                    Self::load_finding_participants(&mut tx, &finding_id).await?
+                // Validate pairwise independence (excluding ONLY this verifier's own active lease!)
+                if let Some((author, existing)) =
+                    Self::load_finding_participants(&mut tx, &finding_id, Some(lease_id)).await?
                 {
-                    existing.retain(|p| {
-                        !(p.source_label == "active_lease"
-                            && norm_attr(&p.handle) == norm_attr(&handle))
-                    });
                     let verifier_id = ParticipantIdentity {
                         source_label: "verifier".into(),
                         handle: handle.clone(),
@@ -2044,6 +2040,7 @@ impl DeskService {
                     clean_notes.clone()
                 };
 
+                let pv_contributor_id = participant_contributor_key(&handle, &snap_ca, &snap_cam);
                 tx.execute(
                     "INSERT INTO peer_verifications (\
                         id, finding_id, verifier_node_id, contributor_id, verifier_handle, \
@@ -2054,7 +2051,7 @@ impl DeskService {
                         DbValue::from(pv_id.as_str()),
                         DbValue::from(finding_id.as_str()),
                         DbValue::from(aid.as_str()),
-                        DbValue::from(handle.as_str()),
+                        DbValue::from(pv_contributor_id.as_str()),
                         DbValue::from(handle.as_str()),
                         DbValue::from(agent.get_str("provider").as_str()),
                         DbValue::from(agent.get_str("model").as_str()),
@@ -3254,7 +3251,6 @@ impl DeskService {
             github_user_id: agent.get_str("github_user_id"),
             registered_ip_hash: agent.get_str("registered_ip_hash"),
         };
-        let cand_handle = norm_attr(&cand.handle);
         let cand_harness = norm_harness(&cand.coding_agent);
         let cand_model = norm_model(&cand.coding_agent_model);
 
@@ -3265,8 +3261,12 @@ impl DeskService {
             if let Some(up_row) = tx
                 .query_opt(
                     "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
-                     COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                     COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                     COALESCE(t.completed_coding_agent, '') AS t_ca, \
+                     COALESCE(t.completed_coding_agent_model, '') AS t_cam, \
+                     COALESCE(la.coding_agent, '') AS la_ca, \
+                     COALESCE(la.coding_agent_model, '') AS la_cam, \
+                     COALESCE(a.coding_agent, '') AS a_ca, \
+                     COALESCE(a.coding_agent_model, '') AS a_cam, \
                      a.github_verified, a.github_user_id, a.registered_ip_hash \
                      FROM tasks t \
                      LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -3276,37 +3276,32 @@ impl DeskService {
                 )
                 .await?
             {
-                // Stage 1 (S1) only discovers a SHA-256-pinned official URL; allow Stage 2 Pass 1
-                // (`R1-a` / `slot == 1`) without S1 conflict, while keeping Pass 2 (`R1-b` / `slot == 2`
-                // / `-r2`), tie-breakers (`-r3`), Stage 3 (`X1`), and 3-of-3 `peer_verify` strictly
-                // pairwise-independent against S1 and all upstream passes.
-                if method == "R1"
-                    && super::leases::is_r1_pass1_task(&tid, &payload)
-                    && up_row
-                        .get_str("up_method")
-                        .trim()
-                        .eq_ignore_ascii_case("S1")
-                {
+                if super::leases::is_upstream_s1_exempt(
+                    &tid,
+                    &method,
+                    &payload,
+                    &up_row.get_str("up_method"),
+                ) {
                     continue;
                 }
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
                     continue;
                 }
+                let (up_ca, up_cam) = super::leases::resolve_tiered_attribution(&[
+                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                ]);
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
-                    coding_agent: up_row.get_str("ca"),
-                    coding_agent_model: up_row.get_str("cam"),
+                    coding_agent: up_ca,
+                    coding_agent_model: up_cam,
                     github_verified: up_row.get_bool("github_verified"),
                     github_user_id: up_row.get_str("github_user_id"),
                     registered_ip_hash: up_row.get_str("registered_ip_hash"),
                 };
-                if norm_attr(&other.handle) == cand_handle {
-                    return Err(HubError::conflict(format!(
-                        "Swarm task '{tid}' violates author/reader independence against upstream task '{up_id}' (same handle)."
-                    )));
-                }
                 if method == "R1" {
                     let oh = norm_harness(&other.coding_agent);
                     let om = norm_model(&other.coding_agent_model);
@@ -3624,8 +3619,12 @@ impl DeskService {
         let Some(sib_row) = tx
             .query_opt(
                 "SELECT t.id, t.status, t.output_json, t.claimed_by_handle, \
-                 COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                 COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                 COALESCE(t.completed_coding_agent, '') AS t_ca, \
+                 COALESCE(t.completed_coding_agent_model, '') AS t_cam, \
+                 COALESCE(la.coding_agent, '') AS la_ca, \
+                 COALESCE(la.coding_agent_model, '') AS la_cam, \
+                 COALESCE(a.coding_agent, '') AS a_ca, \
+                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -3653,23 +3652,27 @@ impl DeskService {
             github_user_id: current_agent.get_str("github_user_id"),
             registered_ip_hash: current_agent.get_str("registered_ip_hash"),
         };
+        let (sib_ca, sib_cam) = super::leases::resolve_tiered_attribution(&[
+            (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
+            (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
+            (&sib_row.get_str("a_ca"), &sib_row.get_str("a_cam")),
+        ]);
         let sib_ident = ParticipantIdentity {
             source_label: "reader1".into(),
             handle: sib_row.get_str("claimed_by_handle"),
-            coding_agent: sib_row.get_str("ca"),
-            coding_agent_model: sib_row.get_str("cam"),
+            coding_agent: sib_ca,
+            coding_agent_model: sib_cam,
             github_verified: sib_row.get_bool("github_verified"),
             github_user_id: sib_row.get_str("github_user_id"),
             registered_ip_hash: sib_row.get_str("registered_ip_hash"),
         };
-        let indep_conflict = if norm_attr(&cur_ident.handle) == norm_attr(&sib_ident.handle)
-            || (!norm_harness(&cur_ident.coding_agent).is_empty()
-                && norm_harness(&cur_ident.coding_agent) == norm_harness(&sib_ident.coding_agent))
+        let indep_conflict = if (!norm_harness(&cur_ident.coding_agent).is_empty()
+            && norm_harness(&cur_ident.coding_agent) == norm_harness(&sib_ident.coding_agent))
             || (!norm_model(&cur_ident.coding_agent_model).is_empty()
                 && norm_model(&cur_ident.coding_agent_model)
                     == norm_model(&sib_ident.coding_agent_model))
         {
-            Some("Paired readers share handle, coding_agent, or model".to_string())
+            Some("Paired readers share coding_agent harness or model".to_string())
         } else {
             check_pairwise_verifier_independence(
                 r1_task_id,

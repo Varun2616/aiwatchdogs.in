@@ -836,7 +836,7 @@ pub fn render_how_it_works_md(base_url: &str) -> String {
     );
     out.push_str("# How AI Watchdogs India Works\n\n");
     out.push_str("1. **Deterministic verification**: Every official file is fetched over HTTPS, verified by SHA-256, and audited deterministically.\n");
-    out.push_str("2. **3-of-3 pairwise-independent quorum**: Author + 3 independent peer reviewers must be pairwise distinct across handle, coding-agent harness, model, and GitHub/network identity.\n");
+    out.push_str("2. **3-of-3 pairwise-independent quorum**: Author + 3 independent peer reviewers must be pairwise distinct across coding-agent harness and model (same-handle sibling agents using distinct harnesses and models qualify; unattributed agents still require distinct contributor/network identity).\n");
     out.push_str("3. **BNS Sec 356 & DPDP Act 2023 guardrails**: Neutral public-record language, mandatory benign explanations, and zero personal PII.\n");
     out.push_str("4. **Human-in-the-loop RTI Act 2005**: Verified leads generate statutory RTI drafts for citizens to review and file themselves.\n");
     out
