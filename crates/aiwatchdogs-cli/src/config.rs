@@ -2101,26 +2101,120 @@ pub fn find_saved_config_and_path(
     Ok(saved.map(|c| (c, resolved_path)))
 }
 
-/// Find the best existing saved credential for `hub_url` when joining without `--handle`, so
+/// Outcome of searching saved local credentials for a Hub when `--handle` is omitted.
+#[derive(Debug, Clone)]
+pub enum SavedHubProfileMatch {
+    /// Unambiguous saved profile (matched authoritative GitHub handle, or the sole canonical
+    /// contributor profile saved on this machine for this Hub).
+    Found(Box<AgentConfig>, Option<PathBuf>),
+    /// Multiple distinct contributor profiles exist for this Hub and no authoritative GitHub
+    /// handle was detected — refuse silent cross-profile token pickup and require `--handle`.
+    Ambiguous(Vec<String>),
+    /// No saved profile found for this Hub.
+    None,
+}
+
+/// Securely read a `crowdsourcecompute` JSON token file with the exact same `O_NOFOLLOW`,
+/// regular-file, Unix owner-uid, and strict `0600` (no group/other bits) fail-closed checks
+/// enforced by [`load_config`].
+fn read_csc_token_json_secure(path: &Path) -> Option<serde_json::Value> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = open_file_read_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = require_current_process_uid().ok()?;
+        if meta.uid() != uid {
+            return None;
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let mut raw = String::new();
+    file.take(65_536).read_to_string(&mut raw).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    if v.is_object() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn csc_candidate_hub_keys(hub_url: &str, target_origin: &str) -> Vec<String> {
+    let mut raw_variants: Vec<String> = Vec::new();
+    let mut push_uniq = |s: String| {
+        if !s.is_empty() && !raw_variants.contains(&s) {
+            raw_variants.push(s);
+        }
+    };
+    push_uniq(target_origin.to_string());
+    let trimmed = hub_url.trim().trim_end_matches('/');
+    push_uniq(trimmed.to_string());
+    push_uniq(trimmed.to_ascii_lowercase());
+    if target_origin == "https://aiwatchdogs.in" {
+        push_uniq("https://www.aiwatchdogs.in".to_string());
+    }
+    let mut keys = Vec::new();
+    for src in raw_variants {
+        let mut hasher = Sha256::new();
+        hasher.update(src.as_bytes());
+        let key = hex::encode(hasher.finalize())[..12].to_string();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+fn csc_token_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home_dir_live() {
+        let primary = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("crowdsourcecompute")
+            .join("tokens");
+        dirs.push(primary);
+    }
+    dirs.push(env::temp_dir().join("crowdsourcecompute-tokens"));
+    dirs
+}
+
+/// Find an unambiguous existing saved credential for `hub_url` when joining without `--handle`, so
 /// launching a second AI coding agent (Antigravity, Claude Code, Codex, Muse Code, Cursor, ...)
-/// on the same machine ALWAYS reuses the contributor's single existing profile instead of minting
-/// a hyphenated duplicate (`piyush-bodaa`) or random fallback handle.
+/// on the same machine reuses the contributor's single existing profile instead of minting a
+/// hyphenated duplicate (`piyush-bodaa`) or random fallback handle — while NEVER silently picking
+/// across distinct contributors on a shared machine.
 ///
 /// Priority:
 /// 1. Saved `aiwatchdogs` config matching `authoritative_gh` (exact or separator-folded canonical key)
 ///    bound to `hub_url` with a non-empty token.
-/// 2. Best saved `aiwatchdogs` config bound to `hub_url` with a non-empty token (preferring
-///    non-fallback, non-numeric-clone handles, then most recently modified).
-/// 3. Cross-CLI saved `crowdsourcecompute` default token (`~/.config/crowdsourcecompute/tokens/<hub_key>-default.json`)
-///    for `hub_url`, if present and valid.
+/// 2. If `authoritative_gh` is `None`:
+///    - If 2+ distinct canonical handles exist on disk for `hub_url` -> `SavedHubProfileMatch::Ambiguous`
+///      (fail closed; never pick another contributor's token silently).
+///    - If all saved profiles for `hub_url` share ONE canonical key -> return the cleanest profile.
+/// 3. Cross-CLI reuse: securely read `crowdsourcecompute` token (`<hub_key>-<gh>.json` /
+///    `<hub_key>-default.json`) with owner-uid + `0600` + `O_NOFOLLOW` + hub-origin validation.
 pub fn find_best_saved_config_for_hub(
     hub_url: &str,
     authoritative_gh: Option<&str>,
-) -> Option<(AgentConfig, Option<PathBuf>)> {
+) -> SavedHubProfileMatch {
     let target_origin = normalize_hub_origin(hub_url);
     if target_origin.is_empty() {
-        return None;
+        return SavedHubProfileMatch::None;
     }
+    let auth_clean = authoritative_gh.map(|g| clean_handle(Some(g)));
     let auth_canon = authoritative_gh
         .map(aiwatchdogs_core::canonical_handle_key)
         .filter(|s| !s.is_empty());
@@ -2167,56 +2261,132 @@ pub fn find_best_saved_config_for_hub(
             .cloned()
             .collect();
         gh_matches.sort_by(|a, b| {
-            let a_exact = authoritative_gh.is_some_and(|g| clean_handle(Some(&a.0.handle)) == g);
-            let b_exact = authoritative_gh.is_some_and(|g| clean_handle(Some(&b.0.handle)) == g);
+            let a_exact = auth_clean
+                .as_deref()
+                .is_some_and(|g| clean_handle(Some(&a.0.handle)) == g);
+            let b_exact = auth_clean
+                .as_deref()
+                .is_some_and(|g| clean_handle(Some(&b.0.handle)) == g);
             b_exact.cmp(&a_exact).then_with(|| b.2.cmp(&a.2))
         });
         if let Some((cfg, path, _)) = gh_matches.into_iter().next() {
-            return Some((cfg, Some(path)));
+            return SavedHubProfileMatch::Found(Box::new(cfg), Some(path));
         }
     }
 
-    // 2. If no authoritative GitHub handle was detected (e.g. sandbox without `gh`), pick the
-    //    cleanest existing saved profile for this hub instead of creating a new one.
+    // 2. No authoritative GitHub handle (e.g. sandbox without `gh`):
+    //    Reuse ONLY if every hub-scoped saved config belongs to ONE canonical contributor key.
+    //    If 2+ distinct contributor profiles exist on disk, refuse silently picking one!
     if auth_canon.is_none() && !matched.is_empty() {
+        let distinct_canon: std::collections::BTreeSet<String> = matched
+            .iter()
+            .map(|(c, _, _)| aiwatchdogs_core::canonical_handle_key(&c.handle))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if distinct_canon.len() > 1 {
+            let distinct_handles: Vec<String> = matched
+                .iter()
+                .map(|(c, _, _)| clean_handle(Some(&c.handle)))
+                .filter(|h| !h.is_empty())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return SavedHubProfileMatch::Ambiguous(distinct_handles);
+        }
         matched.sort_by(|a, b| {
-            let score = |h: &str| -> (u8, u8, u8) {
+            let score = |h: &str| -> (u8, u8, u8, u8) {
                 let clean = clean_handle(Some(h));
                 let not_generic = u8::from(!aiwatchdogs_core::is_generic_agent_handle(&clean));
                 let not_fallback = u8::from(!crate::identity::is_fallback_handle(&clean));
                 let not_num_clone = u8::from(!clean.rsplit_once('-').is_some_and(|(_, tail)| {
                     !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
                 }));
-                (not_generic, not_fallback, not_num_clone)
+                let no_sep = u8::from(!clean.contains('-') && !clean.contains('_'));
+                (not_generic, not_fallback, not_num_clone, no_sep)
             };
             score(&b.0.handle)
                 .cmp(&score(&a.0.handle))
                 .then_with(|| b.2.cmp(&a.2))
         });
         if let Some((cfg, path, _)) = matched.into_iter().next() {
-            return Some((cfg, Some(path)));
+            return SavedHubProfileMatch::Found(Box::new(cfg), Some(path));
         }
     }
 
-    // 3. Cross-CLI reuse: check saved `crowdsourcecompute` default token for the exact same hub
-    //    (`~/.config/crowdsourcecompute/tokens/<sha256(hub)[..12]>-default.json`).
-    let mut hasher = Sha256::new();
-    hasher.update(target_origin.as_bytes());
-    let hub_key = &hex::encode(hasher.finalize())[..12];
-    if let Some(home) = home_dir_live() {
-        let csc_dir = env::var("XDG_CONFIG_HOME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("crowdsourcecompute")
-            .join("tokens");
-        let csc_default = csc_dir.join(format!("{hub_key}-default.json"));
-        if let Ok(f) = open_file_read_nofollow(&csc_default) {
-            let mut raw = String::new();
-            let _ = f.take(65_536).read_to_string(&mut raw);
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    // 3. Cross-CLI reuse: securely probe `crowdsourcecompute` token files for this hub
+    //    (matching both normalized origin and legacy raw hub URL keys, handle-scoped then default).
+    let hub_keys = csc_candidate_hub_keys(hub_url, &target_origin);
+    if auth_canon.is_none() {
+        let mut csc_canon_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut csc_handles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for csc_dir in csc_token_dirs() {
+            let Ok(entries) = fs::read_dir(&csc_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.ends_with(".json") {
+                    continue;
+                }
+                if !hub_keys.iter().any(|k| fname.starts_with(&format!("{k}-"))) {
+                    continue;
+                }
+                let Some(v) = read_csc_token_json_secure(&path) else {
+                    continue;
+                };
+                let csc_h = clean_handle(v.get("handle").and_then(|x| x.as_str()));
+                let csc_tok = v
+                    .get("api_token")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !csc_h.is_empty() && !csc_tok.is_empty() {
+                    let ck = aiwatchdogs_core::canonical_handle_key(&csc_h);
+                    if !ck.is_empty() {
+                        csc_canon_keys.insert(ck);
+                        csc_handles.insert(csc_h);
+                    }
+                }
+            }
+        }
+        if csc_canon_keys.len() > 1 {
+            return SavedHubProfileMatch::Ambiguous(csc_handles.into_iter().collect());
+        }
+    }
+    for csc_dir in csc_token_dirs() {
+        for hub_key in &hub_keys {
+            let mut filenames: Vec<String> = Vec::new();
+            if let Some(ref gh) = auth_clean {
+                if !gh.is_empty() {
+                    filenames.push(format!("{hub_key}-{gh}.json"));
+                }
+            }
+            filenames.push(format!("{hub_key}-default.json"));
+            for fname in filenames {
+                let path = csc_dir.join(fname);
+                let Some(v) = read_csc_token_json_secure(&path) else {
+                    continue;
+                };
+                // If CSC token embeds a hub_url or profile_url, validate its origin matches target_origin!
+                let embedded_hub = v
+                    .get("hub_url")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("profile_url").and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                if let Some(eh) = embedded_hub {
+                    let eh_origin = normalize_hub_origin(eh);
+                    // For profile_url (`https://hub/contributors/foo`), compare scheme + host + port prefix
+                    let origin_ok = eh_origin == target_origin
+                        || eh_origin.starts_with(&format!("{target_origin}/"));
+                    if !origin_ok {
+                        continue;
+                    }
+                }
                 let csc_h = clean_handle(v.get("handle").and_then(|x| x.as_str()));
                 let csc_tok = v
                     .get("api_token")
@@ -2230,14 +2400,14 @@ pub fn find_best_saved_config_for_hub(
                     if matches_auth {
                         let mut cfg = AgentConfig::new(csc_h, target_origin);
                         cfg.api_token = csc_tok.to_string();
-                        return Some((cfg, None));
+                        return SavedHubProfileMatch::Found(Box::new(cfg), None);
                     }
                 }
             }
         }
     }
 
-    None
+    SavedHubProfileMatch::None
 }
 
 // ============================================================================
@@ -3205,6 +3375,7 @@ mod tests {
 
     #[test]
     fn d49_env_spend_ledger_path_is_deterministic_per_token_and_hub() {
+        let _guard = crate::test_env::EnvGuard::set(&[]);
         let p1 = get_env_spend_ledger_path("https://aiwatchdogs.in", "alice", "tok_secret_1");
         let p2 = get_env_spend_ledger_path("https://www.aiwatchdogs.in/", "bob", "tok_secret_1");
         let p3 = get_env_spend_ledger_path("https://aiwatchdogs.in", "alice", "tok_secret_2");
@@ -3418,5 +3589,178 @@ mod tests {
             a, b,
             "generated instance IDs must be unique per process/call"
         );
+    }
+
+    #[test]
+    fn find_best_saved_config_for_hub_guards_ambiguity_prefers_canonical_and_secures_csc_import() {
+        let tmp = TempDir::new().expect("tmp");
+        let xdg = tmp.path().join("xdg");
+        let xdg_str = xdg.to_string_lossy().to_string();
+        let home_str = tmp.path().to_string_lossy().to_string();
+        let hub = "https://aiwatchdogs.in";
+
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", Some(&xdg_str)),
+            ("HOME", Some(&home_str)),
+            (ENV_CONFIG_PATH, None),
+            (ENV_HANDLE, None),
+            (ENV_API_TOKEN, None),
+        ]);
+
+        // 1. Single profile saved -> unambiguously reused
+        let mut p1 = AgentConfig::new("piyushbodaa", hub);
+        p1.api_token = "awd_tok_piyush_primary".to_string();
+        let p1_path = get_config_path_for_hub(None, Some("piyushbodaa"), Some(hub)).unwrap();
+        save_config(&p1, Some(&p1_path)).unwrap();
+        match find_best_saved_config_for_hub(hub, None) {
+            SavedHubProfileMatch::Found(cfg, _) => assert_eq!(cfg.handle, "piyushbodaa"),
+            other => panic!("expected Found(piyushbodaa), got {other:?}"),
+        }
+
+        // 2. Canonical separator sibling (`piyush-bodaa`) sharing the same canonical key ->
+        //    still unambiguous and prefers clean non-hyphenated `piyushbodaa`!
+        let mut p_sep = AgentConfig::new("piyush-bodaa", hub);
+        p_sep.api_token = "awd_tok_piyush_sep".to_string();
+        let p_sep_path = get_config_path_for_hub(None, Some("piyush-bodaa"), Some(hub)).unwrap();
+        save_config(&p_sep, Some(&p_sep_path)).unwrap();
+        match find_best_saved_config_for_hub(hub, None) {
+            SavedHubProfileMatch::Found(cfg, _) => assert_eq!(cfg.handle, "piyushbodaa"),
+            other => panic!("expected canonical Found(piyushbodaa), got {other:?}"),
+        }
+
+        // 3. Adding a genuinely distinct contributor (`bob`) on the same machine ->
+        //    MUST return Ambiguous when authoritative_gh is None (no silent cross-profile pickup!)
+        let mut p_bob = AgentConfig::new("bob", hub);
+        p_bob.api_token = "awd_tok_bob_123456".to_string();
+        let p_bob_path = get_config_path_for_hub(None, Some("bob"), Some(hub)).unwrap();
+        save_config(&p_bob, Some(&p_bob_path)).unwrap();
+        match find_best_saved_config_for_hub(hub, None) {
+            SavedHubProfileMatch::Ambiguous(handles) => {
+                assert!(handles.contains(&"bob".to_string()));
+                assert!(handles.contains(&"piyushbodaa".to_string()));
+            }
+            other => panic!("expected Ambiguous for multi-user machine, got {other:?}"),
+        }
+
+        // 4. Authoritative GitHub handle cleanly disambiguates!
+        match find_best_saved_config_for_hub(hub, Some("bob")) {
+            SavedHubProfileMatch::Found(cfg, _) => {
+                assert_eq!(cfg.handle, "bob");
+                assert_eq!(cfg.api_token, "awd_tok_bob_123456");
+            }
+            other => panic!("expected Found(bob) with authoritative GH, got {other:?}"),
+        }
+
+        // 5. Explicit AIWATCHDOGS_API_TOKEN env var MUST take precedence over saved token!
+        env::set_var(ENV_API_TOKEN, "awd_env_rotated_token");
+        assert_eq!(
+            resolve_reusable_token(Some(&p_bob), hub, "bob"),
+            "awd_env_rotated_token"
+        );
+        env::remove_var(ENV_API_TOKEN);
+
+        // 6. Secure cross-CLI crowdsourcecompute token import (0600 + nofollow + hub-origin check)
+        let _ = fs::remove_dir_all(get_agents_dir());
+        let csc_dir = xdg.join("crowdsourcecompute").join("tokens");
+        fs::create_dir_all(&csc_dir).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"https://www.aiwatchdogs.in");
+        let www_key = hex::encode(hasher.finalize())[..12].to_string();
+        let csc_path = csc_dir.join(format!("{www_key}-default.json"));
+
+        // 6a. Loose permissions (0644) MUST be rejected fail-closed on Unix
+        fs::write(
+            &csc_path,
+            r#"{"handle":"cscuser","api_token":"csc_tok_secret_123","hub_url":"https://www.aiwatchdogs.in"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&csc_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                matches!(
+                    find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+                    SavedHubProfileMatch::None
+                ),
+                "world/group-readable CSC token file must be rejected fail-closed"
+            );
+            fs::set_permissions(&csc_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // 6b. Proper 0600 CSC file written under `https://www.aiwatchdogs.in` MUST be found when
+        //     joining `https://aiwatchdogs.in`!
+        match find_best_saved_config_for_hub("https://aiwatchdogs.in", None) {
+            SavedHubProfileMatch::Found(cfg, _) => {
+                assert_eq!(cfg.handle, "cscuser");
+                assert_eq!(cfg.api_token, "csc_tok_secret_123");
+            }
+            other => panic!("expected Found(cscuser) via www hub key variant, got {other:?}"),
+        }
+
+        // 6c. Wrong embedded hub_url MUST be rejected!
+        fs::write(
+            &csc_path,
+            r#"{"handle":"cscuser","api_token":"csc_tok_secret_123","hub_url":"https://evil.example.org"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&csc_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            matches!(
+                find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+                SavedHubProfileMatch::None
+            ),
+            "CSC token with mismatched hub_url must be rejected"
+        );
+
+        // 6d. Symlink CSC token file MUST be rejected!
+        #[cfg(unix)]
+        {
+            let target_file = tmp.path().join("real_tok.json");
+            fs::write(
+                &target_file,
+                r#"{"handle":"symuser","api_token":"csc_sym_tok","hub_url":"https://aiwatchdogs.in"}"#,
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = fs::remove_file(&csc_path);
+            std::os::unix::fs::symlink(&target_file, &csc_path).unwrap();
+            assert!(
+                matches!(
+                    find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+                    SavedHubProfileMatch::None
+                ),
+                "symlink CSC token file must be rejected"
+            );
+            let _ = fs::remove_file(&csc_path);
+
+            // 6e. Multiple distinct CSC handle files without authoritative GH MUST return Ambiguous!
+            let csc_a = csc_dir.join(format!("{www_key}-alice.json"));
+            let csc_b = csc_dir.join(format!("{www_key}-bob.json"));
+            fs::write(
+                &csc_a,
+                r#"{"handle":"alice","api_token":"csc_a_tok","hub_url":"https://aiwatchdogs.in"}"#,
+            )
+            .unwrap();
+            fs::write(
+                &csc_b,
+                r#"{"handle":"bob","api_token":"csc_b_tok","hub_url":"https://aiwatchdogs.in"}"#,
+            )
+            .unwrap();
+            fs::set_permissions(&csc_a, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&csc_b, fs::Permissions::from_mode(0o600)).unwrap();
+            match find_best_saved_config_for_hub("https://aiwatchdogs.in", None) {
+                SavedHubProfileMatch::Ambiguous(handles) => {
+                    assert!(handles.contains(&"alice".to_string()));
+                    assert!(handles.contains(&"bob".to_string()));
+                }
+                other => panic!("expected Ambiguous for multi-user CSC dir, got {other:?}"),
+            }
+        }
     }
 }

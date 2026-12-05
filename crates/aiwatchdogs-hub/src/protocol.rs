@@ -984,6 +984,7 @@ async fn v1_register(
     if !is_reconnect
         && !raw_handle_in.is_empty()
         && (is_reserved_handle(&raw_handle_in) || is_generic_agent_handle(&raw_handle_in))
+        && !state.desk.handle_exists(&raw_handle_in).await
     {
         return protocol_json(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1118,6 +1119,10 @@ async fn v1_register(
 
     let effective_reconnected = is_reconnect
         || is_idem_retry
+        || reg
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("reconnected"))
         || reg
             .get("reconnected")
             .and_then(Value::as_bool)

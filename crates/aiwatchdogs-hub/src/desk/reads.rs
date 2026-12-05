@@ -645,7 +645,10 @@ impl DeskService {
             });
         }
 
-        // Assign stable 1-based `worker_index` and `active_instances_for_handle` per contributor handle
+        // Cap live slots per handle (prioritizing active tasks, then freshest heartbeat) so a
+        // single token spamming register with fake instance IDs cannot crowd out other contributors
+        // on the Live Swarm Viewer, while keeping full multi-agent visibility (up to 16 live nodes).
+        const MAX_LIVE_SLOTS_PER_HANDLE: usize = 16;
         let mut indices_by_handle: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, s) in slots.iter().enumerate() {
             indices_by_handle
@@ -653,8 +656,22 @@ impl DeskService {
                 .or_default()
                 .push(idx);
         }
+        let mut keep_mask = vec![false; slots.len()];
         for mut idxs in indices_by_handle.into_values() {
             idxs.sort_by(|&ia, &ib| {
+                let a = &slots[ia];
+                let b = &slots[ib];
+                a.current_task_id
+                    .is_none()
+                    .cmp(&b.current_task_id.is_none())
+                    .then_with(|| b.last_heartbeat_at.cmp(&a.last_heartbeat_at))
+                    .then_with(|| a.started_at.cmp(&b.started_at))
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+            });
+            let kept_len = idxs.len().min(MAX_LIVE_SLOTS_PER_HANDLE);
+            let kept = &mut idxs[..kept_len];
+            // Re-sort kept slots stably by active-first then start time for deterministic #1..#N indices.
+            kept.sort_by(|&ia, &ib| {
                 let a = &slots[ia];
                 let b = &slots[ib];
                 a.current_task_id
@@ -663,12 +680,19 @@ impl DeskService {
                     .then_with(|| a.started_at.cmp(&b.started_at))
                     .then_with(|| a.instance_id.cmp(&b.instance_id))
             });
-            let total_for_handle = idxs.len() as u32;
-            for (pos, idx) in idxs.into_iter().enumerate() {
+            let total_for_handle = kept.len() as u32;
+            for (pos, &idx) in kept.iter().enumerate() {
+                keep_mask[idx] = true;
                 slots[idx].worker_index = (pos + 1) as u32;
                 slots[idx].active_instances_for_handle = total_for_handle;
             }
         }
+        let mut slot_pos = 0usize;
+        slots.retain(|_| {
+            let keep = keep_mask[slot_pos];
+            slot_pos += 1;
+            keep
+        });
 
         // Sort globally: active tasks first, then freshest heartbeat, then handle + worker_index
         slots.sort_by(|a, b| {

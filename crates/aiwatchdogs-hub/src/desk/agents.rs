@@ -200,6 +200,23 @@ impl DeskService {
                 == aiwatchdogs_core::canonical_handle_key(&agent_h)
     }
 
+    /// Return `true` if `handle` already exists in the `agents` table (including legacy accounts).
+    pub async fn handle_exists(&self, handle: &str) -> bool {
+        let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        let read = self.db.read().await;
+        read.query_opt(
+            "SELECT 1 FROM agents WHERE handle = ? LIMIT 1",
+            &[DbValue::from(norm.as_str())],
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// Lookup an unrevoked agent by its high-entropy `Idempotency-Key` / `registration_key`
     /// (supports handleless protocol retries!).
     pub async fn lookup_agent_by_registration_key(
@@ -441,31 +458,33 @@ impl DeskService {
                 let not_revoked =
                     frow.get_opt_str("revoked_at").is_none() && frow.get_str("status") != "revoked";
                 if not_revoked && verify_token_digest(tok, &fhash) {
-                    if raw_handle.is_empty()
-                        || raw_handle == fh
-                        || aiwatchdogs_core::canonical_handle_key(&raw_handle)
-                            == aiwatchdogs_core::canonical_handle_key(&fh)
+                    if raw_handle.is_empty() || raw_handle == fh {
+                        token_matched_row = Some(frow);
+                    } else if aiwatchdogs_core::canonical_handle_key(&raw_handle)
+                        == aiwatchdogs_core::canonical_handle_key(&fh)
                     {
-                        // Avoid stealing a genuinely separate pre-existing row if raw_handle
-                        // already exists as its own handle.
-                        let exact_other_exists = !raw_handle.is_empty()
-                            && raw_handle != fh
-                            && tx
-                                .query_opt(
-                                    "SELECT 1 FROM agents WHERE handle = ? LIMIT 1",
-                                    &[DbValue::from(raw_handle.as_str())],
-                                )
-                                .await?
-                                .is_some();
-                        if !exact_other_exists {
-                            token_matched_row = Some(frow);
+                        // Canonical separator variant (`piyush-bodaa` for `piyushbodaa`):
+                        // ignore revoked siblings so dirty DBs never block valid reconnects,
+                        // and return 409 (never 401!) if a separate ACTIVE sibling owns `raw_handle`.
+                        let active_sibling = tx
+                            .query_opt(
+                                "SELECT 1 FROM agents WHERE handle = ? AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
+                                &[DbValue::from(raw_handle.as_str())],
+                            )
+                            .await?
+                            .is_some();
+                        if active_sibling {
+                            return Err(HubError::conflict(format!(
+                                "Presented API token belongs to active profile '@{fh}', while '@{raw_handle}' is a separate active account. Reuse '@{fh}' across all your AI agents."
+                            )));
                         }
+                        token_matched_row = Some(frow);
                     } else {
-                        // If raw_handle does NOT already exist as another account, refuse to mint
+                        // If raw_handle does NOT already exist as another active account, refuse to mint
                         // a duplicate profile while carrying a valid token for `@fh`.
                         let exact_other_exists = tx
                             .query_opt(
-                                "SELECT 1 FROM agents WHERE handle = ? LIMIT 1",
+                                "SELECT 1 FROM agents WHERE handle = ? AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
                                 &[DbValue::from(raw_handle.as_str())],
                             )
                             .await?
@@ -495,7 +514,7 @@ impl DeskService {
             // Pick a collision-free neutral handle inside the locked registration tx
             let mut chosen = String::new();
             for _ in 0..8 {
-                let cand = format!("civic-{}", rand_hex(3));
+                let cand = format!("civic-node-{}", rand_hex(4));
                 let exists = tx
                     .query_opt(
                         "SELECT 1 FROM agents WHERE handle = ? LIMIT 1",
@@ -509,7 +528,7 @@ impl DeskService {
                 }
             }
             if chosen.is_empty() {
-                format!("civic-{}", rand_hex(5))
+                format!("civic-node-{}", rand_hex(5))
             } else {
                 chosen
             }
@@ -541,9 +560,11 @@ impl DeskService {
                 )));
             }
             // Reject canonical separator-collapsed duplicates (`piyush-bodaa` vs `piyushbodaa`)
-            // so launching a second AI agent never splits one person across multiple leaderboard profiles.
+            // scoped to the SAME client network (`registered_ip_hash`): stops a contributor's 2nd
+            // AI agent from splitting their leaderboard profile without locking out genuinely
+            // different humans on GitHub (`@john-smith` vs `@johnsmith`) or enabling squatting.
             let canon_key = aiwatchdogs_core::canonical_handle_key(&resolved_handle);
-            if !canon_key.is_empty() {
+            if !canon_key.is_empty() && !ip_hash.is_empty() {
                 if tx.is_postgres() {
                     let lock_hex =
                         compute_sha256(format!("awd-canon-handle:{canon_key}").as_bytes());
@@ -554,14 +575,14 @@ impl DeskService {
                 }
                 if let Some(dup) = tx
                     .query_opt(
-                        "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
-                        &[DbValue::from(canon_key.as_str())],
+                        "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND status != 'revoked' AND revoked_at IS NULL AND registered_ip_hash = ? LIMIT 1",
+                        &[DbValue::from(canon_key.as_str()), DbValue::from(ip_hash.as_str())],
                     )
                     .await?
                 {
                     let dup_h = dup.get_str("handle");
                     return Err(HubError::conflict(format!(
-                        "Handle '{resolved_handle}' conflicts with existing profile '@{dup_h}'. Do not create separate handles per AI agent — reuse '@{dup_h}' and its saved token so all your agents credit one leaderboard profile."
+                        "Handle '{resolved_handle}' conflicts with existing profile '@{dup_h}' on this network. Do not create separate handles per AI agent — reuse '@{dup_h}' and its saved token so all your agents credit one leaderboard profile."
                     )));
                 }
             }

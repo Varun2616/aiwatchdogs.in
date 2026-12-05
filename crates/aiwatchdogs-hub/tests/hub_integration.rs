@@ -2359,3 +2359,135 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn v1_register_unified_identity_empty_reconnect_stale_401_and_legacy_ai_handle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = HubConfig {
+        db_path: Some(tmp.path().join("unified_v1.db")),
+        database_url: None,
+        projects_dir: None,
+        web_dist: None,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: false,
+    };
+    let (app, state) = create_hub(cfg).await.expect("create_hub");
+
+    // 1. Register primary profile via `/v1/agents/register`
+    let (st1, _, b1) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "piyushbodaa",
+            "agent": {"harness": "Antigravity", "model": "Gemini 4 Neon", "version": "1.0"}
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "initial v1 register: {b1}");
+    let tok = b1["api_token"].as_str().unwrap().to_string();
+    let auth_hdr = format!("Bearer {tok}");
+
+    // 2. Empty-handle (`--auto-handle`) reconnect with valid Bearer token MUST return HTTP 200
+    //    with `reconnected: true` and canonical handle `piyushbodaa`!
+    let (st2, _, b2) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "",
+            "agent": {"harness": "Codex", "model": "GPT-6", "version": "1.0"},
+            "instance_id": "v1-codex-slot"
+        }),
+        &[("Authorization", &auth_hdr)],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "empty-handle v1 reconnect: {b2}");
+    assert_eq!(b2["handle"], json!("piyushbodaa"));
+    assert_eq!(b2["reconnected"], json!(true));
+
+    // 3. Stale/invalid Bearer token with empty handle MUST return HTTP 401 (never mint ghost profile!)
+    let (st_stale, _, b_stale) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "",
+            "agent": {"harness": "Codex", "model": "GPT-6", "version": "1.0"}
+        }),
+        &[("Authorization", "Bearer awd_stale_invalid_v1_token")],
+    )
+    .await;
+    assert_eq!(
+        st_stale,
+        StatusCode::UNAUTHORIZED,
+        "stale token + empty handle must 401: {b_stale}"
+    );
+
+    // 4. Net-new AI-agent-named handle MUST fail with HTTP 422
+    let (st_ai, _, b_ai) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "civic-claude-code-9999",
+            "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6", "version": "1.0"}
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_ai,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "net-new AI handle must 422: {b_ai}"
+    );
+
+    // 5. Existing legacy pre-v1.3 AI-named handle (`civic-claude-code-ba4a`):
+    //    - Valid token reconnects cleanly with HTTP 200
+    //    - Wrong token returns HTTP 401 (NOT 422!)
+    let legacy_tok = "awd_v1_legacy_ai_handle_tok_0123456789";
+    let legacy_hash = aiwatchdogs_core::compute_token_digest(legacy_tok).unwrap();
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, mode, region, capabilities_json, coding_agent, coding_agent_model, api_token_hash, status, joined_at, last_heartbeat_at) \
+             VALUES ('ag-v1-legacy', 'civic-claude-code-ba4a', 'civic-claude-code-ba4a', 'rule-engine', 'crowdsourcecompute-v1', 'auto', 'IN', '[]', 'Claude Code', 'claude-sonnet-4-6', ?, 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            &[aiwatchdogs_hub::db::DbValue::from(legacy_hash.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let leg_auth = format!("Bearer {legacy_tok}");
+    let (st_leg_ok, _, b_leg_ok) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "civic-claude-code-ba4a",
+            "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6", "version": "1.0"}
+        }),
+        &[("Authorization", &leg_auth)],
+    )
+    .await;
+    assert_eq!(
+        st_leg_ok,
+        StatusCode::OK,
+        "legacy AI handle valid reconnect: {b_leg_ok}"
+    );
+    assert_eq!(b_leg_ok["reconnected"], json!(true));
+
+    let (st_leg_bad, _, b_leg_bad) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "civic-claude-code-ba4a",
+            "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6", "version": "1.0"}
+        }),
+        &[("Authorization", "Bearer awd_wrong_legacy_token_000")],
+    )
+    .await;
+    assert_eq!(
+        st_leg_bad,
+        StatusCode::UNAUTHORIZED,
+        "legacy AI handle wrong token must 401 (not 422): {b_leg_bad}"
+    );
+}

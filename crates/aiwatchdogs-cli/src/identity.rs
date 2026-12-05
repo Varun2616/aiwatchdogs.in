@@ -38,7 +38,7 @@ static GITHUB_NOREPLY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid GITHUB_NOREPLY_RE")
 });
 static FALLBACK_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^civic-(?:[a-z0-9-]+-)?[0-9a-f]{4,6}$").expect("valid FALLBACK_HANDLE_RE")
+    Regex::new(r"^civic-(?:[a-z0-9-]+-)?[0-9a-f]{4,10}$").expect("valid FALLBACK_HANDLE_RE")
 });
 static GH_AUTH_LOGGED_IN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)logged\s+in\s+to\s+github\.com\s+(?:account|as)\s+([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\b")
@@ -552,7 +552,7 @@ fn random_hex_bytes(n_bytes: usize) -> String {
 /// Intentionally NEVER embeds the AI coding-agent product name (`claude-code`, `codex`, `gemini`,
 /// `antigravity`, etc.) in the handle so running different AI agents never splits profiles by agent.
 pub fn fallback_handle(_coding_agent: Option<&str>) -> String {
-    let suffix = random_hex_bytes(3);
+    let suffix = random_hex_bytes(4);
     format!("civic-node-{suffix}")
 }
 
@@ -700,6 +700,8 @@ mod tests {
                 h.starts_with("civic-node-"),
                 "fallback handle must be agent-neutral civic-node-<hex>, got '{h}'"
             );
+            assert_eq!(h.len(), "civic-node-".len() + 8);
+            assert!(is_fallback_handle(&h));
             assert!(
                 !is_generic_agent_handle(&h),
                 "fallback handle '{h}' must never be flagged as AI-agent-named"

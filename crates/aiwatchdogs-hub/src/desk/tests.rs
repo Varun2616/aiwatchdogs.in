@@ -7516,9 +7516,11 @@ async fn unified_single_handle_blocks_ai_named_and_separator_duplicates_and_show
         "civic-gemini-53d9",
         "civic-antigravity-b3a4",
         "civic-ss-claude",
-        "piyush-claude",
+        "civic-devin-dead",
+        "piyush-claude-code",
         "piyush-codex-2",
         "piyush-muse-code",
+        "claude-code-user",
         "codex-2",
     ] {
         let err = desk
@@ -7712,4 +7714,169 @@ async fn unified_single_handle_blocks_ai_named_and_separator_duplicates_and_show
         "Leaderboard must show ONLY ONE unified contributor profile across all 3 AI agents: {lb}"
     );
     assert_eq!(rows[0]["handle"], json!("piyushbodaa"));
+
+    // 8. Different humans on DIFFERENT networks (`johnsmith` vs `john-smith`) MUST BOTH be allowed
+    //    (never lock out distinct GitHub accounts or allow separator squatting!).
+    let js1 = desk
+        .register_agent(
+            &json!({
+                "handle": "johnsmith",
+                "provider": "rule-engine",
+                "coding_agent": "Antigravity",
+                "coding_agent_model": "Gemini 4 Neon",
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.30.1.10",
+        )
+        .await
+        .expect("register johnsmith");
+    let js1_tok = js1["api_token"].as_str().unwrap().to_string();
+    let js2 = desk
+        .register_agent(
+            &json!({
+                "handle": "john-smith",
+                "provider": "rule-engine",
+                "coding_agent": "Codex",
+                "coding_agent_model": "GPT-6",
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.30.2.20",
+        )
+        .await
+        .expect("distinct person john-smith on different IP must succeed");
+    assert_eq!(js2["handle"], json!("john-smith"));
+
+    // 9. Presenting `johnsmith`'s valid token with ACTIVE separator sibling `john-smith`
+    //    MUST return 409 Conflict (never 401 Unauthorized!).
+    let active_sib_err = desk
+        .register_agent(
+            &json!({
+                "handle": "john-smith",
+                "provider": "rule-engine",
+                "coding_agent": "Codex",
+                "coding_agent_model": "GPT-6",
+            }),
+            "https://aiwatchdogs.in",
+            Some(&js1_tok),
+            None,
+            "10.30.1.10",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(active_sib_err.status.as_u16(), 409);
+
+    // 10. Once legacy sibling `john-smith` is revoked, presenting `johnsmith`'s valid token
+    //     with `john-smith` reconnects cleanly to active `@johnsmith`!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agents SET status = 'revoked', revoked_at = '2026-12-01T00:00:00Z' WHERE handle = 'john-smith'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let rev_sib_ok = desk
+        .register_agent(
+            &json!({
+                "handle": "john-smith",
+                "provider": "rule-engine",
+                "coding_agent": "Codex",
+                "coding_agent_model": "GPT-6",
+            }),
+            "https://aiwatchdogs.in",
+            Some(&js1_tok),
+            None,
+            "10.30.1.10",
+        )
+        .await
+        .expect("revoked separator sibling must not block valid token reconnect");
+    assert_eq!(rev_sib_ok["handle"], json!("johnsmith"));
+    assert_eq!(rev_sib_ok["status"], json!("reconnected"));
+
+    // 11. Legacy pre-v1.3 AI-named handle (`civic-claude-code-ba4a`) MUST still be able to
+    //     reconnect with its valid token and get 401 (not 422) on wrong token!
+    let legacy_tok = "awd_legacy_tok_for_civic_claude_0123456789";
+    let legacy_hash = compute_token_digest(legacy_tok).unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, mode, region, capabilities_json, coding_agent, coding_agent_model, api_token_hash, status, joined_at, last_heartbeat_at) \
+             VALUES ('ag-legacy-1', 'civic-claude-code-ba4a', 'civic-claude-code-ba4a', 'rule-engine', 'deterministic-cpu-v1', 'auto', 'IN', '[]', 'Claude Code', 'claude-sonnet-4-6', ?, 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            &[DbValue::from(legacy_hash.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let leg_reconn = desk
+        .register_agent(
+            &json!({
+                "handle": "civic-claude-code-ba4a",
+                "provider": "rule-engine",
+                "coding_agent": "Claude Code",
+                "coding_agent_model": "claude-sonnet-4-6",
+            }),
+            "https://aiwatchdogs.in",
+            Some(legacy_tok),
+            None,
+            "10.30.3.30",
+        )
+        .await
+        .expect("legacy AI-named handle with valid token must still reconnect");
+    assert_eq!(leg_reconn["handle"], json!("civic-claude-code-ba4a"));
+    assert_eq!(leg_reconn["status"], json!("reconnected"));
+
+    let leg_wrong = desk
+        .register_agent(
+            &json!({
+                "handle": "civic-claude-code-ba4a",
+                "provider": "rule-engine",
+                "coding_agent": "Claude Code",
+                "coding_agent_model": "claude-sonnet-4-6",
+            }),
+            "https://aiwatchdogs.in",
+            Some("awd_wrong_token_0000000000"),
+            None,
+            "10.30.3.30",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(leg_wrong.status.as_u16(), 401);
+
+    // 12. Per-handle Live Swarm Viewer cap (16 slots max) stops one token spamming fake instance IDs.
+    for i in 0..20 {
+        desk.register_agent(
+            &json!({
+                "handle": "",
+                "allow_autogenerated_handle": true,
+                "provider": "rule-engine",
+                "coding_agent": "Codex",
+                "coding_agent_model": "GPT-6",
+                "instance_id": format!("spam-inst-{i:02}"),
+            }),
+            "https://aiwatchdogs.in",
+            Some(&tok),
+            None,
+            "10.30.0.1",
+        )
+        .await
+        .expect("reconnect instance");
+    }
+    let capped_live = desk.get_swarm_live().await.unwrap();
+    let piyush_live_cnt = capped_live["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["handle"] == json!("piyushbodaa"))
+        .count();
+    assert_eq!(
+        piyush_live_cnt, 16,
+        "live swarm slots per handle must be capped at 16"
+    );
 }

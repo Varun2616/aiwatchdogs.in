@@ -72,33 +72,19 @@ pub const GENERIC_AGENT_HANDLES: &[&str] = &[
     "rule-engine",
 ];
 
-/// Unambiguous AI coding-agent / LLM product tokens used to reject compound handles like
-/// `civic-claude-code-ba4a`, `civic-codex-a4cf5e`, `piyush-claude`, or `codex-2` without
-/// false-positiving on real human usernames.
-const UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
-    "claude",
+/// Strictly unambiguous AI coding-agent / LLM brand single tokens (never ordinary English
+/// words or human names) used for Pattern B (`codex-2`, `codex-bot`) and Pattern C
+/// (`piyush-codex`, `piyush-antigravity`) without false positives on real human usernames.
+const STRICT_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
     "claudecode",
     "codex",
-    "cursor",
-    "gemini",
     "antigravity",
-    "copilot",
-    "windsurf",
     "opencode",
-    "cline",
-    "hermes",
-    "aider",
     "chatgpt",
     "openai",
     "anthropic",
     "deepseek",
     "qwen",
-    "grok",
-    "perplexity",
-    "sonnet",
-    "opus",
-    "haiku",
-    "gpt",
     "musecode",
     "kilocode",
     "roocode",
@@ -106,9 +92,34 @@ const UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
     "crowdsourcecompute",
 ];
 
+/// Broader AI-product tokens checked ONLY under explicit auto-fallback prefixes (`civic-*`,
+/// `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`) so auto-generated handles like
+/// `civic-claude-code-ba4a`, `civic-gemini-53d9`, `civic-cursor-91a2`, `civic-devin-dead`
+/// are rejected while real names (`john-hermes`, `magnum-opus`, `claude-dev`, `claude-42`,
+/// `mike-cursor`, `basho-haiku`, `max-sonnet`, `dave-claude`, `john-gpt`) are allowed.
+const FALLBACK_PREFIX_AI_TOKENS: &[&str] = &[
+    "claude",
+    "gemini",
+    "cursor",
+    "copilot",
+    "windsurf",
+    "cline",
+    "hermes",
+    "aider",
+    "grok",
+    "perplexity",
+    "gpt",
+    "devin",
+    "kiro",
+    "amp",
+    "agy",
+];
+
 const UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS: &[&str] = &[
     "claude-code",
+    "claude-agent",
     "codex-cli",
+    "openai-codex",
     "gemini-cli",
     "github-copilot",
     "hermes-agent",
@@ -125,8 +136,8 @@ const AI_HANDLE_FALLBACK_PREFIXES: &[&str] =
     &["civic", "agent", "bot", "ai", "swarm", "worker", "node"];
 
 const AI_HANDLE_GENERIC_SUFFIXES: &[&str] = &[
-    "cli", "agent", "bot", "worker", "node", "pro", "flash", "mini", "max", "code", "ai", "dev",
-    "run", "runner", "swarm", "audit", "auditor", "reader", "verifier", "checker",
+    "cli", "agent", "bot", "worker", "node", "user", "pro", "flash", "mini", "max", "code", "ai",
+    "dev", "run", "runner", "swarm", "audit", "auditor", "reader", "verifier", "checker",
 ];
 
 /// Canonical task release reasons for which the Hub excludes/cools down the releasing
@@ -252,8 +263,12 @@ fn is_numeric_or_hex_suffix(tok: &str) -> bool {
         && tok.bytes().any(|b| b.is_ascii_digit())
 }
 
-fn is_unambiguous_ai_token(tok: &str) -> bool {
-    UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS.contains(&tok)
+fn is_strict_ai_token(tok: &str) -> bool {
+    STRICT_AI_AGENT_SINGLE_TOKENS.contains(&tok)
+}
+
+fn is_fallback_prefix_ai_token(tok: &str) -> bool {
+    STRICT_AI_AGENT_SINGLE_TOKENS.contains(&tok) || FALLBACK_PREFIX_AI_TOKENS.contains(&tok)
 }
 
 fn is_unambiguous_ai_pair(a: &str, b: &str) -> bool {
@@ -262,7 +277,7 @@ fn is_unambiguous_ai_pair(a: &str, b: &str) -> bool {
 }
 
 /// Return `true` if `handle` is an AI-agent-derived compound handle (`civic-claude-code-ba4a`,
-/// `civic-codex-a4cf5e`, `civic-gemini-53d9`, `piyush-claude`, `codex-2`, etc.).
+/// `civic-codex-a4cf5e`, `civic-gemini-53d9`, `piyush-codex`, `claude-code-2`, etc.).
 /// One contributor must keep one personal/GitHub handle across all AI coding agents they run.
 pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
     let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
@@ -275,10 +290,10 @@ pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
     }
 
     // Pattern A: auto-fallback prefix (`civic-*`, `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`)
-    // containing an unambiguous AI agent token anywhere in the remaining segments.
+    // containing a coding-agent token or pair anywhere in the remaining segments.
     if AI_HANDLE_FALLBACK_PREFIXES.contains(&tokens[0]) {
         for i in 1..tokens.len() {
-            if is_unambiguous_ai_token(tokens[i]) {
+            if is_fallback_prefix_ai_token(tokens[i]) {
                 return true;
             }
             if i + 1 < tokens.len() && is_unambiguous_ai_pair(tokens[i], tokens[i + 1]) {
@@ -287,10 +302,11 @@ pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
         }
     }
 
-    // Pattern B: leading AI agent token/pair followed only by digits/hex or generic agent role suffixes.
+    // Pattern B: leading unambiguous AI coding-agent pair (`claude-code-*`, `gemini-cli-*`) or
+    // strict brand token (`codex-*`, `antigravity-*`) followed by digits/hex or agent role suffixes.
     let rest_after_lead = if is_unambiguous_ai_pair(tokens[0], tokens[1]) {
         Some(&tokens[2..])
-    } else if is_unambiguous_ai_token(tokens[0]) {
+    } else if is_strict_ai_token(tokens[0]) {
         Some(&tokens[1..])
     } else {
         None
@@ -307,13 +323,14 @@ pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
         }
     }
 
-    // Pattern C: `<person>-<ai-agent>` (optionally followed by a short numeric/hex suffix).
+    // Pattern C: `<person>-<strict-ai-agent>` or `<person>-<ai-agent-pair>`
+    // (optionally followed by a short numeric/hex suffix). Never blocks ambiguous human names/words.
     let mut end = tokens.len();
     while end > 1 && is_numeric_or_hex_suffix(tokens[end - 1]) {
         end -= 1;
     }
     if end >= 2 {
-        if is_unambiguous_ai_token(tokens[end - 1]) {
+        if is_strict_ai_token(tokens[end - 1]) {
             return true;
         }
         if end >= 3 && is_unambiguous_ai_pair(tokens[end - 2], tokens[end - 1]) {
@@ -395,26 +412,68 @@ mod tests {
 
     #[test]
     fn generic_agent_handles_match_collapsed_and_separator_variants() {
-        assert!(is_generic_agent_handle("claude-code"));
-        assert!(is_generic_agent_handle("claude_code"));
-        assert!(is_generic_agent_handle("ClaudeCode"));
-        assert!(is_generic_agent_handle("github_copilot"));
-        assert!(is_generic_agent_handle("rule_engine"));
-        assert!(is_generic_agent_handle("devin"));
-        assert!(is_generic_agent_handle("civic-claude-code-ba4a"));
-        assert!(is_generic_agent_handle("civic-codex-a4cf5e"));
-        assert!(is_generic_agent_handle("civic-gemini-53d9"));
-        assert!(is_generic_agent_handle("civic-antigravity-b3a4"));
-        assert!(is_generic_agent_handle("civic-ss-claude"));
-        assert!(is_generic_agent_handle("piyush-claude"));
-        assert!(is_generic_agent_handle("piyush-codex-2"));
-        assert!(is_generic_agent_handle("piyush-muse-code"));
-        assert!(is_generic_agent_handle("codex-2"));
-        assert!(!is_generic_agent_handle("piyush_audit"));
-        assert!(!is_generic_agent_handle("piyushbodaa"));
-        assert!(!is_generic_agent_handle("civic-node-a1b2"));
-        assert!(!is_generic_agent_handle("dabeeruhlaq12-cell"));
-        assert!(!is_generic_agent_handle("jules-smith"));
+        for bad in [
+            "claude-code",
+            "claude_code",
+            "ClaudeCode",
+            "github_copilot",
+            "rule_engine",
+            "devin",
+            "civic-claude-code-ba4a",
+            "civic-codex-a4cf5e",
+            "civic-gemini-53d9",
+            "civic-antigravity-b3a4",
+            "civic-ss-claude",
+            "civic-devin-dead",
+            "civic-kiro-1234",
+            "civic-agy-4a2b",
+            "piyush-claude-code",
+            "piyush-codex",
+            "piyush-codex-2",
+            "piyush-antigravity",
+            "piyush-muse-code",
+            "piyush-gemini-cli",
+            "claude-code-2",
+            "claude-code-user",
+            "codex-2",
+            "codex-bot",
+        ] {
+            assert!(
+                is_generic_agent_handle(bad),
+                "expected generic/AI-agent handle rejection for '{bad}'"
+            );
+        }
+        for ok in [
+            "piyush_audit",
+            "piyushbodaa",
+            "civic-node-a1b2c3d4",
+            "amber-falcon-4f1a",
+            "dabeeruhlaq12-cell",
+            "mothilal-m",
+            "jules-smith",
+            "claude-smith",
+            "john-hermes",
+            "magnum-opus",
+            "claude-dev",
+            "claude-42",
+            "mike-cursor",
+            "basho-haiku",
+            "max-sonnet",
+            "dave-claude",
+            "john-gpt",
+            "amy-opus",
+            "alex-cursor",
+            "cursor-dev",
+            "haiku-reader",
+            "windsurf-pro",
+            "cline-dev",
+            "perplexity-ai",
+        ] {
+            assert!(
+                !is_generic_agent_handle(ok),
+                "real/neutral handle '{ok}' must NOT be flagged"
+            );
+        }
         assert_eq!(canonical_handle_key("piyush-bodaa"), "piyushbodaa");
     }
 
