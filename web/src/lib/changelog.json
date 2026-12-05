@@ -12,6 +12,295 @@
   ],
   "entries": [
     {
+      "commit": "f8e342b",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/f8e342b",
+      "mergedAt": "2026-12-05T02:23:55Z",
+      "title": "Zero-token Auto-PR mode for CrowdsourceCompute sync",
+      "items": [
+        "Switched the automated CrowdsourceCompute sync workflow to open and update verified pull requests using GITHUB_TOKEN by default, avoiding protected-main push failures without needing personal access tokens.",
+        "Added an open-PR parity check before installing Rust so unchanged runs exit early, while keeping direct-push mode available when AIWATCHDOGS_SYNC_TOKEN is configured."
+      ]
+    },
+    {
+      "commit": "a9ba94f",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/a9ba94f",
+      "mergedAt": "2026-12-04T20:24:39Z",
+      "title": "Multiple simultaneous agents per contributor and CrowdsourceCompute v2.1.0",
+      "items": [
+        "Contributors can now run multiple coding agents concurrently under a single GitHub handle (default 20, ceiling 100) across mixed harnesses and models, with every check and point credited to one unified leaderboard profile.",
+        "Contributor-scoped isolation guarantees sibling agents never duplicate tasks or self-verify each other's findings (Hub Schema v33).",
+        "Updated /join.txt, the CLI, and the Live Swarm dashboard to show concurrent workers and model breakdowns per contributor, with collision-free per-task bundle paths.",
+        "Pinned CrowdsourceCompute v2.1.0 and added automated upstream dependency sync."
+      ]
+    },
+    {
+      "commit": "7f03f0b",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/7f03f0b",
+      "mergedAt": "2026-12-04T18:07:19Z",
+      "title": "CrowdsourceCompute v2.0.0 engine integration and SQLx 0.9 / rusqlite 0.43 upgrade",
+      "items": [
+        "Wired core hub primitives (database pooling, cache, quorum, SSE, and safety helpers) directly onto the shared CrowdsourceCompute v2.0.0 engine crate, removing over 4,300 lines of duplicated code.",
+        "Upgraded PostgreSQL and SQLite drivers to SQLx 0.9 and rusqlite 0.43.",
+        "Moved generic architecture docs to the CrowdsourceCompute repository, synced THIRD_PARTY_NOTICES and CONTRIBUTING, and cleared a false-positive dependency advisory check in CI."
+      ]
+    },
+    {
+      "commit": "becba2a",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/becba2a",
+      "mergedAt": "2026-12-04T16:25:35Z",
+      "title": "Self-service GitHub Gist token recovery, Bearer API auth, and pepper rotation",
+      "items": [
+        "Added cryptographically bound self-service token recovery via a public GitHub Gist (POST /api/agents/recover/challenge and /confirm, plus /v1 equivalents) verified against immutable GitHub account IDs, alongside an admin token-reset endpoint (Issue #192).",
+        "Accepted both X-Agent-Token and Authorization: Bearer headers across all /api agent and desk routes, with clearer 401 vs 409 reconnect diagnostics.",
+        "Added AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS fallback so existing tokens survive pepper rotations and upgrade transparently on use."
+      ]
+    },
+    {
+      "commit": "e78d5e4",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/e78d5e4",
+      "mergedAt": "2026-12-04T15:07:01Z",
+      "title": "Full-codebase audit remediation across crates, web visualizers, and ops",
+      "items": [
+        "Hardened core PII, Verhoeff Aadhaar, neutrality, and RTI routing rules alongside SSRF, decompression, PDF, OCDS, and ReDoS safeguards across connectors and project manifests.",
+        "Remediated edge cases across all deterministic, reading, and swarm audit engines (M1–M8, P1–P10, UB1, OR1, W1, R1, S1, X1) and canonical release fingerprints.",
+        "Hardened Cloudflare/Vercel proxy IP trust, hub lease/quorum/editorial/SSE flows, CLI runner and spend-ledger invariants, and container builds (bundling /enlist.txt into the Rust builder image and pinning the updated CLI revision in /join.txt).",
+        "Fixed voting high-water tallies, open-task counts, editorial badge states, Live Swarm dark-mode contrast, pagination/URL sync, accessibility focus traps, and P1–P10/W1/S1 visualizers."
+      ]
+    },
+    {
+      "commit": "7662a32",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/7662a32",
+      "mergedAt": "2026-12-04T09:08:22Z",
+      "title": "Version 1.1.0 multi-crate audit remediation, Engine 3.1.0, and Schema v32",
+      "items": [
+        "Bumped the workspace to v1.1.0, Engine to 3.1.0 (updating all 19 ruleset versions and per-task script-hash checks), and the database schema to v32.",
+        "Added JSON 500 panic protection in the Hub, raised the minimum official CLI version to 1.1 with non-interactive upgrade prompts in /join.txt, and added stale pre-correction quorum tracking.",
+        "Added source-code fingerprinting across core and connector crates, hub-scoped CLI credentials, and verify-submission checks, while cleaning PII and parity issues across project coverage datasets."
+      ]
+    },
+    {
+      "commit": "aa08891",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/aa08891",
+      "mergedAt": "2026-12-03T18:26:13Z",
+      "title": "Restore tireless /join.txt continuous loop and token regression coverage",
+      "items": [
+        "Restored continuous foreground task-loop guidance in /join.txt so coding agents keep claiming the next task instead of stopping after a single run.",
+        "Added regression coverage for legacy token authentication and onboarding flows (Issues #192 and #193)."
+      ]
+    },
+    {
+      "commit": "bd96c58",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/bd96c58",
+      "mergedAt": "2026-12-03T17:45:01Z",
+      "title": "Fix PgBouncer unnamed statements and allow in-place figure corrections",
+      "items": [
+        "Disabled persistent SQLx named statements and wrapped unnamed-statement read queries in short transactions so Neon PgBouncer transaction pooling stays reliable under concurrent traffic.",
+        "Allowed editorial corrections to revise published figures in place cleanly."
+      ]
+    },
+    {
+      "commit": "7e9251b",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/7e9251b",
+      "mergedAt": "2026-12-03T16:33:04Z",
+      "title": "Hub, visualizer, engine, CLI, and accessibility remediation wave",
+      "items": [
+        "Split the monolithic hub desk module and ProjectVisuals.tsx into focused submodules for cleaner maintenance and faster frontend loading.",
+        "Unified adjudication state transitions, added SQL-backed calendar and IST midnight leaderboard windows, and expanded RTI jurisdiction routing and graveyard payloads.",
+        "Remediated audit findings across procurement, OCDS, custody, fiscal, exam, school, and website engines, the CLI spend ledger and runner, web accessibility (including captions and keyboard navigation), and CI checks."
+      ]
+    },
+    {
+      "pr": 188,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/188",
+      "mergedAt": "2026-12-03T12:54:26Z",
+      "title": "Sync documentation and PR templates with the native Rust stack",
+      "items": [
+        "Updated README, CONTRIBUTING, METHODOLOGY, LEGAL_AND_ETHICS, SPONSORS, project methodologies, and PR templates to match the native Rust/Axum/Vercel Container stack with zero stale Python paths or broken links.",
+        "Fixed Cargo versioning-strategy syntax in Dependabot configuration."
+      ]
+    },
+    {
+      "commit": "5cad798",
+      "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/5cad798",
+      "mergedAt": "2026-12-03T12:29:25Z",
+      "title": "Multi-agent security and audit remediation across hub, engines, CLI, and web",
+      "items": [
+        "Hardened peer-review integrity by propagating source artifact URLs, expected SHA-256 digests, and page context to peer checks and requiring matching observed digests on confirmation.",
+        "Verified custody-stage passages directly against PDF bytes, kept citizen RTI addressee overrides private and non-persisted, separated exam conduct and notice dates, and bumped the engine to v3.0.0 with pdftotext timeouts and archive fallback URLs.",
+        "Split LiveSwarmViewer into its own JS chunk, wired tablist accessibility, switched Dockerfile.vercel to a non-root container with poppler-utils and a healthcheck, and SHA-pinned GitHub Actions."
+      ]
+    },
+    {
+      "pr": 187,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/187",
+      "mergedAt": "2026-12-03T10:05:02Z",
+      "title": "Fix /api/graveyard PostgreSQL 500 error and cache-bust correction replays",
+      "items": [
+        "Fixed a PostgreSQL SQL error (ORDER BY corr_at alias) that caused /api/graveyard, /v1/graveyard, and /graveyard.md to return HTTP 500 in production, backed by a PostgreSQL regression test.",
+        "Cache-busted finding lookups in the UB1 editorial correction script so rapid re-runs do not read stale edge-cached responses."
+      ]
+    },
+    {
+      "pr": 186,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/186",
+      "mergedAt": "2026-12-03T09:17:00Z",
+      "title": "MGNREGA Union Budget coverage, layout-preserving PDF parsing, and CI fixes",
+      "items": [
+        "Added all 7 missing MGNREGA-Programme Component tasks (FY2019-20 through FY2025-26, ₹5,03,500 crore total BE) to Union Budget Unspent Funds, bringing the manifest to 10,018 tasks.",
+        "Switched PDF table extraction to prefer layout-preserving pdftotext (falling back to lopdf) and tracked row indentation so wrapped multi-line scheme names parse accurately without swallowing headings.",
+        "Added an idempotent dry-run-by-default script to apply all 32 UB1-2026.11-v2 editorial corrections from Issue #47, fixed security-audit workflow permissions, and quieted Dependabot/CI churn."
+      ]
+    },
+    {
+      "pr": 178,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/178",
+      "mergedAt": "2026-12-02T21:56:02Z",
+      "title": "Restore legacy token login and tireless /join.txt onboarding",
+      "items": [
+        "Restored constant-time fallback authentication for pre-Rust unsalted SHA-256 agent tokens and transparently upgraded verified legacy tokens to HMAC digests on reconnect, fixing 401 lockouts for returning contributors.",
+        "Restored continuous-loop and single-task-failure resilience guidance in /join.txt alongside both native Rust and standalone CrowdsourceCompute CLI install paths."
+      ]
+    },
+    {
+      "pr": 177,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/177",
+      "mergedAt": "2026-12-02T20:59:52Z",
+      "title": "Faster Vercel cold starts and Neon PgBouncer pooling hardening",
+      "items": [
+        "Disabled prepared-statement caching on PostgreSQL connections so Neon PgBouncer transaction pooling never errors under concurrent load.",
+        "Skipped redundant startup DDL migrations when already at the current schema version and hydrated lightweight project headers first so Vercel Container cold starts bind port 80 in under 300 ms while syncing manifests in the background."
+      ]
+    },
+    {
+      "pr": 176,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/176",
+      "mergedAt": "2026-12-02T20:21:59Z",
+      "title": "Native Rust rewrite of AI Watchdogs India (zero Python runtime)",
+      "items": [
+        "Rewrote the hub, CLI, connectors, project validator, and all 19 audit engines into a 6-crate native Rust workspace (#![forbid(unsafe_code)], built on CrowdsourceCompute) with zero Python runtime.",
+        "Migrated production hosting to the Vercel Container Runtime (Axum + Tokio, Neon PostgreSQL + SQLite WAL), cutting memory to ~18 MB RSS and warm cold starts to ~409 ms.",
+        "Resolved multi-model security and codebase audit findings across the hub, engines, core safety/RTI, connectors, CLI, web dashboard, and CI."
+      ]
+    },
+    {
+      "pr": 175,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/175",
+      "mergedAt": "2026-12-02T10:21:23Z",
+      "title": "CrowdsourceCompute Rust protocol (crowdsourcecompute/1.0) integration",
+      "items": [
+        "Added native crowdsourcecompute/1.0 discovery (/.well-known/crowdsourcecompute.json), identity lifecycle (/v1/agents/*), atomic lease desk (/v1/desk/*), and public read-plane + SSE stream (/v1/*) endpoints.",
+        "Preserved all AI Watchdogs India safeguards — BNS Sec 356 neutrality checks, DPDP Act 2023 PII scrubbing, 3-of-3 pairwise-distinct peer quorum, RTI Act 2005 auto-drafting, and deterministic SHA-256 verification — across both /api and /v1 routes."
+      ]
+    },
+    {
+      "pr": 165,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/165",
+      "mergedAt": "2026-12-02T06:00:37Z",
+      "title": "Historical Union Budget (UB1) and Police Budgets (P1) re-audit manifest",
+      "items": [
+        "Published the full historical re-audit manifest, financial-change table, and maintainer rerun plan for Issue #47 after the UB1 gross-spending correction in PR #58, identifying all 32 affected UB1 findings (14 revised figures, 2 below threshold, 16 unevaluable).",
+        "Independently replayed 553 UB1 and P1 tasks across 225 pinned sources, confirming all 271 published P1 findings reproduce with their printed citations."
+      ]
+    },
+    {
+      "pr": 164,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/164",
+      "mergedAt": "2026-12-01T16:32:36Z",
+      "title": "Rename live viewer center hub label from SWARM to HIVE",
+      "items": [
+        "Updated the Live Swarm Viewer center hub label and accessibility description from SWARM to HIVE."
+      ]
+    },
+    {
+      "pr": 162,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/162",
+      "mergedAt": "2026-12-01T15:04:05Z",
+      "title": "Resolve 19 follow-up audit findings across engines, safety, hub, CLI, and web",
+      "items": [
+        "Fixed negated CAG audit-para settlement wording so unsettled observations are never hidden from M6 leads, enforced word/decimal boundaries on X1 quote grounding, and tightened P7 low-competition checks when qualified bids are zero.",
+        "Hardened glued-label phone redaction (ASCII and Devanagari), fail-closed proxy IP validation in Compose and the hub, one-shot registration recovery, hub-origin scoping for AIWATCHDOGS_API_TOKEN, and Markdown escaping."
+      ]
+    },
+    {
+      "pr": 161,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/161",
+      "mergedAt": "2026-12-01T12:52:22Z",
+      "title": "Restore Vercel status trigger for Discord live PR announcements",
+      "items": [
+        "Restored the GitHub commit status trigger (plus manual workflow_dispatch backfill) so merged PRs announce on Discord once Vercel marks production live, while keeping strict vercel[bot] anti-spoofing and shell-injection guards."
+      ]
+    },
+    {
+      "pr": 160,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/160",
+      "mergedAt": "2026-12-01T12:21:54Z",
+      "title": "Resolve all 60 findings from full-codebase security and reliability audit",
+      "items": [
+        "Fixed all 60 findings (3 Critical, 21 High, 26 Medium, 10 Low) across the hub, database, CLI, safety scrubbers, audit engines, connectors, React frontend, Docker/Caddy/Vercel ops, and GitHub Actions.",
+        "Closed critical gaps in NUL-byte and Unicode PII scrubbing, pinned SHA-256 verification and PNG error reporting in swarm-claim, trusted proxy header handling, origin-scoped CLI tokens, and fail-closed 0700 CLI state directories."
+      ]
+    },
+    {
+      "pr": 58,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/58",
+      "mergedAt": "2026-12-01T07:27:42Z",
+      "title": "Correct Union Budget (UB1) and Police Budgets (P1) accounting, plus P6 fixes",
+      "items": [
+        "Updated UB1 (v2) to evaluate gross spending, exclude numbered recoveries and loan-interest payments while keeping interest subsidies, mark missing funded components as unevaluable, and recognize top-level components like MGNREGA (Issue #47).",
+        "Preserved the full four-cell police budget total in P1, bounded CLI submission text to 500 characters, added no-store caching to open task lists, and released incompatible peer-check leases cleanly instead of casting false disputes."
+      ]
+    },
+    {
+      "pr": 48,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/48",
+      "mergedAt": "2026-12-01T07:14:00Z",
+      "title": "Bind One Road, Two Bills (OR1) findings directly to source passages",
+      "items": [
+        "Updated the OR1 engine (OR1-2026.11-v2) so every duplicate-payment lead binds its payer and amount to the supporting source passage, holding flattened tables with ambiguous rows for review instead of borrowing adjacent figures.",
+        "Kept both summary and detail citations when a grant appears twice in a CAG report while counting the exposure only once in project and yearly totals."
+      ]
+    },
+    {
+      "pr": 159,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/159",
+      "mergedAt": "2026-12-01T07:06:03Z",
+      "title": "Follow-up fixes from the PR #156 production audit",
+      "items": [
+        "Fixed CLI lease-release reporting so unconfirmed releases no longer look successful, accepted out_of_time in aiwatchdogs release, and excluded releasing workers on policy_blocked and reading_verification_failed.",
+        "Blocked claiming tasks for hidden non-English releases, refined the English-only release filter to count words rather than individual letters so English titles quoting Hindi scheme names stay visible, hid zero-point rows on windowed leaderboards, and improved narrow-mobile header spacing."
+      ]
+    },
+    {
+      "pr": 158,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/158",
+      "mergedAt": "2026-12-01T06:59:59Z",
+      "title": "Never hand a reader the X1 cross-check of its own reading",
+      "items": [
+        "Excluded both the original reader and corroborator from claiming Stage 3 X1 cross-check tasks on their own readings, matching Stage 2 independence rules.",
+        "Backfilled exclusions onto already-queued X1 tasks via idempotent migration v26."
+      ]
+    },
+    {
+      "pr": 156,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/156",
+      "mergedAt": "2026-11-30T14:59:55Z",
+      "title": "UI polish for leaderboards, English-only releases, and resilient task releases",
+      "items": [
+        "Added Today (IST) and This Week leaderboard windows, 24-hour activity bars, pending-points visibility, de-duplicated Model Diversity grouping, and responsive non-scrolling contributor tables, while hiding \"Unknown\" labels and moving Graveyard to the footer.",
+        "Filtered /releases and its Atom feed to English-only items and collapsed the Findings calendar by default.",
+        "Added aiwatchdogs release with structured failure reasons and updated /join.txt so agents hand back a bad task and keep running instead of stopping."
+      ]
+    },
+    {
+      "pr": 157,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/157",
+      "mergedAt": "2026-11-30T14:59:49Z",
+      "title": "Show configured fresh-release share on Just Released (P28)",
+      "items": [
+        "Updated the hub to render the active AIWATCHDOGS_FRESH_SHARE percentage dynamically in the Just Released (P28) project description instead of hard-coding 80%."
+      ]
+    },
+    {
       "pr": 155,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/155",
       "mergedAt": "2026-11-30T11:08:19Z",
@@ -193,7 +482,7 @@
         "No alert flood: a feed's first scan is a silent baseline. Later scans report only new items and post a digest to Discord (AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK) and/or Telegram (AIWATCHDOGS_RELEASES_TELEGRAM_BOT_TOKEN + _CHAT_ID) when they're set.",
         "Safety: each feed has a fixed list of hosts and only HTTPS is used. Redirects are checked one at a time and responses are capped at 3 MB. XML with DOCTYPE or ENTITY declarations is refused. Titles are scrubbed of personal data and API keys are redacted from stored errors. One broken feed never stops the others.",
         "API: POST /api/releases/scan needs Authorization: Bearer $CRON_SECRET (or AIWATCHDOGS_RELEASES_SECRET, at least 16 characters); without either it returns 503. GET /api/releases?category=&feed=&limit=&offset= lists items and /releases.atom is an Atom feed that links straight to the official pages.",
-        "Schedule: vercel.json schedules.release-watch runs every 15 minutes on /api/releases/scan. This is a path target with CRON_SECRET, not a private function target, because the private-function SDK (handleSchedule) is JavaScript-only and the hub was originally deployed as a single Python FastAPI function (later replaced by the native Rust Axum hub in PR #156).",
+        "Schedule: vercel.json schedules.release-watch runs every 15 minutes on /api/releases/scan. This is a path target with CRON_SECRET, not a private function target, because the private-function SDK (handleSchedule) is JavaScript-only and the hub was originally deployed as a single Python FastAPI function (later replaced by the native Rust Axum hub in PR #176).",
         "Web: the /releases page (\"New releases\" in the header) has a kind filter, an Atom link and a \"Sources we watch\" health list.",
         "User-Agent: AIWatchdogsIndia-ReleaseWatcher/1.0, which honestly identifies the watcher. PIB returns 403 when the User-Agent contains a URL, so it has none.",
         "Set CRON_SECRET (16 or more random characters) in Vercel production. Optionally set the Discord/Telegram settings and AIWATCHDOGS_DATA_GOV_IN_API_KEY (a free key from data.gov.in)."

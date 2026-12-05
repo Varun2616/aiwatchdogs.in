@@ -27,6 +27,7 @@ pub const CHANGELOG_SCHEMA_VERSION: u64 = 1;
 pub const SUPPRESSED_PR_NUMBERS: &[u64] = &[65, 66, 67, 68];
 
 static ISO_UTC_RE: OnceLock<Regex> = OnceLock::new();
+static COMMIT_SHA_RE: OnceLock<Regex> = OnceLock::new();
 
 fn iso_utc_re() -> &'static Regex {
     ISO_UTC_RE.get_or_init(|| {
@@ -34,9 +35,13 @@ fn iso_utc_re() -> &'static Regex {
     })
 }
 
-/// Validate canonical `web/src/lib/changelog.json` (schemaVersion, PR uniqueness, excludedPrs,
-/// newest-first UTC timestamps, non-empty titles/items) and optional exact byte parity with an
-/// explicitly supplied secondary file (`--backend-path`).
+fn commit_sha_re() -> &'static Regex {
+    COMMIT_SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-f]{7,40}$").expect("valid commit SHA regex"))
+}
+
+/// Validate canonical `web/src/lib/changelog.json` (schemaVersion, PR/commit uniqueness,
+/// excludedPrs, newest-first UTC timestamps, non-empty titles/items) and optional exact byte
+/// parity with an explicitly supplied secondary file (`--backend-path`).
 ///
 /// The Rust Hub embeds `web/src/lib/changelog.json` directly at compile time via `include_str!`,
 /// so no legacy Python backend copy is probed automatically.
@@ -133,6 +138,7 @@ pub fn validate_changelog_files(web_path: &Path, backend_path: Option<&Path>) ->
     }
 
     let mut seen_prs: HashSet<u64> = HashSet::new();
+    let mut seen_commits: HashSet<String> = HashSet::new();
     let mut prev_ts: Option<String> = None;
 
     for (idx, entry) in entries.iter().enumerate() {
@@ -142,19 +148,42 @@ pub fn validate_changelog_files(web_path: &Path, backend_path: Option<&Path>) ->
             continue;
         };
 
-        match obj.get("pr").and_then(Value::as_u64) {
-            Some(pr) if pr > 0 => {
-                if !seen_prs.insert(pr) {
-                    errors.push(format!("Duplicate PR number #{pr} at {where_str}"));
-                } else if excluded.contains(&pr) {
-                    errors.push(format!(
-                        "{where_str} lists #{pr}, which is excluded/suppressed (see 'excludedPrs')"
-                    ));
+        let has_pr = obj.contains_key("pr");
+        let has_commit = obj.contains_key("commit");
+        if has_pr && has_commit {
+            errors.push(format!(
+                "{where_str} must specify either 'pr' or 'commit', not both"
+            ));
+        } else if has_pr {
+            match obj.get("pr").and_then(Value::as_u64) {
+                Some(pr) if pr > 0 => {
+                    if !seen_prs.insert(pr) {
+                        errors.push(format!("Duplicate PR number #{pr} at {where_str}"));
+                    } else if excluded.contains(&pr) {
+                        errors.push(format!(
+                            "{where_str} lists #{pr}, which is excluded/suppressed (see 'excludedPrs')"
+                        ));
+                    }
                 }
+                _ => errors.push(format!(
+                    "{where_str}.pr must be a positive integer pull request number"
+                )),
             }
-            _ => errors.push(format!(
-                "{where_str} must be a merged pull request with a positive integer 'pr'"
-            )),
+        } else if has_commit {
+            match obj.get("commit").and_then(Value::as_str) {
+                Some(sha) if commit_sha_re().is_match(sha) => {
+                    if !seen_commits.insert(sha.to_string()) {
+                        errors.push(format!("Duplicate commit SHA {sha} at {where_str}"));
+                    }
+                }
+                other => errors.push(format!(
+                    "{where_str}.commit must be a 7–40 character lowercase hex SHA, got {other:?}"
+                )),
+            }
+        } else {
+            errors.push(format!(
+                "{where_str} must identify a release with a positive integer 'pr' or hex 'commit'"
+            ));
         }
 
         match obj.get("mergedAt").and_then(Value::as_str) {
@@ -298,5 +327,88 @@ mod tests {
         assert_eq!(sum_in, 1001);
         assert_eq!(sum_out, 503);
         assert_eq!(sum_dur, 17);
+    }
+
+    #[test]
+    fn validate_changelog_accepts_pr_and_commit_entries_and_rejects_bad_refs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("changelog.json");
+
+        let valid = r#"{
+            "schemaVersion": 1,
+            "repository": "aiwatchdogsindia/aiwatchdogs.in",
+            "excludedPrs": [65],
+            "entries": [
+                {
+                    "commit": "a9ba94f",
+                    "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/a9ba94f",
+                    "mergedAt": "2026-12-04T20:24:39Z",
+                    "title": "Unlimited simultaneous agents",
+                    "items": ["Contributors can run multiple concurrent agents under one handle."]
+                },
+                {
+                    "pr": 188,
+                    "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/188",
+                    "mergedAt": "2026-12-03T12:54:26Z",
+                    "title": "Docs synced with Rust stack",
+                    "items": ["Synced documentation with the native Rust workspace."]
+                }
+            ]
+        }"#;
+        fs::write(&path, valid).expect("write valid");
+        assert_eq!(validate_changelog_files(&path, None), Vec::<String>::new());
+
+        let duplicate_commit = r#"{
+            "schemaVersion": 1,
+            "entries": [
+                {"commit": "a9ba94f", "mergedAt": "2026-12-05T00:00:00Z", "title": "A", "items": ["x"]},
+                {"commit": "a9ba94f", "mergedAt": "2026-12-04T00:00:00Z", "title": "B", "items": ["y"]}
+            ]
+        }"#;
+        fs::write(&path, duplicate_commit).expect("write dup commit");
+        let errs = validate_changelog_files(&path, None);
+        assert!(
+            errs.iter().any(|e| e.contains("Duplicate commit SHA")),
+            "expected duplicate commit error, got {errs:?}"
+        );
+
+        let missing_ref = r#"{
+            "schemaVersion": 1,
+            "entries": [
+                {"mergedAt": "2026-12-05T00:00:00Z", "title": "No ref", "items": ["x"]}
+            ]
+        }"#;
+        fs::write(&path, missing_ref).expect("write missing ref");
+        let errs = validate_changelog_files(&path, None);
+        assert!(
+            errs.iter().any(|e| e.contains("must identify a release")),
+            "expected missing ref error, got {errs:?}"
+        );
+
+        let bad_sha = r#"{
+            "schemaVersion": 1,
+            "entries": [
+                {"commit": "NOT_A_SHA", "mergedAt": "2026-12-05T00:00:00Z", "title": "Bad", "items": ["x"]}
+            ]
+        }"#;
+        fs::write(&path, bad_sha).expect("write bad sha");
+        let errs = validate_changelog_files(&path, None);
+        assert!(
+            errs.iter().any(|e| e.contains("lowercase hex SHA")),
+            "expected bad sha error, got {errs:?}"
+        );
+
+        let both_refs = r#"{
+            "schemaVersion": 1,
+            "entries": [
+                {"pr": 10, "commit": "a9ba94f", "mergedAt": "2026-12-05T00:00:00Z", "title": "Both", "items": ["x"]}
+            ]
+        }"#;
+        fs::write(&path, both_refs).expect("write both refs");
+        let errs = validate_changelog_files(&path, None);
+        assert!(
+            errs.iter().any(|e| e.contains("not both")),
+            "expected both-refs error, got {errs:?}"
+        );
     }
 }

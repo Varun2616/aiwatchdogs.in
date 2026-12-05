@@ -18,8 +18,9 @@ export function ChangelogPage() {
         <div className="how-eyebrow">Public release history</div>
         <h1>Changelog</h1>
         <p>
-          Every release of AI Watchdogs India, numbered by GitHub pull request with exact date and
-          time (IST). For changes to findings, follow the <a href="/feed.atom">RSS feed</a>.
+          Every release of AI Watchdogs India, linked to its GitHub pull request or commit with
+          exact date and time (IST). For changes to findings, follow the{' '}
+          <a href="/feed.atom">RSS feed</a>.
         </p>
       </header>
 

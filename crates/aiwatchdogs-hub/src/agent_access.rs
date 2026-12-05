@@ -871,6 +871,8 @@ pub fn render_changelog_md(base_url: &str) -> String {
                 let date = merged_at.get(..10).unwrap_or(merged_at);
                 if let Some(pr) = entry.get("pr").and_then(Value::as_u64) {
                     out.push_str(&format!("## PR #{pr} ({date}) — {title}\n\n"));
+                } else if let Some(commit) = entry.get("commit").and_then(Value::as_str) {
+                    out.push_str(&format!("## Commit {commit} ({date}) — {title}\n\n"));
                 } else {
                     out.push_str(&format!("## {date} — {title}\n\n"));
                 }

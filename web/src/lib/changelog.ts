@@ -1,19 +1,19 @@
 import rawChangelog from './changelog.json';
 
 /**
- * Public changelog, newest first, numbered by GitHub PR with exact ISO-8601 UTC timestamps.
+ * Public changelog, newest first, linked by GitHub PR or direct-to-main commit with exact ISO-8601 UTC timestamps.
  * Entries live in `web/src/lib/changelog.json` (the single canonical source embedded
  * directly into both the React dashboard and the native Rust `aiwatchdogs-hub`
  * `/changelog.md` endpoint) and are validated via `aiwatchdogs changelog-check`.
  */
 export interface ChangelogEntry {
-  /** GitHub pull request number (omitted only for pre-PR launch commits). */
+  /** GitHub pull request number (omitted for direct-to-main release commits). */
   pr?: number;
   /** Canonical GitHub pull request URL. */
   prUrl?: string;
-  /** Short commit SHA for pre-PR launch milestones. */
+  /** Short commit SHA for direct-to-main release commits. */
   commit?: string;
-  /** Canonical GitHub commit URL for pre-PR launch milestones. */
+  /** Canonical GitHub commit URL for direct-to-main release commits. */
   commitUrl?: string;
   /** Exact ISO-8601 UTC timestamp when the PR merged (or commit landed). */
   mergedAt: string;
