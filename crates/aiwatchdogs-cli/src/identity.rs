@@ -38,7 +38,7 @@ static GITHUB_NOREPLY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid GITHUB_NOREPLY_RE")
 });
 static FALLBACK_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^civic-(?:[a-z0-9-]+-)?[0-9a-f]{4,6}$").expect("valid FALLBACK_HANDLE_RE")
+    Regex::new(r"^civic-(?:[a-z0-9-]+-)?[0-9a-f]{4,10}$").expect("valid FALLBACK_HANDLE_RE")
 });
 static GH_AUTH_LOGGED_IN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)logged\s+in\s+to\s+github\.com\s+(?:account|as)\s+([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\b")
@@ -442,7 +442,7 @@ fn read_git_config(key: &str) -> String {
     read_git_config_files(key)
 }
 
-fn detect_github_handle_blocking() -> Option<(String, String)> {
+fn detect_authoritative_github_handle_blocking() -> Option<(String, String)> {
     for var_name in GITHUB_ENV_VARS {
         if let Ok(raw_env) = env::var(var_name) {
             let trimmed = raw_env.trim();
@@ -476,14 +476,40 @@ fn detect_github_handle_blocking() -> Option<(String, String)> {
         }
     }
 
+    None
+}
+
+fn detect_fuzzy_git_name_blocking() -> Option<(String, String)> {
     let git_name = read_git_config("user.name");
     if !git_name.is_empty() {
         if let Some(cleaned) = sanitize_detected_handle(&git_name, true) {
             return Some((cleaned, "git user.name".to_string()));
         }
     }
-
     None
+}
+
+fn detect_github_handle_blocking() -> Option<(String, String)> {
+    detect_authoritative_github_handle_blocking().or_else(detect_fuzzy_git_name_blocking)
+}
+
+/// Async authoritative GitHub username detection (excludes fuzzy `git user.name` so sandboxes
+/// without `gh` reuse existing saved local profiles instead of minting hyphenated duplicates
+/// like `piyush-bodaa` alongside `piyushbodaa`).
+pub async fn detect_authoritative_github_handle_async() -> Option<(String, String)> {
+    tokio::task::spawn_blocking(detect_authoritative_github_handle_blocking)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Async fallback detection via `git config user.name` (used only when neither an authoritative
+/// GitHub username nor a saved local profile exists for the target hub).
+pub async fn detect_fuzzy_git_name_async() -> Option<(String, String)> {
+    tokio::task::spawn_blocking(detect_fuzzy_git_name_blocking)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Detect the contributor's public GitHub username using ONLY non-secret local signals.
@@ -521,20 +547,12 @@ fn random_hex_bytes(n_bytes: usize) -> String {
     hex::encode(bytes)
 }
 
-/// Generate a clean fallback handle for sandboxes with no local git/gh identity.
-pub fn fallback_handle(coding_agent: Option<&str>) -> String {
-    let suffix = random_hex_bytes(2);
-    if let Some(agent_raw) = coding_agent {
-        if let Some(agent_slug) = slugify_raw(agent_raw) {
-            let trimmed = agent_slug[..agent_slug.len().min(21)].trim_end_matches('-');
-            if !trimmed.is_empty() {
-                let cand = format!("civic-{trimmed}-{suffix}");
-                if is_valid_handle(&cand) {
-                    return cand;
-                }
-            }
-        }
-    }
+/// Generate a clean, agent-neutral fallback handle for sandboxes with no local git/gh identity.
+///
+/// Intentionally NEVER embeds the AI coding-agent product name (`claude-code`, `codex`, `gemini`,
+/// `antigravity`, etc.) in the handle so running different AI agents never splits profiles by agent.
+pub fn fallback_handle(_coding_agent: Option<&str>) -> String {
+    let suffix = random_hex_bytes(4);
     format!("civic-node-{suffix}")
 }
 
@@ -665,5 +683,30 @@ mod tests {
                 "env AIWATCHDOGS_GITHUB_USER".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn fallback_handle_never_embeds_ai_agent_product_names() {
+        for agent in [
+            Some("Claude Code"),
+            Some("Codex"),
+            Some("Antigravity"),
+            Some("Gemini"),
+            Some("Muse Code"),
+            None,
+        ] {
+            let h = fallback_handle(agent);
+            assert!(
+                h.starts_with("civic-node-"),
+                "fallback handle must be agent-neutral civic-node-<hex>, got '{h}'"
+            );
+            assert_eq!(h.len(), "civic-node-".len() + 8);
+            assert!(is_fallback_handle(&h));
+            assert!(
+                !is_generic_agent_handle(&h),
+                "fallback handle '{h}' must never be flagged as AI-agent-named"
+            );
+            assert!(is_valid_handle(&h));
+        }
     }
 }

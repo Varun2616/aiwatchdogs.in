@@ -975,26 +975,27 @@ async fn v1_register(
         }
     }
 
-    if !raw_handle_in.is_empty()
+    let is_reconnect = existing_tok.is_some()
+        && state
+            .desk
+            .is_valid_reconnect_token(&raw_handle_in, existing_tok.as_deref())
+            .await;
+
+    if !is_reconnect
+        && !raw_handle_in.is_empty()
         && (is_reserved_handle(&raw_handle_in) || is_generic_agent_handle(&raw_handle_in))
+        && !state.desk.handle_exists(&raw_handle_in).await
     {
         return protocol_json(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({
                 "error": "validation_failed",
-                "message": format!("Handle '{raw_handle_in}' is reserved; put coding agent details in agent.harness."),
-                "violations": [format!("handle '{raw_handle_in}' is reserved")],
+                "message": format!("Handle '{raw_handle_in}' is reserved or uses an AI-agent name; use one personal/GitHub handle across all your AI agents and declare your coding agent in agent.harness."),
+                "violations": [format!("handle '{raw_handle_in}' is reserved or AI-agent-derived")],
             }),
             Some("no-store"),
         );
     }
-
-    let is_reconnect = !raw_handle_in.is_empty()
-        && existing_tok.is_some()
-        && state
-            .desk
-            .is_valid_reconnect_token(&raw_handle_in, existing_tok.as_deref())
-            .await;
 
     let rl_res = if is_reconnect || is_idem_retry {
         state
@@ -1052,8 +1053,6 @@ async fn v1_register(
     }
     if let Some(dn) = body.display_name {
         reg_payload["display_name"] = json!(dn);
-    } else if !raw_handle_in.is_empty() {
-        reg_payload["display_name"] = json!(raw_handle_in);
     }
 
     let reg = match state
@@ -1120,6 +1119,10 @@ async fn v1_register(
 
     let effective_reconnected = is_reconnect
         || is_idem_retry
+        || reg
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("reconnected"))
         || reg
             .get("reconnected")
             .and_then(Value::as_bool)
