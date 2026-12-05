@@ -2852,6 +2852,7 @@ pub struct AgentRunner {
     open_ai_tasks: usize,
     last_queue_hint: Option<String>,
     last_total_open: Option<usize>,
+    last_det_ready: Option<usize>,
     custom_dataset_loader: Option<CustomDatasetLoader>,
     protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
@@ -2931,6 +2932,7 @@ impl AgentRunner {
             open_ai_tasks: 0,
             last_queue_hint: None,
             last_total_open: None,
+            last_det_ready: None,
             custom_dataset_loader: opts.custom_dataset_loader,
             protocol_capture: opts.protocol_capture,
         })
@@ -2956,6 +2958,10 @@ impl AgentRunner {
 
     pub fn last_total_open(&self) -> Option<usize> {
         self.last_total_open
+    }
+
+    pub fn last_det_ready(&self) -> Option<usize> {
+        self.last_det_ready
     }
 
     fn set_active_lease(&self, lease_id: Option<String>) {
@@ -3690,6 +3696,11 @@ impl AgentRunner {
                 .get("x-aiw-total-open")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<usize>().ok());
+            self.last_det_ready = resp
+                .headers
+                .get("x-aiw-det-ready")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
             self.last_queue_hint = resp
                 .headers
                 .get("x-aiw-queue-hint")
@@ -3703,6 +3714,7 @@ impl AgentRunner {
                     "retry_after_seconds": self.empty_retry_after,
                     "open_ai_tasks": self.open_ai_tasks,
                     "total_open": self.last_total_open,
+                    "det_ready": self.last_det_ready,
                     "queue_hint": self.last_queue_hint,
                 }),
             );
@@ -4349,8 +4361,14 @@ impl AgentRunner {
                     TaskExecError::SourceForbidden(format!(
                         "Upstream returned HTTP {status} for {url}"
                     ))
+                } else if status == 404 || status == 410 {
+                    // Upstream 404 / 410 (e.g. permanently expired signed download links) is NOT a
+                    // transient network blip — mark unevaluable_source so agents stop spin-looping.
+                    TaskExecError::UnevaluableSource(format!(
+                        "Upstream dataset permanently unavailable (HTTP {status}) from {url}"
+                    ))
                 } else {
-                    // Upstream 410 / 404 / 5xx is NOT a Hub dead-lease 410!
+                    // Upstream 429 / 5xx is transient (and NOT a Hub dead-lease 410).
                     TaskExecError::NetworkError(format!(
                         "Upstream dataset HTTP {status} from {url}"
                     ))
@@ -7697,8 +7715,8 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.3.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.4.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.4.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");

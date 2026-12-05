@@ -49,6 +49,26 @@ pub const RELEASE_CATEGORIES: &[(&str, &str)] = &[
 
 pub const AUDITABLE_CATEGORIES: &[&str] = &["audit", "dataset", "bill"];
 
+/// Official CAG CloudFront PDF CDN domain permitted for `cag` feed S1 tasks.
+pub const CAG_PDF_CDN_HOST: &str = "d1jmc0u14z2tmp.cloudfront.net";
+
+/// Release feed hosts that currently block automated `/robots.txt` checks (HTTP 418 WAF) or
+/// serve F5/TSPD anti-bot JS challenges on PDFs. Releases from these hosts remain visible in
+/// `/api/releases` (`status = 'manual_only'`) for human inspection under our Zero Bypass Policy,
+/// without wasting automated S1 task slots that fail closed immediately.
+pub const NON_AUTOMATABLE_RELEASE_HOSTS: &[&str] =
+    &["rbi.org.in", "www.rbi.org.in", "rbidocs.rbi.org.in"];
+
+fn is_non_automatable_release_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .is_some_and(|h| NON_AUTOMATABLE_RELEASE_HOSTS.contains(&h.as_str()))
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseFeed {
     pub id: &'static str,
@@ -122,7 +142,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         hosts: &["sebi.gov.in", "www.sebi.gov.in"],
         exclude_pattern: Some("/enforcement/"),
         requires_env: None,
-        classify_titles: false,
+        classify_titles: true,
     },
     ReleaseFeed {
         id: "data-gov-in",
@@ -343,7 +363,7 @@ fn classify(feed: &ReleaseFeed, title: &str) -> String {
         if bill_re().is_match(title) {
             return "bill".to_string();
         }
-        if feed.category == "press" && data_re().is_match(title) {
+        if matches!(feed.category, "press" | "regulation") && data_re().is_match(title) {
             return "dataset".to_string();
         }
     }
@@ -351,9 +371,19 @@ fn classify(feed: &ReleaseFeed, title: &str) -> String {
 }
 
 fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
-    let href = raw.trim();
+    let mut href = raw.trim();
     if href.is_empty() {
         return None;
+    }
+    // Some RSS feeds (notably SEBI) emit malformed absolute URLs with a leading slash,
+    // e.g. `/https://www.sebi.gov.in/sebi_data/...`; strip leading slashes before scheme.
+    while let Some(rest) = href.strip_prefix('/') {
+        let low = rest.to_ascii_lowercase();
+        if low.starts_with("https://") || low.starts_with("http://") {
+            href = rest;
+        } else {
+            break;
+        }
     }
     let base_url = Url::parse(base).ok()?;
     let joined = base_url.join(href).ok()?;
@@ -1152,6 +1182,28 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
         return Ok(json!({"queued": [], "queued_count": 0, "capped": true}));
     }
 
+    // Mark non-automatable release items (e.g. RBI hosts returning HTTP 418 on /robots.txt or
+    // F5/TSPD anti-bot JS challenges) as `manual_only` so they remain visible on `/releases`
+    // without consuming automated S1 task slots or starving CAG/SEBI/data.gov.in releases.
+    let pending_new = tx
+        .query_all(
+            "SELECT id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
+             AND category IN ('audit', 'dataset', 'bill')",
+            &[],
+        )
+        .await?;
+    for nr in pending_new {
+        let nr_url = nr.get_str("url");
+        if is_non_automatable_release_url(&nr_url) {
+            let nr_id = nr.get_str("id");
+            tx.execute(
+                "UPDATE release_items SET status = 'manual_only' WHERE id = ? AND status = 'new' AND task_id IS NULL",
+                &[DbValue::from(nr_id.as_str())],
+            )
+            .await?;
+        }
+    }
+
     let rows = tx
         .query_all(
             "SELECT id, feed_id, category, title, url, publisher, published_at, first_seen_at \
@@ -1165,13 +1217,32 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
     let mut queued = Vec::new();
     for r in rows {
         let rid = r.get_str("id");
+        let feed_id = r.get_str("feed_id");
         let title = r.get_str("title");
         let url = r.get_str("url");
         let publisher = r.get_str("publisher");
         let category = r.get_str("category");
+        let is_cag_release = feed_id == "cag"
+            || Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .is_some_and(|h| h == "cag.gov.in" || h == "www.cag.gov.in");
         // HC-22: Use full 24-hex (96-bit) release ID instead of truncated 12-hex prefix to eliminate
         // collision stranding, and reconcile cleanly if a matching task row already exists.
         let mut task_id = format!("tsk-sw-s1-rel-{}", &rid[..rid.len().min(24)]);
+        let mut discovery_ctx = json!({
+            "seed_urls": [url],
+            "publisher": publisher,
+            "release_title": title,
+        });
+        if is_cag_release {
+            if let Some(dobj) = discovery_ctx.as_object_mut() {
+                dobj.insert(
+                    "allowed_domains".into(),
+                    json!(["cag.gov.in", CAG_PDF_CDN_HOST]),
+                );
+            }
+        }
         let payload = json!({
             "hub_spawned": true,
             "release_id": rid,
@@ -1179,13 +1250,18 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
             "release_category": category,
             "official_publisher": publisher,
             "context": {
-                "source_discovery": {
-                    "seed_urls": [url],
-                    "publisher": publisher,
-                    "release_title": title,
-                }
+                "source_discovery": discovery_ctx
             }
         });
+        let instructions = if is_cag_release {
+            format!(
+                "Locate and fingerprint official downloadable PDF documents for '{title}' ({url}) published by {publisher} using `aiwatchdogs fetch-source --allow-domain {CAG_PDF_CDN_HOST} '<PDF_URL>'`."
+            )
+        } else {
+            format!(
+                "Locate and fingerprint official downloadable documents for '{title}' ({url}) published by {publisher} (prefer static PDF/CSV/XLSX/JSON files over dynamic HTML pages)."
+            )
+        };
         let mut affected = tx
             .execute(
                 "INSERT INTO tasks \
@@ -1199,9 +1275,7 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                     DbValue::from(mission_id.as_str()),
                     DbValue::from(RELEASES_PROJECT_SLUG),
                     DbValue::from(format!("Discover official files: {title}")),
-                    DbValue::from(format!(
-                        "Locate and fingerprint official downloadable documents for '{title}' ({url}) published by {publisher}."
-                    )),
+                    DbValue::from(instructions.as_str()),
                     DbValue::from(dumps_json(&payload)),
                     DbValue::from(now.as_str()),
                     DbValue::from(now.as_str()),
@@ -1242,9 +1316,7 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                             DbValue::from(mission_id.as_str()),
                             DbValue::from(RELEASES_PROJECT_SLUG),
                             DbValue::from(format!("Discover official files: {title}")),
-                            DbValue::from(format!(
-                                "Locate and fingerprint official downloadable documents for '{title}' ({url}) published by {publisher}."
-                            )),
+                            DbValue::from(instructions.as_str()),
                             DbValue::from(dumps_json(&payload)),
                             DbValue::from(now.as_str()),
                             DbValue::from(now.as_str()),
@@ -2865,5 +2937,75 @@ mod tests {
         assert_eq!(pib["configured"], json!(true));
         assert_eq!(pib["enabled"], json!(true));
         assert_eq!(pib["source_url"], json!(FEEDS[0].url));
+    }
+
+    #[tokio::test]
+    async fn clean_link_strips_leading_slash_on_sebi_and_queue_release_handles_cag_cdn_and_rbi_manual_only(
+    ) {
+        let sebi_feed = FEEDS.iter().find(|f| f.id == "sebi").expect("sebi feed");
+        let fixed = clean_link(
+            "/https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/sample.pdf",
+            "https://www.sebi.gov.in/sebirss.xml",
+            sebi_feed,
+        );
+        assert_eq!(
+            fixed.as_deref(),
+            Some("https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/sample.pdf")
+        );
+
+        let db = Database::open_in_memory().await.expect("db");
+        let mut tx = db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+             VALUES ('mis-jr', 'just-released', 'Just Released', 'desc', 'disclosure', 'S1', 'Union of India', 'CAG', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .expect("insert mission");
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+             VALUES ('rel-rbi-1', 'rbi-publications', 'dataset', 'RBI Table 14', 'https://www.rbi.org.in/scripts/AnnualReportPublications.aspx?Id=1', 'RBI', '2026-12-05T01:00:00Z', 'new')",
+            &[],
+        )
+        .await
+        .expect("insert rbi");
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+             VALUES ('rel-cag-1', 'cag', 'audit', 'CAG Report 12 of 2026', 'https://cag.gov.in/en/audit-report/details/125861', 'CAG', '2026-12-05T01:01:00Z', 'new')",
+            &[],
+        )
+        .await
+        .expect("insert cag");
+        tx.commit().await.expect("commit");
+
+        let res = queue_release_tasks(&db).await.expect("queue_release_tasks");
+        assert_eq!(
+            res["queued_count"],
+            json!(1),
+            "only CAG should be auto-queued: {res}"
+        );
+
+        let read = db.read().await;
+        let rbi_row = read
+            .query_opt(
+                "SELECT status, task_id FROM release_items WHERE id = 'rel-rbi-1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rbi_row.get_str("status"), "manual_only");
+        assert_eq!(rbi_row.get_opt_str("task_id"), None);
+
+        let cag_task = read
+            .query_opt(
+                "SELECT payload_json, instructions FROM tasks WHERE id = 'tsk-sw-s1-rel-rel-cag-1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cag_task.get_str("payload_json").contains(CAG_PDF_CDN_HOST));
+        assert!(cag_task.get_str("instructions").contains(CAG_PDF_CDN_HOST));
     }
 }

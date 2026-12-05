@@ -1315,9 +1315,21 @@ impl DeskService {
         let ready_total = (total_open - delayed_backoff).max(0);
         let remaining_unmatched =
             (ready_total - peer_verify_needs_github - in_cooldown_or_excluded).max(0);
+        let det_fallback_ready = det_ready
+            + if require_gh_quorum && caller.is_some() && !caller_gh_verified {
+                0
+            } else {
+                peer_verify_other_author_ready
+            };
+        let is_ai_claim = params.swarm_tasks || params.document_reading;
+        let det_suffix = if is_ai_claim && det_fallback_ready == 0 {
+            " (0 deterministic tasks open; stay on swarm-claim --wait)"
+        } else {
+            ""
+        };
 
         let hint = if total_open == 0 {
-            "No open tasks currently queued; waiting for new releases or spawned tasks.".to_string()
+            format!("No open tasks currently queued; waiting for new releases or spawned tasks.{det_suffix}")
         } else if eligible_ai_open > 0 && !params.swarm_tasks && !params.document_reading {
             format!(
                 "{eligible_ai_open} eligible AI swarm (S1/R1/X1) task(s) are open for your handle — switch to `aiwatchdogs swarm-claim --wait`."
@@ -1328,15 +1340,15 @@ impl DeskService {
             )
         } else if delayed_backoff > 0 && ready_total == 0 {
             format!(
-                "{delayed_backoff} open task(s) are in brief retry backoff and will unlock automatically."
+                "{delayed_backoff} open task(s) are in brief retry backoff and will unlock automatically.{det_suffix}"
             )
         } else if in_cooldown_or_excluded > 0 && in_cooldown_or_excluded >= remaining_unmatched {
             format!(
-                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle ({remaining_unmatched} awaiting independent peers); waiting for cooldown expiry or fresh work."
+                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle ({remaining_unmatched} awaiting independent peers); waiting for cooldown expiry or fresh work.{det_suffix}"
             )
         } else if ai_swarm_ready > 0 || peer_verify_ready > 0 {
             format!(
-                "{remaining_unmatched} open task(s) require an independent peer (distinct handle/harness/model) or different filters; waiting for newly released or peer-spawned tasks."
+                "{remaining_unmatched} open task(s) require an independent peer (distinct handle/harness/model) or different filters; waiting for newly released or peer-spawned tasks.{det_suffix}"
             )
         } else {
             format!(
@@ -1351,6 +1363,7 @@ impl DeskService {
             "peer_verify_ready": peer_verify_ready,
             "ai_swarm_ready": ai_swarm_ready,
             "deterministic_ready": det_ready,
+            "deterministic_fallback_ready": det_fallback_ready,
             "peer_verify_needs_github": peer_verify_needs_github,
             "in_cooldown_or_excluded": in_cooldown_or_excluded,
             "delayed_backoff": delayed_backoff,

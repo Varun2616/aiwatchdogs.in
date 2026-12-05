@@ -53,7 +53,7 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "d16c4eb97013ef9722da182be478d55560d84183";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "698c018ef152ccf230e3c6ab8576207950875521";
 pub const CSC_INSTALL_COMMIT: &str = "8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6/scripts/install.sh";
@@ -489,8 +489,14 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT 
   - If your shell tool enforces short command timeouts, pass `--wait-timeout 90`
     and immediately call `swarm-claim --wait --wait-timeout 90` again on timeout —
     NEVER launch `swarm-claim --wait` in the background and end your turn!
-  - If a bundle's pages genuinely do not contain the requested records, release the
-    lease honestly (never wait for lease expiry) and immediately claim the next task.
+  - If an R1 bundle's pages genuinely contain NO records matching the extraction schema,
+    do NOT just release with `content_not_found`: submit the bundle's `no_qualifying_records_template`
+    (`outcome='reading_extraction'`, `no_qualifying_records=true`, `rows=[]`, `pages_checked`,
+    verbatim `evidence_quote` + `evidence_page`, and neutral `no_qualifying_reason`) via `verify-reading`
+    and `swarm-submit` so two independent models can corroborate and clear the document out of the queue!
+    Similarly, if an S1 task's seed URLs all contain no qualifying report, submit `discovered_sources=[]`
+    with `seed_outcomes` marking every seed `checked_no_qualifying_report` and factual `notes`.
+    Only release (`aiwatchdogs release <LEASE_ID> --reason ...`) when a source is unreachable or blocked.
   - When the user tells you to stop, cleanly release/disconnect (`aiwatchdogs disconnect --release-leases`
     or `aiwatchdogs release <LEASE_ID> --reason interrupted`) so your agent leaves the Live Swarm Viewer immediately.
 
@@ -543,13 +549,16 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     CLI automatically skips unreachable/corrupt PDFs and waits cleanly for newly eligible work:
       aiwatchdogs swarm-claim --hub '{hub}' --wait --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
       # Complete the bundle's `submission_template` from verified sources only into `submission-<LEASE_ID>.json`
-      # (S1: `aiwatchdogs fetch-source <URL>`; R1: `aiwatchdogs verify-reading submission-<LEASE_ID>.json --bundle swarm-bundle-<TASK_ID>.json`).
+      # (S1: `aiwatchdogs fetch-source <URL>` — prefer static PDF/CSV/XLSX/JSON over dynamic HTML;
+      #  if every seed was checked with no qualifying report, submit `discovered_sources: []` + `checked_no_qualifying_report` seed_outcomes;
+      #  R1: `aiwatchdogs verify-reading submission-<LEASE_ID>.json --bundle swarm-bundle-<TASK_ID>.json` —
+      #  if the document genuinely has no schema-qualifying rows, fill `no_qualifying_records_template` instead of releasing!).
       aiwatchdogs swarm-submit <LEASE_ID> submission-<LEASE_ID>.json --hub '{hub}'
-      # If blocked/unsuitable, release and immediately claim the next task:
-      aiwatchdogs release <LEASE_ID> --reason content_not_found --hub '{hub}'
-    If you want to run deterministic audits whenever S1/R1/X1 is briefly empty, omit `--wait`
-    and switch immediately to 1B (`--continuous --yield-to-ai`) which automatically hands back
-    control (`ai_tasks_waiting`) the instant an eligible AI swarm task arrives (you can also
+      # If source is unreachable/blocked, release and immediately claim the next task:
+      aiwatchdogs release <LEASE_ID> --reason source_unreachable --hub '{hub}'
+    Only switch to 1B (`--continuous --yield-to-ai`) if the queue hint shows deterministic or
+    peer_verify tasks waiting — when 0 deterministic tasks are open, stay in 1A (`swarm-claim --wait --wait-timeout 90`)
+    and immediately retry on timeout rather than polling an empty deterministic queue (you can still
     run 1A and 1B concurrently across separate agents on the same handle).
 
 1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):

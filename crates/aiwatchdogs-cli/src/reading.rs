@@ -1900,7 +1900,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             json!({
                 "outcome": "source_discovery",
                 "discovered_sources": [{
-                    "url": "<exact official https:// PDF/CSV/JSON/HTML document URL>",
+                    "url": "<exact official https:// PDF/CSV/JSON/HTML document URL (prefer static PDF/CSV/XLSX/JSON over dynamic HTML pages)>",
                     "sha256": "<64-char lowercase SHA-256 from `aiwatchdogs fetch-source`>",
                     "byte_length": 0,
                     "content_type": "application/pdf",
@@ -1914,6 +1914,10 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                 "seed_outcomes": seed_outcomes,
                 "whisper": "<optional short public summary>",
             }),
+        );
+        common.insert(
+            "no_qualifying_sources_note".into(),
+            json!("If every seed_url was exhaustively checked and contains no qualifying official report/file, submit outcome='source_discovery' with discovered_sources=[] and seed_outcomes listing every seed_url with status='checked_no_qualifying_report' and >= 20-char factual notes instead of releasing."),
         );
         return Value::Object(common);
     }
@@ -1944,6 +1948,22 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             json!({
                 "outcome": "reading_extraction",
                 "extraction": ext_tmpl,
+                "whisper": "<optional short public summary>",
+            }),
+        );
+        common.insert(
+            "no_qualifying_records_template".into(),
+            json!({
+                "outcome": "reading_extraction",
+                "extraction": {
+                    "document_sha256": eff_sha,
+                    "no_qualifying_records": true,
+                    "rows": [],
+                    "pages_checked": page_texts.len().max(1),
+                    "evidence_page": 1,
+                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
+                },
                 "whisper": "<optional short public summary>",
             }),
         );

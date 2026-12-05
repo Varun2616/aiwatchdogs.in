@@ -434,13 +434,11 @@ pub(super) fn validate_submission_neutrality_and_pii(
                     )));
                 }
             }
-            Value::Number(n) => {
-                let num_s = n.to_string();
-                if contains_pii(&num_s) {
-                    return Err(HubError::unprocessable(format!(
-                        "{path} rejected by DPDP Act 2023 privacy guardrail: numeric personal data (PII) detected."
-                    )));
-                }
+            Value::Number(_) => {
+                // Numeric PII detection (Aadhaar, payment cards, bare/sensitive-key phones) is
+                // already enforced above by `scrub_pii_in_value_with_tags(val)` with full key-name
+                // awareness so legitimate monetary measures like `amount_inr: 6319390000` (₹631.94 cr)
+                // are not misclassified as 10-digit Indian mobile numbers.
             }
             Value::Array(arr) => {
                 for (i, item) in arr.iter().enumerate() {

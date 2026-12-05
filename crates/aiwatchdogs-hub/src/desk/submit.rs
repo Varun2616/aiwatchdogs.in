@@ -2965,6 +2965,68 @@ impl DeskService {
             }
         }
 
+        // Evidence-backed negative extraction (`no_qualifying_records: true`) for R1 tasks
+        // without local pinned page_texts: enforce empty rows, pages_checked >= 1, neutral
+        // explanation >= 20 chars, and a verbatim evidence_quote (>= 12 chars) with positive page.
+        // Dual-model corroboration on the Hub still requires an independent 2nd reader before clearing.
+        if reading_verifier::is_no_qualifying_records_extraction(ext) {
+            if ext_obj
+                .get("rows")
+                .or_else(|| ext_obj.get("records"))
+                .or_else(|| ext_obj.get("sections"))
+                .or_else(|| ext_obj.get("findings"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return Err(HubError::unprocessable(
+                    "no_qualifying_records=true cannot be combined with non-empty extracted rows.",
+                ));
+            }
+            let pages_checked = ext_obj
+                .get("pages_checked")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if pages_checked == 0 {
+                return Err(HubError::unprocessable(
+                    "no_qualifying_records=true requires a positive integer 'pages_checked' (>= 1).",
+                ));
+            }
+            let reason_txt = ext_obj
+                .get("no_qualifying_reason")
+                .or_else(|| ext_obj.get("reason"))
+                .or_else(|| ext_obj.get("notes"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if reason_txt.chars().count() < 20 {
+                return Err(HubError::unprocessable(
+                    "no_qualifying_records=true requires a factual 'no_qualifying_reason' (>= 20 chars) describing what the document actually contains.",
+                ));
+            }
+            let ev_quote = ext_obj
+                .get("evidence_quote")
+                .or_else(|| ext_obj.get("verbatim_quote"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if ev_quote.chars().count() < 12 {
+                return Err(HubError::unprocessable(
+                    "no_qualifying_records=true requires a verbatim 'evidence_quote' (>= 12 chars) from the inspected document.",
+                ));
+            }
+            let ev_page = ext_obj
+                .get("evidence_page")
+                .or_else(|| ext_obj.get("page"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if ev_page == 0 {
+                return Err(HubError::unprocessable(
+                    "no_qualifying_records=true requires a positive integer 'evidence_page' (or 'page').",
+                ));
+            }
+            return Ok("structural_only");
+        }
+
         // Structural completeness guard for R1 tasks without local pinned page_texts:
         // require non-empty extracted rows/records/sections meeting min_rows (>= 1).
         let min_rows = reading_ctx
@@ -3380,6 +3442,30 @@ impl DeskService {
                         &reading_ctx,
                     );
                     if agree.accepted {
+                        if agree
+                            .meta
+                            .get("no_qualifying_records_agreed")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            let mut ev_map = Map::new();
+                            ev_map.insert("reading_task_ids".into(), json!([pid, r1_task_id]));
+                            ev_map.insert("mission_slug".into(), json!(mission_slug));
+                            ev_map.insert("no_qualifying_records".into(), json!(true));
+                            if let Ok(env) = broker
+                                .persist_event(
+                                    tx,
+                                    "reading_cleared_no_records",
+                                    ev_map,
+                                    Some(now),
+                                    None,
+                                )
+                                .await
+                            {
+                                envelopes.push(env);
+                            }
+                            return Ok(ReadingPipelineAdvance::default());
+                        }
                         let x1 = Self::spawn_x1_from_agreeing_readings(
                             tx,
                             X1SpawnSpec {
@@ -3574,6 +3660,24 @@ impl DeskService {
             &reading_ctx,
         );
         if indep_conflict.is_none() && agree_outcome.accepted {
+            if agree_outcome
+                .meta
+                .get("no_qualifying_records_agreed")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let mut ev_map = Map::new();
+                ev_map.insert("reading_task_ids".into(), json!([r1_task_id, sib_id]));
+                ev_map.insert("mission_slug".into(), json!(mission_slug));
+                ev_map.insert("no_qualifying_records".into(), json!(true));
+                if let Ok(env) = broker
+                    .persist_event(tx, "reading_cleared_no_records", ev_map, Some(now), None)
+                    .await
+                {
+                    envelopes.push(env);
+                }
+                return Ok(ReadingPipelineAdvance::default());
+            }
             let x1 = Self::spawn_x1_from_agreeing_readings(
                 tx,
                 X1SpawnSpec {

@@ -874,6 +874,45 @@ pub fn verify_generalized_reading_agreement(
         };
     }
 
+    let no_rec_1 = crate::reading_verifier::is_no_qualifying_records_extraction(r1);
+    let no_rec_2 = crate::reading_verifier::is_no_qualifying_records_extraction(r2);
+    if no_rec_1 && no_rec_2 && n1 == 0 && n2 == 0 {
+        let mut checks = Map::new();
+        checks.insert("reading_agreement".into(), Value::String("pass".into()));
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("generalized".into()));
+        meta.insert("row_counts".into(), json!([0, 0]));
+        meta.insert("no_qualifying_records_agreed".into(), Value::Bool(true));
+        return VerificationOutcome {
+            accepted: true,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+    if no_rec_1 != no_rec_2 {
+        let errs = vec![format!(
+            "Disagreement on document relevance: one reader reported no_qualifying_records while the other extracted {} row(s).",
+            n1.max(n2)
+        )];
+        let mut checks = Map::new();
+        checks.insert("reading_agreement".into(), Value::String("fail".into()));
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("generalized".into()));
+        meta.insert("row_counts".into(), json!([n1, n2]));
+        meta.insert("mismatches".into(), json!(errs));
+        return VerificationOutcome {
+            accepted: false,
+            errors: errs,
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+
     if n1 == 0 || n2 == 0 {
         let errs = vec![format!("empty rows: {n1} vs {n2}")];
         let mut checks = Map::new();
@@ -1339,19 +1378,147 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .get("discovered_sources")
             .and_then(Value::as_array)
     };
-    let Some(discovered_sources) = raw_sources_opt.filter(|a| !a.is_empty()) else {
-        checks.insert("metadata_schema".into(), Value::String("fail".into()));
-        return VerificationOutcome {
-            accepted: false,
-            errors: vec![
-                "discovered_sources must be a non-empty list of verified official document objects."
-                    .into(),
-            ],
-            warnings: Vec::new(),
-            checks,
-            sanitized: Value::Null,
-            meta: Map::new(),
-        };
+    let discovered_sources = match raw_sources_opt {
+        Some(arr) if !arr.is_empty() => arr,
+        Some(_empty) => {
+            // Allow completing an S1 discovery task with 0 sources ONLY when the scout
+            // explicitly accounts for every configured seed URL as `checked_no_qualifying_report`
+            // with neutral, PII-free notes (>= 20 chars) documenting what was inspected.
+            let seed_outcomes_arr = submission.get("seed_outcomes").and_then(Value::as_array);
+            if let Some(outcomes) = seed_outcomes_arr.filter(|a| !a.is_empty()) {
+                let mut clean_coverage: Vec<Value> = Vec::new();
+                let mut seen_seeds: HashSet<String> = HashSet::new();
+                let mut empty_errs: Vec<String> = Vec::new();
+                for (o_idx, o_raw) in outcomes.iter().take(30).enumerate() {
+                    let Some(o_obj) = o_raw.as_object() else {
+                        empty_errs.push(format!("seed_outcomes[{o_idx}] must be an object."));
+                        continue;
+                    };
+                    let clean_o = strip_nul_chars_value(o_raw);
+                    let (_, pii_entry) = scrub_pii_in_value_with_tags(&clean_o);
+                    if !pii_entry.is_empty() {
+                        let uniq: BTreeSet<String> = pii_entry.into_iter().collect();
+                        empty_errs.push(format!(
+                            "seed_outcomes[{o_idx}] contains personal data (DPDP Act 2023): {}.",
+                            uniq.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
+                        continue;
+                    }
+                    let s_url = o_obj
+                        .get("seed_url")
+                        .or_else(|| o_obj.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if s_url.is_empty() || (s_url.contains('<') && s_url.contains('>')) {
+                        empty_errs.push(format!(
+                            "seed_outcomes[{o_idx}].seed_url must be a concrete checked seed URL."
+                        ));
+                        continue;
+                    }
+                    let s_status = o_obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if s_status != "checked_no_qualifying_report" {
+                        empty_errs.push(format!(
+                            "seed_outcomes[{o_idx}].status must be 'checked_no_qualifying_report' when discovered_sources is empty (got '{s_status}'); release instead if a seed was unreachable or unchecked."
+                        ));
+                        continue;
+                    }
+                    let s_notes: String = o_obj
+                        .get("notes")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .chars()
+                        .take(300)
+                        .collect();
+                    if s_notes.chars().count() < 20 {
+                        empty_errs.push(format!(
+                            "seed_outcomes[{o_idx}].notes must be >= 20 chars documenting what was checked on '{s_url}'."
+                        ));
+                        continue;
+                    }
+                    if !scan_forbidden_terms(&s_notes).is_empty() {
+                        empty_errs.push(format!(
+                            "seed_outcomes[{o_idx}] violates neutral wording (BNS Sec 356)."
+                        ));
+                        continue;
+                    }
+                    seen_seeds.insert(s_url.to_string());
+                    clean_coverage.push(json!({
+                        "seed_url": s_url,
+                        "status": "checked_no_qualifying_report",
+                        "sources_count": 0,
+                        "notes": s_notes,
+                    }));
+                }
+                if let Some(req_seeds) = context.get("seed_urls").and_then(Value::as_array) {
+                    for rs in req_seeds {
+                        if let Some(su) = rs.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !seen_seeds.contains(su) {
+                                empty_errs.push(format!(
+                                    "Missing checked_no_qualifying_report seed_outcome for required seed URL '{su}'."
+                                ));
+                            }
+                        }
+                    }
+                }
+                if empty_errs.is_empty() && !clean_coverage.is_empty() {
+                    checks.insert("neutrality_privacy".into(), Value::String("pass".into()));
+                    checks.insert("metadata_schema".into(), Value::String("pass".into()));
+                    let mut meta = Map::new();
+                    meta.insert("no_qualifying_sources".into(), Value::Bool(true));
+                    meta.insert("seed_coverage".into(), Value::Array(clean_coverage));
+                    meta.insert("verified_count".into(), json!(0));
+                    return VerificationOutcome {
+                        accepted: true,
+                        errors: Vec::new(),
+                        warnings: Vec::new(),
+                        checks,
+                        sanitized: Value::Array(Vec::new()),
+                        meta,
+                    };
+                }
+                checks.insert("metadata_schema".into(), Value::String("fail".into()));
+                return VerificationOutcome {
+                    accepted: false,
+                    errors: empty_errs,
+                    warnings: Vec::new(),
+                    checks,
+                    sanitized: Value::Null,
+                    meta: Map::new(),
+                };
+            }
+            checks.insert("metadata_schema".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![
+                    "discovered_sources must be a non-empty list of verified official document objects (or provide checked_no_qualifying_report seed_outcomes for every seed URL)."
+                        .into(),
+                ],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: Map::new(),
+            };
+        }
+        None => {
+            checks.insert("metadata_schema".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![
+                    "discovered_sources must be a non-empty list of verified official document objects."
+                        .into(),
+                ],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: Map::new(),
+            };
+        }
     };
     if discovered_sources.len() > cap {
         checks.insert("content_bounds".into(), Value::String("fail".into()));
@@ -4125,5 +4292,70 @@ mod tests {
         );
         assert!(dedup.accepted, "errors: {:?}", dedup.errors);
         assert_eq!(dedup.sanitized.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn no_qualifying_records_agreement_and_s1_checked_no_qualifying_report() {
+        // 1. Dual R1 agreement when both models independently report no_qualifying_records=true
+        let neg1 = json!({
+            "document_sha256": SHA_A,
+            "no_qualifying_records": true,
+            "rows": [],
+            "pages_checked": 4,
+            "evidence_page": 1,
+            "evidence_quote": "Training Programme Invitation",
+            "no_qualifying_reason": "Bilingual course invitation with no state cess figures."
+        });
+        let neg2 = neg1.clone();
+        let agree_neg = verify_generalized_reading_agreement(&neg1, &neg2, &json!({}));
+        assert!(agree_neg.accepted, "errors: {:?}", agree_neg.errors);
+        assert_eq!(agree_neg.meta["no_qualifying_records_agreed"], json!(true));
+
+        // Disagreement when one says no_qualifying_records and the other extracts a row
+        let pos = json!({
+            "document_sha256": SHA_A,
+            "rows": [{"label": "Bihar", "amount_inr": 1000.0, "verbatim_quote": "Bihar 1000"}]
+        });
+        let disagree = verify_generalized_reading_agreement(&neg1, &pos, &json!({}));
+        assert!(
+            !disagree.accepted,
+            "mixed positive/negative must trigger tie-breaker"
+        );
+
+        // 2. S1 discovery completes cleanly with discovered_sources=[] when all seeds verified empty
+        let ctx = json!({
+            "seed_urls": ["https://sansad.in/rs/questions/2024"]
+        });
+        let s1_ok = verify_source_discovery(
+            &json!({
+                "discovered_sources": [],
+                "seed_outcomes": [{
+                    "seed_url": "https://sansad.in/rs/questions/2024",
+                    "status": "checked_no_qualifying_report",
+                    "notes": "Inspected all 2024 Rajya Sabha MoSJE sewer-death answers; none include compensation-paid columns."
+                }]
+            }),
+            &ctx,
+        );
+        assert!(s1_ok.accepted, "errors: {:?}", s1_ok.errors);
+        assert_eq!(s1_ok.sanitized, json!([]));
+        assert_eq!(s1_ok.meta["no_qualifying_sources"], json!(true));
+
+        // Unreachable seed MUST NOT be accepted as completed empty discovery
+        let s1_bad = verify_source_discovery(
+            &json!({
+                "discovered_sources": [],
+                "seed_outcomes": [{
+                    "seed_url": "https://sansad.in/rs/questions/2024",
+                    "status": "unreachable_or_error",
+                    "notes": "Timed out fetching the seed page from my network."
+                }]
+            }),
+            &ctx,
+        );
+        assert!(
+            !s1_bad.accepted,
+            "unreachable seed must be rejected (should release instead)"
+        );
     }
 }
