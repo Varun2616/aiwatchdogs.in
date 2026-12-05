@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 34;
+pub const LATEST_SCHEMA_VERSION: i64 = 35;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -861,14 +861,35 @@ impl Database {
             )
             .await?;
         }
+        // 3d. One-time v35 queue-hygiene migration:
+        // - Reversibly quarantine non-automatable/permanently-expired queued primary tasks
+        //   (`goir.ap.gov.in` robots Disallow:/, `rbidocs.rbi.org.in` F5 JS challenge,
+        //   `rbi.org.in`/`www.rbi.org.in` HTTP 418 robots block, expired `cityfinance.in` signed URLs)
+        //   so they stop clogging the open queue or spin-looping agents.
+        // - Mark pending `new` release_items on non-automatable RBI hosts as `manual_only`.
+        // - Backfill CAG CloudFront `allowed_domains` onto queued `just-released` CAG S1 tasks.
+        // - Clear stale pre-v1.4.0 `handle_cooldowns_json` and `available_at` backoff on remaining
+        //   queued non-peer_verify tasks so newly-fixed CAG/AP/ESIC/PII/word-number/no-records tasks
+        //   become immediately claimable on deploy (preserving permanent peer_verify exclusions).
+        let already_v35 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 35 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v35 {
+            let now_v35 = utc_now_iso();
+            apply_v35_queue_hygiene_migration(&mut tx, &now_v35).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v34_relentless_queue_hygiene_and_cooldowns"),
-                DbValue::from("rust-schema-v34"),
+                DbValue::from("v35_unblock_ai_swarm_queue_hygiene"),
+                DbValue::from("rust-schema-v35"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -907,6 +928,206 @@ async fn deduplicate_registration_key_hashes(tx: &mut DbTx<'_>) -> Result<(), Db
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Determine whether a queued primary task's source URL targets a known non-automatable host
+/// (explicit `robots.txt Disallow: /`, anti-bot JS challenge, HTTP 418 WAF block on `/robots.txt`,
+/// or permanently expired `cityfinance.in` signed download link).
+fn detect_v35_non_automatable_reason(payload: &Value) -> Option<&'static str> {
+    let mut urls: Vec<&str> = Vec::new();
+    for ptr in [
+        "/retrieval_url",
+        "/source_url",
+        "/dataset_url",
+        "/release_url",
+        "/context/reading/source_url",
+    ] {
+        if let Some(u) = payload.pointer(ptr).and_then(Value::as_str) {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed);
+            }
+        }
+    }
+    for arr_ptr in [
+        "/context/source_discovery/seed_urls",
+        "/context/discovery/seed_urls",
+    ] {
+        if let Some(arr) = payload.pointer(arr_ptr).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    urls.push(u);
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        return None;
+    }
+
+    let mut matched_reason: Option<&'static str> = None;
+    for raw in &urls {
+        let Ok(parsed) = url::Url::parse(raw) else {
+            return None;
+        };
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let path_q = format!(
+            "{}?{}",
+            parsed.path().to_ascii_lowercase(),
+            parsed.query().unwrap_or("").to_ascii_lowercase()
+        );
+        let this_reason = if host == "goir.ap.gov.in" {
+            Some("robots.txt explicitly Disallow: / on goir.ap.gov.in")
+        } else if host == "rbidocs.rbi.org.in" {
+            Some("F5/TSPD anti-bot JS challenge on rbidocs.rbi.org.in (Zero Bypass Policy)")
+        } else if host == "rbi.org.in" || host == "www.rbi.org.in" {
+            Some("robots.txt returns HTTP 418 WAF Unauthorised Access on rbi.org.in")
+        } else if (host == "cityfinance.in" || host == "www.cityfinance.in")
+            && path_q.contains("/api/v1/file/download")
+            && path_q.contains("signature=")
+        {
+            Some("expired cityfinance.in signed download link (HTTP 410 Gone)")
+        } else {
+            None
+        };
+        // If any URL in the task is on a workable host, keep the task queued!
+        let r = this_reason?;
+        if matched_reason.is_none() {
+            matched_reason = Some(r);
+        }
+    }
+    matched_reason
+}
+
+async fn apply_v35_queue_hygiene_migration(tx: &mut DbTx<'_>, now: &str) -> Result<(), DbError> {
+    let queued_rows = tx
+        .query_all(
+            "SELECT id, mission_slug, methodology_code, payload_json \
+             FROM tasks WHERE status = 'queued' AND task_type != 'peer_verify'",
+            &[],
+        )
+        .await?;
+
+    for row in queued_rows {
+        let tid = row.get_str("id");
+        let mslug = row.get_str("mission_slug");
+        let method = row.get_str("methodology_code").to_ascii_uppercase();
+        let mut payload = loads_json(
+            row.get_opt_str("payload_json").as_deref(),
+            serde_json::json!({}),
+        );
+
+        if let Some(reason) = detect_v35_non_automatable_reason(&payload) {
+            let note =
+                format!("[v35-hygiene: reversibly quarantined pending manual review ({reason})]");
+            tx.execute(
+                "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'queued'",
+                &[
+                    DbValue::from(note.as_str()),
+                    DbValue::from(now),
+                    DbValue::from(tid.as_str()),
+                ],
+            )
+            .await?;
+            continue;
+        }
+
+        // Backfill CAG CloudFront PDF CDN domain onto queued `just-released` CAG S1 tasks.
+        if mslug == "just-released" && method == "S1" {
+            let rel_url = payload
+                .get("release_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_cag = url::Url::parse(rel_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .is_some_and(|h| h == "cag.gov.in" || h == "www.cag.gov.in");
+            if is_cag {
+                let mut mutated = false;
+                if let Some(sd) = payload
+                    .pointer_mut("/context/source_discovery")
+                    .and_then(Value::as_object_mut)
+                {
+                    let has_cdn = sd
+                        .get("allowed_domains")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|v| {
+                                v.as_str().is_some_and(|s| {
+                                    s.eq_ignore_ascii_case("d1jmc0u14z2tmp.cloudfront.net")
+                                })
+                            })
+                        });
+                    if !has_cdn {
+                        sd.insert(
+                            "allowed_domains".into(),
+                            serde_json::json!(["cag.gov.in", "d1jmc0u14z2tmp.cloudfront.net"]),
+                        );
+                        mutated = true;
+                    }
+                }
+                if mutated {
+                    tx.execute(
+                        "UPDATE tasks SET payload_json = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+                        &[
+                            DbValue::from(dumps_json(&payload)),
+                            DbValue::from(now),
+                            DbValue::from(tid.as_str()),
+                        ],
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // Mark pending `new` release_items on non-automatable RBI hosts as `manual_only`.
+    let rel_rows = tx
+        .query_all(
+            "SELECT id, url FROM release_items WHERE status = 'new' AND task_id IS NULL",
+            &[],
+        )
+        .await?;
+    for rr in rel_rows {
+        let rurl = rr.get_str("url");
+        let is_rbi = url::Url::parse(rurl.trim())
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            })
+            .is_some_and(|h| {
+                matches!(
+                    h.as_str(),
+                    "rbi.org.in" | "www.rbi.org.in" | "rbidocs.rbi.org.in"
+                )
+            });
+        if is_rbi {
+            let rid = rr.get_str("id");
+            tx.execute(
+                "UPDATE release_items SET status = 'manual_only' WHERE id = ? AND status = 'new' AND task_id IS NULL",
+                &[DbValue::from(rid.as_str())],
+            )
+            .await?;
+        }
+    }
+
+    // Clear stale pre-v1.4.0 cooldowns and backoff on remaining queued primary tasks so fixed
+    // CAG/AP/ESIC/PII/word-number/no-records tasks become immediately claimable on deploy.
+    tx.execute(
+        "UPDATE tasks SET handle_cooldowns_json = '{}', available_at = NULL, updated_at = ? \
+         WHERE status = 'queued' AND task_type != 'peer_verify' \
+         AND (COALESCE(TRIM(handle_cooldowns_json), '{}') != '{}' OR available_at IS NOT NULL)",
+        &[DbValue::from(now)],
+    )
+    .await?;
+
     Ok(())
 }
 
@@ -1466,7 +1687,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 34);
+        assert_eq!(LATEST_SCHEMA_VERSION, 35);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -1541,8 +1762,8 @@ mod tests {
 
         let db = Database::open(Some(&db_path), None, false, false)
             .await
-            .expect("upgrade v33 -> v34");
-        assert_eq!(db.schema_version().await, 34);
+            .expect("upgrade v33 -> v35");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
 
         let read = db.read().await;
         let prim = read
@@ -1577,6 +1798,86 @@ mod tests {
             pv.get_str("excluded_handles_json"),
             "[\"voided_voter\"]",
             "v34 migration MUST preserve permanent voided-voter exclusions on peer_verify tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn v34_to_v35_migration_quarantines_dead_hosts_backfills_cag_and_clears_stale_cooldowns()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v34.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 35;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-jr', 'just-released', 'Just Released', 'desc', 'disclosure', 'S1', 'Union of India', 'CAG', '2026-12-01T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, handle_cooldowns_json, available_at, status, created_at, updated_at)
+                   VALUES
+                     ('tsk-rbi-waf', 'mis-jr', 'just-released', 'R1', 'anomaly_scan', 'RBI PDF', 'inst', '{\"retrieval_url\":\"https://rbidocs.rbi.org.in/a.pdf\"}', '{\"alice\":{\"until\":\"2099-01-01T00:00:00Z\"}}', NULL, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-city-410', 'mis-jr', 'just-released', 'R1', 'anomaly_scan', 'CityFinance', 'inst', '{\"retrieval_url\":\"https://www.cityfinance.in/api/v1/file/download?signature=expired\"}', '{}', NULL, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-goir-dis', 'mis-jr', 'just-released', 'R1', 'anomaly_scan', 'AP GOIR', 'inst', '{\"retrieval_url\":\"https://goir.ap.gov.in/dgo.ashx?gid=1\"}', '{}', NULL, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-cag-s1', 'mis-jr', 'just-released', 'S1', 'anomaly_scan', 'CAG report', 'inst', '{\"release_url\":\"https://cag.gov.in/en/audit-report/details/125861\",\"context\":{\"source_discovery\":{\"seed_urls\":[\"https://cag.gov.in/en/audit-report/details/125861\"]}}}', '{\"alice\":{\"until\":\"2099-01-01T00:00:00Z\"}}', '2099-01-01T00:00:00Z', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-pv-keep', 'mis-jr', 'just-released', 'M1', 'peer_verify', 'PV keep', 'inst', '{}', '{\"alice\":{\"until\":\"2099-01-01T00:00:00Z\"}}', NULL, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            )
+            .expect("seed v34 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v34 -> v35");
+        assert_eq!(db.schema_version().await, 35);
+
+        let read = db.read().await;
+        for qid in ["tsk-rbi-waf", "tsk-city-410", "tsk-goir-dis"] {
+            let r = read
+                .query_opt(
+                    "SELECT status FROM tasks WHERE id = ?",
+                    &[DbValue::from(qid)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                r.get_str("status"),
+                "quarantined",
+                "{qid} must be reversibly quarantined"
+            );
+        }
+
+        let cag = read
+            .query_opt(
+                "SELECT status, payload_json, handle_cooldowns_json, available_at FROM tasks WHERE id = 'tsk-cag-s1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cag.get_str("status"), "queued");
+        assert_eq!(cag.get_str("handle_cooldowns_json"), "{}");
+        assert_eq!(cag.get_opt_str("available_at"), None);
+        assert!(
+            cag.get_str("payload_json")
+                .contains("d1jmc0u14z2tmp.cloudfront.net"),
+            "CAG S1 task must have CloudFront PDF CDN domain backfilled"
+        );
+
+        let pv = read
+            .query_opt(
+                "SELECT handle_cooldowns_json FROM tasks WHERE id = 'tsk-pv-keep'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            pv.get_str("handle_cooldowns_json").contains("alice"),
+            "peer_verify cooldowns must not be wiped by v35 migration"
         );
     }
 }

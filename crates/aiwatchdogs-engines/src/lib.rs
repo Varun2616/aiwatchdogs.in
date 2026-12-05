@@ -65,7 +65,8 @@ pub struct VerificationOutcome {
 pub use gigw_matrix::{load_conformity_matrix, validate_website_report};
 pub use gov_pages::{observe_html_pages, observe_site};
 pub use reading_verifier::{
-    unit_to_inr_multiplier, verify_budget_extraction, verify_document_extraction,
+    is_no_qualifying_records_extraction, unit_to_inr_multiplier, verify_budget_extraction,
+    verify_document_extraction,
 };
 pub use registry::{
     build_canonical_fingerprint_context, get_engine_script_hash, is_supported_methodology,

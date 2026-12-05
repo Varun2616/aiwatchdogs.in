@@ -176,6 +176,116 @@ pub(crate) fn extract_numeric_tokens(text: &str) -> Vec<f64> {
     vals
 }
 
+/// Extract unambiguous spelled-out English cardinal number words (0..=99, including hyphenated
+/// compounds such as `"twenty-seven"`) from official prose so quotes like `"nine stations"` or
+/// `"four stations"` ground extracted integer counts without allowing fabricated numbers.
+pub(crate) fn extract_spelled_number_tokens(text: &str) -> Vec<f64> {
+    fn parse_small_word(w: &str) -> Option<u32> {
+        match w {
+            "zero" | "nil" => Some(0),
+            "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            "ten" => Some(10),
+            "eleven" => Some(11),
+            "twelve" => Some(12),
+            "thirteen" => Some(13),
+            "fourteen" => Some(14),
+            "fifteen" => Some(15),
+            "sixteen" => Some(16),
+            "seventeen" => Some(17),
+            "eighteen" => Some(18),
+            "nineteen" => Some(19),
+            _ => None,
+        }
+    }
+    fn parse_tens_word(w: &str) -> Option<u32> {
+        match w {
+            "twenty" => Some(20),
+            "thirty" => Some(30),
+            "forty" => Some(40),
+            "fifty" => Some(50),
+            "sixty" => Some(60),
+            "seventy" => Some(70),
+            "eighty" => Some(80),
+            "ninety" => Some(90),
+            _ => None,
+        }
+    }
+    fn parse_unit_word(w: &str) -> Option<u32> {
+        match w {
+            "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            _ => None,
+        }
+    }
+
+    let mut vals: Vec<f64> = Vec::new();
+    let mut seen_bits: HashSet<u64> = HashSet::new();
+    let mut push_val = |v: u32| {
+        let f = f64::from(v);
+        if seen_bits.insert(f.to_bits()) {
+            vals.push(f);
+        }
+    };
+
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphabetic() && c != '-')
+        .map(|w| w.trim_matches('-').to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if let Some((left, right)) = w.split_once('-') {
+            if let (Some(t), Some(u)) = (parse_tens_word(left), parse_unit_word(right)) {
+                push_val(t + u);
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(t) = parse_tens_word(w) {
+            if let Some(next_w) = words.get(i + 1) {
+                if let Some(u) = parse_unit_word(next_w.as_str()) {
+                    push_val(t + u);
+                    i += 2;
+                    continue;
+                }
+            }
+            push_val(t);
+        } else if let Some(n) = parse_small_word(w) {
+            push_val(n);
+        }
+        i += 1;
+    }
+    vals
+}
+
+pub(crate) fn extract_numeric_tokens_with_words(text: &str) -> Vec<f64> {
+    let mut vals = extract_numeric_tokens(text);
+    let mut seen_bits: HashSet<u64> = vals.iter().map(|v| v.to_bits()).collect();
+    for wv in extract_spelled_number_tokens(text) {
+        if seen_bits.insert(wv.to_bits()) {
+            vals.push(wv);
+        }
+    }
+    vals
+}
+
 fn num_present_in_set(val: f64, token_set: &[f64], tol: f64) -> bool {
     let rounded = round4(val);
     token_set.iter().any(|&tok| (rounded - tok).abs() <= tol)
@@ -673,13 +783,25 @@ fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     }
 }
 
+/// Return `true` when an R1 extraction explicitly declares that the verified document
+/// contains no rows matching the project's extraction schema (`no_qualifying_records: true`).
+pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
+    let unwrapped = unwrap_extraction_wrapper(submission);
+    unwrapped
+        .as_object()
+        .and_then(|o| o.get("no_qualifying_records"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn unwrap_extraction_wrapper(submission: &Value) -> Value {
     if let Some(obj) = submission.as_object() {
         let has_payload_keys = obj.contains_key("rows")
             || obj.contains_key("sections")
             || obj.contains_key("records")
             || obj.contains_key("findings")
-            || obj.contains_key("document_sha256");
+            || obj.contains_key("document_sha256")
+            || obj.contains_key("no_qualifying_records");
         if !has_payload_keys {
             if let Some(inner) = obj.get("extraction").filter(|v| v.is_object()) {
                 return inner.clone();
@@ -1597,7 +1719,13 @@ pub fn verify_document_extraction(
         ));
     } else {
         let mut bad_terms: BTreeSet<String> = BTreeSet::new();
-        for top_field in ["summary", "title", "notes"] {
+        for top_field in [
+            "summary",
+            "title",
+            "notes",
+            "no_qualifying_reason",
+            "reason",
+        ] {
             if let Some(s) = sub_obj.get(top_field).and_then(Value::as_str) {
                 for t in scan_forbidden_terms(s) {
                     bad_terms.insert(t);
@@ -1635,12 +1763,14 @@ pub fn verify_document_extraction(
     if let Some(&max_known) = page_texts.keys().filter(|&&k| k >= 1).max() {
         effective_max_page = Some(effective_max_page.map_or(max_known, |m| m.max(max_known)));
     }
-    let page_num = parse_pos_page(sub_obj.get("page")).or_else(|| {
-        sub_obj
-            .get("pages")
-            .and_then(Value::as_array)
-            .and_then(|a| parse_pos_page(a.first()))
-    });
+    let page_num = parse_pos_page(sub_obj.get("page"))
+        .or_else(|| parse_pos_page(sub_obj.get("evidence_page")))
+        .or_else(|| {
+            sub_obj
+                .get("pages")
+                .and_then(Value::as_array)
+                .and_then(|a| parse_pos_page(a.first()))
+        });
     match page_num {
         None => errors.push(
             "Submission must include a positive integer 'page' (or non-empty 'pages' list).".into(),
@@ -1692,7 +1822,7 @@ pub fn verify_document_extraction(
 
     for (&p, raw) in page_texts {
         let nt = norm_text(raw);
-        let toks = extract_numeric_tokens(raw);
+        let toks = extract_numeric_tokens_with_words(raw);
         if nt.len() >= 20 {
             text_backed_pages.insert(p);
             page_scale_mults.insert(p, extract_scale_multipliers_in_text(raw));
@@ -1827,6 +1957,135 @@ pub fn verify_document_extraction(
             "grand_total_anchor".into(),
             Value::String(if anchor_failed { "fail" } else { "pass" }.into()),
         );
+    }
+
+    // 4. Evidence-backed negative extraction (`no_qualifying_records: true`) when an official
+    // document genuinely contains no rows matching the extraction schema. Requires exact digest,
+    // pages_checked >= 1, neutral explanation >= 20 chars, and a verbatim evidence_quote (>= 12 chars)
+    // grounded on evidence_page (verified against page_texts when text layer exists). Still goes
+    // through independent dual-model corroboration on the Hub before clearing the document.
+    if sub_obj
+        .get("no_qualifying_records")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        if sub_obj
+            .get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push(
+                "no_qualifying_records=true cannot be combined with non-empty 'rows'.".into(),
+            );
+        }
+        let pages_checked = parse_pos_page(sub_obj.get("pages_checked"));
+        match pages_checked {
+            None => {
+                checks.insert("schema_fields".into(), Value::String("fail".into()));
+                errors.push(
+                    "no_qualifying_records=true requires a positive integer 'pages_checked' (>= 1)."
+                        .into(),
+                );
+            }
+            Some(pc) => {
+                if let Some(mp) = effective_max_page {
+                    if pc > mp {
+                        checks.insert("schema_fields".into(), Value::String("fail".into()));
+                        errors.push(format!(
+                            "pages_checked ({pc}) exceeds document page count ({mp})."
+                        ));
+                    }
+                }
+            }
+        }
+        let reason_txt = sub_obj
+            .get("no_qualifying_reason")
+            .or_else(|| sub_obj.get("reason"))
+            .or_else(|| sub_obj.get("notes"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if reason_txt.chars().count() < 20 {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push(
+                "no_qualifying_records=true requires a factual 'no_qualifying_reason' (>= 20 chars) explaining what the document contains."
+                    .into(),
+            );
+        } else if checks.get("schema_fields").and_then(Value::as_str) != Some("fail") {
+            checks.insert("schema_fields".into(), Value::String("pass".into()));
+        }
+
+        let ev_quote = sub_obj
+            .get("evidence_quote")
+            .or_else(|| sub_obj.get("verbatim_quote"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let norm_ev_q = norm_text(ev_quote);
+        let ev_page = parse_pos_page(sub_obj.get("evidence_page")).or(page_num);
+        let mut quote_verified = false;
+        if ev_quote.is_empty() || norm_ev_q.len() < 12 {
+            checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
+            errors.push(
+                "no_qualifying_records=true requires a verbatim 'evidence_quote' (>= 12 chars) from the inspected document."
+                    .into(),
+            );
+        } else if let Some(ep) = ev_page {
+            if let Some(mp) = effective_max_page {
+                if ep > mp {
+                    checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
+                    errors.push(format!(
+                        "evidence_page ({ep}) exceeds document page count ({mp})."
+                    ));
+                }
+            }
+            if has_text_layer && text_backed_pages.contains(&ep) {
+                let page_norm = norm_page_texts.get(&ep).map(String::as_str).unwrap_or("");
+                if !page_norm.contains(&norm_ev_q) {
+                    checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
+                    errors.push(format!(
+                        "evidence_quote for no_qualifying_records was not found verbatim on page {ep}."
+                    ));
+                } else {
+                    checks.insert("verbatim_quotes".into(), Value::String("pass".into()));
+                    quote_verified = true;
+                }
+            }
+        } else {
+            checks.insert("verbatim_quotes".into(), Value::String("fail".into()));
+            errors.push(
+                "no_qualifying_records=true requires a positive integer 'evidence_page' (or 'page')."
+                    .into(),
+            );
+        }
+        checks.insert(
+            "row_figures_grounded".into(),
+            Value::String("unrecorded".into()),
+        );
+
+        let accepted = errors.is_empty();
+        let mode = if !accepted {
+            "rejected"
+        } else if quote_verified {
+            "deterministic_verified"
+        } else {
+            "requires_second_model"
+        };
+        let mut out = build_outcome(
+            accepted,
+            mode,
+            checks,
+            &BTreeMap::new(),
+            &printed_gt,
+            errors,
+            warnings,
+            None,
+            clean_sub,
+        );
+        out.meta
+            .insert("no_qualifying_records".into(), Value::Bool(true));
+        return out;
     }
 
     // 4. Validate extracted rows
@@ -2099,7 +2358,7 @@ pub fn verify_document_extraction(
                 } else {
                     let empty_toks: Vec<f64> = Vec::new();
                     let page_nums = page_num_tokens.get(&r_page).unwrap_or(&empty_toks);
-                    let quote_nums = extract_numeric_tokens(quote);
+                    let quote_nums = extract_numeric_tokens_with_words(quote);
                     let nonzero_vals: Vec<(&str, f64)> = row_nums
                         .iter()
                         .filter(|(c, v)| {
@@ -2857,5 +3116,108 @@ mod tests {
             "mixed-unit amount_printed must be omitted"
         );
         assert_eq!(sums.get("amount_inr"), Some(&json!(102_000_000.0)));
+    }
+
+    #[test]
+    fn spelled_number_words_ground_counts_and_no_qualifying_records_passes_deterministically() {
+        // 1. Spelled-out number words (`nine stations`, `four stations`) ground integer counts.
+        let mut cmrl_pages = BTreeMap::new();
+        cmrl_pages.insert(
+            1,
+            "The 8 km Porur to Powerhouse viaduct has nine stations and its 4 km double-decker portion has four stations.".to_string(),
+        );
+        let cmrl_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Porur to Powerhouse",
+                "length_km": 8.0,
+                "stations": 9,
+                "verbatim_quote": "The 8 km Porur to Powerhouse viaduct has nine stations"
+            }]
+        });
+        let res_cmrl = verify_document_extraction(
+            &cmrl_sub,
+            &cmrl_pages,
+            &json!({
+                "document_type": "metro_corridor",
+                "expected_sha256": SHA_A,
+                "required_fields": ["label", "length_km", "stations"],
+                "numeric_fields": ["length_km", "stations"]
+            }),
+        );
+        assert!(res_cmrl.accepted, "errors: {:?}", res_cmrl.errors);
+
+        // Fabricated count still fails!
+        let bad_cmrl_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Porur to Powerhouse",
+                "length_km": 8.0,
+                "stations": 12,
+                "verbatim_quote": "The 8 km Porur to Powerhouse viaduct has nine stations"
+            }]
+        });
+        let res_bad = verify_document_extraction(
+            &bad_cmrl_sub,
+            &cmrl_pages,
+            &json!({
+                "document_type": "metro_corridor",
+                "expected_sha256": SHA_A,
+                "required_fields": ["label", "length_km", "stations"],
+                "numeric_fields": ["length_km", "stations"]
+            }),
+        );
+        assert!(
+            !res_bad.accepted,
+            "fabricated count 12 must still be rejected"
+        );
+
+        // 2. Evidence-backed no_qualifying_records=true passes deterministically with grounded quote
+        let mut notice_pages = BTreeMap::new();
+        notice_pages.insert(
+            1,
+            "Training Programme Invitation: Strengthening Social Security for Construction Workers. Nomination form attached.".to_string(),
+        );
+        let neg_sub = json!({
+            "document_sha256": SHA_A,
+            "no_qualifying_records": true,
+            "rows": [],
+            "pages_checked": 1,
+            "evidence_page": 1,
+            "evidence_quote": "Training Programme Invitation: Strengthening Social Security",
+            "no_qualifying_reason": "The document is a training invitation and nomination form with no state cess figures."
+        });
+        let res_neg = verify_document_extraction(
+            &neg_sub,
+            &notice_pages,
+            &json!({"document_type": "bocw_table", "expected_sha256": SHA_A}),
+        );
+        assert!(res_neg.accepted, "errors: {:?}", res_neg.errors);
+        assert_eq!(
+            res_neg.meta["verification_mode"],
+            json!("deterministic_verified")
+        );
+        assert_eq!(res_neg.meta["no_qualifying_records"], json!(true));
+
+        // Ungrounded evidence_quote must fail!
+        let bad_neg = json!({
+            "document_sha256": SHA_A,
+            "no_qualifying_records": true,
+            "rows": [],
+            "pages_checked": 1,
+            "evidence_page": 1,
+            "evidence_quote": "This text does not appear anywhere in the PDF",
+            "no_qualifying_reason": "The document is a training invitation and nomination form with no state cess figures."
+        });
+        let res_bad_neg = verify_document_extraction(
+            &bad_neg,
+            &notice_pages,
+            &json!({"document_type": "bocw_table", "expected_sha256": SHA_A}),
+        );
+        assert!(!res_bad_neg.accepted, "ungrounded evidence_quote must fail");
     }
 }

@@ -2303,6 +2303,9 @@ async fn v1_submit(
                     .cloned()
                     .unwrap_or_else(|| json!([])),
             );
+            if let Some(so) = art.get("seed_outcomes").cloned() {
+                submit_payload.insert("seed_outcomes".into(), so);
+            }
         }
         "extraction" | "reading_extraction" => {
             submit_payload.insert("outcome".into(), json!("reading_extraction"));

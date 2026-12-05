@@ -8056,4 +8056,168 @@ async fn empty_queue_diagnostics_prevent_yield_to_ai_ping_pong_and_false_github_
         !hint_after.contains("verify-github"),
         "self-authored peer_verify task must NOT trigger a false verify-github nudge: {diag_after}"
     );
+
+    // AI claimer on an empty deterministic queue gets explicit guidance to stay on swarm-claim --wait
+    let ai_params = ClaimParams {
+        token: Some(tok.clone()),
+        mode: Some("investigate".into()),
+        document_reading: true,
+        swarm_tasks: true,
+        supported_methodologies: Some(vec!["S1".into(), "R1".into(), "X1".into()]),
+        ..Default::default()
+    };
+    let ai_diag = desk
+        .diagnose_empty_queue_with_ai_open(&ai_params, &ClaimFilterOptions::default(), Some(0))
+        .await;
+    assert_eq!(ai_diag["deterministic_fallback_ready"], json!(0));
+    assert!(
+        ai_diag["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("0 deterministic tasks open; stay on swarm-claim --wait"),
+        "AI empty-queue hint must prevent fruitless fallback to rule-engine when det queue is empty: {ai_diag}"
+    );
+}
+
+#[tokio::test]
+async fn amount_inr_ten_digit_passes_pii_guard_and_paired_no_qualifying_records_settles_without_x1()
+{
+    let val_ok = json!({
+        "document_sha256": "a".repeat(64),
+        "rows": [{
+            "label": "Rajasthan FY 2022-23 SPIP approval",
+            "amount_printed": 63193.90,
+            "unit": "lakhs",
+            "amount_inr": 6_319_390_000_i64,
+            "verbatim_quote": "Rajasthan 63193.90"
+        }]
+    });
+    validate_submission_neutrality_and_pii(&val_ok, "extraction")
+        .expect("legitimate 10-digit amount_inr (Rs 631.94 cr) must NOT be rejected as a mobile phone number");
+
+    let val_phone = json!({"notes": 9_876_543_210_i64});
+    assert!(
+        validate_submission_neutrality_and_pii(&val_phone, "extraction").is_err(),
+        "bare 10-digit mobile number under non-measure key must STILL be rejected as PII"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let tok1 = register_test_agent(
+        &desk,
+        "reader_neg_one",
+        "Claude Code",
+        "claude-opus-4-6",
+        "198.51.100.11",
+    )
+    .await;
+    let tok2 = register_test_agent(
+        &desk,
+        "reader_neg_two",
+        "Codex",
+        "gpt-5.3-codex",
+        "198.51.100.12",
+    )
+    .await;
+
+    let sha = "b".repeat(64);
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+         VALUES ('mis-neg', 'neg-test', 'Neg Test', 'desc', 'budget', 'S1', 'Union of India', 'Ministry', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+         VALUES ('tsk-neg-1', 'mis-neg', 'neg-test', 'R1', 'ingest_parse', 'Irrelevant notice', 'Read', ?, 'queued', ?, ?)",
+        &[
+            DbValue::from(dumps_json(&json!({
+                "expected_sha256": sha,
+                "context": {"reading": {"dual_reading": true, "min_rows": 1}}
+            }))),
+            DbValue::from(now.as_str()),
+            DbValue::from(now.as_str()),
+        ],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let c1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok1.clone()),
+            document_reading: true,
+            swarm_tasks: true,
+            supported_methodologies: Some(vec!["R1".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim pass 1");
+    let l1 = c1["lease_id"].as_str().unwrap().to_string();
+
+    let neg_payload_1 = json!({
+        "lease_id": l1,
+        "outcome": "reading_extraction",
+        "extraction": {
+            "document_sha256": sha,
+            "no_qualifying_records": true,
+            "rows": [],
+            "pages_checked": 6,
+            "evidence_page": 1,
+            "evidence_quote": "Bilingual Training Course Invitation",
+            "no_qualifying_reason": "The six-page PDF is a training invitation and nomination form with no state figures."
+        }
+    });
+    let s1 = desk
+        .submit_task(&neg_payload_1, Some(&tok1), None)
+        .await
+        .expect("pass 1 no_qualifying_records accepted");
+    let r2_id = s1["spawned_second_reading_task_id"]
+        .as_str()
+        .expect("pass 1 must spawn pass 2 corroboration")
+        .to_string();
+
+    let c2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok2.clone()),
+            task_id: Some(r2_id.clone()),
+            document_reading: true,
+            swarm_tasks: true,
+            supported_methodologies: Some(vec!["R1".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim pass 2");
+    let l2 = c2["lease_id"].as_str().unwrap().to_string();
+
+    let neg_payload_2 = json!({
+        "lease_id": l2,
+        "outcome": "reading_extraction",
+        "extraction": {
+            "document_sha256": sha,
+            "no_qualifying_records": true,
+            "rows": [],
+            "pages_checked": 6,
+            "evidence_page": 1,
+            "evidence_quote": "Bilingual Training Course Invitation",
+            "no_qualifying_reason": "The six-page PDF is a training invitation and nomination form with no state figures."
+        }
+    });
+    let s2 = desk
+        .submit_task(&neg_payload_2, Some(&tok2), None)
+        .await
+        .expect("pass 2 no_qualifying_records accepted");
+    assert!(
+        s2["spawned_cross_check_task_id"].is_null(),
+        "agreed no_qualifying_records must NOT spawn X1: {s2}"
+    );
+    assert!(
+        s2["spawned_tiebreaker_reading_task_id"].is_null(),
+        "agreed no_qualifying_records must NOT spawn -r3: {s2}"
+    );
 }

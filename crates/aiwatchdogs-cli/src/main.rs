@@ -4065,19 +4065,28 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 break Some(ExitCode::from(1));
             }
             let hint = runner.last_queue_hint().map(ToString::to_string);
+            let det_ready = runner.last_det_ready();
             if !args.wait {
-                println!("No S1/R1/X1 swarm tasks currently queued.");
+                println!("No eligible S1/R1/X1 swarm tasks claimable right now.");
                 if let Some(h) = hint {
                     eprintln!("Queue hint: {h}");
+                }
+                if det_ready == Some(0) {
+                    eprintln!("Deterministic fallback queue is also empty (0 tasks); keep retrying `aiwatchdogs swarm-claim --wait`.");
                 }
                 break Some(ExitCode::SUCCESS);
             }
             let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
             let raw_delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
             let Some(delay) = clamp_wait_delay(raw_delay) else {
-                println!("No S1/R1/X1 swarm tasks currently queued (wait timeout reached).");
+                println!(
+                    "No eligible S1/R1/X1 swarm tasks claimable right now (wait timeout reached)."
+                );
                 if let Some(h) = hint {
                     eprintln!("Queue hint: {h}");
+                }
+                if det_ready == Some(0) {
+                    eprintln!("Deterministic fallback queue is also empty (0 tasks); keep retrying `aiwatchdogs swarm-claim --wait` instead of switching to `--provider rule-engine`.");
                 }
                 break Some(ExitCode::SUCCESS);
             };
@@ -4426,7 +4435,10 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         || looks_like_flat_finding
     {
         "finding".to_string()
-    } else if raw_obj.contains_key("extraction") || raw_obj.contains_key("rows") {
+    } else if raw_obj.contains_key("extraction")
+        || raw_obj.contains_key("rows")
+        || raw_obj.contains_key("no_qualifying_records")
+    {
         "reading_extraction".to_string()
     } else if raw_obj.contains_key("observations") {
         "observations".to_string()

@@ -2920,6 +2920,15 @@ async fn api_desk_next(
                     h.insert(HeaderName::from_static("x-aiw-total-open"), hv);
                 }
             }
+            if let Some(det) = diag
+                .get("deterministic_fallback_ready")
+                .or_else(|| diag.get("deterministic_ready"))
+                .and_then(Value::as_i64)
+            {
+                if let Ok(hv) = HeaderValue::from_str(&det.to_string()) {
+                    h.insert(HeaderName::from_static("x-aiw-det-ready"), hv);
+                }
+            }
             if let Some(hint) = diag.get("hint").and_then(Value::as_str) {
                 let safe_hint: String = hint
                     .chars()

@@ -674,9 +674,15 @@ where
                 ))
             })?
             .map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Unable to fetch robots.txt for '{host_key}': {e}; failing closed."
-                ))
+                if e.is_timeout() {
+                    ConnectorError::Timeout(format!(
+                        "robots.txt request for '{host_key}' timed out: {e}"
+                    ))
+                } else {
+                    ConnectorError::Http(format!(
+                        "Unable to fetch robots.txt for '{host_key}': {e}; failing closed."
+                    ))
+                }
             })?;
 
             let status = resp.status().as_u16();
@@ -695,6 +701,25 @@ where
                 let next_url = parsed_r
                     .join(location)
                     .map_err(|e| ConnectorError::InvalidRedirect(e.to_string()))?;
+                let next_path_low = next_url.path().to_ascii_lowercase();
+                let same_origin_404 = next_url
+                    .host_str()
+                    .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&host_r))
+                    && matches!(
+                        next_path_low.as_str(),
+                        "/404"
+                            | "/404/"
+                            | "/404.html"
+                            | "/404.htm"
+                            | "/not-found"
+                            | "/error/404"
+                            | "/pagenotfound"
+                    );
+                if same_origin_404 {
+                    body.clear();
+                    fetched_ok = true;
+                    break;
+                }
                 if next_url.path() != "/robots.txt" {
                     return Err(ConnectorError::AccessDenied(format!(
                         "Refused non-robots.txt redirect target '{}'.",
@@ -708,6 +733,43 @@ where
                 body.clear();
                 fetched_ok = true;
                 break;
+            }
+            if status == 403 {
+                // AWS S3 / CloudFront buckets without `s3:ListBucket` (e.g. CAG India and State Finance
+                // public PDF CDNs) return HTTP 403 `application/xml` `<Error><Code>AccessDenied</Code>`
+                // or `<Code>NoSuchKey</Code>` for any absent key such as `/robots.txt`, while serving
+                // public PDF objects with HTTP 200. Per RFC 9309 §2.3.1.3, treat that exact S3 missing-key
+                // XML response on `/robots.txt` as absent (while keeping HTML/WAF/auth 403 fail-closed).
+                let ct_403 = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct_403.contains("xml") {
+                    if let Ok(err_bytes) =
+                        read_bounded_stream(resp, 4096, deadline, &current_robots).await
+                    {
+                        let err_txt = String::from_utf8_lossy(&err_bytes);
+                        if err_txt.contains("<Error>")
+                            && (err_txt.contains("<Code>AccessDenied</Code>")
+                                || err_txt.contains("<Code>NoSuchKey</Code>"))
+                        {
+                            body.clear();
+                            fetched_ok = true;
+                            break;
+                        }
+                    }
+                }
+                return Err(ConnectorError::AccessDenied(format!(
+                    "Unable to verify robots.txt for '{host_key}' (HTTP 403); failing closed."
+                )));
+            }
+            if status == 429 || (500..=599).contains(&status) {
+                return Err(ConnectorError::HttpStatus {
+                    url: current_robots.clone(),
+                    status,
+                });
             }
             if status != 200 {
                 return Err(ConnectorError::AccessDenied(format!(
@@ -1778,5 +1840,79 @@ mod tests {
             .await
             .expect_err("8.8.8.8.. must be refused");
         assert!(matches!(err_dd, ConnectorError::SsrfBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn robots_s3_xml_403_same_origin_404_redirect_and_503_transient() {
+        let base_opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        // 1. S3/CloudFront XML 403 AccessDenied for absent /robots.txt allows public PDF
+        let (addr_s3, _h1) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let body = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-".to_vec()
+            }
+        })
+        .await;
+        let fetched_s3 = fetch_url(&format!("http://{addr_s3}/report.pdf"), &base_opts)
+            .await
+            .expect("S3/CloudFront XML 403 on /robots.txt must be treated as absent robots.txt");
+        assert_eq!(fetched_s3.bytes, b"%PDF-");
+
+        // 2. HTML 403 on /robots.txt (WAF/auth) STILL fails closed with AccessDenied
+        let (addr_waf403, _h2) = spawn_one_shot_http(|_| async move {
+            let body = "<html><body>Access Denied</body></html>";
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let err_waf403 = fetch_url(&format!("http://{addr_waf403}/report.pdf"), &base_opts)
+            .await
+            .expect_err("HTML 403 on /robots.txt must still fail closed");
+        assert!(matches!(err_waf403, ConnectorError::AccessDenied(_)));
+
+        // 3. Same-origin /robots.txt -> 302 /404 is treated as absent robots.txt
+        let (addr_404r, _h3) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                b"HTTP/1.1 302 Found\r\nLocation: /404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+        let fetched_404r = fetch_url(&format!("http://{addr_404r}/ok"), &base_opts)
+            .await
+            .expect("same-origin /robots.txt -> /404 redirect must be treated as absent");
+        assert_eq!(fetched_404r.bytes, b"ok");
+
+        // 4. HTTP 503 on /robots.txt fails closed as transient HttpStatus(503), NOT AccessDenied
+        let (addr_503, _h4) = spawn_one_shot_http(|_| async move {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        })
+        .await;
+        let err_503 = fetch_url(&format!("http://{addr_503}/ok"), &base_opts)
+            .await
+            .expect_err("503 on /robots.txt must fail closed");
+        assert!(matches!(
+            err_503,
+            ConnectorError::HttpStatus { status: 503, .. }
+        ));
     }
 }
