@@ -1600,14 +1600,30 @@ impl DeskService {
                 _ => "Primary auditor executing deterministic checks or document extraction.",
             }
         });
+        let method_code_str = task_row.get_str("methodology_code");
+        let method_upper = method_code_str.trim().to_ascii_uppercase();
+        let mut instructions_str = task_row.get_str("instructions");
+        if task_type != "peer_verify" {
+            if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
+                instructions_str.push_str(
+                    "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit no_qualifying_records=true (rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars) using the bundle's no_qualifying_records_template.",
+                );
+            } else if method_upper == "S1"
+                && !instructions_str.contains("checked_no_qualifying_report")
+            {
+                instructions_str.push_str(
+                    "\n\nEMPTY-DISCOVERY SETTLEMENT: If every configured seed_url was exhaustively checked and contains no qualifying official report/file, do NOT release with content_not_found; submit discovered_sources=[] with seed_outcomes listing each seed_url with status='checked_no_qualifying_report' and neutral factual notes >= 20 chars.",
+                );
+            }
+        }
         let task = json!({
             "id": task_row.get_str("id"),
             "mission_id": task_row.get_str("mission_id"),
             "mission_slug": task_row.get_str("mission_slug"),
-            "methodology_code": task_row.get_str("methodology_code"),
+            "methodology_code": method_code_str,
             "task_type": task_type,
             "title": task_row.get_str("title"),
-            "instructions": task_row.get_str("instructions"),
+            "instructions": instructions_str,
             "payload": payload,
             "target_finding_id": task_row.get_opt_str("target_finding_id"),
             "status": "claimed",

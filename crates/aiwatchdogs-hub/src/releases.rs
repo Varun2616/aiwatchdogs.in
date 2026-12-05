@@ -56,8 +56,12 @@ pub const CAG_PDF_CDN_HOST: &str = "d1jmc0u14z2tmp.cloudfront.net";
 /// serve F5/TSPD anti-bot JS challenges on PDFs. Releases from these hosts remain visible in
 /// `/api/releases` (`status = 'manual_only'`) for human inspection under our Zero Bypass Policy,
 /// without wasting automated S1 task slots that fail closed immediately.
-pub const NON_AUTOMATABLE_RELEASE_HOSTS: &[&str] =
-    &["rbi.org.in", "www.rbi.org.in", "rbidocs.rbi.org.in"];
+pub const NON_AUTOMATABLE_RELEASE_HOSTS: &[&str] = &[
+    "rbi.org.in",
+    "www.rbi.org.in",
+    "rbidocs.rbi.org.in",
+    "goir.ap.gov.in",
+];
 
 fn is_non_automatable_release_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {

@@ -407,7 +407,9 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
 fn map_release_reason(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "source_integrity_failed" => "digest_mismatch".to_string(),
-        "source_unavailable" | "source_http_403" | "source_403" => {
+        "source_unavailable" => "source_unavailable".to_string(),
+        "source_unreachable" => "source_unreachable".to_string(),
+        "source_http_forbidden" | "source_http_403" | "source_403" => {
             "source_http_forbidden".to_string()
         }
         "content_not_found" | "statement_seems_false" => "content_not_found".to_string(),
@@ -416,7 +418,7 @@ fn map_release_reason(raw: &str) -> String {
         "out_of_time" => "out_of_time".to_string(),
         "network_error" => "network_error".to_string(),
         "missing_prerequisite" => "missing_prerequisite".to_string(),
-        "invalid_unit" => "unevaluable_source".to_string(),
+        "unevaluable_source" | "invalid_unit" => "unevaluable_source".to_string(),
         "exhausted" => "exhausted".to_string(),
         "reduced" => "reduced".to_string(),
         // Preserve canonical non-excluding transient reasons from TASK_RELEASE_REASONS_NON_EXCLUDING.
@@ -1888,13 +1890,52 @@ async fn v1_claim(
         "title".into(),
         json!(task.get("title").and_then(Value::as_str).unwrap_or("")),
     );
-    unit_map.insert(
-        "instructions".into(),
-        json!(task
-            .get("instructions")
+    let mut instructions_str = task
+        .get("instructions")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let method_upper = method_str.trim().to_ascii_uppercase();
+    if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
+        instructions_str.push_str(
+            "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit outcome='extraction' using unit.no_qualifying_records_template (no_qualifying_records=true, rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars).",
+        );
+    } else if method_upper == "S1" && !instructions_str.contains("checked_no_qualifying_report") {
+        instructions_str.push_str(
+            "\n\nEMPTY-DISCOVERY SETTLEMENT: If every configured seed_url was exhaustively checked and contains no qualifying official report/file, do NOT release with content_not_found; submit outcome='discovery' with discovered_sources=[] and seed_outcomes listing each seed_url with status='checked_no_qualifying_report' and neutral factual notes >= 20 chars.",
+        );
+    }
+    unit_map.insert("instructions".into(), json!(instructions_str));
+    if method_upper == "R1" {
+        let doc_sha = t_payload
+            .get("expected_sha256")
+            .or_else(|| t_payload.get("sha256"))
+            .or_else(|| t_payload.pointer("/context/reading/expected_sha256"))
             .and_then(Value::as_str)
-            .unwrap_or("")),
-    );
+            .unwrap_or("");
+        let page_count = t_payload
+            .pointer("/context/reading/page_count")
+            .or_else(|| t_payload.get("page_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        unit_map.insert(
+            "no_qualifying_records_template".into(),
+            json!({
+                "outcome": "extraction",
+                "extraction": {
+                    "document_sha256": doc_sha,
+                    "no_qualifying_records": true,
+                    "rows": [],
+                    "pages_checked": page_count,
+                    "evidence_page": 1,
+                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>"
+                },
+                "whisper": "<optional short public summary>"
+            }),
+        );
+    }
     unit_map.insert(
         "estimated_tokens".into(),
         json!(est_tokens.unwrap_or(100_000)),
@@ -3757,6 +3798,24 @@ mod tests {
         assert_eq!(map_release_reason("reduced"), "reduced");
         assert_eq!(map_release_reason("interrupted"), "interrupted");
         assert_eq!(map_release_reason("budget_exhausted"), "budget_exhausted");
+        // Preserve transient source_unavailable vs 24h capability skip source_http_forbidden vs 404/410 unevaluable_source
+        assert_eq!(
+            map_release_reason("source_unavailable"),
+            "source_unavailable"
+        );
+        assert_eq!(
+            map_release_reason("source_unreachable"),
+            "source_unreachable"
+        );
+        assert_eq!(
+            map_release_reason("source_http_forbidden"),
+            "source_http_forbidden"
+        );
+        assert_eq!(map_release_reason("source_403"), "source_http_forbidden");
+        assert_eq!(
+            map_release_reason("unevaluable_source"),
+            "unevaluable_source"
+        );
 
         // VE-05: stage emitted ONLY for S1/R1/X1
         assert_eq!(protocol_stage_for_method("S1"), Some("S1"));

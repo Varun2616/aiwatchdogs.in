@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 35;
+pub const LATEST_SCHEMA_VERSION: i64 = 36;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -882,14 +882,32 @@ impl Database {
             let now_v35 = utc_now_iso();
             apply_v35_queue_hygiene_migration(&mut tx, &now_v35).await?;
         }
+        // v36 idempotent release-feed & cooldown hygiene migration:
+        // - Sync pre-v35 historical `release_items` rows on non-automatable RBI/GOIR hosts (or
+        //   linked to quarantined tasks) from `new`/`queued` -> `manual_only` so `/api/releases`
+        //   never displays `queued` for quarantined items.
+        // - Clear post-v35 stale cooldowns caused by pre-v2.5.0 `crowdsourcecompute` 30s timeouts
+        //   on slow `.gov.in` portals (`tsk-sw-r1-80b7156110c5` ESIC) and pre-deploy S1 release
+        //   (`prj-swdm-s1-rs-2024`).
+        let already_v36 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 36 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v36 {
+            let now_v36 = utc_now_iso();
+            apply_v36_release_items_hygiene_migration(&mut tx, &now_v36).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v35_unblock_ai_swarm_queue_hygiene"),
-                DbValue::from("rust-schema-v35"),
+                DbValue::from("v36_release_items_manual_only_and_protocol_hygiene"),
+                DbValue::from("rust-schema-v36"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1123,6 +1141,68 @@ async fn apply_v35_queue_hygiene_migration(tx: &mut DbTx<'_>, now: &str) -> Resu
     tx.execute(
         "UPDATE tasks SET handle_cooldowns_json = '{}', available_at = NULL, updated_at = ? \
          WHERE status = 'queued' AND task_type != 'peer_verify' \
+         AND (COALESCE(TRIM(handle_cooldowns_json), '{}') != '{}' OR available_at IS NOT NULL)",
+        &[DbValue::from(now)],
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn apply_v36_release_items_hygiene_migration(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    // 1. Sync pre-v35 `release_items` rows whose linked task is quarantined (or on a known
+    //    non-automatable WAF/robots-disallowed host without an active queued/claimed task)
+    //    from `new`/`queued` -> `manual_only` so `/api/releases` accurately reflects queue state.
+    let rel_rows = tx
+        .query_all(
+            "SELECT r.id, r.url, r.status, r.task_id, t.status AS task_status \
+             FROM release_items r \
+             LEFT JOIN tasks t ON t.id = r.task_id \
+             WHERE r.status IN ('new', 'queued')",
+            &[],
+        )
+        .await?;
+    for rr in rel_rows {
+        let rid = rr.get_str("id");
+        let rurl = rr.get_str("url");
+        let task_status = rr
+            .get_opt_str("task_status")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_non_automatable_host = url::Url::parse(rurl.trim())
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            })
+            .is_some_and(|h| {
+                matches!(
+                    h.as_str(),
+                    "rbi.org.in" | "www.rbi.org.in" | "rbidocs.rbi.org.in" | "goir.ap.gov.in"
+                )
+            });
+        let linked_task_active = matches!(task_status.as_str(), "queued" | "claimed");
+        let should_mark_manual =
+            task_status == "quarantined" || (is_non_automatable_host && !linked_task_active);
+        if should_mark_manual {
+            tx.execute(
+                "UPDATE release_items SET status = 'manual_only' \
+                 WHERE id = ? AND status IN ('new', 'queued')",
+                &[DbValue::from(rid.as_str())],
+            )
+            .await?;
+        }
+    }
+
+    // 2. Clear transient/pre-v2.5.0 cooldowns on the ESIC R1 task (which hit crowdsourcecompute
+    //    v2.4.0's 30s timeout and protocol.rs's old `source_unavailable -> source_http_forbidden`
+    //    24h mapping) and the S1 Rajya Sabha task released by pre-deploy sessions.
+    tx.execute(
+        "UPDATE tasks SET handle_cooldowns_json = '{}', available_at = NULL, updated_at = ? \
+         WHERE status = 'queued' AND id IN ('tsk-sw-r1-80b7156110c5', 'prj-swdm-s1-rs-2024') \
          AND (COALESCE(TRIM(handle_cooldowns_json), '{}') != '{}' OR available_at IS NOT NULL)",
         &[DbValue::from(now)],
     )
@@ -1687,7 +1767,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 35);
+        assert_eq!(LATEST_SCHEMA_VERSION, 36);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -1830,8 +1910,8 @@ mod tests {
 
         let db = Database::open(Some(&db_path), None, false, false)
             .await
-            .expect("upgrade v34 -> v35");
-        assert_eq!(db.schema_version().await, 35);
+            .expect("upgrade v34 -> v36");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
 
         let read = db.read().await;
         for qid in ["tsk-rbi-waf", "tsk-city-410", "tsk-goir-dis"] {
@@ -1879,5 +1959,84 @@ mod tests {
             pv.get_str("handle_cooldowns_json").contains("alice"),
             "peer_verify cooldowns must not be wiped by v35 migration"
         );
+    }
+
+    #[tokio::test]
+    async fn v35_to_v36_migration_syncs_historical_release_items_and_clears_esic_s1_cooldowns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v35.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 36;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-jr', 'just-released', 'Just Released', 'desc', 'disclosure', 'S1', 'Union of India', 'CAG', '2026-12-01T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, handle_cooldowns_json, available_at, status, created_at, updated_at)
+                   VALUES
+                     ('tsk-rbi-q', 'mis-jr', 'just-released', 'S1', 'anomaly_scan', 'RBI quarantined', 'inst', '{}', '{}', NULL, 'quarantined', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-cag-ok', 'mis-jr', 'just-released', 'S1', 'anomaly_scan', 'CAG active', 'inst', '{}', '{}', NULL, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-sw-r1-80b7156110c5', 'mis-jr', 'cess-without-benefit', 'R1', 'anomaly_scan', 'ESIC 2026', 'inst', '{}', '{\"piyushbodaa\":{\"until\":\"2099-01-01T00:00:00Z\"}}', '2099-01-01T00:00:00Z', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('prj-swdm-s1-rs-2024', 'mis-jr', 'sewer-deaths-vs-manual-scavenging-count', 'S1', 'anomaly_scan', 'RS 2024', 'inst', '{}', '{\"piyushbodaa\":{\"until\":\"2099-01-01T00:00:00Z\"}}', '2099-01-01T00:00:00Z', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status, task_id)
+                   VALUES
+                     ('rel-rbi-hist', 'rbi', 'dataset', 'RBI Table 173', 'https://www.rbi.org.in/scripts/AnnualReportPublications.aspx?Id=24309', 'RBI', '2026-12-01T00:00:00Z', 'queued', 'tsk-rbi-q'),
+                     ('rel-rbi-orphan', 'rbi', 'dataset', 'RBI Orphan', 'https://rbidocs.rbi.org.in/report.pdf', 'RBI', '2026-12-01T00:00:00Z', 'queued', NULL),
+                     ('rel-cag-active', 'cag', 'audit', 'CAG Active', 'https://cag.gov.in/en/audit-report/details/125861', 'CAG', '2026-12-01T00:00:00Z', 'queued', 'tsk-cag-ok');",
+            )
+            .expect("seed v35 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v35 -> v36");
+        assert_eq!(db.schema_version().await, 36);
+
+        let read = db.read().await;
+        for rid in ["rel-rbi-hist", "rel-rbi-orphan"] {
+            let row = read
+                .query_opt(
+                    "SELECT status FROM release_items WHERE id = ?",
+                    &[DbValue::from(rid)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.get_str("status"),
+                "manual_only",
+                "{rid} must be updated from queued to manual_only"
+            );
+        }
+        let cag_rel = read
+            .query_opt(
+                "SELECT status FROM release_items WHERE id = 'rel-cag-active'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cag_rel.get_str("status"),
+            "queued",
+            "active CAG release item must stay queued"
+        );
+
+        for tid in ["tsk-sw-r1-80b7156110c5", "prj-swdm-s1-rs-2024"] {
+            let row = read
+                .query_opt(
+                    "SELECT handle_cooldowns_json, available_at FROM tasks WHERE id = ?",
+                    &[DbValue::from(tid)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("handle_cooldowns_json"), "{}");
+            assert_eq!(row.get_opt_str("available_at"), None);
+        }
     }
 }
