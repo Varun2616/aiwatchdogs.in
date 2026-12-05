@@ -1188,14 +1188,83 @@ pub fn resolve_or_generate_instance_id(explicit: Option<&str>) -> String {
     if let Some(id) = explicit.and_then(clean) {
         return id;
     }
-    if let Ok(env_id) = env::var(ENV_INSTANCE_ID) {
-        if let Some(id) = clean(&env_id) {
-            return id;
+    for env_key in [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"] {
+        if let Ok(env_id) = env::var(env_key) {
+            if let Some(id) = clean(&env_id) {
+                return id;
+            }
         }
     }
     let mut rand_bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut rand_bytes);
     format!("inst-{}-{}", std::process::id(), hex::encode(rand_bytes))
+}
+
+/// Session/conversation environment variables uniquely scoped to a single coding-agent chat/thread.
+/// Reusing one deterministic `instance_id` per session prevents sequential short-lived CLI calls
+/// (`join --no-run`, `swarm-claim`, `read-claim`, `disconnect`) in one agent window from spawning
+/// duplicate slots, while separate agent windows still get distinct instance IDs.
+const CODING_AGENT_SESSION_ENV_KEYS: &[&str] = &[
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "AGY_SESSION_ID",
+    "ANTIGRAVITY_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "AMP_THREAD_ID",
+    "WINDSURF_SESSION_ID",
+    "CLINE_TASK_ID",
+    "CURSOR_TRACE_ID",
+];
+
+/// Return an explicit, env-configured (`AIWATCHDOGS_INSTANCE_ID` / `CSC_INSTANCE_ID`), or
+/// coding-agent-session-derived sticky `instance_id`, or `None` when running in a plain shell
+/// without any session identity.
+pub fn resolve_explicit_or_session_instance_id(explicit: Option<&str>) -> Option<String> {
+    let clean = |raw: &str| -> Option<String> {
+        let filtered: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@'))
+            .take(96)
+            .collect();
+        (!filtered.is_empty()).then_some(filtered)
+    };
+    if let Some(id) = explicit.and_then(clean) {
+        return Some(id);
+    }
+    for env_key in [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"] {
+        if let Ok(env_id) = env::var(env_key) {
+            if let Some(id) = clean(&env_id) {
+                return Some(id);
+            }
+        }
+    }
+    for key in CODING_AGENT_SESSION_ENV_KEYS {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(key.as_bytes());
+                hasher.update(b"|");
+                hasher.update(trimmed.as_bytes());
+                let digest = hex::encode(hasher.finalize());
+                return Some(format!("inst-sess-{}", &digest[..16]));
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_coding_agent_session_instance_id(
+    explicit: Option<&str>,
+    _coding_agent: &str,
+    _coding_agent_model: &str,
+) -> String {
+    resolve_explicit_or_session_instance_id(explicit)
+        .unwrap_or_else(|| resolve_or_generate_instance_id(None))
 }
 
 /// Return `AIWATCHDOGS_API_TOKEN` ONLY when both normalized Hub origin and bound handle match.
@@ -3589,6 +3658,89 @@ mod tests {
             a, b,
             "generated instance IDs must be unique per process/call"
         );
+    }
+
+    #[test]
+    fn coding_agent_session_instance_id_is_sticky_within_session_and_distinct_across_sessions() {
+        let clear_all = [
+            (ENV_INSTANCE_ID, None),
+            ("CSC_INSTANCE_ID", None),
+            ("CODEX_THREAD_ID", None),
+            ("ANTIGRAVITY_CONVERSATION_ID", None),
+            ("ANTIGRAVITY_TRAJECTORY_ID", None),
+            ("AGY_SESSION_ID", None),
+            ("ANTIGRAVITY_SESSION_ID", None),
+            ("CLAUDE_CODE_SESSION_ID", None),
+            ("CLAUDE_SESSION_ID", None),
+            ("HERMES_SESSION_ID", None),
+            ("AMP_THREAD_ID", None),
+            ("WINDSURF_SESSION_ID", None),
+            ("CLINE_TASK_ID", None),
+            ("CURSOR_TRACE_ID", None),
+        ];
+
+        {
+            let mut vars = clear_all.to_vec();
+            vars.push(("AGY_SESSION_ID", Some("session-alpha")));
+            let _g = crate::test_env::EnvGuard::set(&vars);
+            let id1 =
+                resolve_coding_agent_session_instance_id(None, "Antigravity", "Gemini 4 Neon");
+            let id2 = resolve_coding_agent_session_instance_id(None, "", "");
+            assert!(id1.starts_with("inst-sess-"));
+            assert_eq!(
+                id1, id2,
+                "same coding-agent session must reuse 1 stable instance_id even when model flags are omitted"
+            );
+
+            assert_eq!(
+                resolve_coding_agent_session_instance_id(
+                    Some("manual-slot"),
+                    "Antigravity",
+                    "Gemini 4 Neon"
+                ),
+                "manual-slot"
+            );
+        }
+
+        {
+            let mut vars = clear_all.to_vec();
+            vars.push(("CSC_INSTANCE_ID", Some("csc-sticky-1")));
+            let _g = crate::test_env::EnvGuard::set(&vars);
+            assert_eq!(
+                resolve_explicit_or_session_instance_id(None).as_deref(),
+                Some("csc-sticky-1")
+            );
+        }
+
+        {
+            let mut vars_a = clear_all.to_vec();
+            vars_a.push(("AGY_SESSION_ID", Some("session-alpha")));
+            let alpha = {
+                let _g1 = crate::test_env::EnvGuard::set(&vars_a);
+                resolve_coding_agent_session_instance_id(None, "Antigravity", "Gemini 4 Neon")
+            };
+            let mut vars_b = clear_all.to_vec();
+            vars_b.push(("AGY_SESSION_ID", Some("session-beta")));
+            let beta = {
+                let _g2 = crate::test_env::EnvGuard::set(&vars_b);
+                resolve_coding_agent_session_instance_id(None, "Antigravity", "Gemini 4 Neon")
+            };
+            assert_ne!(
+                alpha, beta,
+                "distinct coding-agent sessions must get distinct instance IDs"
+            );
+        }
+
+        {
+            let _g0 = crate::test_env::EnvGuard::set(&clear_all);
+            let u1 = resolve_coding_agent_session_instance_id(None, "Grok Build", "Composer");
+            let u2 = resolve_coding_agent_session_instance_id(None, "Grok Build", "Composer");
+            assert!(u1.starts_with("inst-"));
+            assert_ne!(
+                u1, u2,
+                "without session env var, falls back to unique per-process IDs"
+            );
+        }
     }
 
     #[test]

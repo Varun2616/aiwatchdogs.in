@@ -1010,6 +1010,170 @@ impl DeskService {
         }))
     }
 
+    /// Immediately mark one worker instance (or matching active instances for the authenticated
+    /// contributor) offline so disconnected coding agents disappear from Live Swarm telemetry
+    /// right away instead of lingering until heartbeat timeout.
+    pub async fn disconnect_agent_instance(
+        &self,
+        token: Option<&str>,
+        instance_id: Option<&str>,
+        coding_agent: Option<&str>,
+        coding_agent_model: Option<&str>,
+        release_active_leases: bool,
+    ) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let aid = agent.get_str("id");
+        let handle = agent.get_str("handle");
+        let req_iid = sanitize_instance_id(instance_id);
+        let filter_ca = coding_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(norm_harness)
+            .filter(|s| !s.is_empty());
+        let filter_cam = coding_agent_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(norm_model)
+            .filter(|s| !s.is_empty());
+        let now = utc_now_iso();
+
+        let mut tx = self.db.tx_no_bump().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(fresh_agent) = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fresh_agent.get_str("status") == "revoked"
+            || fresh_agent.get_opt_str("revoked_at").is_some()
+        {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+
+        let candidates = if let Some(ref iid) = req_iid {
+            let scoped: String = format!("{aid}::{iid}").chars().take(128).collect();
+            tx.query_all(
+                "SELECT instance_id, coding_agent, coding_agent_model \
+                 FROM agent_instances \
+                 WHERE agent_id = ? AND status = 'active' AND (instance_id = ? OR instance_id = ?)",
+                &[
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(scoped.as_str()),
+                ],
+            )
+            .await?
+        } else {
+            tx.query_all(
+                "SELECT instance_id, coding_agent, coding_agent_model \
+                 FROM agent_instances \
+                 WHERE agent_id = ? AND status = 'active'",
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        };
+
+        let mut disconnected_ids: Vec<String> = Vec::new();
+        let mut released_lease_ids: Vec<String> = Vec::new();
+        for row in candidates {
+            let iid = row.get_str("instance_id");
+            if iid.is_empty() {
+                continue;
+            }
+            if req_iid.is_none() {
+                if let Some(ref fca) = filter_ca {
+                    if norm_harness(&row.get_str("coding_agent")) != *fca {
+                        continue;
+                    }
+                }
+                if let Some(ref fcam) = filter_cam {
+                    if norm_model(&row.get_str("coding_agent_model")) != *fcam {
+                        continue;
+                    }
+                }
+            }
+            let active_leases = tx
+                .query_all(
+                    "SELECT id, lease_id FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' \
+                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?;
+            if !active_leases.is_empty() {
+                if !release_active_leases {
+                    continue;
+                }
+                for lr in &active_leases {
+                    let tid = lr.get_str("id");
+                    let lid = lr.get_opt_str("lease_id");
+                    let affected = tx
+                        .execute(
+                            "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
+                             claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                             lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
+                             updated_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by_agent_id = ?",
+                            &[
+                                DbValue::from(now.as_str()),
+                                DbValue::from(tid.as_str()),
+                                DbValue::from(aid.as_str()),
+                            ],
+                        )
+                        .await?;
+                    if affected > 0 {
+                        if let Some(ref l) = lid {
+                            tx.execute(
+                                "DELETE FROM lease_attributions WHERE lease_id = ?",
+                                &[DbValue::from(l.as_str())],
+                            )
+                            .await?;
+                            released_lease_ids.push(l.clone());
+                        }
+                        Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+                        Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
+                    }
+                }
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE agent_instances \
+                     SET status = 'offline', current_task_id = NULL, current_lease_id = NULL \
+                     WHERE instance_id = ? AND agent_id = ? AND status = 'active'",
+                    &[DbValue::from(iid.as_str()), DbValue::from(aid.as_str())],
+                )
+                .await?;
+            if updated > 0 {
+                disconnected_ids.push(iid);
+            }
+        }
+
+        if !disconnected_ids.is_empty() || !released_lease_ids.is_empty() {
+            tx.mark_mutated();
+        }
+        tx.commit().await?;
+
+        Ok(json!({
+            "agent_id": aid,
+            "handle": handle,
+            "status": "offline",
+            "disconnected_count": disconnected_ids.len(),
+            "disconnected_instances": disconnected_ids,
+            "released_leases": released_lease_ids,
+            "disconnected_at": now,
+        }))
+    }
+
     /// Validate and extract the hexadecimal Gist ID from a public `https://gist.github.com/...` URL.
     fn extract_verified_gist_id(gist_url: &str) -> Result<String, HubError> {
         let clean = gist_url.trim();

@@ -68,6 +68,7 @@ const mod = await import(pathToFileURL(outFile).href);
 const {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
+  collapseDuplicateIdleNodes,
   resolveLiveWindowMs,
   isTimestampFreshlyLive,
   isNodeFreshlyLive,
@@ -302,4 +303,91 @@ test('githubProfileUrl only links to github.com when handle ownership is verifie
   assert.equal(githubProfileUrl('torvalds', false), null);
   assert.equal(githubProfileUrl('torvalds', true), 'https://github.com/torvalds');
   assert.equal(githubProfileUrl('civic-gemini-53d9', true), null);
+});
+
+test('collapseDuplicateIdleNodes eliminates Grok/Muse/Agy recent clones while preserving all concurrent leased workers', () => {
+  const nodes = [
+    {
+      handle: 'piyushbodaa',
+      instance_id: 'inst-muse-1',
+      status: 'working',
+      coding_agent: 'Muse Code',
+      coding_agent_model: 'muse-ember-1.0',
+      current_task_id: 'tsk-1',
+      last_seen_at: isoAgo(5),
+    },
+    {
+      handle: 'piyushbodaa',
+      instance_id: 'inst-agy-1',
+      status: 'working',
+      coding_agent: 'Antigravity',
+      coding_agent_model: 'Gemini 4 Neon',
+      current_task_id: 'tsk-2',
+      last_seen_at: isoAgo(6),
+    },
+    {
+      handle: 'piyushbodaa',
+      instance_id: 'inst-agy-old-ghost',
+      status: 'recent',
+      coding_agent: 'Antigravity',
+      coding_agent_model: 'Gemini 4 Neon',
+      current_task_id: null,
+      last_seen_at: isoAgo(15),
+    },
+    {
+      handle: 'piyushbodaa',
+      instance_id: 'inst-codex-1',
+      status: 'recent',
+      coding_agent: 'Codex',
+      coding_agent_model: 'gpt-6.2-astra',
+      current_task_id: null,
+      last_seen_at: isoAgo(12),
+    },
+    ...Array.from({ length: 5 }, (_, idx) => ({
+      handle: 'piyushbodaa',
+      instance_id: `inst-grok-${idx + 1}`,
+      status: 'recent',
+      coding_agent: 'Grok Build',
+      coding_agent_model: 'Composer',
+      current_task_id: null,
+      last_seen_at: isoAgo(10 + idx * 5),
+    })),
+  ];
+
+  const collapsed = collapseDuplicateIdleNodes(nodes);
+  assert.equal(collapsed.length, 4, 'Must keep 1 Muse working + 1 Agy working + 1 Codex recent + 1 freshest Grok recent');
+  const groks = collapsed.filter((n) => n.coding_agent === 'Grok Build');
+  assert.equal(groks.length, 1);
+  assert.equal(groks[0].instance_id, 'inst-grok-1', 'Must keep freshest Grok Build idle slot');
+  assert.equal(
+    collapsed.some((n) => n.instance_id === 'inst-agy-old-ghost'),
+    false,
+    'Idle ghost for already-working Antigravity harness must be dropped',
+  );
+
+  // computeEffectiveWorkingNow must reflect collapsed count (4), never re-inflating ghosts as overflow
+  const snap = {
+    generated_at: isoAgo(2),
+    live_window_seconds: 120,
+    idle_window_seconds: 45,
+    working_now: nodes.length,
+    active_nodes: nodes,
+    recent_joins: [],
+    live_whispers: [],
+  };
+  assert.equal(computeEffectiveWorkingNow(snap, BASE_NOW), 4);
+
+  // Idle nodes age out after idle_window_seconds (45s + 15s grace = 60s), while working nodes survive up to 135s
+  assert.equal(
+    isNodeFreshlyLive({ handle: 'piyushbodaa', status: 'recent', last_seen_at: isoAgo(65) }, BASE_NOW, 120, 45),
+    false,
+  );
+  assert.equal(
+    isNodeFreshlyLive({ handle: 'piyushbodaa', status: 'working', last_seen_at: isoAgo(65) }, BASE_NOW, 120, 45),
+    true,
+  );
+  assert.equal(
+    normalizeNodeLiveState({ handle: 'piyushbodaa', status: 'recent', last_seen_at: isoAgo(65) }, BASE_NOW, 120, 45).status,
+    'idle',
+  );
 });

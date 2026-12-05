@@ -348,6 +348,7 @@ impl DeskService {
                 iid.as_deref(),
                 now,
                 false,
+                false,
             )
             .await?;
             if let Some(ref a) = aid {
@@ -2621,6 +2622,7 @@ impl DeskService {
             task_iid.as_deref(),
             &now,
             true,
+            false,
         )
         .await?;
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;

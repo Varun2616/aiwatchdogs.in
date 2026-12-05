@@ -1704,6 +1704,7 @@ export const api = {
       generated_at: String(raw.generated_at || new Date().toISOString()),
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
+      idle_window_seconds: optNum(raw.idle_window_seconds) ?? undefined,
       working_now: Number(raw.working_now ?? 0),
       contributors_online: optNum(raw.contributors_online) ?? undefined,
       total_contributors: optNum(raw.total_contributors) ?? undefined,

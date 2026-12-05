@@ -3829,6 +3829,84 @@ impl AgentRunner {
         Ok(true)
     }
 
+    /// Best-effort graceful disconnect: marks this worker instance offline on the Hub so stopped
+    /// or exited CLI sessions disappear from the Live Swarm Viewer immediately. Never fails on
+    /// older Hubs (404) or transient network errors.
+    pub async fn disconnect_best_effort(&self, release_leases: bool) {
+        if self.protocol_capture.is_some() || self.config.api_token.trim().is_empty() {
+            return;
+        }
+        let body = json!({
+            "instance_id": self.instance_id,
+            "coding_agent": self.config.coding_agent,
+            "coding_agent_model": self.config.coding_agent_model,
+            "release_leases": release_leases,
+        });
+        let _ = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/agents/disconnect",
+                true,
+                &[("X-Agent-Instance-Id", self.instance_id.as_str())],
+                Some(&body),
+                HubSendOptions {
+                    what: "disconnect",
+                    rate_limit_waits: 0,
+                    transport_retries: 0,
+                    timeout_override: Some(Duration::from_secs(3)),
+                    on_event: None,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    /// Explicit disconnect request returning the Hub response payload (for `aiwatchdogs disconnect`).
+    pub async fn disconnect(
+        &self,
+        instance_id: Option<&str>,
+        coding_agent: Option<&str>,
+        coding_agent_model: Option<&str>,
+        release_leases: bool,
+    ) -> Result<Value, HubError> {
+        let mut body = Map::new();
+        if let Some(iid) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("instance_id".to_string(), json!(iid));
+        }
+        if let Some(ca) = coding_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("coding_agent".to_string(), json!(ca));
+        }
+        if let Some(cam) = coding_agent_model.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("coding_agent_model".to_string(), json!(cam));
+        }
+        body.insert("release_leases".to_string(), json!(release_leases));
+        let extra_hdrs: Vec<(&str, &str)> = instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|iid| vec![("X-Agent-Instance-Id", iid)])
+            .unwrap_or_default();
+        let resp = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/agents/disconnect",
+                true,
+                &extra_hdrs,
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "disconnect",
+                    rate_limit_waits: 1,
+                    transport_retries: 1,
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.hub.ensure_success("/api/agents/disconnect", &resp)?;
+        resp.json_value()
+    }
+
     fn extract_lease_expires_at(resp: &HubResponse) -> Option<String> {
         resp.json_value().ok().and_then(|v| {
             v.get("lease_expires_at")
@@ -7062,6 +7140,10 @@ impl AgentRunner {
             && summary.tasks_claimed >= effective_max
         {
             summary.stopped_reason = "max_tasks_reached".to_string();
+        }
+
+        if self.get_active_lease().is_none() {
+            self.disconnect_best_effort(false).await;
         }
 
         let budget_snap = self.budget_tracker.snapshot();

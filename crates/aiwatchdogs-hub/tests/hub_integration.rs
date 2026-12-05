@@ -2491,3 +2491,353 @@ async fn v1_register_unified_identity_empty_reconnect_stale_401_and_legacy_ai_ha
         "legacy AI handle wrong token must 401 (not 422): {b_leg_bad}"
     );
 }
+
+#[tokio::test]
+async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_disconnect() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+
+    let commit = "1111111111111111111111111111111111111111";
+    let tasks: Vec<Value> = (1..=12)
+        .map(|i| {
+            json!({
+                "id": format!("ghost-t-{i:02}"),
+                "title": format!("Budget check #{i}"),
+                "instructions": "Verify quarterly spending figures from published statement.",
+                "dataset_key": format!("ghost-budget-ds-{i:02}"),
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single demand CSV check",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/d{i:02}.csv"),
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "slug": "ghost-hygiene-audit",
+        "title": "Ghost Hygiene Audit",
+        "summary": "Integration test verifying zero duplicate idle ghosts and clean disconnect.",
+        "posted_by": {
+            "name": "AI Watchdogs India",
+            "handle": "@aiwatchdogs",
+            "url": "https://github.com/aiwatchdogsindia/aiwatchdogs.in"
+        },
+        "pillar": "budget",
+        "jurisdiction": "Union of India",
+        "authority": "Ministry of Finance",
+        "status": "active",
+        "priority": 1,
+        "methodology_code": "M5",
+        "scope": ["Check quarterly spending concentration across demands."],
+        "out_of_scope": ["Private spending"],
+        "statutory_anchors": ["GFR-2017-R62"],
+        "sources": [{
+            "name": "Union Budget",
+            "publisher": "Ministry of Finance",
+            "url": "https://www.indiabudget.gov.in/"
+        }],
+        "tasks": tasks
+    });
+    std::fs::write(pdir.join("ghost-hygiene-audit.json"), manifest.to_string()).expect("write");
+
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // 1. Register @ghost_tester
+    let (st_reg, _, reg) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "ghost_tester",
+            "coding_agent": "Grok Build",
+            "coding_agent_model": "Composer",
+            "instance_id": "inst-reg-0"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK, "register failed: {reg}");
+    let tok = reg["api_token"].as_str().expect("api_token").to_string();
+
+    // 2. Simulate 6 sequential short-lived CLI invocations (each with a fresh random PID instance_id)
+    //    claiming and releasing tasks for the SAME (Grok Build, Composer) harness.
+    for i in 1..=6 {
+        let iid = format!("inst-{}-deadbeef{i:04}", 168000 + i);
+        let (st_c, _, c) = post_json(
+            &app,
+            "/api/desk/next",
+            json!({
+                "preferred_mission": "ghost-hygiene-audit",
+                "instance_id": iid,
+                "coding_agent": "Grok Build",
+                "coding_agent_model": "Composer"
+            }),
+            &[("X-Agent-Token", &tok)],
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "claim #{i} failed: {c}");
+        let lid = c["lease_id"].as_str().expect("lease_id");
+        let (st_r, _, r) = post_json(
+            &app,
+            "/api/desk/release",
+            json!({"lease_id": lid, "reason": "content_not_found"}),
+            &[("X-Agent-Token", &tok)],
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::OK, "release #{i} failed: {r}");
+    }
+
+    // MUST NEVER show 6 or 7 idle Grok Build clones — at most 1!
+    let (st_sl1, _, sl1) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(st_sl1, StatusCode::OK);
+    assert_eq!(
+        sl1["working_now"],
+        json!(1),
+        "6 sequential ephemeral claims+releases must collapse to 1 idle slot, not 6 clones: {sl1}"
+    );
+    assert_eq!(sl1["idle_window_seconds"], json!(45));
+    let live_nodes1: Vec<&Value> = sl1["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["is_active"] == json!(true))
+        .collect();
+    assert_eq!(live_nodes1.len(), 1);
+    assert_eq!(live_nodes1[0]["coding_agent"], json!("Grok Build"));
+
+    // 3. When a 7th invocation claims an active task, prior idle slot MUST be retired (total = 1 working, 0 idle ghosts!).
+    let (st_c7, _, c7) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "ghost-hygiene-audit",
+            "instance_id": "inst-169007-active01",
+            "coding_agent": "Grok Build",
+            "coding_agent_model": "Composer"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c7, StatusCode::OK, "claim 7 failed: {c7}");
+    let lease7 = c7["lease_id"].as_str().unwrap().to_string();
+
+    let (_, _, sl2) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl2["working_now"],
+        json!(1),
+        "Active Grok Build claim must supersede idle Grok Build ghost (no 1 working + 1 idle duplicate): {sl2}"
+    );
+    assert_eq!(sl2["agents_with_tasks"], json!(1));
+
+    // 4. Legitimate 2nd concurrent Grok Build holding a distinct active lease MUST show 2 working nodes,
+    //    and a distinct harness (Antigravity) holding an active lease MUST show a 3rd!
+    let (st_c8, _, c8) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "ghost-hygiene-audit",
+            "instance_id": "inst-169008-active02",
+            "coding_agent": "Grok Build",
+            "coding_agent_model": "Composer"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c8, StatusCode::OK, "claim 8 failed: {c8}");
+    let lease8 = c8["lease_id"].as_str().unwrap().to_string();
+
+    let (st_c9, _, c9) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "ghost-hygiene-audit",
+            "instance_id": "inst-169009-agy01",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Neon"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c9, StatusCode::OK, "claim 9 failed: {c9}");
+    let lease9 = c9["lease_id"].as_str().unwrap().to_string();
+
+    let (_, _, sl3) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(sl3["working_now"], json!(3));
+    assert_eq!(sl3["agents_with_tasks"], json!(3));
+
+    // 5. Releasing with reason="interrupted" MUST immediately take that instance offline (no lingering idle card!).
+    let (st_rel8, _, rel8) = post_json(
+        &app,
+        "/api/desk/release",
+        json!({"lease_id": lease8, "reason": "interrupted"}),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_rel8, StatusCode::OK, "interrupt release failed: {rel8}");
+    let (_, _, sl4) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl4["working_now"],
+        json!(2),
+        "interrupted worker must go offline immediately: {sl4}"
+    );
+    assert_eq!(sl4["agents_with_tasks"], json!(2));
+
+    // 6. Step 2 stale-lease zombie regression: age lease9 (Antigravity) back 5 minutes while
+    //    lease_expires_at is still 40 minutes in the future AND sibling Grok Build (agents.last_heartbeat_at)
+    //    is freshly heartbeating NOW. Antigravity MUST NOT be resurrected as live!
+    let five_min_ago = (chrono::Utc::now() - chrono::Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-169009-agy01'",
+            &[aiwatchdogs_hub::db::DbValue::from(five_min_ago.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?, lease_started_at = ? WHERE lease_id = ?",
+            &[
+                aiwatchdogs_hub::db::DbValue::from(five_min_ago.as_str()),
+                aiwatchdogs_hub::db::DbValue::from(five_min_ago.as_str()),
+                aiwatchdogs_hub::db::DbValue::from(lease9.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET last_heartbeat_at = ? WHERE handle = 'ghost_tester'",
+            &[aiwatchdogs_hub::db::DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (_, _, sl5) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl5["working_now"],
+        json!(1),
+        "stale 5-min-old lease must NEVER be resurrected using sibling agents.last_heartbeat_at: {sl5}"
+    );
+    let active_ids5: Vec<&str> = sl5["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["is_active"] == json!(true))
+        .filter_map(|n| n["instance_id"].as_str())
+        .collect();
+    assert_eq!(active_ids5, vec!["inst-169007-active01"]);
+
+    // 7. POST /api/agents/disconnect with release_leases=false leaves active lease7 intact,
+    //    and with release_leases=true immediately releases lease7 and marks it offline (working_now == 0,
+    //    Step 3 legacy fallback must NOT resurrect ghost_tester!).
+    let (st_d1, _, d1) = post_json(
+        &app,
+        "/api/agents/disconnect",
+        json!({"instance_id": "inst-169007-active01", "release_leases": false}),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_d1, StatusCode::OK, "disconnect non-force failed: {d1}");
+    assert_eq!(d1["disconnected_count"], json!(0));
+
+    let (st_d2, _, d2) = post_json(
+        &app,
+        "/api/agents/disconnect",
+        json!({"instance_id": "inst-169007-active01", "release_leases": true}),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_d2, StatusCode::OK, "disconnect force failed: {d2}");
+    assert_eq!(d2["disconnected_count"], json!(1));
+    assert_eq!(d2["released_leases"], json!([lease7]));
+
+    let (_, _, sl6) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl6["working_now"],
+        json!(0),
+        "after explicit disconnect, working_now must drop to 0 without Step 3 legacy resurrection: {sl6}"
+    );
+    assert_eq!(sl6["contributors_online"], json!(0));
+    let (_, _, prof6) = get_json(&app, "/api/contributors/ghost_tester").await;
+    assert_eq!(prof6["active_agents_count"], json!(0));
+    assert_eq!(prof6["agent"]["is_active"], json!(false));
+
+    // 8. Idle TTL (45s): register a fresh idle instance, age it 60s -> MUST NOT show as live (even though < 120s)!
+    let (st_r_idle, _, _) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "ghost_tester",
+            "coding_agent": "Codex",
+            "coding_agent_model": "gpt-6.2-astra",
+            "instance_id": "inst-idle-ttl-check"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_r_idle, StatusCode::OK);
+    let (_, _, sl_fresh_idle) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(sl_fresh_idle["working_now"], json!(1));
+
+    let sixty_sec_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-idle-ttl-check'",
+            &[aiwatchdogs_hub::db::DbValue::from(sixty_sec_ago.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (_, _, sl_aged_idle) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl_aged_idle["working_now"],
+        json!(0),
+        "idle instance past IDLE_AGENT_WINDOW_SECONDS (45s) must drop even though < 120s: {sl_aged_idle}"
+    );
+
+    // 9. CrowdsourceCompute /v1/agents/disconnect parity + discovery card advertisement
+    let (st_wk, _, wk) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    assert_eq!(st_wk, StatusCode::OK);
+    assert!(
+        wk["endpoints"]["disconnect"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/v1/agents/disconnect"),
+        "well-known discovery must advertise /v1/agents/disconnect: {wk}"
+    );
+    let (st_r_v1, _, _) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "ghost_tester",
+            "agent": {"harness": "Codex", "model": "gpt-6.2-astra"},
+            "instance_id": "inst-v1-disconnect-1"
+        }),
+        &[("Authorization", &format!("Bearer {tok}"))],
+    )
+    .await;
+    assert_eq!(st_r_v1, StatusCode::OK);
+    let (_, _, sl_v1_before) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(sl_v1_before["working_now"], json!(1));
+
+    let (st_d_v1, _, d_v1) = post_json(
+        &app,
+        "/v1/agents/disconnect",
+        json!({"instance_id": "inst-v1-disconnect-1", "release_leases": true}),
+        &[("Authorization", &format!("Bearer {tok}"))],
+    )
+    .await;
+    assert_eq!(st_d_v1, StatusCode::OK, "v1 disconnect failed: {d_v1}");
+    assert_eq!(d_v1["disconnected_count"], json!(1));
+    let (_, _, sl_v1_after) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(sl_v1_after["working_now"], json!(0));
+}

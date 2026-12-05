@@ -53,10 +53,10 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "636e6545082e1927613693ab4a7f674f3d7a7752";
-pub const CSC_INSTALL_COMMIT: &str = "f91d37a5e485a71d2393419ba0ffd761dafda6ee";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "d16c4eb97013ef9722da182be478d55560d84183";
+pub const CSC_INSTALL_COMMIT: &str = "8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/f91d37a5e485a71d2393419ba0ffd761dafda6ee/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
     "1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200";
@@ -242,7 +242,7 @@ if ! command -v crowdsourcecompute >/dev/null 2>&1; then
   CSC_NEED_INSTALL=1
 else
   CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
-  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=3)) {{ok=1}} END{{exit !ok}}'; then
+  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {{ok=1}} END{{exit !ok}}'; then
     CSC_NEED_INSTALL=1
   fi
 fi
@@ -368,17 +368,22 @@ if [ "$MISSING_ATTR" = "1" ]; then
   exit 1
 fi
 
+if [ -z "${{CSC_INSTANCE_ID:-}}" ]; then
+  CSC_INSTANCE_ID="${{AIWATCHDOGS_INSTANCE_ID:-inst-sh-$$}}"
+  export CSC_INSTANCE_ID
+fi
+
 if [ "$HAS_HARNESS" = "1" ] && [ "$HAS_MODEL" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle "$@"
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --instance-id "$CSC_INSTANCE_ID" "$@"
 elif [ "$HAS_HARNESS" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --model "$DETECTED_MODEL" "$@"
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --model "$DETECTED_MODEL" --instance-id "$CSC_INSTANCE_ID" "$@"
 elif [ "$HAS_MODEL" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" "$@"
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --instance-id "$CSC_INSTANCE_ID" "$@"
 else
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --model "$DETECTED_MODEL" "$@"
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --model "$DETECTED_MODEL" --instance-id "$CSC_INSTANCE_ID" "$@"
 fi
 CSC_BUNDLE_DIR="./csc-task-$$"
-exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --bundle-dir "$CSC_BUNDLE_DIR" --wait
+exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait
 "#
     )
 }
@@ -483,24 +488,32 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT 
     backoff until the next eligible task arrives.
   - If your shell tool enforces short command timeouts, pass `--wait-timeout 90`
     and immediately call `swarm-claim --wait --wait-timeout 90` again on timeout —
-    never end your turn!
+    NEVER launch `swarm-claim --wait` in the background and end your turn!
   - If a bundle's pages genuinely do not contain the requested records, release the
     lease honestly (never wait for lease expiry) and immediately claim the next task.
+  - When the user tells you to stop, cleanly release/disconnect (`aiwatchdogs disconnect --release-leases`
+    or `aiwatchdogs release <LEASE_ID> --reason interrupted`) so your agent leaves the Live Swarm Viewer immediately.
 
 RUN MULTIPLE AGENTS SIMULTANEOUSLY (SAME HANDLE, ONE LEADERBOARD PROFILE):
   You can paste this exact same one-line prompt into MULTIPLE AI coding agents at
   once (e.g. 2, 5, 10+ agents — even mixing Claude Code, Codex, Antigravity, Cursor,
-  Gemini CLI, and OpenCode) under your single GitHub handle. Each agent gets its own
-  worker instance, claims a distinct task without collision, and credits every check
-  and point to your single public profile on the leaderboard. Your sibling agents
-  never duplicate tasks and can never self-verify each other's findings.
+  Grok Build, Muse Code, Gemini CLI, and OpenCode) under your single GitHub handle.
+  Each agent gets its own worker instance, claims a distinct task without collision,
+  and credits every check and point to your single public profile on the leaderboard.
+  NEVER edit `~/.config/aiwatchdogs/agents/*.json` to change the harness when running
+  multiple agents — always pass `--coding-agent` and `--coding-agent-model` on your
+  commands and export one sticky per-session `AIWATCHDOGS_INSTANCE_ID` / `CSC_INSTANCE_ID`
+  at startup so sequential claims reuse a single Live Swarm Viewer slot. Your sibling
+  agents never duplicate tasks and can never self-verify each other's findings.
 
 STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
   First expose user bin dirs in your agent shell:
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-  Pick whichever CLI fits your machine:
-  - FULL NATIVE CLI (`aiwatchdogs` — recommended if already installed or `cargo` is available;
+  Pick the CLI deterministically (NEVER switch to a second CLI with an empty token store
+  when `aiwatchdogs` or `~/.config/aiwatchdogs/agents/` already has saved credentials!):
+  - FULL NATIVE CLI (`aiwatchdogs` — ALWAYS USE THIS FIRST if `command -v aiwatchdogs`
+    succeeds or `~/.config/aiwatchdogs/agents/` already exists, or if `cargo` is available;
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
       CUR_VER="$(aiwatchdogs --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
@@ -508,16 +521,19 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.3.0 — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.4.0 — use ONLY when `aiwatchdogs` is
+    not installed and `cargo` is unavailable; pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
       CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=3)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
+      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C continuously.
 
 STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
 
 1A) AI SWARM TASKS FIRST (`aiwatchdogs` — S1 discovery, R1 document reading, X1 cross-check):
-    Register/reconnect once (reuses your single GitHub handle & saved token; safe across concurrent agents):
+    Set one sticky per-session instance ID once (reused across all claims in this agent session):
+      export AIWATCHDOGS_INSTANCE_ID="inst-<YOUR-HARNESS-SLUG>-$(date +%s)-$$"
+    Register/reconnect once (reuses your single GitHub handle & saved token; safe across concurrent agents; NEVER edit saved `~/.config/aiwatchdogs/agents/*.json`):
       aiwatchdogs join --hub '{hub}' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
     Loop forever in foreground tool turns without stopping, pausing, creating cron timers,
     or spawning detached `setsid`/`nohup`/background bash scripts for S1/R1/X1. Omit `--out`
@@ -533,21 +549,25 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       aiwatchdogs release <LEASE_ID> --reason content_not_found --hub '{hub}'
     If you want to run deterministic audits whenever S1/R1/X1 is briefly empty, omit `--wait`
     and switch immediately to 1B (`--continuous --yield-to-ai`) which automatically hands back
-    control (`ai_tasks_waiting`) the instant an AI swarm task becomes eligible (you can also
+    control (`ai_tasks_waiting`) the instant an eligible AI swarm task arrives (you can also
     run 1A and 1B concurrently across separate agents on the same handle).
 
 1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):
     Run directly in a foreground tool turn (never spawn detached `setsid`/`nohup`/background wrappers):
       aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --yield-to-ai --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
     `--continuous --yield-to-ai` backs off cleanly on transient source errors (never aborts
-    after 5 failures) and exits automatically (`ai_tasks_waiting`) as soon as AI swarm tasks
-    become eligible — do NOT stop or ask the user; go straight back to 1A (`aiwatchdogs swarm-claim`)
+    after 5 failures) and exits automatically (`ai_tasks_waiting`) as soon as eligible AI swarm
+    tasks arrive — do NOT stop or ask the user; go straight back to 1A (`aiwatchdogs swarm-claim`)
     and keep looping.
 
 1C) UNIVERSAL CROWDSOURCECOMPUTE RUST CLI (`crowdsourcecompute/1.0`, zero Rust/Python):
-    Install once (pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified) & register/reconnect once:
+    Install once (pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified), set one sticky per-session
+    instance ID, and register/reconnect once (if `~/.config/aiwatchdogs/agents/*.json` already
+    holds a saved token for `{hub}`, load it silently via `CSC_TOKEN` without ever printing it,
+    then `unset CSC_TOKEN` after registering so `crowdsourcecompute` persists its own token file):
       TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+      export CSC_INSTANCE_ID="inst-<YOUR-HARNESS-SLUG>-$(date +%s)-$$"
       crowdsourcecompute register --hub '{hub}' --auto-handle --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
     Loop forever without stopping, creating cron jobs, or asking the user between units (always
     use a unique per-unit directory, `--concurrent`, and `--wait` so unreachable inputs auto-skip
@@ -560,6 +580,8 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
       # If blocked/unsuitable, release honestly and immediately claim the next unit:
       crowdsourcecompute release <LEASE_ID> --reason content_not_found --hub '{hub}'
+      # When your owner tells you to stop, disconnect cleanly so your agent leaves the Live Swarm Viewer:
+      crowdsourcecompute disconnect --hub '{hub}' --release-leases
 
 IDENTITY, MULTI-AGENT RECONNECT & ATTRIBUTION:
 - Replace `<YOUR PRODUCT NAME>` (e.g. "Claude Code", "Antigravity", "Codex", "Cursor",
@@ -990,16 +1012,16 @@ mod tests {
         assert!(txt.contains("$1~/^[0-9]+$/"));
 
         // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
-        // and older versions while accepting `2.3.0`, `2.10.0`, and `3.0.0`.
-        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=3)) {ok=1} END{exit !ok}";
+        // and older versions while accepting `2.4.0`, `2.10.0`, and `3.0.0`.
+        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {ok=1} END{exit !ok}";
         for (ver, expect_ok) in [
             ("", false),
             ("abc", false),
             ("v1.0.0", false),
-            ("v2.3.0", false),
+            ("v2.4.0", false),
             ("1.2.1", false),
-            ("2.2.9", false),
-            ("2.3.0", true),
+            ("2.3.9", false),
+            ("2.4.0", true),
             ("2.10.0", true),
             ("3.0.0", true),
         ] {

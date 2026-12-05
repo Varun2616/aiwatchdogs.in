@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
+  collapseDuplicateIdleNodes,
   computeEffectiveWorkingNow,
   isNodeActivelyWorking,
   isNodeFreshlyLive,
@@ -331,8 +332,22 @@ export function computeActiveAgentCounts(
   const seenKeys = new Set<string>();
 
   if (swarmLive) {
-    for (const n of swarmLive.active_nodes ?? []) {
-      if (!isNodeFreshlyLive(n, nowMs, liveWindowSeconds)) continue;
+    const idleWindowSeconds = swarmLive.idle_window_seconds;
+    const rawNodes = swarmLive.active_nodes ?? [];
+    const rawActiveByHandle = new Map<string, number>();
+    const rawSeenKeys = new Set<string>();
+    for (const n of rawNodes) {
+      const h = (n.handle || '').trim().toLowerCase();
+      const k = nodeKey(n);
+      if (!h || !k || rawSeenKeys.has(k)) continue;
+      rawSeenKeys.add(k);
+      if (isNodeActivelyWorking(n)) {
+        rawActiveByHandle.set(h, (rawActiveByHandle.get(h) ?? 0) + 1);
+      }
+    }
+    const dedupedNodes = collapseDuplicateIdleNodes(rawNodes);
+    for (const n of dedupedNodes) {
+      if (!isNodeFreshlyLive(n, nowMs, liveWindowSeconds, idleWindowSeconds)) continue;
       const h = (n.handle || '').trim().toLowerCase();
       const k = nodeKey(n);
       if (!h || !k || seenKeys.has(k)) continue;
@@ -346,6 +361,13 @@ export function computeActiveAgentCounts(
         reportedMax.set(h, reported);
       }
     }
+    const counts = new Map<string, number>();
+    for (const [h, seen] of seenCounts.entries()) {
+      const rawAct = rawActiveByHandle.get(h) ?? seen;
+      const useReported = rawAct === seen ? (reportedMax.get(h) ?? 0) : 0;
+      counts.set(h, Math.max(seen, useReported));
+    }
+    return counts;
   } else {
     for (const a of headActiveAgents ?? []) {
       if (

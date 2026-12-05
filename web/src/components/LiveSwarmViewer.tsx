@@ -26,6 +26,7 @@ import { useToast } from './Toast';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
+  collapseDuplicateIdleNodes,
   computeAgentsWithTasks,
   computeContributorsOnline,
   computeEffectiveWorkingNow,
@@ -60,6 +61,7 @@ import '../styles/live-swarm-viewer.css';
 export {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
+  collapseDuplicateIdleNodes,
   computeAgentsWithTasks,
   computeContributorsOnline,
   computeEffectiveWorkingNow,
@@ -525,31 +527,33 @@ export function LiveSwarmViewer({
   const animateActive = inView && tabVisible && !reducedMotion;
   const joinCommand = oneLiner ?? buildCanonicalJoinPrompt();
   const liveWindowSeconds = snapshot?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const idleWindowSeconds = snapshot?.idle_window_seconds;
 
-  // Downgrade stalled nodes whose heartbeats aged past live_window_seconds, then deduplicate and sort:
+  // Downgrade stalled nodes whose heartbeats aged past live_window_seconds (or idle_window_seconds
+  // for between-lease nodes), collapse duplicate idle ghosts, then sort:
   // freshly-live workers/verifiers first, then recency (last_seen_at / created_at DESC).
   const sortedNodes = useMemo(
     () =>
       sortLiveSwarmNodes(
         (snapshot?.active_nodes ?? []).map((n) =>
-          normalizeNodeLiveState(n, nowMs, liveWindowSeconds),
+          normalizeNodeLiveState(n, nowMs, liveWindowSeconds, idleWindowSeconds),
         ),
       ),
-    [snapshot?.active_nodes, nowMs, liveWindowSeconds],
+    [snapshot?.active_nodes, nowMs, liveWindowSeconds, idleWindowSeconds],
   );
 
   const { liveNodes, offlineNodes } = useMemo(() => {
     const live: LiveSwarmNode[] = [];
     const offline: LiveSwarmNode[] = [];
     for (const node of sortedNodes) {
-      if (isNodeFreshlyLive(node, nowMs, liveWindowSeconds)) {
+      if (isNodeFreshlyLive(node, nowMs, liveWindowSeconds, idleWindowSeconds)) {
         live.push(node);
       } else {
         offline.push(node);
       }
     }
     return { liveNodes: live, offlineNodes: offline };
-  }, [sortedNodes, nowMs, liveWindowSeconds]);
+  }, [sortedNodes, nowMs, liveWindowSeconds, idleWindowSeconds]);
 
   const { canvasNodes: canvasLiveNodes, overflowNodes: extraLiveNodes } = useMemo(
     () => selectFairRadialNodes(liveNodes, MAX_RADIAL_CANVAS_NODES),

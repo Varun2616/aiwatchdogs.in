@@ -108,6 +108,7 @@ export interface LiveSwarmSnapshot {
   generated_at: string;
   latest_event_id?: number;
   live_window_seconds?: number;
+  idle_window_seconds?: number;
   /** Agent instances seen within the live window (online), whether or not they hold a task. */
   working_now: number;
   /** Distinct contributor handles with >= 1 agent online within the live window. */
@@ -377,18 +378,29 @@ export function isNodeFreshlyLive(
   node: LiveSwarmNode,
   nowMs: number,
   liveWindowSeconds?: number | null,
+  idleWindowSeconds?: number | null,
 ): boolean {
   if (!isNodeActivelyWorking(node)) return false;
-  return isTimestampFreshlyLive(node.last_seen_at, nowMs, liveWindowSeconds);
+  const s = (node.status || '').toLowerCase();
+  const effWindow =
+    s === 'recent' && idleWindowSeconds != null && idleWindowSeconds > 0
+      ? Math.min(idleWindowSeconds, liveWindowSeconds ?? DEFAULT_LIVE_WINDOW_SECONDS)
+      : liveWindowSeconds;
+  return isTimestampFreshlyLive(node.last_seen_at, nowMs, effWindow);
 }
 
 export function normalizeNodeLiveState(
   node: LiveSwarmNode,
   nowMs: number,
   liveWindowSeconds?: number | null,
+  idleWindowSeconds?: number | null,
 ): LiveSwarmNode {
   const s = (node.status || '').toLowerCase();
-  const fresh = isTimestampFreshlyLive(node.last_seen_at, nowMs, liveWindowSeconds);
+  const effWindow =
+    s === 'recent' && idleWindowSeconds != null && idleWindowSeconds > 0
+      ? Math.min(idleWindowSeconds, liveWindowSeconds ?? DEFAULT_LIVE_WINDOW_SECONDS)
+      : liveWindowSeconds;
+  const fresh = isTimestampFreshlyLive(node.last_seen_at, nowMs, effWindow);
   if (s === 'working' || s === 'verifying' || s === 'active') {
     if (fresh) return node;
     return {
@@ -415,30 +427,100 @@ export function normalizeNodeLiveState(
   return node;
 }
 
+function normalizeIdentityPart(val: string | null | undefined): string {
+  return (val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function nodeHarnessModelKey(node: LiveSwarmNode): string {
+  const h = normalizeHandle(node.handle || '').toLowerCase();
+  const ca = normalizeIdentityPart(node.coding_agent);
+  const cam = normalizeIdentityPart(node.coding_agent_model);
+  if (ca || cam) return `${h}|ca|${ca}|${cam}`;
+  const prov = normalizeIdentityPart(node.provider);
+  const mod = normalizeIdentityPart(node.model);
+  return `${h}|prov|${prov}|${mod}`;
+}
+
+/**
+ * Collapse duplicate no-lease (`recent`) ghost rows sharing the same `(handle, harness, model)`:
+ * - Keeps EVERY node actively holding a task lease (`working` / `verifying` / `active`).
+ * - Drops `recent` rows when the same `(handle, harness, model)` already has >= 1 leased worker.
+ * - Otherwise keeps at most 1 freshest `recent` node per `(handle, harness, model)`.
+ */
+export function collapseDuplicateIdleNodes(nodes: LiveSwarmNode[]): LiveSwarmNode[] {
+  const seenKeys = new Set<string>();
+  const uniqueNodes: LiveSwarmNode[] = [];
+  for (const node of nodes) {
+    const k = nodeKey(node);
+    if (!k || seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    uniqueNodes.push(node);
+  }
+
+  const leasedIdentities = new Set<string>();
+  for (const node of uniqueNodes) {
+    if (isNodeHoldingLease(node)) {
+      leasedIdentities.add(nodeHarnessModelKey(node));
+    }
+  }
+
+  const bestRecentByIdentity = new Map<string, number>();
+  for (let i = 0; i < uniqueNodes.length; i++) {
+    const node = uniqueNodes[i];
+    if ((node.status || '').toLowerCase() !== 'recent') continue;
+    const idKey = nodeHarnessModelKey(node);
+    if (leasedIdentities.has(idKey)) continue;
+    const prevIdx = bestRecentByIdentity.get(idKey);
+    if (prevIdx == null) {
+      bestRecentByIdentity.set(idKey, i);
+    } else {
+      const prev = uniqueNodes[prevIdx];
+      if (parseTimestampMs(node.last_seen_at) > parseTimestampMs(prev.last_seen_at)) {
+        bestRecentByIdentity.set(idKey, i);
+      }
+    }
+  }
+  const keptRecent = new Set<number>(bestRecentByIdentity.values());
+  return uniqueNodes.filter((node, idx) => {
+    if ((node.status || '').toLowerCase() === 'recent') {
+      return keptRecent.has(idx);
+    }
+    return true;
+  });
+}
+
 export function computeEffectiveWorkingNow(
   snapshot: LiveSwarmSnapshot | null | undefined,
   nowMs: number,
 ): number {
   if (!snapshot) return 0;
   const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const idleWindowSec = snapshot.idle_window_seconds;
   const rawNodes = snapshot.active_nodes ?? [];
   if (rawNodes.length > 0) {
     const seen = new Set<string>();
-    const nodes: LiveSwarmNode[] = [];
+    const uniqueNodes: LiveSwarmNode[] = [];
     for (const n of rawNodes) {
       const key = nodeKey(n);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      nodes.push(n);
+      uniqueNodes.push(n);
     }
-    const freshWorking = nodes.filter((n) => isNodeFreshlyLive(n, nowMs, windowSec)).length;
-    const rawWorkingInNodes = nodes.filter(isNodeActivelyWorking).length;
+    const rawWorkingInNodes = uniqueNodes.filter(isNodeActivelyWorking).length;
+    const collapsed = collapseDuplicateIdleNodes(uniqueNodes);
+    const freshWorking = collapsed.filter((n) =>
+      isNodeFreshlyLive(n, nowMs, windowSec, idleWindowSec),
+    ).length;
     if (freshWorking === 0 || !isTimestampFreshlyLive(snapshot.generated_at, nowMs, windowSec)) {
       return freshWorking;
     }
-    const agedOut = Math.max(0, rawWorkingInNodes - freshWorking);
+    const droppedOrAged = Math.max(0, rawWorkingInNodes - freshWorking);
     const overflow = Math.max(0, (snapshot.working_now ?? 0) - rawWorkingInNodes);
-    return freshWorking + (agedOut === 0 ? overflow : 0);
+    return freshWorking + (droppedOrAged === 0 ? overflow : 0);
   }
   if ((snapshot.working_now ?? 0) <= 0) return 0;
   return isTimestampFreshlyLive(snapshot.last_activity_at ?? snapshot.generated_at, nowMs, windowSec)
@@ -486,6 +568,7 @@ export function computeContributorsOnline(
 ): number {
   if (!snapshot) return 0;
   const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const idleWindowSec = snapshot.idle_window_seconds;
   const rawNodes = snapshot.active_nodes ?? [];
   if (rawNodes.length > 0) {
     const freshHandles = new Set<string>();
@@ -495,7 +578,7 @@ export function computeContributorsOnline(
       if (!handleKey) continue;
       if (isNodeActivelyWorking(n)) {
         rawHandles.add(handleKey);
-        if (isNodeFreshlyLive(n, nowMs, windowSec)) {
+        if (isNodeFreshlyLive(n, nowMs, windowSec, idleWindowSec)) {
           freshHandles.add(handleKey);
         }
       }
@@ -642,14 +725,7 @@ function parseTimestampMs(iso: string | null | undefined): number {
 }
 
 export function sortLiveSwarmNodes(nodes: LiveSwarmNode[]): LiveSwarmNode[] {
-  const seen = new Set<string>();
-  const deduped: LiveSwarmNode[] = [];
-  for (const node of nodes) {
-    const key = nodeKey(node);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(node);
-  }
+  const deduped = collapseDuplicateIdleNodes(nodes);
   return deduped.sort((a, b) => {
     const diff = statusPriority(a) - statusPriority(b);
     if (diff !== 0) return diff;

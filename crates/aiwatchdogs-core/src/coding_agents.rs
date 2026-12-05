@@ -251,10 +251,12 @@ fn env_nonempty(name: &str) -> bool {
 
 /// Best-effort detection of the active coding agent from non-secret environment variables.
 pub fn detect_coding_agent() -> String {
-    if let Ok(explicit_raw) = env::var("AIWATCHDOGS_CODING_AGENT") {
-        let explicit = normalize_coding_agent(&explicit_raw);
-        if !explicit.is_empty() {
-            return explicit;
+    for explicit_key in ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"] {
+        if let Ok(explicit_raw) = env::var(explicit_key) {
+            let explicit = normalize_coding_agent(&explicit_raw);
+            if !explicit.is_empty() {
+                return explicit;
+            }
         }
     }
     if env_truthy("CLAUDECODE") || env_nonempty("CLAUDE_CODE_ENTRYPOINT") {
@@ -271,8 +273,15 @@ pub fn detect_coding_agent() -> String {
     if env_truthy("ANTIGRAVITY_AGENT")
         || env_nonempty("ANTIGRAVITY_CLI_ALIAS")
         || env_nonempty("AGY_SESSION_ID")
+        || env_nonempty("ANTIGRAVITY_CONVERSATION_ID")
     {
         return "Antigravity".to_string();
+    }
+    if env_truthy("GROK_AGENT") || env_truthy("GROK_BUILD") || env_nonempty("XAI_GROK_AGENT") {
+        return "Grok Build".to_string();
+    }
+    if env_truthy("MUSE_CODE") || env_truthy("MUSE_AGENT") {
+        return "Muse Code".to_string();
     }
     if env_truthy("GEMINI_CLI") {
         return "Gemini CLI".to_string();
@@ -335,10 +344,12 @@ fn detect_coding_agent_model_with_lookup<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(raw) = lookup("AIWATCHDOGS_CODING_AGENT_MODEL") {
-        let candidate = normalize_coding_agent_model(&raw);
-        if !candidate.is_empty() {
-            return candidate;
+    for explicit_key in ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"] {
+        if let Some(raw) = lookup(explicit_key) {
+            let candidate = normalize_coding_agent_model(&raw);
+            if !candidate.is_empty() {
+                return candidate;
+            }
         }
     }
 
