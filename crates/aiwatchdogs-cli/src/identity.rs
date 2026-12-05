@@ -236,7 +236,8 @@ pub(crate) fn run_command_with_timeout(
             let _ = (&mut r)
                 .take(MAX_SUBPROCESS_OUTPUT_BYTES)
                 .read_to_end(&mut buf);
-            // Drain any remaining bytes only briefly if needed; dropping pipe closes our end.
+            // Drain any remaining bytes to io::sink() so noisy child processes are not killed by SIGPIPE.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
             buf
         })
     });
@@ -246,6 +247,8 @@ pub(crate) fn run_command_with_timeout(
             let _ = (&mut r)
                 .take(MAX_SUBPROCESS_OUTPUT_BYTES)
                 .read_to_end(&mut buf);
+            // Drain remaining stderr without retaining in RAM so noisy tools (e.g. pdftoppm) don't get SIGPIPE.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
             buf
         })
     });
@@ -663,6 +666,37 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1500),
             "CL-17: child should be killed promptly, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit20_run_command_with_timeout_drains_over_64kib_without_sigpipe() {
+        let mut noisy_cmd = Command::new("sh");
+        noisy_cmd.args([
+            "-c",
+            "i=0; chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+             while [ $i -lt 2200 ]; do \
+               printf 'stderr-%04d-%s\\n' $i \"$chunk\" >&2; \
+               printf 'stdout-%04d-%s\\n' $i \"$chunk\"; \
+               i=$((i+1)); \
+             done",
+        ]);
+        let (st, out, err) = run_command_with_timeout(noisy_cmd, Duration::from_secs(10), true)
+            .expect("noisy >64KiB subprocess must complete without timing out");
+        assert!(
+            st.success(),
+            "Audit #20: subprocess writing >64 KiB to stdout/stderr must NOT be killed by SIGPIPE (status: {st})"
+        );
+        assert_eq!(
+            out.len() as u64,
+            MAX_SUBPROCESS_OUTPUT_BYTES,
+            "captured stdout must remain bounded at MAX_SUBPROCESS_OUTPUT_BYTES"
+        );
+        assert_eq!(
+            err.len() as u64,
+            MAX_SUBPROCESS_OUTPUT_BYTES,
+            "captured stderr must remain bounded at MAX_SUBPROCESS_OUTPUT_BYTES"
         );
     }
 

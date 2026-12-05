@@ -767,10 +767,14 @@ fn pct_str(value: Option<f64>) -> String {
     if !n.is_finite() || n <= 0.0 {
         return String::new();
     }
-    if n >= 100.0 {
+    let rounded = round_to(n, 1);
+    if !rounded.is_finite() || rounded <= 0.0 {
+        return String::new();
+    }
+    if rounded >= 100.0 {
         return "100%".to_string();
     }
-    let text = format!("{n:.1}");
+    let text = format!("{rounded:.1}");
     format!("{}%", text.strip_suffix(".0").unwrap_or(&text))
 }
 

@@ -694,6 +694,11 @@ impl DeskService {
             && matches!(eff_status, "verified" | "rti_filed" | "corrected")
             && new_ed != "editorially_verified"
         {
+            if has_revised_content {
+                return Err(HubError::conflict(format!(
+                    "Finding '{finding_id}' has revised content that invalidates prior peer votes; move it to 'peer_review' for fresh {req_q}-of-{req_q} verification or use editorial_status='editorially_verified'."
+                )));
+            }
             let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
             if eval.qualified_confirms < req_q || !eval.meets_consensus {
                 return Err(HubError::conflict(format!(
@@ -727,7 +732,7 @@ impl DeskService {
         )
         .await?;
 
-        let invalidate_pre_correction_quorum = !is_quar && is_in_place_figure_correction;
+        let invalidate_pre_correction_quorum = !is_quar && has_revised_content;
         if invalidate_pre_correction_quorum {
             // FP-3 + DOCD-NEW-N10: Mark pre-correction peer confirmations/disputes as stale and reset
             // counts on the finding so revised figures require fresh post-correction verification.
@@ -787,8 +792,11 @@ impl DeskService {
         )
         .await?;
 
-        // Clawback points on retraction or quarantine, and keep verified counters exact across
-        // all multi-step editorial state transitions (HD-13).
+        // Clawback points on retraction or quarantine, cancel open peer_verify tasks on all
+        // editorial hold/terminal/editorial-verified/figure-invalidation transitions, and keep
+        // verified counters exact across all multi-step editorial state transitions (HD-13).
+        let blocks_peer_verify =
+            is_quar || !finding_accepts_peer_verification(eff_status, new_ed, is_quar);
         let mut clawed_points = 0i64;
         if matches!(
             eff_status,
@@ -796,7 +804,6 @@ impl DeskService {
         ) {
             clawed_points =
                 Self::clawback_retracted_finding_points(&mut tx, finding_id, &row, &now).await?;
-            Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
             if is_quar || eff_status == "quarantined" {
                 tx.execute(
                     "UPDATE tasks SET title = 'Verify lead: [Quarantined finding]' \
@@ -811,6 +818,12 @@ impl DeskService {
                 )
                 .await?;
             }
+        }
+        if blocks_peer_verify
+            || invalidate_pre_correction_quorum
+            || matches!(eff_status, "verified" | "rti_filed" | "corrected")
+        {
+            Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
         }
         let was_verified =
             !prev_quar && matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
@@ -1050,29 +1063,34 @@ impl DeskService {
         } else if matches!(eff_status, "verified" | "rti_filed")
             && matches!(new_ed, "restored" | "none" | "editorially_verified")
         {
-            // HD-09: Delete placeholder editorial_hold guard rows (word_count = 0 or dummy hold body)
+            // HD-09: Delete placeholder editorial_hold/quarantined guard rows (word_count = 0 or dummy hold body)
             // so create_or_get_rti_draft regenerates a real RTI instead of publishing the placeholder!
             tx.execute(
-                "DELETE FROM rti_drafts WHERE finding_id = ? AND status = 'editorial_hold' \
+                "DELETE FROM rti_drafts WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined') \
                  AND (COALESCE(word_count, 0) = 0 OR body_text LIKE '[EDITORIAL HOLD%')",
                 &[DbValue::from(finding_id)],
             )
             .await?;
-            // Lift editorial_hold on genuine pre-existing drafts when a finding is cleanly restored/verified.
+            // Lift editorial_hold / quarantined on genuine pre-existing drafts when a finding is cleanly restored/verified.
             tx.execute(
                 "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
-                 version = version + 1, updated_at = ? WHERE finding_id = ? AND status = 'editorial_hold'",
+                 version = version + 1, updated_at = ? WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined')",
                 &[DbValue::from(now.as_str()), DbValue::from(finding_id)],
             )
             .await?;
         }
 
-        // Re-enqueue missing peer_verify tasks when reopening to peer_review OR after an
-        // in-place figure correction invalidates pre-correction quorum (FP-3 / DOCD-NEW-N10).
-        if !is_quar && (eff_status == "peer_review" || invalidate_pre_correction_quorum) {
-            if invalidate_pre_correction_quorum {
-                Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
-            }
+        // Re-enqueue missing peer_verify tasks when reopening to peer_review OR after a
+        // figure correction invalidates pre-correction quorum on a peer-verifiable finding
+        // (FP-3 / DOCD-NEW-N10). Never spawn slots for held/terminal/editorially_verified findings.
+        let should_spawn_pv = !blocks_peer_verify
+            && (eff_status == "peer_review"
+                || (invalidate_pre_correction_quorum
+                    && matches!(
+                        eff_status,
+                        "verified" | "rti_filed" | "corrected" | "raw_lead" | "needs_adjudication"
+                    )));
+        if should_spawn_pv {
             let open_pv = tx
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
@@ -1080,14 +1098,16 @@ impl DeskService {
                     &[DbValue::from(finding_id)],
                 )
                 .await?
-                .map(|r| r.get_i64("c"))
+                .map(|r| r.get_i64("c").max(0) as usize)
                 .unwrap_or(0);
-            let done_confirms = if invalidate_pre_correction_quorum {
-                0
+            let (done_confirms, dispute_cnt) = if invalidate_pre_correction_quorum {
+                (0usize, 0usize)
             } else {
-                row.get_i64("confirm_count").max(0)
+                let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
+                (eval.qualified_confirms, eval.dispute_count)
             };
-            let missing = ((req_q as i64) - done_confirms - open_pv).max(0) as usize;
+            let target = req_q.max(dispute_cnt.saturating_mul(3));
+            let missing = target.saturating_sub(done_confirms).saturating_sub(open_pv);
             if missing > 0 {
                 let parent_row = if let Some(ptid) = row
                     .get_opt_str("task_id")
@@ -1337,7 +1357,8 @@ impl DeskService {
                     .await?
                     .map(|r| r.get_i64("c").max(0) as usize)
                     .unwrap_or(0);
-                let deficit = req_q
+                let target = req_q.max(eval.dispute_count.saturating_mul(3));
+                let deficit = target
                     .saturating_sub(eval.qualified_confirms)
                     .saturating_sub(open_pv);
                 if deficit > 0 {

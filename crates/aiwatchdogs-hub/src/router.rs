@@ -387,7 +387,7 @@ async fn max_body_size_middleware(req: Request, next: Next) -> Response {
         base_max.max(READING_VERIFY_MAX_BODY_BYTES)
     } else if path == "/api/sponsors/pledge" {
         base_max.min(SPONSOR_PLEDGE_MAX_BODY_BYTES)
-    } else if protocol_submit_path_re().is_match(&path) {
+    } else if path == "/api/desk/submit" || protocol_submit_path_re().is_match(&path) {
         base_max.max(PROTOCOL_SUBMIT_MAX_BODY_BYTES)
     } else {
         base_max
@@ -472,11 +472,32 @@ async fn request_timeout_middleware(req: Request, next: Next) -> Response {
 }
 
 fn is_allowed_cors_origin(origin: &str) -> bool {
+    let vercel_hosts = configured_vercel_hosts();
+    let extra_hosts = extra_allowed_hosts();
+    let team_re = vercel_team_host_re();
+    let extra_env = std::env::var("AIWATCHDOGS_CORS_ORIGINS").unwrap_or_default();
+    is_allowed_cors_origin_with_hosts(
+        origin,
+        is_production_env(),
+        &vercel_hosts,
+        &extra_hosts,
+        team_re.as_ref(),
+        &extra_env,
+    )
+}
+
+fn is_allowed_cors_origin_with_hosts(
+    origin: &str,
+    is_prod: bool,
+    vercel_hosts: &std::collections::HashSet<String>,
+    extra_hosts: &std::collections::HashSet<String>,
+    team_re: Option<&Regex>,
+    cors_origins_env: &str,
+) -> bool {
     let cleaned = origin.trim().trim_end_matches('/');
     if cleaned.is_empty() {
         return false;
     }
-    let is_prod = is_production_env();
     let Ok(parsed) = Url::parse(cleaned) else {
         return false;
     };
@@ -501,11 +522,11 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
         return true;
     }
 
-    if scheme == "https" {
-        if configured_vercel_hosts().contains(&host) || extra_allowed_hosts().contains(&host) {
+    if scheme == "https" && !parsed.port().is_some_and(|p| p != 443) {
+        if vercel_hosts.contains(&host) || extra_hosts.contains(&host) {
             return true;
         }
-        if let Some(re) = vercel_team_host_re() {
+        if let Some(re) = team_re {
             if re.is_match(&host) {
                 return true;
             }
@@ -525,8 +546,7 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
     }
 
     // Explicit AIWATCHDOGS_CORS_ORIGINS allowlist (strictly rejecting http:// in production!)
-    let extra = std::env::var("AIWATCHDOGS_CORS_ORIGINS").unwrap_or_default();
-    for item in extra.split(',') {
+    for item in cors_origins_env.split(',') {
         let cand = item.trim().trim_end_matches('/');
         if cand.is_empty() || !cand.eq_ignore_ascii_case(cleaned) {
             continue;
@@ -1141,26 +1161,17 @@ async fn api_record_finding_vote(
         .desk
         .check_rate_limit(&format!("finding_vote:{rate_ip}:{fid_prefix}"), 6, 3600)
         .await?;
-    // HC-09: Cap distinct voter_ids per IP per finding per 24h (both in-memory and DB-backed
-    // for new voters) so one IP cannot stuff 10 fake votes/hour by rotating `voter_id`, while
-    // allowing a single user to toggle/retract their own vote cleanly.
-    let is_new_voter = state.distinct_voter_limiter.check_and_record(
+    // HC-09 / F-14: Keep in-memory distinct-voter check for single-instance rotation on unhashed
+    // IPs, while relying on `record_finding_vote_with_ip`'s DB-level IP-hashed `(finding_id, voter_key)`
+    // PK deduplication across instances so a single user toggling/retracting their vote across
+    // serverless cold starts never triggers a false 24h 429.
+    let _ = state.distinct_voter_limiter.check_and_record(
         &rate_ip,
         &fid_prefix,
         &body.voter_id,
         2,
         86_400,
     )?;
-    if is_new_voter {
-        state
-            .desk
-            .check_rate_limit(
-                &format!("finding_vote_new:{rate_ip}:{fid_prefix}"),
-                2,
-                86_400,
-            )
-            .await?;
-    }
     let res = state
         .desk
         .record_finding_vote_with_ip(&finding_id, &body.voter_id, Some(&ip), body.vote)
@@ -1228,10 +1239,7 @@ async fn build_sse_response(
     headers: &HeaderMap,
     include_protocol_headers: bool,
 ) -> Result<Response, HubError> {
-    let is_vercel = !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty();
+    let is_vercel = crate::is_vercel_runtime();
     let sse_enabled = matches!(
         std::env::var("AIWATCHDOGS_ENABLE_SSE")
             .unwrap_or_default()
@@ -1241,23 +1249,28 @@ async fn build_sse_response(
         "1" | "true" | "yes"
     );
     if is_vercel && !sse_enabled {
-        let mut h = if include_protocol_headers {
-            protocol_headers(Some("public, max-age=60, s-maxage=300"))
-        } else {
-            let mut m = HeaderMap::new();
-            m.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=60, s-maxage=300"),
-            );
-            m
-        };
-        let _ = &mut h;
+        let msg = "Live SSE stream is disabled on serverless deployments; poll /api/swarm/live or /api/events instead.";
+        if include_protocol_headers {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                protocol_headers(Some("public, max-age=60, s-maxage=300")),
+                Json(json!({
+                    "error": "service_unavailable",
+                    "message": msg,
+                    "detail": msg,
+                })),
+            )
+                .into_response());
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60, s-maxage=300"),
+        );
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             h,
-            Json(json!({
-                "detail": "Live SSE stream is disabled on serverless deployments; poll /api/swarm/live or /api/events instead."
-            })),
+            Json(json!({ "detail": msg })),
         )
             .into_response());
     }
@@ -1270,15 +1283,43 @@ async fn build_sse_response(
             .as_str(),
         "1" | "true" | "yes"
     );
+    let client_ip = state.extract_client_ip(headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
     let presented_tok = extract_agent_token(headers);
-    let authenticated = if let Some(tok) = presented_tok {
+    // F-13: Enforce IP open-rate limit BEFORE hitting DB `authenticate_agent` so fake Bearer
+    // token floods cannot bypass SSE throttling and hammer the database.
+    state
+        .broker
+        .check_ip_open_rate(&client_ip, presented_tok.is_some())
+        .map_err(|e| {
+            let mut err = HubError::new(
+                StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                e.message,
+            );
+            err.headers.push((
+                "Retry-After".to_string(),
+                e.retry_after_secs.max(1).to_string(),
+            ));
+            err
+        })?;
+    if presented_tok.is_some() {
         state
+            .auth_limiter
+            .check(&format!("sse_auth:{rate_ip}"), 30, 60, 1)?;
+    }
+
+    let authenticated = if let Some(tok) = presented_tok {
+        let ok = state
             .desk
             .authenticate_agent(Some(tok), false)
             .await
             .ok()
             .flatten()
-            .is_some()
+            .is_some();
+        if !ok {
+            state.broker.record_failed_auth_open(&client_ip);
+        }
+        ok
     } else {
         false
     };
@@ -1288,7 +1329,6 @@ async fn build_sse_response(
         ));
     }
 
-    let client_ip = state.extract_client_ip(headers, peer);
     let slot_guard = state
         .broker
         .acquire_client_slot_with_tier(&client_ip, authenticated)
@@ -1367,8 +1407,11 @@ async fn v1_events_stream(
     OptPeerAddr(peer): OptPeerAddr,
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
-) -> Result<Response, HubError> {
-    build_sse_response(&state, q, peer, &headers, true).await
+) -> Response {
+    match build_sse_response(&state, q, peer, &headers, true).await {
+        Ok(resp) => resp,
+        Err(e) => protocol_error_response(e),
+    }
 }
 
 async fn api_missions(State(state): State<HubState>) -> Result<Response, HubError> {
@@ -1414,6 +1457,8 @@ async fn api_mission_detail(
         && fo == 0
         && (tl.is_none() || tl == Some(200))
         && to == 0;
+    let is_standard_page_limits = matches!(fl, None | Some(25 | 50 | 100 | 200 | 500))
+        && matches!(tl, None | Some(25 | 50 | 100 | 200 | 500 | 1000));
     let val = if is_default_page {
         state
             .read_cache
@@ -1421,7 +1466,12 @@ async fn api_mission_detail(
                 state.desk.get_mission_detail(&canon_slug, None, 0, None, 0)
             })
             .await?
-    } else if fo <= 1000 && to <= 1000 && (fo == 0 || fo % 25 == 0) && (to == 0 || to % 25 == 0) {
+    } else if is_standard_page_limits
+        && fo <= 1000
+        && to <= 1000
+        && (fo == 0 || fo % 25 == 0)
+        && (to == 0 || to % 25 == 0)
+    {
         let key = format!("{canon_slug}:{fl:?}:{fo}:{tl:?}:{to}");
         state
             .read_cache
@@ -1481,7 +1531,22 @@ async fn api_mission_matrix(
     State(state): State<HubState>,
     Path(slug): Path<String>,
 ) -> Result<Response, HubError> {
-    let val = state.desk.get_website_matrix(&slug).await?;
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty()
+        || clean_slug.len() > 120
+        || !clean_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(HubError::not_found(format!("Project '{slug}' not found.")));
+    }
+    let canon_slug = state.desk.resolve_slug(clean_slug);
+    let val = state
+        .read_cache
+        .get_or_compute("/api/missions/{slug}/matrix", &canon_slug, || {
+            state.desk.get_website_matrix(&canon_slug)
+        })
+        .await?;
     Ok(json_with_cache(StatusCode::OK, val, MATRIX_CACHE))
 }
 
@@ -3134,9 +3199,10 @@ async fn api_admin_finding_correction(
     OptPeerAddr(peer): OptPeerAddr,
     Path(finding_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<EditorialCorrectionRequest>,
+    body_bytes: bytes::Bytes,
 ) -> Result<Response, HubError> {
-    // HC-08: Rate-limit admin auth attempts per IP before verifying the Bearer secret.
+    // HC-08 / F-24: Rate-limit and verify admin auth BEFORE deserializing JSON body so
+    // unauthenticated malformed payloads cannot bypass `admin_auth` throttling or leak 422s.
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     state
@@ -3148,6 +3214,8 @@ async fn api_admin_finding_correction(
             "This deployment is read-only.",
         ));
     }
+    let body: EditorialCorrectionRequest = serde_json::from_slice(&body_bytes)
+        .map_err(|e| HubError::unprocessable(format!("Invalid editorial correction JSON: {e}")))?;
     let res = state
         .desk
         .record_editorial_correction(
@@ -3923,7 +3991,10 @@ enum ParsedByteRange {
 /// Parse an RFC 9110 §14.1.2 single `bytes=` Range header for a resource of `total_len` bytes.
 fn parse_single_byte_range(raw_header: &str, total_len: u64) -> ParsedByteRange {
     let trimmed = raw_header.trim();
-    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+    // RFC 9110 §14.1.1: range unit matching is case-insensitive (`bytes=`, `BYTES=`, etc.).
+    let spec = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        &trimmed[6..]
+    } else {
         return ParsedByteRange::Ignore;
     };
     let spec = spec.trim();
@@ -4038,6 +4109,7 @@ async fn serve_static_file_with_range(
     if let Some(range_hdr) = header_str(req_headers, "range") {
         match parse_single_byte_range(range_hdr, total_len) {
             ParsedByteRange::Unsatisfiable => {
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
                     h.insert(header::CONTENT_RANGE, cr);
                 }
@@ -4198,10 +4270,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     // Content negotiation: `Accept: text/markdown`
     let md_alt = resolve_spa_markdown_path(norm_path);
     if md_alt.is_some() && prefers_markdown(header_str(&headers, "accept")) {
-        if let Ok(Some((md_text, canon_md))) =
-            render_markdown_for_path(&state.desk, &base, &format!("/{norm_path}")).await
-        {
-            return markdown_response(md_text, &canon_md);
+        match render_markdown_for_path(&state.desk, &base, &format!("/{norm_path}")).await {
+            Ok(Some((md_text, canon_md))) => {
+                return markdown_response(md_text, &canon_md);
+            }
+            Ok(None) => {}
+            Err(e) => return e.into_response(),
         }
     }
 
@@ -5265,5 +5339,342 @@ mod tests {
             Some("nosniff")
         );
         assert!(hdrs.contains_key("content-security-policy"));
+    }
+
+    #[test]
+    fn audit_f20_f23_cors_rejects_non_443_ports_and_range_unit_is_case_insensitive() {
+        let mut extra = std::collections::HashSet::new();
+        extra.insert("mirror.example.org".to_string());
+        let mut vercel = std::collections::HashSet::new();
+        vercel.insert("preview.vercel.app".to_string());
+        let team_re = Regex::new(r"^aiwatchdogs-[a-z0-9-]+-team\.vercel\.app$").unwrap();
+
+        assert!(is_allowed_cors_origin_with_hosts(
+            "https://mirror.example.org",
+            true,
+            &vercel,
+            &extra,
+            Some(&team_re),
+            ""
+        ));
+        assert!(is_allowed_cors_origin_with_hosts(
+            "https://mirror.example.org:443",
+            true,
+            &vercel,
+            &extra,
+            Some(&team_re),
+            ""
+        ));
+        assert!(
+            !is_allowed_cors_origin_with_hosts(
+                "https://mirror.example.org:8443",
+                true,
+                &vercel,
+                &extra,
+                Some(&team_re),
+                ""
+            ),
+            "CORS must reject non-443 ports on allowlisted extra HTTPS hosts"
+        );
+        assert!(!is_allowed_cors_origin_with_hosts(
+            "https://preview.vercel.app:8443",
+            true,
+            &vercel,
+            &extra,
+            Some(&team_re),
+            ""
+        ));
+        assert!(!is_allowed_cors_origin_with_hosts(
+            "https://aiwatchdogs-pr1-team.vercel.app:9443",
+            true,
+            &vercel,
+            &extra,
+            Some(&team_re),
+            ""
+        ));
+
+        // Finding #23: case-insensitive `BYTES=` range unit per RFC 9110 §14.1.1
+        assert_eq!(
+            parse_single_byte_range("BYTES=0-99", 1000),
+            ParsedByteRange::Single { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_single_byte_range("Bytes=950-", 1000),
+            ParsedByteRange::Single {
+                start: 950,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_single_byte_range("BYTES=2000-2500", 1000),
+            ParsedByteRange::Unsatisfiable
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_f08_f13_f14_f19_f21_f23_f24_router_security_and_consistency_fixes() {
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("web_dist");
+        let assets = dist.join("assets");
+        std::fs::create_dir_all(&assets).expect("mkdir");
+        std::fs::write(dist.join("index.html"), "<html><body>SPA</body></html>").unwrap();
+        std::fs::write(assets.join("clip.mp4"), vec![b'A'; 100]).unwrap();
+
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("hub.db")),
+            database_url: None,
+            projects_dir: Some(tmp.path().join("projects")),
+            web_dist: Some(dist.clone()),
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: false,
+        })
+        .await
+        .expect("create_hub");
+
+        // Seed a mission + finding for vote toggle & admin correction tests
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-r1', 'm-r1', 'Router Test', 'desc', 'budget', 'M1', 'Union', 'Min', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-w1', 'w1-matrix-audit-test', 'W1 Test', 'desc', 'disclosure', 'W1', 'Union', 'NIC', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, created_at) \
+                 VALUES ('fnd-v14', 'm-r1', 'm-r1', 'budget', 'M1', 'Vote Target', 'S', 'E', 'Union', '2024-25', 0.0, 'medium', 'M1', 'https://cag.gov.in', 'alice', 'verified', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        // Finding #8: /api/desk/submit accepts > 256 KiB (up to 576 KiB) without HTTP 413
+        let big_pad = "x".repeat(300 * 1024);
+        let big_body = json!({"lease_id": "nonexistent", "outcome": "cleared", "whisper": big_pad})
+            .to_string();
+        assert!(big_body.len() > DEFAULT_MAX_BODY_BYTES);
+        assert!(big_body.len() < PROTOCOL_SUBMIT_MAX_BODY_BYTES);
+        let (st_sub, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/desk/submit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-agent-token", "tok-missing")
+                .body(Body::from(big_body))
+                .unwrap(),
+        )
+        .await;
+        assert_ne!(
+            st_sub,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "/api/desk/submit must allow 256-576 KiB bodies matching /v1/desk/leases/{{id}}/submit"
+        );
+
+        // Finding #24: api_admin_finding_correction runs auth_limiter + require_admin_auth BEFORE JSON parsing
+        let (st_adm, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/findings/fnd-v14/correction")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(st_adm, StatusCode::UNAUTHORIZED | StatusCode::SERVICE_UNAVAILABLE),
+            "unauthenticated malformed JSON to admin correction must fail auth (401/503), not 422: got {st_adm}"
+        );
+
+        // Finding #23: 416 Range Not Satisfiable on /assets/* must emit Cache-Control: no-store (never immutable)
+        let (st_416, h_416, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/assets/clip.mp4")
+                .header(header::RANGE, "BYTES=500-600")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_416, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            h_416
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "416 response must never inherit immutable Cache-Control"
+        );
+
+        // Finding #23: case-insensitive BYTES= returns 206 Partial Content
+        let (st_206, _, b_206) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/assets/clip.mp4")
+                .header(header::RANGE, "BYTES=0-9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_206, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(b_206.len(), 10);
+
+        // Finding #21: Accept: text/markdown on nonexistent /projects/<bad>, /findings/<bad>, /a/<bad> returns 404 (not 200 HTML)
+        for bad_path in [
+            "/projects/does-not-exist-404",
+            "/findings/fnd-does-not-exist-404",
+            "/a/nonexistent_handle_404",
+        ] {
+            let (st_md, _, _) = oneshot_req(
+                &app,
+                Request::builder()
+                    .uri(bad_path)
+                    .header(header::ACCEPT, "text/markdown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_md,
+                StatusCode::NOT_FOUND,
+                "Accept: text/markdown on {bad_path} must return 404, not 200 HTML"
+            );
+        }
+
+        // Finding #13: /v1/events/stream errors include protocol headers and error/message fields
+        let low_broker = crate::sse::SSEBroker::with_limits(state.db.clone(), 1, 1);
+        let _hold = low_broker
+            .acquire_client_slot("127.0.0.1")
+            .expect("hold slot");
+        let mut s_full = state.clone();
+        s_full.broker = low_broker;
+        let app_full = build_router(s_full);
+        let (st_v1s, h_v1s, b_v1s) = oneshot_req(
+            &app_full,
+            Request::builder()
+                .uri("/v1/events/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_v1s, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h_v1s.contains_key("x-crowdsourcecompute-protocol"));
+        let v1s_json: Value = serde_json::from_slice(&b_v1s).expect("json");
+        assert!(v1s_json.get("error").is_some());
+        assert!(v1s_json.get("message").is_some());
+
+        // Finding #14: single user toggling/retracting their vote across cold starts never hits false 429
+        for vote_val in [1i64, 0, 1, -1] {
+            let mut cold_state = state.clone();
+            cold_state.distinct_voter_limiter = Arc::new(crate::DistinctVoterLimiter::new());
+            let cold_app = build_router(cold_state);
+            let (st_v, _, _) = oneshot_req(
+                &cold_app,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/findings/fnd-v14/vote")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"voter_id": "single_voter_001", "vote": vote_val}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_v,
+                StatusCode::OK,
+                "cold-start vote toggle ({vote_val}) must not return false 429"
+            );
+        }
+
+        // Finding #5: non-standard ?tasks_limit=37 on /api/missions/{slug} must NOT pollute ReadCache
+        let (st_md_ns, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/api/missions/m-r1?tasks_limit=37")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_md_ns, StatusCode::OK);
+        let ns_key = format!("m-r1:{:?}:0:{:?}:0", Option::<usize>::None, Some(37usize));
+        let ns_probe = state
+            .read_cache
+            .get_or_compute("/api/missions/{slug}/page", &ns_key, || async {
+                Ok::<Value, HubError>(json!({"sentinel_miss": true}))
+            })
+            .await
+            .expect("probe");
+        assert_eq!(
+            ns_probe["sentinel_miss"],
+            json!(true),
+            "non-standard tasks_limit=37 must bypass ReadCache instead of creating dynamic cache keys"
+        );
+
+        // Finding #13: fake Bearer token flood on /v1/events/stream is throttled BEFORE DB auth with protocol 429
+        let flood_broker = crate::sse::SSEBroker::with_limits(state.db.clone(), 20, 2);
+        let mut s_flood = state.clone();
+        s_flood.broker = flood_broker;
+        s_flood.auth_limiter = Arc::new(crate::InMemoryRateLimiter::new());
+        let app_flood = build_router(s_flood);
+        let mut got_sse_auth_429 = false;
+        for i in 0..35 {
+            let (st_f, h_f, b_f) = oneshot_req(
+                &app_flood,
+                Request::builder()
+                    .uri("/v1/events/stream?max_duration=0.5&max_events=1")
+                    .header(header::AUTHORIZATION, format!("Bearer fake-token-{i}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            if st_f == StatusCode::TOO_MANY_REQUESTS {
+                assert!(h_f.contains_key("x-crowdsourcecompute-protocol"));
+                let j: Value = serde_json::from_slice(&b_f).expect("json");
+                assert!(j.get("error").is_some());
+                got_sse_auth_429 = true;
+                break;
+            }
+        }
+        assert!(
+            got_sse_auth_429,
+            "fake Bearer token flood on /v1/events/stream must be throttled with protocol 429"
+        );
+
+        // Finding #19: /api/missions/{slug}/matrix caches W1 matrix in ReadCache
+        let (st_m1, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/api/missions/w1-matrix-audit-test/matrix")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK);
+        let sentinel_hit = state
+            .read_cache
+            .get_or_compute(
+                "/api/missions/{slug}/matrix",
+                "w1-matrix-audit-test",
+                || async { Ok::<Value, HubError>(json!({"sentinel_miss": true})) },
+            )
+            .await
+            .expect("cache hit");
+        assert!(
+            sentinel_hit.get("sentinel_miss").is_none(),
+            "/api/missions/{{slug}}/matrix must be cached in ReadCache"
+        );
     }
 }

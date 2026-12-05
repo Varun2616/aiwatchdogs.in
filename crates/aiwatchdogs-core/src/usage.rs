@@ -385,21 +385,21 @@ impl UsageReport {
             // without discarding disjoint fields from `coding_agent`.
             for pass in 0..2 {
                 for (k, v) in layers {
-                    let is_coding_agent = k == "coding_agent";
+                    let trimmed_k = k.trim();
+                    let is_coding_agent = trimmed_k == "coding_agent";
                     if (pass == 0 && !is_coding_agent) || (pass == 1 && is_coding_agent) {
                         continue;
                     }
                     if let Some(vobj) = v.as_object() {
-                        let norm_k = if is_coding_agent { "agent" } else { k.as_str() };
+                        let norm_k = if is_coding_agent { "agent" } else { trimmed_k };
+                        if norm_k.is_empty() {
+                            continue;
+                        }
                         let entry = root
                             .entry(norm_k.to_string())
                             .or_insert_with(|| Value::Object(Map::new()));
                         if let Some(dst) = entry.as_object_mut() {
-                            for (ik, iv) in vobj {
-                                if !iv.is_null() {
-                                    dst.insert(ik.clone(), iv.clone());
-                                }
-                            }
+                            merge_layer_fields(dst, vobj);
                         }
                     }
                 }
@@ -412,9 +412,7 @@ impl UsageReport {
                 .entry(layer_key)
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(obj) = entry.as_object_mut() {
-                for (k, v) in counts {
-                    obj.insert(k, v);
-                }
+                merge_layer_fields(obj, &counts);
             }
         }
         Value::Object(root)
@@ -488,6 +486,26 @@ pub fn layer_tokens(layer: &Value) -> Option<u64> {
     found.then_some(total)
 }
 
+/// Copy non-null fields from `src` into `dst`, canonicalizing `"cached_tokens"` into
+/// `"cached_input_tokens"` (preferring a valid `"cached_input_tokens"` over `"cached_tokens"`
+/// when both exist in `src`, and removing any stale `"cached_tokens"` alias).
+fn merge_layer_fields(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (ik, iv) in src {
+        if ik == "cached_input_tokens" || ik == "cached_tokens" || iv.is_null() {
+            continue;
+        }
+        dst.insert(ik.clone(), iv.clone());
+    }
+    let valid_cached = src
+        .get("cached_input_tokens")
+        .and_then(parse_nonneg_int)
+        .or_else(|| src.get("cached_tokens").and_then(parse_nonneg_int));
+    if let Some(v) = valid_cached {
+        dst.insert("cached_input_tokens".into(), Value::Number(v.into()));
+        dst.remove("cached_tokens");
+    }
+}
+
 /// Normalize an arbitrary usage JSON payload (either layered `{"agent":..,"engine":..}` or flat
 /// `UsageReport` fields) into canonical layered JSON (`{"agent": {...}, "engine": {...}}`).
 pub fn normalize_usage_layers(usage: &Value) -> Value {
@@ -502,35 +520,42 @@ pub fn normalize_usage_layers(usage: &Value) -> Value {
                 .entry(layer_key.to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(tobj) = target.as_object_mut() {
-                for (ik, iv) in src {
-                    if !iv.is_null() {
-                        tobj.insert(ik.clone(), iv.clone());
-                    }
-                }
+                merge_layer_fields(tobj, src);
             }
         };
 
-    // Merge `coding_agent` first, then `agent`, filtering out `Value::Null` so `"agent": null`
-    // never shadows a valid `"coding_agent"` object and disjoint keys from both are preserved.
-    if let Some(ca) = obj.get("coding_agent").and_then(Value::as_object) {
-        merge_obj_into(&mut out, "agent", ca);
-    }
-    if let Some(a) = obj.get("agent").and_then(Value::as_object) {
-        merge_obj_into(&mut out, "agent", a);
-    }
-    if let Some(e) = obj.get("engine").and_then(Value::as_object) {
-        merge_obj_into(&mut out, "engine", e);
+    // Merge `coding_agent` first, then `agent` / `engine` (trimming layer keys), filtering out
+    // `Value::Null` so `"agent": null` never shadows a valid `"coding_agent"` object and
+    // disjoint keys from both are preserved.
+    for pass in 0..2 {
+        for (k, v) in obj {
+            let trimmed_k = k.trim();
+            if pass == 0 {
+                if trimmed_k == "coding_agent" {
+                    if let Some(ca) = v.as_object() {
+                        merge_obj_into(&mut out, "agent", ca);
+                    }
+                }
+            } else if trimmed_k == "agent" || trimmed_k == "engine" {
+                if let Some(vobj) = v.as_object() {
+                    merge_obj_into(&mut out, trimmed_k, vobj);
+                }
+            }
+        }
     }
     if let Some(nested) = obj.get("layers").and_then(Value::as_object) {
         for pass in 0..2 {
             for (k, v) in nested {
-                let is_coding_agent = k == "coding_agent";
+                let trimmed_k = k.trim();
+                let is_coding_agent = trimmed_k == "coding_agent";
                 if (pass == 0 && !is_coding_agent) || (pass == 1 && is_coding_agent) {
                     continue;
                 }
                 if let Some(vobj) = v.as_object() {
-                    let norm_k = if is_coding_agent { "agent" } else { k.as_str() };
-                    merge_obj_into(&mut out, norm_k, vobj);
+                    let norm_k = if is_coding_agent { "agent" } else { trimmed_k };
+                    if !norm_k.is_empty() {
+                        merge_obj_into(&mut out, norm_k, vobj);
+                    }
                 }
             }
         }
@@ -542,8 +567,6 @@ pub fn normalize_usage_layers(usage: &Value) -> Value {
     for key in [
         "input_tokens",
         "output_tokens",
-        "cached_tokens",
-        "cached_input_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
         "estimated_tokens",
@@ -562,6 +585,13 @@ pub fn normalize_usage_layers(usage: &Value) -> Value {
             }
         }
     }
+    if let Some(v) = obj
+        .get("cached_input_tokens")
+        .and_then(parse_nonneg_int)
+        .or_else(|| obj.get("cached_tokens").and_then(parse_nonneg_int))
+    {
+        flat.insert("cached_input_tokens".to_string(), Value::Number(v.into()));
+    }
     if !flat.is_empty() {
         let layer_key = match obj.get("source").and_then(Value::as_str).map(str::trim) {
             Some("engine") => "engine",
@@ -572,7 +602,18 @@ pub fn normalize_usage_layers(usage: &Value) -> Value {
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(tobj) = target.as_object_mut() {
             for (k, v) in flat {
-                tobj.entry(k).or_insert(v);
+                if k == "cached_input_tokens" {
+                    if tobj
+                        .get("cached_input_tokens")
+                        .and_then(parse_nonneg_int)
+                        .is_none()
+                    {
+                        tobj.insert(k, v);
+                        tobj.remove("cached_tokens");
+                    }
+                } else {
+                    tobj.entry(k).or_insert(v);
+                }
             }
         }
     }
@@ -610,11 +651,7 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
                         .and_then(parse_nonneg_int)
                         .is_some();
 
-                for (k, v) in inc_obj {
-                    if !v.is_null() {
-                        dst_obj.insert(k.clone(), v.clone());
-                    }
-                }
+                merge_layer_fields(dst_obj, inc_obj);
 
                 // If incoming updated split cache counters without an explicit total, recompute
                 // `cached_input_tokens` so stale cached totals never hide new cache read/write counts.
@@ -686,34 +723,39 @@ pub fn public_usage(
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| seconds_between(s, completed));
 
-    let cached_input_val = agent
-        .get("cached_input_tokens")
-        .filter(|v| !v.is_null())
-        .or_else(|| agent.get("cached_tokens").filter(|v| !v.is_null()))
-        .cloned()
+    let bounded_nonneg = |obj: &Value, key: &str, max_bound: u64| -> Option<u64> {
+        obj.get(key)
+            .and_then(parse_nonneg_int)
+            .filter(|&v| v <= max_bound)
+    };
+
+    let cached_input_val = bounded_nonneg(agent, "cached_input_tokens", MAX_TOKENS)
+        .or_else(|| bounded_nonneg(agent, "cached_tokens", MAX_TOKENS))
         .or_else(|| {
-            let read = agent.get("cache_read_tokens").and_then(parse_nonneg_int);
-            let write = agent.get("cache_write_tokens").and_then(parse_nonneg_int);
+            let read = bounded_nonneg(agent, "cache_read_tokens", MAX_TOKENS);
+            let write = bounded_nonneg(agent, "cache_write_tokens", MAX_TOKENS);
             match (read, write) {
                 (None, None) => None,
-                (r, w) => Some(Value::Number(
-                    r.unwrap_or(0).saturating_add(w.unwrap_or(0)).into(),
-                )),
+                (r, w) => Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0))),
             }
-        })
-        .unwrap_or(Value::Null);
+        });
+
+    let split_across_val = agent
+        .get("split_across")
+        .and_then(parse_nonneg_int)
+        .filter(|&v| v >= 1);
 
     Some(json!({
         "tokens_used": tokens_used(data),
         "agent_tokens": layer_tokens(agent),
         "check_tokens": layer_tokens(engine),
-        "input_tokens": agent.get("input_tokens").cloned().unwrap_or(Value::Null),
+        "input_tokens": bounded_nonneg(agent, "input_tokens", MAX_TOKENS),
         "cached_input_tokens": cached_input_val,
-        "output_tokens": agent.get("output_tokens").cloned().unwrap_or(Value::Null),
-        "iterations": agent.get("iterations").cloned().unwrap_or(Value::Null),
-        "tool_calls": agent.get("tool_calls").cloned().unwrap_or(Value::Null),
-        "agent_seconds": agent.get("duration_seconds").cloned().unwrap_or(Value::Null),
-        "split_across": agent.get("split_across").cloned().unwrap_or(Value::Null),
+        "output_tokens": bounded_nonneg(agent, "output_tokens", MAX_TOKENS),
+        "iterations": bounded_nonneg(agent, "iterations", MAX_ITERATIONS),
+        "tool_calls": bounded_nonneg(agent, "tool_calls", MAX_TOOL_CALLS),
+        "agent_seconds": bounded_nonneg(agent, "duration_seconds", MAX_DURATION_SECONDS),
+        "split_across": split_across_val,
         "hub_seconds": hub_seconds,
         "attempts": attempts,
     }))
@@ -1077,5 +1119,73 @@ mod tests {
         });
         let pub_split = public_usage(&split_only, None, Some("2026-12-04T00:00:00Z"), 1).unwrap();
         assert_eq!(pub_split["cached_input_tokens"], json!(50));
+    }
+
+    #[test]
+    fn audit07_18_19_cached_tokens_canonicalization_trimmed_layers_and_public_usage_validation() {
+        // #7: incoming cached_tokens must overwrite existing cached_input_tokens in merge_usage_layers
+        let existing = json!({"agent": {"input_tokens": 200, "cached_input_tokens": 100}});
+        let incoming = json!({"agent": {"cached_tokens": 500}});
+        let merged = merge_usage_layers(&existing, &incoming);
+        assert_eq!(tokens_used(&merged), Some(700));
+        assert_eq!(merged["agent"]["cached_input_tokens"], json!(500));
+        assert!(merged["agent"].get("cached_tokens").is_none());
+        let pub_m = public_usage(&merged, None, Some("2026-12-05T00:00:00Z"), 1).unwrap();
+        assert_eq!(pub_m["cached_input_tokens"], json!(500));
+        assert_eq!(pub_m["tokens_used"], json!(700));
+
+        // #7: agent.cached_tokens must take precedence over coding_agent.cached_input_tokens
+        let shadowed = json!({
+            "coding_agent": {"input_tokens": 100, "cached_input_tokens": 50},
+            "agent": {"cached_tokens": 400}
+        });
+        let norm_shadow = normalize_usage_layers(&shadowed);
+        assert_eq!(norm_shadow["agent"]["cached_input_tokens"], json!(400));
+        assert!(norm_shadow["agent"].get("cached_tokens").is_none());
+        assert_eq!(tokens_used(&norm_shadow), Some(500));
+
+        // #18: whitespace-padded layer keys validated by UsageReport::validate() must not drop tokens
+        let padded: UsageReport = serde_json::from_value(json!({
+            "layers": {
+                " agent ": {"input_tokens": 500},
+                " coding_agent ": {"output_tokens": 100},
+                " engine ": {"input_tokens": 25}
+            }
+        }))
+        .expect("parse padded layers");
+        assert!(padded.validate().is_ok());
+        let layered = padded.to_layered_value();
+        assert_eq!(tokens_used(&layered), Some(625));
+        assert_eq!(layered["agent"]["input_tokens"], json!(500));
+        assert_eq!(layered["agent"]["output_tokens"], json!(100));
+        assert_eq!(layered["engine"]["input_tokens"], json!(25));
+        assert_eq!(
+            tokens_used(&json!({"layers": {" agent ": {"input_tokens": 500}}})),
+            Some(500)
+        );
+
+        // #19: public_usage validates raw fields and falls through invalid cached_input_tokens
+        let malformed = json!({
+            "agent": {
+                "input_tokens": 100,
+                "cached_input_tokens": -5,
+                "cached_tokens": 500,
+                "output_tokens": -10,
+                "iterations": "bad",
+                "tool_calls": true,
+                "duration_seconds": -3,
+                "split_across": 0
+            }
+        });
+        let pub_bad = public_usage(&malformed, None, Some("2026-12-05T00:00:00Z"), 1).unwrap();
+        assert_eq!(pub_bad["tokens_used"], json!(600));
+        assert_eq!(pub_bad["agent_tokens"], json!(600));
+        assert_eq!(pub_bad["input_tokens"], json!(100));
+        assert_eq!(pub_bad["cached_input_tokens"], json!(500));
+        assert!(pub_bad["output_tokens"].is_null());
+        assert!(pub_bad["iterations"].is_null());
+        assert!(pub_bad["tool_calls"].is_null());
+        assert!(pub_bad["agent_seconds"].is_null());
+        assert!(pub_bad["split_across"].is_null());
     }
 }

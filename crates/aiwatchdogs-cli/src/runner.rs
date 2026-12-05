@@ -34,7 +34,7 @@ use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
-    compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
+    compute_sha256, contains_pii, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
     scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
 };
 use aiwatchdogs_engines::build_canonical_fingerprint_context;
@@ -43,8 +43,10 @@ use aiwatchdogs_engines::registry::{
     get_engine_script_hash, is_supported_methodology, list_engines, run_engine, ENGINE_VERSION,
 };
 
+#[cfg(unix)]
+use crate::config::current_process_uid;
 use crate::config::{
-    atomic_write_text_0600, current_process_uid, ensure_private_dir, find_saved_config_and_path,
+    atomic_write_text_0600, ensure_private_dir, find_saved_config_and_path,
     get_env_spend_ledger_path, get_spend_ledger_path, load_config, mask_token,
     normalize_hub_origin, open_file_read_nofollow, resolve_or_generate_instance_id,
     save_config_with_fallback, validate_hub_url_opts, AgentConfig, DEFAULT_PAID_MAX_TASKS,
@@ -72,6 +74,7 @@ pub const MAX_TRANSPORT_RETRIES: usize = 3;
 pub const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
 pub const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
 pub const MAX_CONSECUTIVE_UNSUPPORTED_SKIPS: usize = 10;
+pub const MAX_CONSECUTIVE_ABORTED_410: usize = 5;
 pub const MAX_SUMMARY_RESULTS_RETAINED: usize = 200;
 pub const MAX_COMPLETED_TASK_IDS_RETAINED: usize = 1000;
 pub const KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS: f64 = 5.0;
@@ -1230,6 +1233,35 @@ pub fn filter_context_for_methodology(ctx: &mut Map<String, Value>, methodology_
     }
 }
 
+/// Enforce `CP-11` methodology block filtering and `F007` `UB1`-only `secondary_document="pages"`
+/// gating on a loader or engine context map.
+pub fn enforce_secondary_document_gating(
+    ctx: &mut Map<String, Value>,
+    methodology_code: &str,
+    for_loader: bool,
+) {
+    let norm = methodology_code.trim().to_ascii_uppercase();
+    // CP-11: Strip any foreign methodology context blocks before loader/engine execution.
+    filter_context_for_methodology(ctx, &norm);
+    let is_pages = ctx
+        .get("secondary_document")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("pages"));
+    if norm == "UB1" {
+        if for_loader && is_pages {
+            ctx.insert("methodology".to_string(), Value::String("UB1".to_string()));
+        }
+    } else if !norm.is_empty() {
+        if is_pages {
+            ctx.remove("secondary_document");
+        }
+        if for_loader {
+            ctx.remove("allow_secondary_pages");
+            ctx.remove("union_budget");
+        }
+    }
+}
+
 /// Assemble strictly allowlisted engine/loader context hints from a Desk task payload.
 /// Uses `aiwatchdogs_engines::build_canonical_fingerprint_context` (`VE-01 / EC-10`) so
 /// live CLI `script_hash` values match `reproduce_suite` across all manifest tasks, strips
@@ -1952,16 +1984,7 @@ fn match_reproduced_lead_strict<'a>(
             deterministic_reproduction: CHECK_FAIL,
             metric_tolerance: CHECK_FAIL,
             reasons: vec![format!(
-                "No reproduced lead matched exact entity={:?}, methodology={:?}, rule={:?}.",
-                submitted
-                    .get("entity_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                sub_method,
-                submitted
-                    .get("rule_triggered")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
+                "No reproduced lead matched submitted entity/rule binding under methodology {sub_method}."
             )],
             reproduced_summary: Map::new(),
         };
@@ -1989,27 +2012,9 @@ fn match_reproduced_lead_strict<'a>(
             matched_lead: None,
             deterministic_reproduction: CHECK_FAIL,
             metric_tolerance: CHECK_FAIL,
-            reasons: vec![format!(
-                "Fiscal period mismatch for entity={:?} (submitted fiscal_year={:?}, window={}..{}).",
-                submitted
-                    .get("entity_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                submitted
-                    .get("fiscal_year")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                if sub_fy_start.is_empty() {
-                    "?"
-                } else {
-                    &sub_fy_start
-                },
-                if sub_fy_end.is_empty() {
-                    "?"
-                } else {
-                    &sub_fy_end
-                }
-            )],
+            reasons: vec![
+                "Fiscal period mismatch between submitted finding and reproduced lead.".to_string(),
+            ],
             reproduced_summary: Map::new(),
         };
     }
@@ -2045,25 +2050,15 @@ fn match_reproduced_lead_strict<'a>(
             (
                 CHECK_UNRECORDED,
                 CHECK_UNRECORDED,
-                format!(
-                    "Submitted finding omits required record identifier/source_locator binding for entity={:?}.",
-                    submitted
-                        .get("entity_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                ),
+                "Submitted finding omits required record identifier/source_locator binding."
+                    .to_string(),
             )
         } else {
             (
                 CHECK_FAIL,
                 CHECK_FAIL,
-                format!(
-                    "Record identifier/source_locator mismatch for entity={:?}.",
-                    submitted
-                        .get("entity_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                ),
+                "Record identifier/source_locator mismatch between submitted finding and reproduced lead."
+                    .to_string(),
             )
         };
         return MatchResult {
@@ -2178,10 +2173,9 @@ fn match_reproduced_lead_strict<'a>(
             .and_then(Value::as_array)
         {
             if !extra.is_empty() {
-                let list: Vec<&str> = extra.iter().take(6).filter_map(Value::as_str).collect();
                 reasons.push(format!(
-                    "Submitted metrics absent from reproduction: {}.",
-                    list.join(", ")
+                    "Submitted finding contained {} extra metric key(s) absent from deterministic reproduction.",
+                    extra.len()
                 ));
             }
         }
@@ -2392,12 +2386,13 @@ fn format_validation_detail(body: &[u8]) -> String {
     scrub_pii(&collapsed)
 }
 
-fn is_lease_cap_429(status: u16, headers: &HeaderMap, body: &[u8]) -> bool {
-    if status != 429 || headers.contains_key("retry-after") {
+fn is_lease_cap_429(status: u16, _headers: &HeaderMap, body: &[u8]) -> bool {
+    if status != 429 {
         return false;
     }
     let detail = if let Ok(val) = serde_json::from_slice::<Value>(body) {
         val.get("detail")
+            .or_else(|| val.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
@@ -2574,11 +2569,26 @@ impl HubClient {
                 }
             }
 
-            // Stream bytes with strict cap BEFORE buffering full payload.
+            // Stream bytes with strict cap BEFORE buffering full payload, selecting on cancel_rx (Finding #31).
             let mut buf: Vec<u8> = Vec::new();
             let mut stream = resp.bytes_stream();
             let mut stream_transport_err: Option<String> = None;
-            while let Some(chunk_res) = stream.next().await {
+            loop {
+                let next_chunk = if let Some(ref rx) = opts.cancel_rx {
+                    if *rx.borrow() {
+                        return Err(HubError::Stopped);
+                    }
+                    let mut rx = rx.clone();
+                    tokio::select! {
+                        _ = rx.wait_for(|&stopped| stopped) => return Err(HubError::Stopped),
+                        c = stream.next() => c,
+                    }
+                } else {
+                    stream.next().await
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
                 match chunk_res {
                     Ok(chunk) => {
                         if buf.len().saturating_add(chunk.len()) > MAX_HUB_RESPONSE_BYTES {
@@ -2853,6 +2863,7 @@ pub struct AgentRunner {
     last_queue_hint: Option<String>,
     last_total_open: Option<usize>,
     last_det_ready: Option<usize>,
+    last_error_provider_config: bool,
     custom_dataset_loader: Option<CustomDatasetLoader>,
     protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
@@ -2933,6 +2944,7 @@ impl AgentRunner {
             last_queue_hint: None,
             last_total_open: None,
             last_det_ready: None,
+            last_error_provider_config: false,
             custom_dataset_loader: opts.custom_dataset_loader,
             protocol_capture: opts.protocol_capture,
         })
@@ -3663,7 +3675,11 @@ impl AgentRunner {
             body.insert("task_id".to_string(), json!(tid));
         }
 
-        let resp = self
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(HubError::Stopped);
+        }
+
+        let resp = match self
             .hub
             .send(
                 Method::POST,
@@ -3681,7 +3697,17 @@ impl AgentRunner {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(HubError::Stopped) => {
+                // Finding #10: Request was dispatched before cancellation; Hub may have
+                // already committed a lease for `self.instance_id`, so release best-effort.
+                self.disconnect_best_effort(true).await;
+                return Err(HubError::Stopped);
+            }
+            Err(e) => return Err(e),
+        };
 
         if resp.status == 204 {
             self.empty_retry_after = parse_retry_after_header(&resp.headers);
@@ -3756,6 +3782,22 @@ impl AgentRunner {
         progress_pct: Option<u8>,
         timeout_override: Option<Duration>,
     ) -> Result<bool, HubError> {
+        self.heartbeat_with_cancel(lease_id, whisper, progress_pct, timeout_override, None)
+            .await
+    }
+
+    /// Cooperative-cancellation variant of [`Self::heartbeat`] (Finding #31).
+    pub async fn heartbeat_with_cancel(
+        &self,
+        lease_id: &str,
+        whisper: Option<&str>,
+        progress_pct: Option<u8>,
+        timeout_override: Option<Duration>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<bool, HubError> {
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(HubError::Stopped);
+        }
         if self.protocol_capture.is_some() {
             return Ok(true);
         }
@@ -3777,7 +3819,18 @@ impl AgentRunner {
             body.insert("progress_pct".to_string(), json!(pct));
         }
 
-        let _guard = self.beat_lock.lock().await;
+        let _guard = if let Some(rx) = cancel_rx {
+            let mut rx_wait = rx.clone();
+            tokio::select! {
+                _ = rx_wait.wait_for(|&stopped| stopped) => return Err(HubError::Stopped),
+                g = self.beat_lock.lock() => g,
+            }
+        } else {
+            self.beat_lock.lock().await
+        };
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(HubError::Stopped);
+        }
         let send_res = self
             .hub
             .send(
@@ -3791,6 +3844,7 @@ impl AgentRunner {
                     rate_limit_waits: 0,
                     transport_retries: 1,
                     timeout_override,
+                    cancel_rx: cancel_rx.cloned(),
                     on_event: self.on_event.as_ref(),
                     ..Default::default()
                 },
@@ -3799,7 +3853,12 @@ impl AgentRunner {
 
         let resp = match send_res {
             Ok(r) => r,
-            Err(HubError::Stopped) => return Ok(true),
+            Err(HubError::Stopped) => {
+                if Self::is_cancel_signalled(cancel_rx) {
+                    return Err(HubError::Stopped);
+                }
+                return Ok(true);
+            }
             Err(HubError::Transport(_)) => {
                 *self.last_heartbeat_at.lock() = Instant::now();
                 self.emit(
@@ -3839,6 +3898,27 @@ impl AgentRunner {
             }),
         );
         Ok(true)
+    }
+
+    async fn heartbeat_for_task(
+        &self,
+        lease_id: &str,
+        whisper: Option<&str>,
+        progress_pct: Option<u8>,
+        timeout_override: Option<Duration>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<bool, TaskExecError> {
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
+        match self
+            .heartbeat_with_cancel(lease_id, whisper, progress_pct, timeout_override, cancel_rx)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(HubError::Stopped) => Err(TaskExecError::Cancelled),
+            Err(e) => Err(TaskExecError::Hub(e)),
+        }
     }
 
     /// Best-effort graceful disconnect: marks this worker instance offline on the Hub so stopped
@@ -4013,9 +4093,18 @@ impl AgentRunner {
                 match send_res {
                     Ok(resp) if resp.status == 410 => {
                         lease_lost.store(true, Ordering::SeqCst);
-                        let mut active = active_lease_id.lock();
-                        if active.as_deref() == Some(lease_id_owned.as_str()) {
-                            *active = None;
+                        {
+                            let mut active = active_lease_id.lock();
+                            if active.as_deref() == Some(lease_id_owned.as_str()) {
+                                *active = None;
+                            }
+                        }
+                        // Finding #46: Unlink both per-lease and legacy `.lease` note files on HTTP 410.
+                        if let Some(ref p) = per_lease_note_path {
+                            Self::unlink_note_if_safe(p, Some(&lease_id_owned));
+                        }
+                        if let Some(ref p) = legacy_note_path {
+                            Self::unlink_note_if_safe(p, Some(&lease_id_owned));
                         }
                         if let Some(ref cb) = on_event {
                             cb("lease_gone", &json!({"lease_id": lease_id_owned}));
@@ -4342,9 +4431,10 @@ impl AgentRunner {
                 },
             )
             .await?;
-        if resp.status != 200 {
+        if resp.status == 404 || resp.status == 410 {
             return Ok(None);
         }
+        self.hub.ensure_success(&path, &resp)?;
         let data = resp.json_value()?;
         if let Some(inner) = data.get("finding").and_then(Value::as_object) {
             return Ok(Some(inner.clone()));
@@ -4375,7 +4465,9 @@ impl AgentRunner {
                 }
             }
             ConnectorError::SsrfBlocked(msg) | ConnectorError::InvalidUrl(msg) => {
-                if msg.starts_with("Could not resolve hostname") {
+                if msg.starts_with("Could not resolve hostname")
+                    || msg.starts_with("Could not resolve any IP address")
+                {
                     TaskExecError::NetworkError(msg)
                 } else {
                     TaskExecError::PolicyBlocked(msg)
@@ -4396,26 +4488,7 @@ impl AgentRunner {
         methodology_code: &str,
         for_loader: bool,
     ) {
-        let norm = methodology_code.trim().to_ascii_uppercase();
-        // CP-11: Strip any foreign methodology context blocks before loader/engine execution.
-        filter_context_for_methodology(ctx, &norm);
-        let is_pages = ctx
-            .get("secondary_document")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("pages"));
-        if norm == "UB1" {
-            if for_loader && is_pages {
-                ctx.insert("methodology".to_string(), Value::String("UB1".to_string()));
-            }
-        } else if !norm.is_empty() {
-            if is_pages {
-                ctx.remove("secondary_document");
-            }
-            if for_loader {
-                ctx.remove("allow_secondary_pages");
-                ctx.remove("union_budget");
-            }
-        }
+        enforce_secondary_document_gating(ctx, methodology_code, for_loader);
     }
 
     /// Map a [`TaskExecError`] to the canonical Hub release reason and safe human note.
@@ -4464,8 +4537,12 @@ impl AgentRunner {
             TaskExecError::NetworkError(_) => {
                 ("network_error", "Upstream fetch error.".to_string())
             }
+            TaskExecError::Hub(HubError::HttpStatus { status, .. }) if *status >= 500 => (
+                "network_error",
+                format!("Coordinator Hub server error (HTTP {status})."),
+            ),
             TaskExecError::Hub(HubError::HttpStatus { status, .. }) => (
-                "hub_rejected",
+                "execution_error",
                 format!("Coordinator Hub rejected submission (HTTP {status})."),
             ),
             TaskExecError::Hub(_) => (
@@ -4477,7 +4554,7 @@ impl AgentRunner {
                 "Local audit execution failed.".to_string(),
             ),
             TaskExecError::Cancelled => (
-                "agent_interrupted",
+                "interrupted",
                 "Interrupted by user or shutdown signal; releasing task for another node."
                     .to_string(),
             ),
@@ -4619,6 +4696,8 @@ impl AgentRunner {
                 ConnectorError::Http(_)
                     | ConnectorError::HttpStatus { .. }
                     | ConnectorError::DigestMismatch { .. }
+                    | ConnectorError::Timeout(_)
+                    | ConnectorError::AccessDenied(_)
             );
             if retryable {
                 let pri_fallbacks = derive_fallback_urls(target, payload, false);
@@ -4908,7 +4987,7 @@ impl AgentRunner {
         Self::enforce_secondary_document_gating(&mut engine_context, &methodology_code, false);
 
         let hb_ok = self
-            .heartbeat(
+            .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
                     "Fetching {artifact_label} ({methodology_code}) from {}",
@@ -4916,6 +4995,7 @@ impl AgentRunner {
                 )),
                 Some(15),
                 None,
+                cancel_rx,
             )
             .await?;
         if !hb_ok {
@@ -5001,11 +5081,12 @@ impl AgentRunner {
                 let pct = (20 + (75 * done / total)).min(95) as u8;
                 if self.is_lease_lost()
                     || !self
-                        .heartbeat(
+                        .heartbeat_for_task(
                             lease_id,
                             Some(&format!("Reviewed {done} of {total} assigned websites")),
                             Some(pct),
                             None,
+                            cancel_rx,
                         )
                         .await?
                 {
@@ -5106,7 +5187,7 @@ impl AgentRunner {
             let sha_short: String = dataset.sha256.chars().take(8).collect();
             if self.is_lease_lost()
                 || !self
-                    .heartbeat(
+                    .heartbeat_for_task(
                         lease_id,
                         Some(&format!(
                             "Downloaded {artifact_label} ({} table page(s), sha256:{sha_short} matched); extracting structured budget table with {}/{}",
@@ -5116,6 +5197,7 @@ impl AgentRunner {
                         )),
                         Some(45),
                         None,
+                        cancel_rx,
                     )
                     .await?
             {
@@ -5127,7 +5209,7 @@ impl AgentRunner {
             let lease_lost_flag = Arc::clone(&self.lease_lost);
             let cancel_for_abort = cancel_rx.cloned();
             let task_val = Value::Object(task.clone());
-            let (submission, vres, reading_stats) = Self::run_cancellable(
+            let reading_res = Self::run_cancellable(
                 cancel_rx,
                 run_llm_budget_extraction(
                     &task_val,
@@ -5144,19 +5226,17 @@ impl AgentRunner {
                     },
                 ),
             )
-            .await?
-            .map_err(|e| match e {
-                ReadingError::LeaseLost => {
-                    if Self::is_cancel_signalled(cancel_rx) {
-                        TaskExecError::Cancelled
-                    } else {
-                        TaskExecError::LeaseLost("Lease lost during reading".to_string())
+            .await?;
+            let (submission, vres, reading_stats) = match reading_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let (task_err, is_cfg_or_auth) = map_reading_error(e, cancel_rx);
+                    if is_cfg_or_auth {
+                        self.last_error_provider_config = true;
                     }
+                    return Err(task_err);
                 }
-                ReadingError::BudgetExhausted(m) => TaskExecError::BudgetExhausted(m),
-                ReadingError::Transient(m) => TaskExecError::ProviderTransient(m.to_string()),
-                ReadingError::ExtractionFailed(m) => TaskExecError::ReadingVerificationFailed(m),
-            })?;
+            };
             if Self::is_cancel_signalled(cancel_rx) {
                 return Err(TaskExecError::Cancelled);
             }
@@ -5180,7 +5260,7 @@ impl AgentRunner {
                 .unwrap_or("deterministic");
             if self.is_lease_lost()
                 || !self
-                    .heartbeat(
+                    .heartbeat_for_task(
                         lease_id,
                         Some(&format!(
                             "Verified {rows_extracted} extracted rows locally ({mode_str}; {} attempt(s)); submitting to Hub",
@@ -5188,12 +5268,16 @@ impl AgentRunner {
                         )),
                         Some(90),
                         None,
+                        cancel_rx,
                     )
                     .await?
             {
                 return Ok(
                     json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
                 );
+            }
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
             }
 
             let short_label: String = artifact_label.chars().take(80).collect();
@@ -5244,7 +5328,7 @@ impl AgentRunner {
             "Loaded"
         };
         if !self
-            .heartbeat(
+            .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
                     "{action_verb} {artifact_label} ({} records, {sha_note}); running {methodology_code} deterministic checks",
@@ -5252,12 +5336,16 @@ impl AgentRunner {
                 )),
                 Some(50),
                 None,
+                cancel_rx,
             )
             .await?
         {
             return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
         }
 
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         let engine_res = run_engine(&methodology_code, &dataset.records, &engine_context)
             .map_err(|e| TaskExecError::Execution(e.to_string()))?;
 
@@ -5350,6 +5438,9 @@ impl AgentRunner {
         }
 
         if engine_res.leads.is_empty() {
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
             let clean_summary = scrub_pii(&engine_res.summary);
             let neutral_fallback = format!(
                 "Cleared {} records under {methodology_code} (task {}): 0 statutory thresholds breached.",
@@ -5364,13 +5455,17 @@ impl AgentRunner {
                 &neutral_fallback,
                 MAX_WHISPER_CHARS,
             );
-            if !self
-                .heartbeat(lease_id, Some(&hb_whisper), Some(90), None)
-                .await?
+            if self.is_lease_lost()
+                || !self
+                    .heartbeat_for_task(lease_id, Some(&hb_whisper), Some(90), None, cancel_rx)
+                    .await?
             {
                 return Ok(
                     json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
                 );
+            }
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
             }
             let sub_whisper = sanitize_whisper(
                 Some(if clean_summary.trim().is_empty() {
@@ -5668,7 +5763,7 @@ impl AgentRunner {
             return Err(TaskExecError::Cancelled);
         }
         if !self
-            .heartbeat(
+            .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
                     "Submitting {methodology_code} lead for {clean_entity} ({} of {} lead(s) from {} records; peer review pending)",
@@ -5678,10 +5773,14 @@ impl AgentRunner {
                 )),
                 Some(90),
                 None,
+                cancel_rx,
             )
             .await?
         {
             return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
         }
 
         let whisper_msg = if finding_payloads.len() > 1 {
@@ -5754,7 +5853,7 @@ impl AgentRunner {
             .to_string();
 
         if !self
-            .heartbeat(
+            .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
                     "Starting independent peer verification for finding {}",
@@ -5766,6 +5865,7 @@ impl AgentRunner {
                 )),
                 Some(20),
                 None,
+                cancel_rx,
             )
             .await?
         {
@@ -5781,7 +5881,7 @@ impl AgentRunner {
         {
             payload.clone()
         } else if !finding_id.is_empty() {
-            match self.fetch_finding(&finding_id).await? {
+            match Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?? {
                 Some(f) => f,
                 None => {
                     return Err(TaskExecError::Execution(format!(
@@ -5799,6 +5899,34 @@ impl AgentRunner {
             if let Some(fid) = finding.get("id").and_then(Value::as_str) {
                 finding_id = fid.trim().to_string();
             }
+        }
+
+        // Finding #32: Short-circuit cleanly if the target finding is already quarantined/retracted
+        // instead of downloading datasets, running engines, and hitting HTTP 409 on submit.
+        if let Some(closed_reason) = finding_closed_for_peer_verify(&finding) {
+            keepalive.stop().await;
+            let released = self
+                .release(
+                    lease_id,
+                    "released",
+                    Some(&format!(
+                        "Target finding {finding_id} is already {closed_reason}; skipping peer verification."
+                    )),
+                    None,
+                    2,
+                    MAX_TRANSPORT_RETRIES,
+                )
+                .await
+                .is_some();
+            return Ok(json!({
+                "status": if released { "released" } else { "error" },
+                "task_id": task_id,
+                "outcome": if released { "released" } else { "release_failed" },
+                "released": released,
+                "lease_id": lease_id,
+                "reason": "finding_closed",
+                "finding_status": closed_reason,
+            }));
         }
 
         let methodology_code = finding
@@ -5820,20 +5948,6 @@ impl AgentRunner {
                 .get("allow_legacy_ruleset")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-
-        if !allow_legacy_ruleset {
-            if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
-            {
-                return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
-                    }
-                )));
-            }
-        }
 
         let mut merged_payload = payload.clone();
         merged_payload.insert("finding".to_string(), Value::Object(finding.clone()));
@@ -5869,94 +5983,101 @@ impl AgentRunner {
             || !finding.contains_key("editorial_interpretation");
 
         if !finding_id.is_empty() && needs_enrichment {
-            if let Ok(Some(fetched)) = self.fetch_finding(&finding_id).await {
-                let is_quarantined = fetched
-                    .get("quarantined")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !is_quarantined {
-                    let fetched_trace = fetched.get("agent_trace").and_then(Value::as_object);
-                    for (key, val) in &fetched {
-                        if key == "agent_trace" {
-                            if let Some(val_obj) = val.as_object() {
-                                let mut existing_trace = finding
-                                    .get("agent_trace")
-                                    .and_then(Value::as_object)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for (tk, tv) in val_obj {
-                                    // Never copy verifier_script_hash / script_hash from fetched scan trace!
-                                    if tk == "verifier_script_hash" || tk == "script_hash" {
-                                        continue;
-                                    }
-                                    let is_empty_existing = match existing_trace.get(tk) {
-                                        None | Some(Value::Null) => true,
-                                        Some(Value::String(s)) => s.is_empty(),
-                                        Some(Value::Array(a)) => a.is_empty(),
-                                        _ => false,
-                                    };
-                                    if is_empty_existing {
-                                        existing_trace.insert(tk.clone(), tv.clone());
-                                    }
+            if let Ok(Some(fetched)) =
+                Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?
+            {
+                if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
+                    keepalive.stop().await;
+                    let released = self
+                        .release(
+                            lease_id,
+                            "released",
+                            Some(&format!(
+                                "Target finding {finding_id} is already {closed_reason}; skipping peer verification."
+                            )),
+                            None,
+                            2,
+                            MAX_TRANSPORT_RETRIES,
+                        )
+                        .await
+                        .is_some();
+                    return Ok(json!({
+                        "status": if released { "released" } else { "error" },
+                        "task_id": task_id,
+                        "outcome": if released { "released" } else { "release_failed" },
+                        "released": released,
+                        "lease_id": lease_id,
+                        "reason": "finding_closed",
+                        "finding_status": closed_reason,
+                    }));
+                }
+                let fetched_trace = fetched.get("agent_trace").and_then(Value::as_object);
+                for (key, val) in &fetched {
+                    if key == "agent_trace" {
+                        if let Some(val_obj) = val.as_object() {
+                            let mut existing_trace = finding
+                                .get("agent_trace")
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            for (tk, tv) in val_obj {
+                                // Never copy verifier_script_hash / script_hash from fetched scan trace!
+                                if tk == "verifier_script_hash" || tk == "script_hash" {
+                                    continue;
                                 }
-                                if !existing_trace.is_empty() {
-                                    finding.insert(
-                                        "agent_trace".to_string(),
-                                        Value::Object(existing_trace),
-                                    );
+                                let is_empty_existing = match existing_trace.get(tk) {
+                                    None | Some(Value::Null) => true,
+                                    Some(Value::String(s)) => s.is_empty(),
+                                    Some(Value::Array(a)) => a.is_empty(),
+                                    _ => false,
+                                };
+                                if is_empty_existing {
+                                    existing_trace.insert(tk.clone(), tv.clone());
                                 }
                             }
-                            continue;
+                            if !existing_trace.is_empty() {
+                                finding.insert(
+                                    "agent_trace".to_string(),
+                                    Value::Object(existing_trace),
+                                );
+                            }
                         }
-                        if key == "verifier_script_hash" || key == "script_hash" {
-                            continue;
-                        }
-                        let is_empty_existing = match finding.get(key) {
-                            None | Some(Value::Null) => true,
-                            Some(Value::String(s)) => s.is_empty(),
-                            Some(Value::Array(a)) => a.is_empty(),
-                            _ => false,
-                        };
-                        if is_empty_existing {
-                            finding.insert(key.clone(), val.clone());
-                        }
+                        continue;
                     }
-                    if finding
-                        .get("engine_version")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .is_empty()
-                    {
-                        if let Some(ev) = fetched_trace.and_then(|t| t.get("engine_version")) {
-                            finding.insert("engine_version".to_string(), ev.clone());
-                        }
+                    if key == "verifier_script_hash" || key == "script_hash" {
+                        continue;
                     }
-                    if finding
-                        .get("ruleset_version")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .is_empty()
-                    {
-                        if let Some(rv) = fetched_trace.and_then(|t| t.get("ruleset_version")) {
-                            finding.insert("ruleset_version".to_string(), rv.clone());
-                        }
+                    let is_empty_existing = match finding.get(key) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.is_empty(),
+                        Some(Value::Array(a)) => a.is_empty(),
+                        _ => false,
+                    };
+                    if is_empty_existing {
+                        finding.insert(key.clone(), val.clone());
                     }
-                    merged_payload.insert("finding".to_string(), Value::Object(finding.clone()));
                 }
-            }
-        }
-
-        if !allow_legacy_ruleset {
-            if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
-            {
-                return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
+                if finding
+                    .get("engine_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    if let Some(ev) = fetched_trace.and_then(|t| t.get("engine_version")) {
+                        finding.insert("engine_version".to_string(), ev.clone());
                     }
-                )));
+                }
+                if finding
+                    .get("ruleset_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    if let Some(rv) = fetched_trace.and_then(|t| t.get("ruleset_version")) {
+                        finding.insert("ruleset_version".to_string(), rv.clone());
+                    }
+                }
+                merged_payload.insert("finding".to_string(), Value::Object(finding.clone()));
             }
         }
 
@@ -6029,6 +6150,128 @@ impl AgentRunner {
                 CHECK_FAIL
             };
 
+        let mut notes_parts: Vec<String> = Vec::new();
+        if neutrality_privacy_state == CHECK_FAIL {
+            if !pii_hits.is_empty() {
+                let uniq: BTreeSet<&str> = pii_hits.iter().map(String::as_str).collect();
+                notes_parts.push(format!(
+                    "PII detected ({})",
+                    uniq.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            // Finding #7: Emit neutral field/count diagnostics without echoing literal BNS Sec 356 terms.
+            if !lint_res.passed {
+                let vcount = lint_res.violations.len().max(1);
+                notes_parts.push(format!(
+                    "Neutrality lint failed ({vcount} violation(s) in title/summary/benign_explanations)"
+                ));
+            }
+            if !editorial_lint_ok {
+                let vcount = editorial_violations.len().max(1);
+                notes_parts.push(format!(
+                    "Editorial neutrality lint failed ({vcount} violation(s) in editorial_interpretation)"
+                ));
+            }
+            if benign.is_empty() {
+                notes_parts.push("Missing mandatory benign_explanations".to_string());
+            }
+
+            // Finding #12: Short-circuit directly to submitting `verdict = "flag_pii_or_legal"`
+            // BEFORE version-mismatch checks and dataset downloads so PII/defamatory findings
+            // paired with broken URLs or mismatched hashes cannot bypass peer quarantine.
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
+            let final_notes = sanitize_verification_notes(&notes_parts, "flag_pii_or_legal");
+            let checks_map = json!({
+                "bytes_digest": CHECK_UNRECORDED,
+                "deterministic_reproduction": CHECK_UNRECORDED,
+                "metric_tolerance": CHECK_UNRECORDED,
+                "neutrality_privacy": CHECK_FAIL,
+            });
+            let verification_payload = json!({
+                "finding_id": finding_id,
+                "claim_id": finding_id,
+                "review_type": "computational_reproduction",
+                "verdict": "flag_pii_or_legal",
+                "artifact_sha256": Value::Null,
+                "observed_artifact_sha256": Value::Null,
+                "checks": checks_map,
+                "source_locator": Value::Null,
+                "engine_version": Value::Null,
+                "ruleset_version": Value::Null,
+                "as_of_date": Value::Null,
+                "secondary_sha256": Value::Null,
+                "reproduced_metrics": json!({}),
+                "confidence": 0.98,
+                "notes": final_notes,
+            });
+            if self.is_lease_lost()
+                || !self
+                    .heartbeat_for_task(
+                        lease_id,
+                        Some(&format!(
+                            "Peer verification complete for {finding_id}: verdict=flag_pii_or_legal"
+                        )),
+                        Some(90),
+                        None,
+                        cancel_rx,
+                    )
+                    .await?
+            {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
+            keepalive.stop().await;
+            let resp = self
+                .submit(
+                    lease_id,
+                    "verification",
+                    Some(&format!(
+                        "Peer-verified {finding_id} ({methodology_code}): FLAG_PII_OR_LEGAL"
+                    )),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(verification_payload.clone()),
+                    Some(json!({
+                        "records_scanned": 0,
+                        "artifact_sha256": Value::Null,
+                        "secondary_sha256": Value::Null,
+                    })),
+                    None,
+                )
+                .await?;
+            return Ok(json!({
+                "status": "completed",
+                "task_id": task_id,
+                "outcome": "verification",
+                "verification": verification_payload,
+                "response": resp,
+            }));
+        }
+
+        if !allow_legacy_ruleset {
+            if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
+            {
+                return Err(TaskExecError::RulesetMismatch(format!(
+                    "Finding {} was produced under {conflict}; releasing without a vote.",
+                    if finding_id.is_empty() {
+                        "?"
+                    } else {
+                        &finding_id
+                    }
+                )));
+            }
+        }
+
         // Prefer server-pinned task payload URLs over untrusted finding-embedded URLs!
         let server_has_target =
             extract_target_ref(&payload, self.allow_local_files, false).is_some();
@@ -6066,32 +6309,6 @@ impl AgentRunner {
                         &finding_id
                     }
                 )));
-            }
-        }
-
-        let mut notes_parts: Vec<String> = Vec::new();
-        if neutrality_privacy_state == CHECK_FAIL {
-            if !pii_hits.is_empty() {
-                let uniq: BTreeSet<&str> = pii_hits.iter().map(String::as_str).collect();
-                notes_parts.push(format!(
-                    "PII detected ({})",
-                    uniq.into_iter().collect::<Vec<_>>().join(", ")
-                ));
-            }
-            if !lint_res.passed {
-                notes_parts.push(format!(
-                    "Neutrality lint failed ({})",
-                    lint_res.violations.join("; ")
-                ));
-            }
-            if !editorial_lint_ok {
-                notes_parts.push(format!(
-                    "Editorial neutrality lint failed ({})",
-                    editorial_violations.join("; ")
-                ));
-            }
-            if benign.is_empty() {
-                notes_parts.push("Missing mandatory benign_explanations".to_string());
             }
         }
 
@@ -6138,12 +6355,15 @@ impl AgentRunner {
             Err(other) => return Err(other),
         }
 
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         let records_count = dataset.as_ref().map(|d| d.records.len()).unwrap_or(0);
         let observed_primary_sha = dataset.as_ref().map(|d| d.sha256.clone());
 
         if self.is_lease_lost()
             || !self
-                .heartbeat(
+                .heartbeat_for_task(
                     lease_id,
                     Some(&format!(
                         "Checked dataset provenance ({records_count} records, bytes_digest={bytes_digest_state}); verifying {methodology_code} for {}",
@@ -6155,6 +6375,7 @@ impl AgentRunner {
                     )),
                     Some(60),
                     None,
+                    cancel_rx,
                 )
                 .await?
         {
@@ -6230,8 +6451,14 @@ impl AgentRunner {
                 );
             }
 
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
             let repro = run_engine(&methodology_code, &ds.records, &engine_context)
                 .map_err(|e| TaskExecError::Execution(e.to_string()))?;
+            if Self::is_cancel_signalled(cancel_rx) {
+                return Err(TaskExecError::Cancelled);
+            }
             let leads_cnt = repro.leads.len();
             reproduced_leads_count = Some(leads_cnt);
             let repro_unevaluable = repro.unevaluable_count;
@@ -6392,12 +6619,7 @@ impl AgentRunner {
             ("needs_review", 0.50)
         };
 
-        let mut dedup_notes: Vec<String> = Vec::new();
-        for p in notes_parts {
-            if !p.is_empty() && !dedup_notes.contains(&p) {
-                dedup_notes.push(p);
-            }
-        }
+        let final_notes = sanitize_verification_notes(&notes_parts, verdict);
 
         let verification_payload = json!({
             "finding_id": finding_id,
@@ -6414,24 +6636,31 @@ impl AgentRunner {
             "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
             "reproduced_metrics": Value::Object(reproduced_metrics),
             "confidence": confidence,
-            "notes": dedup_notes.join(" | "),
+            "notes": final_notes,
         });
 
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
+        }
         if self.is_lease_lost()
             || !self
-                .heartbeat(
+                .heartbeat_for_task(
                     lease_id,
                     Some(&format!(
                         "Peer verification complete for {finding_id}: verdict={verdict}"
                     )),
                     Some(90),
                     None,
+                    cancel_rx,
                 )
                 .await?
         {
             return Ok(
                 json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
             );
+        }
+        if Self::is_cancel_signalled(cancel_rx) {
+            return Err(TaskExecError::Cancelled);
         }
 
         keepalive.stop().await;
@@ -6502,6 +6731,7 @@ impl AgentRunner {
         self.task_started = Some(Instant::now());
         self.task_input_tokens = 0;
         self.task_output_tokens = 0;
+        self.last_error_provider_config = false;
 
         let mut keepalive = self.start_keepalive(&lease_id);
 
@@ -6550,7 +6780,14 @@ impl AgentRunner {
         keepalive.stop().await;
 
         match exec_res {
-            Ok(val) => val,
+            Ok(val) => {
+                // Finding #46: Always clear lease note & active lease when a task aborts with 410.
+                if val.get("status").and_then(Value::as_str) == Some("aborted_410") {
+                    self.clear_active_lease(Some(&lease_id));
+                    self.clear_lease_note(Some(&lease_id));
+                }
+                val
+            }
             Err(TaskExecError::Cancelled) => {
                 if !lease_id.is_empty() {
                     self.release_on_interrupt(&lease_id).await;
@@ -6583,6 +6820,7 @@ impl AgentRunner {
 
                 let error_msg = err.to_string();
                 let (release_reason, safe_release_note) = Self::release_reason_for_task_error(&err);
+                let is_provider_cfg_err = self.last_error_provider_config;
 
                 let released = self
                     .release(
@@ -6604,10 +6842,11 @@ impl AgentRunner {
                         "reason": release_reason,
                         "error": error_msg,
                         "released": released,
+                        "provider_config_error": is_provider_cfg_err,
                     }),
                 );
 
-                json!({
+                let mut err_obj = json!({
                     "status": "error",
                     "task_id": task_id,
                     "outcome": if released { "released" } else { "release_failed" },
@@ -6615,7 +6854,13 @@ impl AgentRunner {
                     "lease_id": lease_id,
                     "reason": release_reason,
                     "error": error_msg,
-                })
+                });
+                if is_provider_cfg_err {
+                    if let Some(m) = err_obj.as_object_mut() {
+                        m.insert("provider_config_error".to_string(), Value::Bool(true));
+                    }
+                }
+                err_obj
             }
         }
     }
@@ -6665,6 +6910,7 @@ impl AgentRunner {
         if !existing_unreleased.is_empty() {
             summary.stopped_reason = "lease_recovery_failed".to_string();
             summary.unreleased_leases = existing_unreleased;
+            self.disconnect_best_effort(false).await;
             self.last_summary = Some(summary.clone());
             self.emit(
                 "run_finished",
@@ -6678,6 +6924,7 @@ impl AgentRunner {
         let mut consecutive_claim_429: usize = 0;
         let mut consecutive_empty: usize = 0;
         let mut consecutive_unsupported_skips: usize = 0;
+        let mut consecutive_aborted_410: usize = 0;
 
         self.emit(
             "run_started",
@@ -6837,7 +7084,10 @@ impl AgentRunner {
                     }
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.disconnect_best_effort(false).await;
+                    return Err(e);
+                }
             };
 
             consecutive_claim_429 = 0;
@@ -6936,6 +7186,7 @@ impl AgentRunner {
                     source_failures = 0;
                     consecutive_task_errors = 0;
                     consecutive_unsupported_skips = 0;
+                    consecutive_aborted_410 = 0;
                     summary.tasks_completed += 1;
 
                     let tid = result
@@ -7001,6 +7252,7 @@ impl AgentRunner {
                 }
                 "aborted_410" => {
                     summary.aborted_410 += 1;
+                    consecutive_aborted_410 = consecutive_aborted_410.saturating_add(1);
                     consecutive_unsupported_skips = 0;
                 }
                 _ => {
@@ -7041,6 +7293,30 @@ impl AgentRunner {
                 self.emit(
                     "budget_exhausted",
                     &json!({"task_id": result.get("task_id").cloned().unwrap_or(Value::Null)}),
+                );
+                break;
+            }
+            if status == "error"
+                && result
+                    .get("provider_config_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                summary.stopped_reason = "provider_config_error".to_string();
+                self.emit(
+                    "provider_config_error",
+                    &json!({
+                        "task_id": result.get("task_id").cloned().unwrap_or(Value::Null),
+                        "error": result.get("error").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+                break;
+            }
+            if consecutive_aborted_410 >= MAX_CONSECUTIVE_ABORTED_410 {
+                summary.stopped_reason = "repeated_lease_gone".to_string();
+                self.emit(
+                    "repeated_lease_gone",
+                    &json!({"aborted_410": consecutive_aborted_410}),
                 );
                 break;
             }
@@ -7138,6 +7414,14 @@ impl AgentRunner {
                     Some((SOURCE_FAILURE_BACKOFF_SECONDS * source_failures as f64).min(8.0))
                 } else if status == "error" {
                     Some((0.5 * consecutive_task_errors as f64).min(5.0))
+                } else if status == "aborted_410" {
+                    let base = self.poll_interval.clamp(0.05, 1.0);
+                    Some(
+                        (base
+                            * 2.0_f64
+                                .powi(consecutive_aborted_410.saturating_sub(1).min(4) as i32))
+                        .min(16.0),
+                    )
                 } else {
                     None
                 };
@@ -7157,10 +7441,16 @@ impl AgentRunner {
             && effective_max > 0
             && summary.tasks_claimed >= effective_max
         {
-            summary.stopped_reason = "max_tasks_reached".to_string();
+            if summary.tasks_completed == 0 && summary.aborted_410 > 0 {
+                summary.stopped_reason = "repeated_lease_gone".to_string();
+            } else {
+                summary.stopped_reason = "max_tasks_reached".to_string();
+            }
         }
 
-        if self.get_active_lease().is_none() {
+        if summary.stopped_reason == "interrupted" {
+            self.disconnect_best_effort(true).await;
+        } else if self.get_active_lease().is_none() {
             self.disconnect_best_effort(false).await;
         }
 
@@ -7175,6 +7465,82 @@ impl AgentRunner {
         );
         Ok(summary)
     }
+}
+
+fn map_reading_error(
+    err: ReadingError,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> (TaskExecError, bool) {
+    match err {
+        ReadingError::LeaseLost => {
+            if AgentRunner::is_cancel_signalled(cancel_rx) {
+                (TaskExecError::Cancelled, false)
+            } else {
+                (
+                    TaskExecError::LeaseLost("Lease lost during reading".to_string()),
+                    false,
+                )
+            }
+        }
+        ReadingError::BudgetExhausted(m) => (TaskExecError::BudgetExhausted(m), false),
+        ReadingError::Transient(m) => (TaskExecError::ProviderTransient(m.to_string()), false),
+        ReadingError::ProviderConfigOrAuth(m) => (TaskExecError::Execution(m), true),
+        ReadingError::ExtractionFailed(m) => (TaskExecError::ReadingVerificationFailed(m), false),
+    }
+}
+
+/// Sanitize peer-verification notes so literal BNS Sec 356 forbidden terms or PII can never
+/// leak into `verification.notes` and trigger HTTP 422 on Hub (Finding #7).
+fn sanitize_verification_notes(notes_parts: &[String], verdict: &str) -> String {
+    let neutral_fallback = if verdict == "flag_pii_or_legal" {
+        "Flagged for privacy or neutrality policy review.".to_string()
+    } else {
+        format!("Peer verification completed with verdict {verdict}.")
+    };
+    let mut dedup_notes: Vec<String> = Vec::new();
+    for p in notes_parts {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !dedup_notes.iter().any(|x| x == trimmed) {
+            dedup_notes.push(trimmed.to_string());
+        }
+    }
+    let raw = dedup_notes.join(" | ");
+    if raw.is_empty() {
+        return neutral_fallback;
+    }
+    let sanitized = sanitize_whisper(Some(&raw), &neutral_fallback, 2000);
+    if sanitized.is_empty()
+        || !scan_forbidden_terms(&sanitized).is_empty()
+        || contains_pii(&sanitized)
+    {
+        neutral_fallback
+    } else {
+        sanitized
+    }
+}
+
+/// Return `Some(reason)` when a target finding is already quarantined/retracted and no longer
+/// accepts peer verifications (Finding #32).
+fn finding_closed_for_peer_verify(finding: &Map<String, Value>) -> Option<String> {
+    if finding.get("quarantined").and_then(Value::as_bool) == Some(true) {
+        return Some("quarantined".to_string());
+    }
+    if let Some(st) = finding.get("status").and_then(Value::as_str) {
+        let low = st.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "quarantined" | "retracted" | "retracted_false_positive" | "withdrawn"
+        ) {
+            return Some(low);
+        }
+    }
+    if let Some(ed) = finding.get("editorial_status").and_then(Value::as_str) {
+        let low = ed.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "quarantined" | "retracted") {
+            return Some(format!("editorial_status={low}"));
+        }
+    }
+    None
 }
 
 fn detect_inline_demo_sample(
@@ -7715,8 +8081,8 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.4.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.4.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.5.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.5.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
@@ -9023,5 +9389,1159 @@ mod tests {
         assert_eq!(cap.next_body["coding_agent_model"], json!("gpt-5-codex"));
         assert_eq!(cap.beat_hdr.as_deref(), Some("slot-codex-2"));
         assert_eq!(cap.beat_body["instance_id"], json!("slot-codex-2"));
+    }
+
+    #[test]
+    fn audit_05_module_level_enforce_secondary_document_gating_works() {
+        let mut p1_ctx = Map::new();
+        p1_ctx.insert("secondary_document".into(), json!("pages"));
+        p1_ctx.insert("union_budget".into(), json!({"mode": "strict"}));
+        p1_ctx.insert("allow_secondary_pages".into(), json!(true));
+        enforce_secondary_document_gating(&mut p1_ctx, "P1", true);
+        assert!(!p1_ctx.contains_key("secondary_document"));
+        assert!(!p1_ctx.contains_key("union_budget"));
+        assert!(!p1_ctx.contains_key("allow_secondary_pages"));
+
+        let mut ub1_ctx = Map::new();
+        ub1_ctx.insert("secondary_document".into(), json!("pages"));
+        ub1_ctx.insert("sovereign_lies".into(), json!({"bad": true}));
+        enforce_secondary_document_gating(&mut ub1_ctx, "UB1", true);
+        assert_eq!(ub1_ctx.get("methodology"), Some(&json!("UB1")));
+        assert_eq!(ub1_ctx.get("secondary_document"), Some(&json!("pages")));
+        assert!(!ub1_ctx.contains_key("sovereign_lies"));
+    }
+
+    #[tokio::test]
+    async fn audit_07_and_12_peer_verify_short_circuits_flag_pii_or_legal_without_echoing_forbidden_terms(
+    ) {
+        use axum::{
+            extract::State,
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct Capture {
+            submitted: Mutex<Option<Value>>,
+            dataset_hits: AtomicUsize,
+        }
+
+        let st = Arc::new(Capture::default());
+        let app = Router::new()
+            .route(
+                "/api/desk/beat",
+                post(|| async { Json(json!({"status": "active"})) }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(s): State<Arc<Capture>>, Json(body): Json<Value>| async move {
+                        *s.submitted.lock() = Some(body);
+                        Json(json!({"status": "submitted"}))
+                    },
+                ),
+            )
+            .route(
+                "/broken-source.csv",
+                get(|State(s): State<Arc<Capture>>| async move {
+                    s.dataset_hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, "missing")
+                }),
+            )
+            .with_state(Arc::clone(&st));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("verifier07", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_07".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                keepalive_interval: 0.0,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        // Finding combines a literal BNS Sec 356 forbidden word ("corrupt", "bribery") WITH
+        // a mismatched legacy ruleset/script_hash AND a 404 dataset URL.
+        let lease = json!({
+            "lease_id": "lse-07-12",
+            "task": {
+                "id": "tsk-pv-07-12",
+                "task_type": "peer_verify",
+                "methodology_code": "M1",
+                "target_finding_id": "f-07-12",
+                "payload": {
+                    "finding_id": "f-07-12",
+                    "retrieval_url": format!("http://{addr}/broken-source.csv"),
+                    "finding": {
+                        "id": "f-07-12",
+                        "methodology_code": "M1",
+                        "title": "Corrupt bribery scam by Department X",
+                        "summary": "Officials committed corrupt bribery and fraud.",
+                        "entity_name": "Corrupt Dept",
+                        "rule_triggered": "corrupt_rule",
+                        "fiscal_year": "2024-25",
+                        "engine_version": "0.0.1-mismatch",
+                        "ruleset_version": "M1-legacy-mismatch",
+                        "benign_explanations": ["Emergency tender"],
+                        "editorial_interpretation": "Clear bribery scam."
+                    }
+                }
+            }
+        });
+
+        let res = runner.execute_task(&lease).await;
+        srv.abort();
+
+        assert_eq!(res["status"], "completed");
+        assert_eq!(res["outcome"], "verification");
+        assert_eq!(
+            st.dataset_hits.load(Ordering::SeqCst),
+            0,
+            "Finding #12: must short-circuit BEFORE downloading dataset"
+        );
+        let sub = st.submitted.lock().clone().expect("submitted body");
+        let ver = &sub["verification"];
+        assert_eq!(ver["verdict"], "flag_pii_or_legal");
+        assert_eq!(ver["checks"]["bytes_digest"], CHECK_UNRECORDED);
+        assert_eq!(
+            ver["checks"]["deterministic_reproduction"],
+            CHECK_UNRECORDED
+        );
+        assert_eq!(ver["checks"]["metric_tolerance"], CHECK_UNRECORDED);
+        assert_eq!(ver["checks"]["neutrality_privacy"], CHECK_FAIL);
+        let notes = ver["notes"].as_str().unwrap_or("");
+        assert!(
+            scan_forbidden_terms(notes).is_empty(),
+            "Finding #7: verification.notes must never echo literal BNS forbidden terms, got: {notes}"
+        );
+        assert!(notes.contains("Neutrality lint failed"));
+
+        // match_reproduced_lead_strict must also avoid echoing untrusted entity_name/rule_triggered
+        let bad_sub = serde_json::from_value::<Map<String, Value>>(json!({
+            "entity_name": "Corrupt Bribery Corp",
+            "rule_triggered": "corrupt_fraud_rule",
+            "fiscal_year": "2024-25",
+            "anomaly_metrics": {"bid_count": 1.0}
+        }))
+        .expect("map");
+        let dummy_lead = AuditLead {
+            methodology_code: "M1".to_string(),
+            title: "Lead".to_string(),
+            summary: "Summary".to_string(),
+            entity_name: "Other Dept".to_string(),
+            jurisdiction: "Union of India".to_string(),
+            fiscal_year: "2024-25".to_string(),
+            monetary_exposure_inr: 100.0,
+            severity: aiwatchdogs_core::models::Severity::Medium,
+            rule_triggered: "M1_SINGLE_BID".to_string(),
+            benign_explanations: vec!["Emergency".to_string()],
+            suggested_authority: "MoF".to_string(),
+            ..AuditLead::default()
+        };
+        let mr = match_reproduced_lead_strict(
+            &bad_sub,
+            std::slice::from_ref(&dummy_lead),
+            "M1",
+            None,
+            None,
+            None,
+        );
+        for reason in &mr.reasons {
+            assert!(
+                scan_forbidden_terms(reason).is_empty(),
+                "Finding #7: match_reproduced_lead_strict reason leaked forbidden term: {reason}"
+            );
+        }
+        // sanitize_verification_notes fallback on forbidden content
+        let clean = sanitize_verification_notes(
+            &["Forbidden word corrupt bribery leaked".to_string()],
+            "flag_pii_or_legal",
+        );
+        assert!(scan_forbidden_terms(&clean).is_empty());
+    }
+
+    #[test]
+    fn audit_08_and_29_release_reason_maps_hub_4xx_5xx_and_cancelled() {
+        let err_422 = TaskExecError::Hub(HubError::HttpStatus {
+            status: 422,
+            url: "/api/desk/submit".to_string(),
+            detail: "unprocessable".to_string(),
+            retry_after: None,
+            is_lease_cap: false,
+            raw_body: String::new(),
+        });
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&err_422).0,
+            "execution_error"
+        );
+
+        let err_409 = TaskExecError::Hub(HubError::HttpStatus {
+            status: 409,
+            url: "/api/desk/submit".to_string(),
+            detail: "conflict".to_string(),
+            retry_after: None,
+            is_lease_cap: false,
+            raw_body: String::new(),
+        });
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&err_409).0,
+            "execution_error"
+        );
+
+        let err_503 = TaskExecError::Hub(HubError::HttpStatus {
+            status: 503,
+            url: "/api/desk/submit".to_string(),
+            detail: "unavailable".to_string(),
+            retry_after: None,
+            is_lease_cap: false,
+            raw_body: String::new(),
+        });
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&err_503).0,
+            "network_error"
+        );
+
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&TaskExecError::Cancelled).0,
+            "interrupted"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_09_is_lease_cap_429_detects_hub_response_with_retry_after() {
+        use axum::{
+            extract::State,
+            http::{header::RETRY_AFTER, HeaderMap as AxumHeaders, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("retry-after", HeaderValue::from_static("15"));
+        let cap_body = br#"{"detail":"Agent already holds 2 active task lease(s) (limit 2); submit or release an active lease first."}"#;
+        assert!(
+            is_lease_cap_429(429, &hdrs, cap_body),
+            "Finding #9: lease-cap 429 with Retry-After header MUST be detected"
+        );
+        let rate_body = br#"{"detail":"Rate limit exceeded; retry shortly."}"#;
+        assert!(
+            !is_lease_cap_429(429, &hdrs, rate_body),
+            "non-lease-cap 429 must still return false"
+        );
+
+        // End-to-end: one-shot run_loop stops immediately after 1 HTTP request on lease-cap 429
+        let claim_hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut h = AxumHeaders::new();
+                    h.insert(RETRY_AFTER, HeaderValue::from_static("15"));
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        h,
+                        Json(json!({
+                            "detail": "Agent already holds 1 active task lease(s) (limit 1); submit or release an active lease first."
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(|| async { Json(json!({"status": "disconnected"})) }),
+            )
+            .with_state(Arc::clone(&claim_hits));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("cap09", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_09".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(3), false, None, None, false, false, None)
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert_eq!(summary.stopped_reason, "hub_busy_or_lease_cap");
+        assert_eq!(
+            claim_hits.load(Ordering::SeqCst),
+            1,
+            "Finding #9: one-shot mode must stop after 1 request, not retry 12x4 times"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_10_interrupt_during_inflight_claim_and_early_errors_disconnect_cleanly() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use tokio::net::TcpListener;
+
+        let disconnect_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let claim_started = Arc::new(tokio::sync::Notify::new());
+
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post({
+                    let notify = Arc::clone(&claim_started);
+                    move || {
+                        let notify = Arc::clone(&notify);
+                        async move {
+                            notify.notify_one();
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            Json(json!({"lease_id": "lse-late"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(
+                    |State(calls): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                        calls.lock().push(body);
+                        Json(json!({"status": "disconnected"}))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&disconnect_calls));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("int10", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_10".to_string();
+        let mut runner = AgentRunner::new(
+            cfg.clone(),
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                instance_id: Some("inst-int-10".to_string()),
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let notify_wait = Arc::clone(&claim_started);
+        tokio::spawn(async move {
+            notify_wait.notified().await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let summary = runner
+            .run_loop(Some(1), false, None, None, false, false, Some(cancel_rx))
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert_eq!(summary.stopped_reason, "interrupted");
+        {
+            let calls = disconnect_calls.lock();
+            assert!(
+                calls.iter().any(|c| c["release_leases"] == json!(true)),
+                "Finding #10: interrupted in-flight claim must disconnect with release_leases=true, got: {calls:?}"
+            );
+        }
+
+        // Early error return: HTTP 401 on claim + lease_recovery_failed must both call disconnect_best_effort(false)
+        let err_disc = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let app_err = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|| async { (StatusCode::UNAUTHORIZED, Json(json!({"detail": "revoked"}))) }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(
+                    |State(calls): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                        calls.lock().push(body);
+                        Json(json!({"status": "disconnected"}))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&err_disc));
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app_err).await;
+        });
+
+        let mut cfg2 = AgentConfig::new("err10", format!("http://{addr2}"));
+        cfg2.api_token = "awd_tok_10b".to_string();
+        let mut runner2 = AgentRunner::new(
+            cfg2.clone(),
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner2");
+        let claim_err = runner2
+            .run_loop(Some(1), false, None, None, false, false, None)
+            .await;
+        assert!(claim_err.is_err());
+        assert_eq!(err_disc.lock().len(), 1);
+        assert_eq!(err_disc.lock()[0]["release_leases"], json!(false));
+
+        // lease_recovery_failed early return also disconnects
+        runner2.record_unreleased("lse-stuck-10");
+        let rec_sum = runner2
+            .run_loop(Some(1), false, None, None, false, false, None)
+            .await
+            .expect("summary");
+        srv2.abort();
+        assert_eq!(rec_sum.stopped_reason, "lease_recovery_failed");
+        assert_eq!(err_disc.lock().len(), 2);
+        assert_eq!(err_disc.lock()[1]["release_leases"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn audit_17_reading_provider_config_or_auth_maps_to_execution_and_stops_run_loop() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let (te, is_cfg) = map_reading_error(
+            ReadingError::ProviderConfigOrAuth("Missing API key for openai".to_string()),
+            None,
+        );
+        assert!(is_cfg);
+        assert!(matches!(te, TaskExecError::Execution(_)));
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&te).0,
+            "execution_error",
+            "Finding #17: provider config/auth errors must NOT release as 24h reading_verification_failed"
+        );
+
+        // End-to-end: R1 task encountering MissingApiKey releases with "execution_error" and stops run_loop promptly
+        #[derive(Default)]
+        struct St {
+            claims: AtomicUsize,
+            releases: Mutex<Vec<Value>>,
+        }
+        let st = Arc::new(St::default());
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(s): State<Arc<St>>| async move {
+                    let n = s.claims.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "lease_id": format!("lse-r1-{n}"),
+                        "task": {
+                            "id": format!("tsk-r1-{n}"),
+                            "task_type": "anomaly_scan",
+                            "methodology_code": "R1",
+                            "payload": {
+                                "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "context": {"reading": {"doc_type": "union_sbe_demand"}}
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { Json(json!({"status": "active"})) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(|State(s): State<Arc<St>>, Json(body): Json<Value>| async move {
+                    s.releases.lock().push(body);
+                    Json(json!({"status": "released"}))
+                }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(|| async { Json(json!({"status": "disconnected"})) }),
+            )
+            .with_state(Arc::clone(&st));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let custom_loader: CustomDatasetLoader = Arc::new(|_, _, _, _, _| {
+            Box::pin(async move {
+                let mut rec = Map::new();
+                rec.insert("page".into(), json!(1));
+                rec.insert("text".into(), json!("Demand No. 1 Total 100.00"));
+                Ok(LoadedDataset {
+                    source_ref: "https://indiabudget.gov.in/doc.pdf".to_string(),
+                    format: "pdf".to_string(),
+                    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    observed_sha256:
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_string(),
+                    byte_size: 100,
+                    records: vec![rec],
+                    retrieval_url: Some("https://indiabudget.gov.in/doc.pdf".to_string()),
+                    digest_verified: Some(true),
+                    ..LoadedDataset::default()
+                })
+            })
+        });
+
+        let _env = crate::test_env::EnvGuard::set(&[("OPENAI_API_KEY", None)]);
+        let mut cfg = AgentConfig::new("r1_17", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_17".to_string();
+        cfg.allow_paid_provider = true;
+        cfg.max_usd = 5.0;
+        cfg.daily_max_usd = Some(5.0);
+        let provider_cfg = crate::providers::ProviderInfo {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            label: "OpenAI test".to_string(),
+            available: true,
+            is_local: false,
+            zero_cost: false,
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: Some("https://api.openai.com/v1".to_string()),
+            detected_models: vec!["gpt-4o-mini".to_string()],
+        };
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                enable_document_reading: true,
+                keepalive_interval: 0.0,
+                provider_cfg: Some(provider_cfg),
+                custom_dataset_loader: Some(custom_loader),
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(5), false, None, None, false, false, None)
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert_eq!(summary.stopped_reason, "provider_config_error");
+        assert_eq!(st.claims.load(Ordering::SeqCst), 1);
+        let rels = st.releases.lock();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0]["reason"], "execution_error");
+    }
+
+    #[tokio::test]
+    async fn audit_30_repeated_aborted_410_backoff_and_fatal_stopped_reason() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let claims = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(c): State<Arc<AtomicUsize>>| async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "lease_id": format!("lse-410-{n}"),
+                        "task": {
+                            "id": format!("tsk-410-{n}"),
+                            "task_type": "anomaly_scan",
+                            "methodology_code": "M1",
+                            "payload": {}
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { (StatusCode::GONE, Json(json!({"detail": "lease expired"}))) }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(|| async { Json(json!({"status": "disconnected"})) }),
+            )
+            .with_state(Arc::clone(&claims));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("g410", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_30".to_string();
+
+        // Subtest A: one-shot max_tasks=2 with 100% 410 must NOT stop with "max_tasks_reached"
+        let mut r1 = AgentRunner::new(
+            cfg.clone(),
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                poll_interval: 0.05,
+                keepalive_interval: 0.0,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("r1");
+        let s1 = r1
+            .run_loop(Some(2), false, None, None, false, false, None)
+            .await
+            .expect("s1");
+        assert_eq!(s1.tasks_completed, 0);
+        assert_eq!(s1.aborted_410, 2);
+        assert_eq!(s1.stopped_reason, "repeated_lease_gone");
+
+        // Subtest B: max_tasks=10 stops at MAX_CONSECUTIVE_ABORTED_410 (5)
+        claims.store(0, Ordering::SeqCst);
+        let mut r2 = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                poll_interval: 0.05,
+                keepalive_interval: 0.0,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("r2");
+        let s2 = r2
+            .run_loop(Some(10), false, None, None, false, false, None)
+            .await
+            .expect("s2");
+        srv.abort();
+        assert_eq!(s2.stopped_reason, "repeated_lease_gone");
+        assert_eq!(s2.tasks_claimed, MAX_CONSECUTIVE_ABORTED_410);
+        assert_eq!(s2.aborted_410, MAX_CONSECUTIVE_ABORTED_410);
+    }
+
+    #[tokio::test]
+    async fn audit_31_cancel_rx_aborts_streaming_body_heartbeat_cleared_and_peer_verify() {
+        use axum::{
+            body::Body,
+            extract::State,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let stream_started = Arc::new(tokio::sync::Notify::new());
+        let beat_started = Arc::new(tokio::sync::Notify::new());
+        let submit_hits = Arc::new(AtomicUsize::new(0));
+        let release_reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let app = Router::new()
+            .route(
+                "/slow-stream",
+                get({
+                    let n = Arc::clone(&stream_started);
+                    move || {
+                        let n = Arc::clone(&n);
+                        async move {
+                            let s = futures_util::stream::unfold(
+                                (false, n),
+                                |(sent, notify)| async move {
+                                    if !sent {
+                                        notify.notify_one();
+                                        Some((
+                                            Ok::<_, std::io::Error>(
+                                                axum::body::Bytes::from_static(b"{\"partial\":"),
+                                            ),
+                                            (true, notify),
+                                        ))
+                                    } else {
+                                        tokio::time::sleep(Duration::from_secs(30)).await;
+                                        None
+                                    }
+                                },
+                            );
+                            Body::from_stream(s)
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post({
+                    let n = Arc::clone(&beat_started);
+                    move || {
+                        let n = Arc::clone(&n);
+                        async move {
+                            n.notify_one();
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            Json(json!({"status": "active"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"status": "submitted"}))
+                }),
+            )
+            .with_state(Arc::clone(&submit_hits));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Subtest A: cancel during response body streaming
+        let hub = HubClient::new(&format!("http://{addr}"), "awd_tok_31", 30.0, true).expect("hub");
+        let (tx1, rx1) = watch::channel(false);
+        let n1 = Arc::clone(&stream_started);
+        tokio::spawn(async move {
+            n1.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx1.send(true);
+        });
+        let started = Instant::now();
+        let stream_res = hub
+            .send(
+                Method::GET,
+                "/slow-stream",
+                false,
+                &[],
+                None,
+                HubSendOptions {
+                    cancel_rx: Some(rx1),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(stream_res, Err(HubError::Stopped)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Subtest B: cancel during heartbeat_with_cancel
+        let mut cfg = AgentConfig::new("c31", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_31".to_string();
+        let runner = AgentRunner::new(
+            cfg.clone(),
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+        let (tx2, rx2) = watch::channel(false);
+        let n2 = Arc::clone(&beat_started);
+        tokio::spawn(async move {
+            n2.notified().await;
+            let _ = tx2.send(true);
+        });
+        let hb_start = Instant::now();
+        let hb_res = runner
+            .heartbeat_with_cancel("lse-31", Some("hb"), Some(50), None, Some(&rx2))
+            .await;
+        assert!(matches!(hb_res, Err(HubError::Stopped)));
+        assert!(hb_start.elapsed() < Duration::from_secs(5));
+        srv.abort();
+
+        // Subtest C: cleared branch aborts before submit when cancel_rx triggers during load/engine
+        let submit_hits_c = Arc::new(AtomicUsize::new(0));
+        let rel_c = Arc::clone(&release_reasons);
+        let app_c = Router::new()
+            .route(
+                "/api/desk/beat",
+                post(|| async { Json(json!({"status": "active"})) }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(|State(h): State<Arc<AtomicUsize>>| async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"status": "submitted"}))
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(move |Json(body): Json<Value>| {
+                    let rel = Arc::clone(&rel_c);
+                    async move {
+                        if let Some(r) = body.get("reason").and_then(Value::as_str) {
+                            rel.lock().push(r.to_string());
+                        }
+                        Json(json!({"status": "released"}))
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&submit_hits_c));
+        let l_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let addr_c = l_c.local_addr().expect("addr c");
+        let srv_c = tokio::spawn(async move {
+            let _ = axum::serve(l_c, app_c).await;
+        });
+
+        let (tx_c, rx_c) = watch::channel(false);
+        let tx_c_arc = Arc::new(tx_c);
+        let loader_c: CustomDatasetLoader = Arc::new(move |_, _, _, _, _| {
+            let tx_inner = Arc::clone(&tx_c_arc);
+            Box::pin(async move {
+                // Trigger cancel right as dataset load finishes (before run_engine / cleared submit)
+                let _ = tx_inner.send(true);
+                let mut rec = Map::new();
+                rec.insert("buyer".into(), json!("Dept"));
+                rec.insert("tender_id".into(), json!("T1"));
+                rec.insert("bid_count".into(), json!(5));
+                rec.insert("award_amount_inr".into(), json!(100000.0));
+                Ok(LoadedDataset {
+                    source_ref: "https://eprocure.gov.in/t.csv".to_string(),
+                    format: "csv".to_string(),
+                    sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        .to_string(),
+                    observed_sha256:
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .to_string(),
+                    byte_size: 42,
+                    records: vec![rec],
+                    retrieval_url: Some("https://eprocure.gov.in/t.csv".to_string()),
+                    digest_verified: Some(true),
+                    ..LoadedDataset::default()
+                })
+            })
+        });
+        let mut cfg_c = AgentConfig::new("c31c", format!("http://{addr_c}"));
+        cfg_c.api_token = "awd_tok_31c".to_string();
+        let mut runner_c = AgentRunner::new(
+            cfg_c,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                keepalive_interval: 0.0,
+                custom_dataset_loader: Some(loader_c),
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner_c");
+        let lease_c = json!({
+            "lease_id": "lse-31-cleared",
+            "task": {
+                "id": "tsk-31-cleared",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {}
+            }
+        });
+        let res_c = runner_c
+            .execute_task_with_cancel(&lease_c, Some(rx_c))
+            .await;
+        srv_c.abort();
+        assert_eq!(res_c["status"], "interrupted");
+        assert_eq!(submit_hits_c.load(Ordering::SeqCst), 0);
+        assert_eq!(release_reasons.lock().as_slice(), &["interrupted"]);
+    }
+
+    #[tokio::test]
+    async fn audit_32_fetch_finding_errors_and_peer_verify_skips_quarantined_retracted() {
+        use axum::{
+            extract::{Path as AxumPath, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct St {
+            dataset_hits: AtomicUsize,
+            submit_hits: AtomicUsize,
+            releases: Mutex<Vec<Value>>,
+        }
+        let st = Arc::new(St::default());
+        let app = Router::new()
+            .route(
+                "/api/findings/{fid}",
+                get(|AxumPath(fid): AxumPath<String>| async move {
+                    match fid.as_str() {
+                        "f-404" => (StatusCode::NOT_FOUND, Json(json!({"detail": "missing"})))
+                            .into_response(),
+                        "f-410" => {
+                            (StatusCode::GONE, Json(json!({"detail": "gone"}))).into_response()
+                        }
+                        "f-503" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"detail": "db down"})),
+                        )
+                            .into_response(),
+                        "f-401" => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"detail": "unauthorized"})),
+                        )
+                            .into_response(),
+                        "f-quar" => Json(json!({
+                            "finding": {
+                                "id": "f-quar",
+                                "methodology_code": "M1",
+                                "status": "quarantined",
+                                "quarantined": true,
+                                "title": "Quarantined",
+                                "summary": "Quarantined."
+                            }
+                        }))
+                        .into_response(),
+                        _ => Json(json!({"finding": {"id": fid}})).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { Json(json!({"status": "active"})) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(s): State<Arc<St>>, Json(body): Json<Value>| async move {
+                        s.releases.lock().push(body);
+                        Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/submit",
+                post(|State(s): State<Arc<St>>| async move {
+                    s.submit_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"status": "submitted"}))
+                }),
+            )
+            .route(
+                "/data.csv",
+                get(|State(s): State<Arc<St>>| async move {
+                    s.dataset_hits.fetch_add(1, Ordering::SeqCst);
+                    "a,b\n1,2\n"
+                }),
+            )
+            .with_state(Arc::clone(&st));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("f32", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_32".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                keepalive_interval: 0.0,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        assert!(runner.fetch_finding("f-404").await.expect("404").is_none());
+        assert!(runner.fetch_finding("f-410").await.expect("410").is_none());
+        assert!(matches!(
+            runner.fetch_finding("f-503").await,
+            Err(HubError::HttpStatus { status: 503, .. })
+        ));
+        assert!(matches!(
+            runner.fetch_finding("f-401").await,
+            Err(HubError::HttpStatus { status: 401, .. })
+        ));
+
+        // peer_verify short-circuits cleanly on already-quarantined finding fetched during enrichment
+        let lease = json!({
+            "lease_id": "lse-pv-quar",
+            "task": {
+                "id": "tsk-pv-quar",
+                "task_type": "peer_verify",
+                "methodology_code": "M1",
+                "target_finding_id": "f-quar",
+                "payload": {
+                    "finding_id": "f-quar",
+                    "retrieval_url": format!("http://{addr}/data.csv"),
+                    "finding": {
+                        "id": "f-quar",
+                        "methodology_code": "M1",
+                        "title": "Inline title",
+                        "summary": "Inline neutral summary.",
+                        "benign_explanations": ["Emergency tender"]
+                    }
+                }
+            }
+        });
+        let res = runner.execute_task(&lease).await;
+        srv.abort();
+
+        assert_eq!(res["status"], "released");
+        assert_eq!(res["reason"], "finding_closed");
+        assert_eq!(st.dataset_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(st.submit_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(st.releases.lock().len(), 1);
+        assert_eq!(st.releases.lock()[0]["reason"], "released");
+    }
+
+    #[tokio::test]
+    async fn audit_46_keepalive_410_and_aborted_410_unlink_both_lease_notes() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use tempfile::TempDir;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/desk/beat",
+            post(|| async { (StatusCode::GONE, Json(json!({"detail": "lease expired"}))) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("alice46.json");
+        let mut cfg = AgentConfig::new("alice46", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_46".to_string();
+        save_config_with_fallback(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                config_path: Some(cfg_path),
+                record_lease_note: true,
+                keepalive_interval: 0.05,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        runner.note_lease("lse-ka-46", Some("2099-01-01T00:00:00Z"));
+        let per_path = runner.per_lease_note_path("lse-ka-46").expect("per path");
+        let leg_path = runner.legacy_lease_note_path().expect("leg path");
+        assert!(per_path.exists());
+        assert!(leg_path.exists());
+
+        let mut ka = runner.start_keepalive("lse-ka-46");
+        for _ in 0..40 {
+            if runner.is_lease_lost() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        ka.stop().await;
+        srv.abort();
+
+        assert!(runner.is_lease_lost());
+        assert!(
+            !per_path.exists(),
+            "Finding #46: keepalive 410 must unlink per-lease .lease note"
+        );
+        assert!(
+            !leg_path.exists(),
+            "Finding #46: keepalive 410 must unlink legacy .lease note"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_47_empty_ip_dns_maps_to_network_error_and_access_denied_retries_fallback() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let dns_empty = AgentRunner::map_connector_error(ConnectorError::SsrfBlocked(
+            "Could not resolve any IP address for hostname example.gov.in".to_string(),
+        ));
+        assert!(matches!(dns_empty, TaskExecError::NetworkError(_)));
+        assert_eq!(
+            AgentRunner::release_reason_for_task_error(&dns_empty).0,
+            "network_error"
+        );
+
+        let dns_host = AgentRunner::map_connector_error(ConnectorError::SsrfBlocked(
+            "Could not resolve hostname example.gov.in".to_string(),
+        ));
+        assert!(matches!(dns_host, TaskExecError::NetworkError(_)));
+
+        let csv_body = b"buyer,tender_id,bid_count,award_amount_inr\nDept A,T1,1,1000000\n";
+        let expected_sha = compute_sha256(csv_body);
+
+        let app = Router::new()
+            .route(
+                "/primary.csv",
+                get(|| async { (StatusCode::FORBIDDEN, "geo-blocked") }),
+            )
+            .route(
+                "/archive.csv",
+                get(move || async move { csv_body.as_slice() }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("fb47", format!("http://{addr}"));
+        cfg.api_token = "awd_tok_47".to_string();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let mut payload = Map::new();
+        payload.insert(
+            "retrieval_url".into(),
+            json!(format!("http://{addr}/primary.csv")),
+        );
+        payload.insert(
+            "fallback_urls".into(),
+            json!([format!("http://{addr}/archive.csv")]),
+        );
+        payload.insert("expected_sha256".into(), json!(expected_sha));
+
+        let ds = runner
+            .load_task_dataset(&payload, Some(&expected_sha), None, None, false, Some("M1"))
+            .await
+            .expect("Finding #47: AccessDenied/403 must retry checksum-pinned fallback URL");
+        srv.abort();
+        assert_eq!(ds.sha256, expected_sha);
+        assert_eq!(ds.records.len(), 1);
     }
 }

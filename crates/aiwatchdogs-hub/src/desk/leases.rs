@@ -95,10 +95,24 @@ pub(super) fn upsert_handle_cooldown_json(
     while map.len() > 100 {
         let oldest_key = map
             .iter()
-            .min_by(|a, b| {
-                let ua = a.1.get("until").and_then(Value::as_str).unwrap_or("");
-                let ub = b.1.get("until").and_then(Value::as_str).unwrap_or("");
-                ua.cmp(ub)
+            .filter(|(k, _)| k.as_str() != handle_norm && norm_attr(k) != handle_norm)
+            .min_by(|(ka, va), (kb, vb)| {
+                let da = va
+                    .as_str()
+                    .or_else(|| va.get("until").and_then(Value::as_str))
+                    .and_then(parse_iso_utc);
+                let db = vb
+                    .as_str()
+                    .or_else(|| vb.get("until").and_then(Value::as_str))
+                    .and_then(parse_iso_utc);
+                // Evict entries with the earliest valid expiry first; preserve corrupt/unparsable
+                // entries fail-closed (`None` sorts after any `Some(dt)`), with key tie-break.
+                match (da, db) {
+                    (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| ka.cmp(kb)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => ka.cmp(kb),
+                }
             })
             .map(|(k, _)| k.clone());
         match oldest_key {
@@ -551,7 +565,7 @@ impl DeskService {
             .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
             if let Some(ref a) = aid {
-                Self::repoint_agent_current_task(tx, a, &tid).await?;
+                Self::repoint_agent_current_task_nonblocking(tx, a, &tid).await?;
             }
         }
         Ok(count)
@@ -701,6 +715,31 @@ impl DeskService {
         )
         .await?;
         Ok(())
+    }
+
+    /// Cross-agent non-blocking variant of `repoint_agent_current_task` for callers holding `tasks`
+    /// or `findings` locks (`reclaim_expired_on_tx`, `cancel_remaining_peer_verify_tasks`).
+    /// On PostgreSQL, probes `SELECT id FROM agents WHERE id = ? FOR UPDATE SKIP LOCKED` first so a
+    /// concurrent transaction holding `agents(agent_id)` in canonical `agents -> findings -> tasks`
+    /// order never triggers an AB-BA deadlock (`SQLSTATE 40P01`); `current_task_id` is a non-authoritative
+    /// hint reconciled on the agent's next claim/heartbeat/submit/release.
+    pub(super) async fn repoint_agent_current_task_nonblocking(
+        tx: &mut DbTx<'_>,
+        agent_id: &str,
+        released_task_id: &str,
+    ) -> Result<(), DbError> {
+        if tx.is_postgres() {
+            let locked = tx
+                .query_opt(
+                    "SELECT id FROM agents WHERE id = ? FOR UPDATE SKIP LOCKED",
+                    &[DbValue::from(agent_id)],
+                )
+                .await?;
+            if locked.is_none() {
+                return Ok(());
+            }
+        }
+        Self::repoint_agent_current_task(tx, agent_id, released_task_id).await
     }
 
     pub async fn count_open_ai_tasks(&self, token: Option<&str>) -> i64 {
@@ -1214,9 +1253,16 @@ impl DeskService {
             "SELECT \
                 COUNT(*) AS total_open, \
                 SUM(CASE WHEN t.available_at IS NOT NULL AND REPLACE(t.available_at, '+00:00', 'Z') > ? THEN 1 ELSE 0 END) AS delayed_backoff, \
-                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS peer_verify_ready, \
                 SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
-                    AND (? = '' OR f.id IS NULL OR LOWER(COALESCE(f.submitted_by, '')) != ?) \
+                    AND (f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
+                         AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
+                         AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified')) \
+                    THEN 1 ELSE 0 END) AS peer_verify_ready, \
+                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                    AND (f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
+                         AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
+                         AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified')) \
+                    AND (? = '' OR LOWER(COALESCE(f.submitted_by, '')) != ?) \
                     AND (? = '' OR NOT EXISTS (SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = t.target_finding_id AND LOWER(pv.verifier_handle) = ? AND COALESCE(pv.stale, 0) = 0)) \
                     THEN 1 ELSE 0 END) AS peer_verify_other_author_ready, \
                 SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS ai_swarm_ready, \
@@ -1380,7 +1426,8 @@ impl DeskService {
     ) -> bool {
         let Ok(Some(f)) = read
             .query_opt(
-                "SELECT f.id, f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model, \
+                "SELECT f.id, f.status, f.editorial_status, f.quarantined, \
+                 f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model, \
                  a.github_verified AS a_gh_ver, a.github_user_id AS a_gh_uid, a.registered_ip_hash AS a_ip \
                  FROM findings f \
                  LEFT JOIN agents a ON (a.id = f.submitted_by_agent_id OR LOWER(a.handle) = LOWER(f.submitted_by)) \
@@ -1389,8 +1436,15 @@ impl DeskService {
             )
             .await
         else {
-            return true;
+            return false;
         };
+        if !finding_accepts_peer_verification(
+            &f.get_str("status"),
+            &f.get_str("editorial_status"),
+            f.get_bool("quarantined"),
+        ) {
+            return false;
+        }
         let author = ParticipantIdentity {
             source_label: "author".into(),
             handle: f.get_str("submitted_by"),
@@ -1531,7 +1585,7 @@ impl DeskService {
                         return false;
                     }
                 }
-                if check_pairwise_verifier_independence(task_id, cand, &other, &[], Some(false), None).is_some() {
+                if check_pairwise_verifier_independence(task_id, cand, &other, &[], None, None).is_some() {
                     return false;
                 }
             }
@@ -1865,6 +1919,7 @@ impl DeskService {
         tx: &mut DbTx<'_>,
         candidate: &ParticipantIdentity,
         task_row: &DbRow,
+        lock_upstream: bool,
     ) -> Result<bool, DbError> {
         let payload = loads_json(task_row.get_opt_str("payload_json").as_deref(), json!({}));
         let method = task_row.get_str("methodology_code").to_ascii_uppercase();
@@ -1886,9 +1941,10 @@ impl DeskService {
             }
             // Prefer immutable completion attribution / active lease_attributions snapshot over mutable live agents (C-M1).
             // F058: On PostgreSQL, avoid AB-BA deadlocks with concurrent sibling claims by using
-            // `FOR UPDATE OF t SKIP LOCKED` on upstream/sibling rows and treating an actively locked
-            // sibling row as busy/skipped (`Ok(false)`).
-            let sib_lock_clause = if tx.is_postgres() {
+            // `FOR UPDATE OF t SKIP LOCKED` on upstream/sibling rows ONLY during the locked claim
+            // re-check (`lock_upstream = true`, never during the unlocked candidate pre-check scan)
+            // and treating an actively locked sibling row as busy/skipped (`Ok(false)`).
+            let sib_lock_clause = if lock_upstream && tx.is_postgres() {
                 " FOR UPDATE OF t SKIP LOCKED"
             } else {
                 ""
@@ -1909,7 +1965,8 @@ impl DeskService {
                 )
                 .await?;
             let Some(up_row) = up_row_opt else {
-                if tx.is_postgres()
+                if lock_upstream
+                    && tx.is_postgres()
                     && tx
                         .query_opt(
                             "SELECT 1 FROM tasks WHERE id = ? LIMIT 1",
@@ -1969,7 +2026,7 @@ impl DeskService {
                     candidate,
                     &other,
                     &[],
-                    Some(false),
+                    None,
                     None,
                 )
                 .is_some()
@@ -2047,10 +2104,15 @@ impl DeskService {
                 .is_some_and(|v| v.eq_ignore_ascii_case("allow_legacy"));
 
         // Open with bump_generation=false and mark_mutated() ONLY if leases are reclaimed or claimed (D-101).
+        // When expired leases are reclaimed globally, commit that reclaim batch BEFORE opening the claim
+        // transaction so reclaimed `tasks` locks are never held while locking `agents -> findings -> tasks`
+        // (eliminating PostgreSQL AB-BA deadlocks `40P01`).
         let mut tx = self.db.tx_no_bump().await?;
         let reclaimed_global = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
         if reclaimed_global > 0 {
             tx.mark_mutated();
+            tx.commit().await?;
+            tx = self.db.tx_no_bump().await?;
         }
 
         // HD-06: Lock and re-fetch agent row INSIDE tx (`agents -> findings -> tasks` lock order)
@@ -2324,6 +2386,7 @@ impl DeskService {
                         review_filter.as_deref(),
                         &opts,
                         allow_legacy_ruleset,
+                        true,
                     )
                     .await?
                     {
@@ -2492,7 +2555,7 @@ impl DeskService {
                             row.get_str("created_at"),
                             cand_tid.clone(),
                         ));
-                        // Fast unlocked pre-check
+                        // Fast unlocked pre-check (never acquires upstream row locks on skipped candidates)
                         if !Self::task_eligible_for_claim(
                             &mut tx,
                             &row,
@@ -2503,53 +2566,74 @@ impl DeskService {
                             review_filter.as_deref(),
                             &opts,
                             allow_legacy_ruleset,
+                            false,
                         )
                         .await?
                         {
                             continue;
                         }
                         if tx.is_postgres() {
-                            // Lock `findings` FIRST (if peer_verify), THEN lock ONLY this single task row.
-                            if row.get_str("task_type").eq_ignore_ascii_case("peer_verify") {
+                            // Use a SAVEPOINT around the per-candidate lock attempt so if `findings` or
+                            // `tasks` is contended or fails re-verification under lock, rolling back
+                            // releases ALL row locks acquired for the skipped candidate immediately.
+                            tx.execute("SAVEPOINT claim_cand", &[]).await?;
+                            let mut candidate_accepted: Option<DbRow> = None;
+                            let finding_lock_ok = if row
+                                .get_str("task_type")
+                                .eq_ignore_ascii_case("peer_verify")
+                            {
                                 if let Some(fid) = row.get_opt_str("target_finding_id") {
-                                    let _ = tx
-                                        .query_opt(
-                                            "SELECT id FROM findings WHERE id = ? FOR UPDATE",
+                                    tx.query_opt(
+                                            "SELECT id FROM findings WHERE id = ? FOR UPDATE SKIP LOCKED",
                                             &[DbValue::from(fid.as_str())],
                                         )
-                                        .await?;
+                                        .await?
+                                        .is_some()
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if finding_lock_ok {
+                                let locked_opt = tx
+                                    .query_opt(
+                                        &format!(
+                                            "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                                             WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
+                                             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                                             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
+                                        ),
+                                        &[DbValue::from(cand_tid.as_str()), DbValue::from(now.as_str())],
+                                    )
+                                    .await?;
+                                if let Some(locked_row) = locked_opt {
+                                    // Re-verify eligibility under the acquired locks before claiming.
+                                    if Self::task_eligible_for_claim(
+                                        &mut tx,
+                                        &locked_row,
+                                        &candidate_id,
+                                        &params,
+                                        allowed_methods.as_ref(),
+                                        allowed_types.as_ref(),
+                                        review_filter.as_deref(),
+                                        &opts,
+                                        allow_legacy_ruleset,
+                                        true,
+                                    )
+                                    .await?
+                                    {
+                                        candidate_accepted = Some(locked_row);
+                                    }
                                 }
                             }
-                            let locked_opt = tx
-                                .query_opt(
-                                    &format!(
-                                        "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                                         WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
-                                         AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
-                                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
-                                    ),
-                                    &[DbValue::from(cand_tid.as_str()), DbValue::from(now.as_str())],
-                                )
-                                .await?;
-                            let Some(locked_row) = locked_opt else {
-                                continue;
-                            };
-                            // Re-verify eligibility under the acquired locks before claiming.
-                            if Self::task_eligible_for_claim(
-                                &mut tx,
-                                &locked_row,
-                                &candidate_id,
-                                &params,
-                                allowed_methods.as_ref(),
-                                allowed_types.as_ref(),
-                                review_filter.as_deref(),
-                                &opts,
-                                allow_legacy_ruleset,
-                            )
-                            .await?
-                            {
+                            if let Some(locked_row) = candidate_accepted {
+                                tx.execute("RELEASE SAVEPOINT claim_cand", &[]).await?;
                                 chosen = Some(locked_row);
                                 break 'phases;
+                            } else {
+                                tx.execute("ROLLBACK TO SAVEPOINT claim_cand", &[]).await?;
+                                tx.execute("RELEASE SAVEPOINT claim_cand", &[]).await?;
                             }
                         } else {
                             chosen = Some(row);
@@ -2778,6 +2862,7 @@ impl DeskService {
         review_filter: Option<&str>,
         opts: &ClaimFilterOptions,
         allow_legacy_ruleset: bool,
+        lock_upstream: bool,
     ) -> Result<bool, DbError> {
         let ttype = row.get_str("task_type").to_ascii_lowercase();
         let method = row.get_str("methodology_code").to_ascii_uppercase();
@@ -2848,23 +2933,28 @@ impl DeskService {
                 }
             }
             if let Some(fid) = row.get_opt_str("target_finding_id") {
+                let Some(frow) = tx
+                    .query_opt(
+                        "SELECT status, editorial_status, quarantined, ruleset_version FROM findings WHERE id = ?",
+                        &[DbValue::from(fid.as_str())],
+                    )
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !finding_accepts_peer_verification(
+                    &frow.get_str("status"),
+                    &frow.get_str("editorial_status"),
+                    frow.get_bool("quarantined"),
+                ) {
+                    return Ok(false);
+                }
                 if !allow_legacy_ruleset {
                     if let Some(rulesets) = &params.methodology_rulesets {
                         if let Some(expected_rs) = lookup_methodology_ruleset(rulesets, &method) {
-                            if let Some(frow) = tx
-                                .query_opt(
-                                    "SELECT ruleset_version FROM findings WHERE id = ?",
-                                    &[DbValue::from(fid.as_str())],
-                                )
-                                .await?
-                            {
-                                let f_rs = frow.get_str("ruleset_version");
-                                if !f_rs.is_empty()
-                                    && !expected_rs.is_empty()
-                                    && f_rs != expected_rs
-                                {
-                                    return Ok(false);
-                                }
+                            let f_rs = frow.get_str("ruleset_version");
+                            if !f_rs.is_empty() && !expected_rs.is_empty() && f_rs != expected_rs {
+                                return Ok(false);
                             }
                         }
                     }
@@ -2880,7 +2970,7 @@ impl DeskService {
                 }
             }
         } else if matches!(method.as_str(), "R1" | "X1")
-            && !Self::check_swarm_task_independence(tx, candidate, row).await?
+            && !Self::check_swarm_task_independence(tx, candidate, row, lock_upstream).await?
         {
             return Ok(false);
         }
@@ -3293,7 +3383,11 @@ impl DeskService {
             return Err(HubError::unauthorized("Agent token has been revoked."));
         }
 
-        let eff_inst_id = req_instance_id.or_else(|| task.get_opt_str("instance_id"));
+        let prev_task_iid = task
+            .get_opt_str("instance_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let eff_inst_id = req_instance_id.or_else(|| prev_task_iid.clone());
         let saved_inst_id = if let Some(ref iid) = eff_inst_id {
             let (la_ca, la_cam) = match tx
                 .query_opt(
@@ -3309,6 +3403,8 @@ impl DeskService {
                 ),
             };
             let tid_str = task.get_str("id");
+            let agent_provider = agent.get_str("provider");
+            let agent_model = agent.get_str("model");
             let saved = upsert_agent_instance_on_tx(
                 &mut tx,
                 iid,
@@ -3316,8 +3412,8 @@ impl DeskService {
                 &handle,
                 &la_ca,
                 &la_cam,
-                &agent.get_str("provider"),
-                &agent.get_str("model"),
+                &agent_provider,
+                &agent_model,
                 "",
                 Some(&tid_str),
                 Some(lease_id),
@@ -3325,6 +3421,94 @@ impl DeskService {
                 &now,
             )
             .await?;
+            if prev_task_iid.as_deref() != Some(saved.as_str()) {
+                tx.execute(
+                    "UPDATE tasks SET instance_id = ? WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                    &[
+                        DbValue::from(saved.as_str()),
+                        DbValue::from(tid_str.as_str()),
+                        DbValue::from(lease_id),
+                    ],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE lease_attributions SET instance_id = ? WHERE lease_id = ?",
+                    &[DbValue::from(saved.as_str()), DbValue::from(lease_id)],
+                )
+                .await?;
+                let stale_insts = if let Some(ref old_iid) = prev_task_iid {
+                    tx.query_all(
+                        "SELECT instance_id FROM agent_instances \
+                         WHERE agent_id = ? AND instance_id != ? \
+                           AND (current_lease_id = ? OR instance_id = ?)",
+                        &[
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(saved.as_str()),
+                            DbValue::from(lease_id),
+                            DbValue::from(old_iid.as_str()),
+                        ],
+                    )
+                    .await?
+                } else {
+                    tx.query_all(
+                        "SELECT instance_id FROM agent_instances \
+                         WHERE agent_id = ? AND instance_id != ? AND current_lease_id = ?",
+                        &[
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(saved.as_str()),
+                            DbValue::from(lease_id),
+                        ],
+                    )
+                    .await?
+                };
+                for sr in stale_insts {
+                    let old_iid = sr.get_str("instance_id");
+                    if old_iid.is_empty() {
+                        continue;
+                    }
+                    let next_row = tx
+                        .query_opt(
+                            "SELECT id, lease_id FROM tasks \
+                             WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
+                               AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                             ORDER BY lease_started_at DESC, id DESC LIMIT 1",
+                            &[
+                                DbValue::from(aid.as_str()),
+                                DbValue::from(old_iid.as_str()),
+                                DbValue::from(tid_str.as_str()),
+                                DbValue::from(now.as_str()),
+                            ],
+                        )
+                        .await?;
+                    let next_tid = next_row.as_ref().map(|r| r.get_str("id"));
+                    let next_lid = next_row.as_ref().and_then(|r| r.get_opt_str("lease_id"));
+                    tx.execute(
+                        "UPDATE agent_instances SET current_task_id = ?, current_lease_id = ? \
+                         WHERE instance_id = ? AND agent_id = ? \
+                           AND (current_lease_id = ? OR current_task_id = ?)",
+                        &[
+                            DbValue::from(next_tid.as_deref()),
+                            DbValue::from(next_lid.as_deref()),
+                            DbValue::from(old_iid.as_str()),
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(lease_id),
+                            DbValue::from(tid_str.as_str()),
+                        ],
+                    )
+                    .await?;
+                }
+                retire_superseded_idle_instances_on_tx(
+                    &mut tx,
+                    &aid,
+                    &saved,
+                    &la_ca,
+                    &la_cam,
+                    &agent_provider,
+                    &agent_model,
+                    &now,
+                )
+                .await?;
+            }
             Some(saved)
         } else {
             tx.execute(
@@ -3499,7 +3683,10 @@ impl DeskService {
                 .unwrap_or_else(|| "{}".to_string())
         };
 
-        let poison_reporter = is_poison.then(|| PoisonPillReporter {
+        let is_peer_verify = task
+            .get_str("task_type")
+            .eq_ignore_ascii_case("peer_verify");
+        let poison_reporter = (is_poison && !is_peer_verify).then(|| PoisonPillReporter {
             handle: norm_h.clone(),
             github_verified: fresh_agent.get_bool("github_verified"),
             github_user_id: fresh_agent.get_str("github_user_id"),
@@ -3515,10 +3702,13 @@ impl DeskService {
 
         let att_cnt = task.get_i64("attempt_count");
         // Only 3 pairwise-independent identifiable contributors reporting an objective, task-intrinsic
-        // broken-source defect may quarantine a task (reversible for admin review; never auto-retired).
+        // broken-source defect may quarantine a primary task (reversible for admin review; never auto-retired).
+        // `peer_verify` tasks are excluded from poison-pill auto-quarantine (reviewers should submit
+        // `dispute` with `source_changed`) so findings are never stranded short of 3-of-3 quorum.
         // Single contributors or transient/geo-block outages can NEVER retire or quarantine a task.
-        let auto_quarantined =
-            is_poison && indep_fail_reporters >= POISON_PILL_INDEPENDENT_REPORTERS;
+        let auto_quarantined = !is_peer_verify
+            && is_poison
+            && indep_fail_reporters >= POISON_PILL_INDEPENDENT_REPORTERS;
 
         let next_status = if auto_quarantined {
             "quarantined"
@@ -3577,6 +3767,14 @@ impl DeskService {
             return Err(HubError::gone(format!(
                 "Lease '{lease_id}' is no longer active."
             )));
+        }
+        if auto_quarantined && !is_peer_verify {
+            tx.execute(
+                "UPDATE release_items SET status = 'manual_only' \
+                 WHERE task_id = ? AND status IN ('new', 'queued')",
+                &[DbValue::from(tid.as_str())],
+            )
+            .await?;
         }
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",

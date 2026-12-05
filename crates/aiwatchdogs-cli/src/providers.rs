@@ -3,13 +3,16 @@
 //! thread-safe + cross-process atomic `BudgetTracker`, and rupee-unit-aware editorial
 //! commentary validation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use aiwatchdogs_core::safety::{lint_lead_neutrality, scrub_pii, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    is_public_ip, lint_lead_neutrality, scrub_pii, validate_safe_http_url_opts,
+};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -19,11 +22,11 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
 
 use crate::config::{
-    normalize_hub_origin, reconcile_daily_spend, reserve_daily_spend, try_load_daily_spend,
-    utc_today_iso, LOOPBACK_HOSTS,
+    normalize_hub_origin, reconcile_daily_spend, reserve_daily_spend,
+    try_load_daily_spend_breakdown, utc_today_iso, LOOPBACK_HOSTS,
 };
 
 pub const RULE_ENGINE_PROVIDER: &str = "rule-engine";
@@ -52,7 +55,7 @@ static OPENAI_REASONING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:₹\s*|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|mn\.?|billions?|bn\.?|[lk]\b)?",
+        r"(?i)(?:₹\s*|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*((?:crores?|lakhs?|lacs?|thousands?|millions?|billions?|[lk])\b|(?:crs?|mn|bn)(?:\.|\b))?",
     )
     .expect("valid CURRENCY_CLAIM_RE")
 });
@@ -89,7 +92,15 @@ static SECRET_HEADER_OR_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SECRET_URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@").expect("valid SECRET_URL_USERINFO_RE")
+    Regex::new(r"(?i)((?:https?|socks5h?)://)[^/\s:@]+:[^/\s@]+@")
+        .expect("valid SECRET_URL_USERINFO_RE")
+});
+
+static SECRET_URL_QUERY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|secret|password)=)[^&\s"'<>]+"#,
+    )
+    .expect("valid SECRET_URL_QUERY_PARAM_RE")
 });
 
 static SAFE_FALLBACK_CODE_RE: LazyLock<Regex> =
@@ -169,12 +180,13 @@ impl ProviderError {
     }
 }
 
-/// Scrub echoed API keys, bearer tokens, credentialed URLs, and PII from upstream error text.
+/// Scrub echoed API keys, bearer tokens, credentialed URLs, query secrets, and PII from upstream error text.
 pub fn redact_error_secrets(text: &str) -> String {
     let s1 = SECRET_URL_USERINFO_RE.replace_all(text, "${1}[REDACTED_CREDENTIAL]@");
-    let s2 = SECRET_HEADER_OR_BEARER_RE.replace_all(&s1, "[REDACTED_CREDENTIAL]");
-    let s3 = SECRET_API_KEY_RE.replace_all(&s2, "[REDACTED_API_KEY]");
-    scrub_pii(&s3)
+    let s2 = SECRET_URL_QUERY_PARAM_RE.replace_all(&s1, "${1}[REDACTED_CREDENTIAL]");
+    let s3 = SECRET_HEADER_OR_BEARER_RE.replace_all(&s2, "[REDACTED_CREDENTIAL]");
+    let s4 = SECRET_API_KEY_RE.replace_all(&s3, "[REDACTED_API_KEY]");
+    scrub_pii(&s4)
 }
 
 /// Restrict any fallback reason emitted into submitted `agent_trace` to a static snake_case code.
@@ -304,7 +316,18 @@ fn provider_default_pricing(provider: &str) -> (f64, f64) {
 }
 
 fn round6(v: f64) -> f64 {
-    (v * 1_000_000.0).round() / 1_000_000.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if v.abs() >= 1e15 {
+        return v;
+    }
+    let scaled = (v * 1_000_000.0).round();
+    if !scaled.is_finite() {
+        v
+    } else {
+        scaled / 1_000_000.0
+    }
 }
 
 fn validate_nonneg_finite_usd(value: f64, field_name: &str) -> Result<f64, ProviderError> {
@@ -360,7 +383,8 @@ fn is_loopback_url(url: &str) -> bool {
     LOOPBACK_HOSTS.contains(&low.as_str()) || low.trim_matches(|c| c == '[' || c == ']') == "::1"
 }
 
-/// Validate a provider endpoint URL via `validate_safe_http_url_opts`.
+/// Validate a provider endpoint URL via `validate_safe_http_url_opts`, rejecting query strings,
+/// fragments, and non-loopback local/private endpoints.
 /// Loopback HTTP is allowed ONLY for local providers (`ollama`, `openai-compatible`, `lmstudio`,
 /// `vllm`, `local`). Private LAN / cloud-metadata IPs are ALWAYS blocked!
 pub fn validate_provider_endpoint_url(
@@ -371,13 +395,161 @@ pub fn validate_provider_endpoint_url(
     let cleaned = base_url.trim().trim_end_matches('/');
     let allow_local = is_local || is_local_provider_name(provider);
     let validated = validate_safe_http_url_opts(cleaned, !allow_local, allow_local, 2048)
-        .map_err(ProviderError::InvalidEndpoint)?;
+        .map_err(|e| ProviderError::InvalidEndpoint(redact_error_secrets(&e)))?;
+    let parsed = Url::parse(&validated).map_err(|e| {
+        ProviderError::InvalidEndpoint(redact_error_secrets(&format!(
+            "Invalid provider endpoint URL: {e}"
+        )))
+    })?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProviderError::InvalidEndpoint(
+            "Provider endpoint URL must not include query string or fragment components."
+                .to_string(),
+        ));
+    }
     if allow_local && !is_loopback_url(&validated) {
         // Local providers may ONLY talk to loopback (never private LAN/metadata IPs or cleartext WAN).
         validate_safe_http_url_opts(&validated, true, false, 2048)
-            .map_err(ProviderError::InvalidEndpoint)?;
+            .map_err(|e| ProviderError::InvalidEndpoint(redact_error_secrets(&e)))?;
     }
     Ok(validated.trim_end_matches('/').to_string())
+}
+
+fn validate_resolved_provider_addrs(
+    url: &str,
+    host_nodot: &str,
+    allow_loopback_target: bool,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, ProviderError> {
+    let mut validated: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        let ip_ok = if allow_loopback_target {
+            ip.is_loopback()
+        } else {
+            is_public_ip(ip)
+        };
+        if !ip_ok {
+            return Err(ProviderError::InvalidEndpoint(redact_error_secrets(
+                &format!(
+                    "Refused provider URL {url:?}: hostname '{host_nodot}' resolved to non-allowed IP address '{ip}'."
+                ),
+            )));
+        }
+        if !validated.contains(&addr) {
+            validated.push(addr);
+        }
+    }
+    if validated.is_empty() {
+        return Err(ProviderError::InvalidEndpoint(redact_error_secrets(
+            &format!("Could not resolve any IP address for provider hostname '{host_nodot}'."),
+        )));
+    }
+    validated.sort_by_key(|a| a.is_ipv6());
+    Ok(validated)
+}
+
+async fn resolve_and_validate_provider_endpoint(
+    base_url: &str,
+    provider: &str,
+    is_local: bool,
+) -> Result<(String, Url, String, Vec<SocketAddr>), ProviderError> {
+    let validated = validate_provider_endpoint_url(base_url, provider, is_local)?;
+    let parsed = Url::parse(&validated).map_err(|e| {
+        ProviderError::InvalidEndpoint(redact_error_secrets(&format!(
+            "Invalid provider endpoint URL: {e}"
+        )))
+    })?;
+    let Some(host_raw) = parsed.host_str() else {
+        return Err(ProviderError::InvalidEndpoint(
+            "Provider endpoint URL missing hostname.".to_string(),
+        ));
+    };
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_lowercase();
+    if host_clean.contains("..") {
+        return Err(ProviderError::InvalidEndpoint(format!(
+            "Refused malformed provider hostname with consecutive dots '{host_raw}'."
+        )));
+    }
+    let host_nodot = host_clean.trim_end_matches('.').to_string();
+    if host_nodot.is_empty() {
+        return Err(ProviderError::InvalidEndpoint(
+            "Provider endpoint URL missing hostname.".to_string(),
+        ));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let allow_local = is_local || is_local_provider_name(provider);
+    let allow_loopback_target = allow_local && is_loopback_url(&validated);
+
+    let addrs = match parsed.host() {
+        Some(Host::Ipv4(v4)) => validate_resolved_provider_addrs(
+            &validated,
+            &host_nodot,
+            allow_loopback_target,
+            [SocketAddr::new(IpAddr::V4(v4), port)],
+        )?,
+        Some(Host::Ipv6(v6)) => validate_resolved_provider_addrs(
+            &validated,
+            &host_nodot,
+            allow_loopback_target,
+            [SocketAddr::new(IpAddr::V6(v6), port)],
+        )?,
+        Some(Host::Domain(_)) => {
+            let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
+                .await
+                .map_err(|e| ProviderError::Transient {
+                    status: None,
+                    message: redact_error_secrets(&format!(
+                        "Could not resolve provider hostname '{host_nodot}': {e}"
+                    )),
+                })?;
+            validate_resolved_provider_addrs(
+                &validated,
+                &host_nodot,
+                allow_loopback_target,
+                lookup_iter,
+            )?
+        }
+        None => {
+            return Err(ProviderError::InvalidEndpoint(
+                "Provider endpoint URL missing hostname.".to_string(),
+            ));
+        }
+    };
+
+    Ok((validated, parsed, host_nodot, addrs))
+}
+
+fn build_pinned_provider_client(
+    parsed: &Url,
+    host_nodot: &str,
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<reqwest::Client, ProviderError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if matches!(parsed.host(), Some(Host::Domain(_))) {
+        if let Some(raw_host) = parsed.host_str() {
+            builder = builder.resolve_to_addrs(raw_host, addrs);
+            if raw_host != host_nodot {
+                builder = builder.resolve_to_addrs(host_nodot, addrs);
+            }
+        } else {
+            builder = builder.resolve_to_addrs(host_nodot, addrs);
+        }
+    }
+    builder.build().map_err(|e| ProviderError::Transient {
+        status: None,
+        message: format!(
+            "Failed building HTTP client: {}",
+            redact_error_secrets(&e.to_string())
+        ),
+    })
 }
 
 pub fn detect_providers() -> Vec<ProviderInfo> {
@@ -700,7 +872,7 @@ pub fn effective_max_output_tokens(provider_cfg: &ProviderInfo, max_output_token
     if provider_cfg.provider.trim().eq_ignore_ascii_case("gemini") {
         eff.saturating_add(gemini_thinking_budget_tokens(&provider_cfg.model, eff))
     } else {
-        max_output_tokens
+        eff
     }
 }
 
@@ -808,7 +980,7 @@ pub fn calculate_actual_cost_usd(
     }
     if let Some(rep) = reported_cost_usd {
         if rep.is_finite() && rep > 0.0 {
-            return round6(rep);
+            return round6(rep.max(1e-6));
         }
     }
     let fb_val = if fallback_estimated_usd.is_finite() && fallback_estimated_usd >= 0.0 {
@@ -868,12 +1040,16 @@ pub struct BudgetSnapshot {
     pub stop_reason: Option<String>,
 }
 
+const MAX_RECONCILED_RESERVATIONS_MEMORY: usize = 4096;
+
 struct BudgetInner {
     session_reserved_usd: f64,
-    reservations: HashMap<String, f64>,
+    reservations: HashMap<String, (f64, String)>,
     reconciled_reservations: HashSet<String>,
+    reconciled_order: VecDeque<String>,
     session_spent_usd: f64,
     daily_spent_usd: f64,
+    daily_committed_usd: f64,
     active_day: String,
     calls_made: u64,
     calls_blocked: u64,
@@ -935,17 +1111,17 @@ impl BudgetTracker {
             .clone()
             .or_else(|| date_provider.as_ref().map(|f| f()))
             .unwrap_or_else(utc_today_iso);
-        let initial_daily = match ledger_path.as_deref() {
-            Some(p) => match try_load_daily_spend(p, Some(&active_day)) {
-                Ok(v) => v,
+        let (initial_committed, initial_daily) = match ledger_path.as_deref() {
+            Some(p) => match try_load_daily_spend_breakdown(p, Some(&active_day)) {
+                Ok((committed, effective)) => (committed, effective),
                 Err(e) if allow_paid_provider => {
                     return Err(ProviderError::BudgetError(format!(
                         "Failed loading spend ledger (fail-closed): {e}"
                     )));
                 }
-                Err(_) => 0.0,
+                Err(_) => (0.0, 0.0),
             },
-            None => 0.0,
+            None => (0.0, 0.0),
         };
         Ok(Self {
             session_max_usd: sess_cap,
@@ -958,8 +1134,10 @@ impl BudgetTracker {
                 session_reserved_usd: 0.0,
                 reservations: HashMap::new(),
                 reconciled_reservations: HashSet::new(),
+                reconciled_order: VecDeque::new(),
                 session_spent_usd: 0.0,
                 daily_spent_usd: initial_daily,
+                daily_committed_usd: initial_committed,
                 active_day,
                 calls_made: 0,
                 calls_blocked: 0,
@@ -982,13 +1160,13 @@ impl BudgetTracker {
 
     /// Clear daily spend and daily-cap `hard_stopped` latch when the UTC date rolls over,
     /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`,
-    /// and dirty spend-ledger hard stops).
+    /// dirty spend-ledger hard stops) and bounded cross-midnight `reconciled_reservations` dedup.
     fn refresh_day_rollover_locked(&self, g: &mut BudgetInner, current_day: &str) {
         if g.active_day != current_day {
             g.active_day = current_day.to_string();
             if !g.ledger_dirty {
                 g.daily_spent_usd = 0.0;
-                g.reconciled_reservations.clear();
+                g.daily_committed_usd = 0.0;
                 if g.hard_stopped && is_daily_cap_stop_reason(g.stop_reason.as_deref()) {
                     g.hard_stopped = false;
                     g.stop_reason = None;
@@ -997,8 +1175,8 @@ impl BudgetTracker {
         }
     }
 
-    /// Return `true` when paid work is paused solely due to today's daily cap while session budget
-    /// remains available (so a continuous runner can wait for UTC date rollover instead of exiting).
+    /// Return `true` when paid work is paused solely due to today's committed daily cap while
+    /// session budget remains available (so a continuous runner can wait for UTC date rollover).
     pub fn is_daily_cap_stopped(&self) -> bool {
         if !self.allow_paid_provider || self.session_max_usd <= 0.0 || self.daily_max_usd <= 0.0 {
             return false;
@@ -1013,15 +1191,16 @@ impl BudgetTracker {
             return is_daily_cap_stop_reason(g.stop_reason.as_deref());
         }
         if let Some(ref lp) = self.ledger_path {
-            match try_load_daily_spend(lp, Some(&current_day)) {
-                Ok(v) => {
-                    g.daily_spent_usd = v;
-                    return v >= self.daily_max_usd - 1e-12;
+            match try_load_daily_spend_breakdown(lp, Some(&current_day)) {
+                Ok((committed, effective)) => {
+                    g.daily_committed_usd = committed;
+                    g.daily_spent_usd = effective;
+                    return committed >= self.daily_max_usd - 1e-12;
                 }
                 Err(_) => return false,
             }
         }
-        g.daily_spent_usd >= self.daily_max_usd - 1e-12
+        g.daily_committed_usd >= self.daily_max_usd - 1e-12
     }
 
     pub fn has_remaining_budget(&self) -> bool {
@@ -1035,8 +1214,11 @@ impl BudgetTracker {
             return false;
         }
         if let Some(ref lp) = self.ledger_path {
-            match try_load_daily_spend(lp, Some(&current_day)) {
-                Ok(v) => g.daily_spent_usd = v,
+            match try_load_daily_spend_breakdown(lp, Some(&current_day)) {
+                Ok((committed, effective)) => {
+                    g.daily_committed_usd = committed;
+                    g.daily_spent_usd = effective;
+                }
                 Err(_) => return false,
             }
         }
@@ -1053,7 +1235,12 @@ impl BudgetTracker {
         if !is_paid_provider(provider_cfg) {
             return Ok((true, None, None));
         }
-        let est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
+        let raw_est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
+        let est = if raw_est > 0.0 {
+            round6(raw_est.max(1e-6))
+        } else {
+            0.0
+        };
         let current_day = self.current_day_key();
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
@@ -1082,8 +1269,11 @@ impl BudgetTracker {
         }
         if g.session_spent_usd + g.session_reserved_usd + est > self.session_max_usd + 1e-12 {
             g.calls_blocked += 1;
-            g.hard_stopped = true;
-            g.stop_reason = Some("session_budget_cap_exceeded".into());
+            // Latch hard_stopped ONLY when committed spend (excluding unsettled reservations) reached cap.
+            if g.session_spent_usd >= self.session_max_usd - 1e-12 {
+                g.hard_stopped = true;
+                g.stop_reason = Some("session_budget_cap_reached".into());
+            }
             return Ok((false, Some("session_budget_cap_exceeded".into()), None));
         }
 
@@ -1100,30 +1290,47 @@ impl BudgetTracker {
             g.daily_spent_usd = effective_daily;
             if !allowed {
                 g.calls_blocked += 1;
-                g.hard_stopped = true;
-                g.stop_reason = Some("daily_budget_cap_exceeded".into());
+                if let Ok((committed_daily, _)) =
+                    try_load_daily_spend_breakdown(lp, Some(&current_day))
+                {
+                    g.daily_committed_usd = committed_daily;
+                    if committed_daily >= self.daily_max_usd - 1e-12 {
+                        g.hard_stopped = true;
+                        g.stop_reason = Some("daily_budget_cap_reached".into());
+                    }
+                }
                 return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
             }
             rid_opt.unwrap_or_else(random_mem_res_id)
         } else {
-            if g.daily_spent_usd + g.session_reserved_usd + est > self.daily_max_usd + 1e-12 {
+            let active_day_reserved: f64 = g
+                .reservations
+                .values()
+                .filter(|(_, day)| day == &current_day)
+                .map(|(amt, _)| *amt)
+                .sum();
+            if g.daily_committed_usd + active_day_reserved + est > self.daily_max_usd + 1e-12 {
                 g.calls_blocked += 1;
-                g.hard_stopped = true;
-                g.stop_reason = Some("daily_budget_cap_exceeded".into());
+                if g.daily_committed_usd >= self.daily_max_usd - 1e-12 {
+                    g.hard_stopped = true;
+                    g.stop_reason = Some("daily_budget_cap_reached".into());
+                }
                 return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
             }
             random_mem_res_id()
         };
 
         g.session_reserved_usd = round6(g.session_reserved_usd + est);
-        g.reservations.insert(res_id.clone(), est);
+        g.reservations.insert(res_id.clone(), (est, current_day));
         Ok((true, None, Some(res_id)))
     }
 
     /// Release a prior reservation and record actual spend (when `succeeded == true`).
     ///
-    /// Idempotent per `reservation_id`: repeated reconciliations with the same `reservation_id`
-    /// return `0.0` without double-counting session or daily spend.
+    /// Idempotent per `reservation_id` (including across UTC midnight rollovers): repeated
+    /// reconciliations with the same `reservation_id` return `0.0` without double-counting
+    /// session or daily spend, and in-flight calls reserved before midnight settle against
+    /// their original `reserved_day_key`.
     pub fn reconcile_call(
         &self,
         provider_cfg: &ProviderInfo,
@@ -1139,16 +1346,23 @@ impl BudgetTracker {
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
 
-        if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_rid = reservation_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(rid) = clean_rid {
             if g.reconciled_reservations.contains(rid) {
                 return 0.0;
             }
             g.reconciled_reservations.insert(rid.to_string());
+            g.reconciled_order.push_back(rid.to_string());
+            while g.reconciled_order.len() > MAX_RECONCILED_RESERVATIONS_MEMORY {
+                if let Some(oldest) = g.reconciled_order.pop_front() {
+                    g.reconciled_reservations.remove(&oldest);
+                }
+            }
         }
 
-        let reserved_amt = reservation_id
+        let (reserved_amt, target_day) = clean_rid
             .and_then(|rid| g.reservations.remove(rid))
-            .unwrap_or(0.0);
+            .unwrap_or_else(|| (0.0, current_day.clone()));
         g.session_reserved_usd = round6((g.session_reserved_usd - reserved_amt).max(0.0));
 
         let mut charged = 0.0;
@@ -1167,26 +1381,32 @@ impl BudgetTracker {
             g.calls_made += 1;
         }
 
+        let same_day = target_day == current_day;
         if let Some(ref lp) = self.ledger_path {
             match reconcile_daily_spend(
                 lp,
-                reservation_id,
+                clean_rid,
                 charged,
                 &provider_cfg.provider,
                 &provider_cfg.model,
                 succeeded,
-                Some(&current_day),
+                Some(&target_day),
             ) {
-                Ok(updated) => {
+                Ok((committed_daily, effective_daily)) => {
                     if !g.ledger_dirty {
-                        g.daily_spent_usd = updated;
-                    } else if succeeded {
+                        if same_day {
+                            g.daily_committed_usd = committed_daily;
+                            g.daily_spent_usd = effective_daily;
+                        }
+                    } else if succeeded && same_day {
+                        g.daily_committed_usd = round6(g.daily_committed_usd + charged);
                         g.daily_spent_usd =
                             round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
                     }
                 }
                 Err(_) => {
-                    if succeeded {
+                    if succeeded && same_day {
+                        g.daily_committed_usd = round6(g.daily_committed_usd + charged);
                         g.daily_spent_usd =
                             round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
                     }
@@ -1195,8 +1415,9 @@ impl BudgetTracker {
                     g.stop_reason = Some("spend_ledger_reconcile_failed".into());
                 }
             }
-        } else if succeeded {
-            g.daily_spent_usd = round6(g.daily_spent_usd + charged);
+        } else if succeeded && same_day {
+            g.daily_committed_usd = round6(g.daily_committed_usd + charged);
+            g.daily_spent_usd = g.daily_committed_usd;
         }
 
         if g.session_spent_usd >= self.session_max_usd - 1e-12 {
@@ -1204,7 +1425,7 @@ impl BudgetTracker {
             if !g.ledger_dirty {
                 g.stop_reason = Some("session_budget_cap_reached".into());
             }
-        } else if g.daily_spent_usd >= self.daily_max_usd - 1e-12 {
+        } else if g.daily_committed_usd >= self.daily_max_usd - 1e-12 {
             g.hard_stopped = true;
             if !g.ledger_dirty {
                 g.stop_reason = Some("daily_budget_cap_reached".into());
@@ -1230,8 +1451,11 @@ impl BudgetTracker {
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
             if let Some(ref lp) = self.ledger_path {
-                if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
-                    g.daily_spent_usd = g.daily_spent_usd.max(v);
+                if let Ok((committed, effective)) =
+                    try_load_daily_spend_breakdown(lp, Some(&current_day))
+                {
+                    g.daily_committed_usd = g.daily_committed_usd.max(committed);
+                    g.daily_spent_usd = g.daily_spent_usd.max(effective);
                 }
             }
         }
@@ -1243,8 +1467,11 @@ impl BudgetTracker {
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
             if let Some(ref lp) = self.ledger_path {
-                if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
-                    g.daily_spent_usd = v;
+                if let Ok((committed, effective)) =
+                    try_load_daily_spend_breakdown(lp, Some(&current_day))
+                {
+                    g.daily_committed_usd = committed;
+                    g.daily_spent_usd = effective;
                 }
             }
         }
@@ -1839,23 +2066,34 @@ pub async fn post_bounded_json_with_retry(
         let resp = match send_res {
             Ok(r) => r,
             Err(exc) => {
+                let safe_exc = redact_error_secrets(&exc.to_string());
                 if exc.is_timeout() {
                     return Err(ProviderError::Timeout(format!(
-                        "LLM provider request timed out on attempt {} (not retried without a fresh budget reservation): {exc}",
+                        "LLM provider request timed out on attempt {} (not retried without a fresh budget reservation): {safe_exc}",
                         attempt + 1
                     )));
                 }
-                if attempt + 1 < attempts {
-                    let delay = (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS);
-                    tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-                    continue;
+                if exc.is_connect() {
+                    if attempt + 1 < attempts {
+                        let delay =
+                            (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS);
+                        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                        continue;
+                    }
+                    return Err(ProviderError::Transient {
+                        status: None,
+                        message: format!(
+                            "LLM provider connection failure after {attempts} attempt(s): {safe_exc}"
+                        ),
+                    });
                 }
-                return Err(ProviderError::Transient {
-                    status: None,
-                    message: format!(
-                        "LLM provider transport failure after {attempts} attempt(s): {exc}"
-                    ),
-                });
+                // Post-send transport errors (connection reset, EOF, HTTP/2 RST_STREAM) may have
+                // already reached and been billed by the provider: do not auto-retry under one
+                // budget reservation, and treat as Timeout (`was_potentially_billed() == true`).
+                return Err(ProviderError::Timeout(format!(
+                    "LLM provider post-send transport failure on attempt {} (not retried without a fresh budget reservation): {safe_exc}",
+                    attempt + 1
+                )));
             }
         };
 
@@ -1896,7 +2134,10 @@ pub async fn post_bounded_json_with_retry(
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| ProviderError::Transient {
                 status: Some(200),
-                message: format!("Stream read error from LLM provider: {e}"),
+                message: format!(
+                    "Stream read error from LLM provider: {}",
+                    redact_error_secrets(&e.to_string())
+                ),
             })?;
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(ProviderError::ResponseTooLarge(max_bytes));
@@ -1981,21 +2222,6 @@ pub async fn call_llm_provider_with_usage(
         return Ok((None, LlmCallUsage::default()));
     }
 
-    let owned_client;
-    let client = match client_override {
-        Some(c) => c,
-        None => {
-            owned_client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(timeout)
-                .build()
-                .map_err(|e| ProviderError::Transient {
-                    status: None,
-                    message: format!("Failed building HTTP client: {e}"),
-                })?;
-            &owned_client
-        }
-    };
     let eff_max = max_output_tokens.max(64);
 
     if matches!(
@@ -2007,11 +2233,12 @@ pub async fn call_llm_provider_with_usage(
             "ollama" | "openai-compatible" => "http://127.0.0.1:11434/v1",
             _ => "https://api.openai.com/v1",
         };
-        let base = validate_provider_endpoint_url(
+        let (base, parsed_base, host_nodot, pinned_addrs) = resolve_and_validate_provider_endpoint(
             provider_cfg.base_url.as_deref().unwrap_or(default_base),
             &provider,
             provider_cfg.is_local,
-        )?;
+        )
+        .await?;
         let endpoint = if base.ends_with("/chat/completions") {
             base.clone()
         } else if base.ends_with("/v1") || provider == "openrouter" {
@@ -2045,6 +2272,20 @@ pub async fn call_llm_provider_with_usage(
                 key_env.unwrap_or("OPENAI_API_KEY").to_string(),
             ));
         }
+
+        let owned_client;
+        let client = match client_override {
+            Some(c) => c,
+            None => {
+                owned_client = build_pinned_provider_client(
+                    &parsed_base,
+                    &host_nodot,
+                    &pinned_addrs,
+                    timeout,
+                )?;
+                &owned_client
+            }
+        };
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2136,14 +2377,28 @@ pub async fn call_llm_provider_with_usage(
                 "Unsafe Gemini model identifier: {model_name:?}"
             )));
         }
-        let base = validate_provider_endpoint_url(
+        let (base, parsed_base, host_nodot, pinned_addrs) = resolve_and_validate_provider_endpoint(
             provider_cfg
                 .base_url
                 .as_deref()
                 .unwrap_or("https://generativelanguage.googleapis.com/v1beta"),
             "gemini",
             provider_cfg.is_local,
-        )?;
+        )
+        .await?;
+        let owned_client;
+        let client = match client_override {
+            Some(c) => c,
+            None => {
+                owned_client = build_pinned_provider_client(
+                    &parsed_base,
+                    &host_nodot,
+                    &pinned_addrs,
+                    timeout,
+                )?;
+                &owned_client
+            }
+        };
         let endpoint = format!("{base}/models/{model_name}:generateContent");
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2189,14 +2444,28 @@ pub async fn call_llm_provider_with_usage(
         if api_key.is_empty() {
             return Err(ProviderError::MissingApiKey(key_env.to_string()));
         }
-        let base = validate_provider_endpoint_url(
+        let (base, parsed_base, host_nodot, pinned_addrs) = resolve_and_validate_provider_endpoint(
             provider_cfg
                 .base_url
                 .as_deref()
                 .unwrap_or("https://api.anthropic.com/v1"),
             "anthropic",
             provider_cfg.is_local,
-        )?;
+        )
+        .await?;
+        let owned_client;
+        let client = match client_override {
+            Some(c) => c,
+            None => {
+                owned_client = build_pinned_provider_client(
+                    &parsed_base,
+                    &host_nodot,
+                    &pinned_addrs,
+                    timeout,
+                )?;
+                &owned_client
+            }
+        };
         let endpoint = format!("{base}/messages");
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2374,24 +2643,24 @@ pub struct EnrichmentResult {
 }
 
 fn build_enrichment_prompt(lead_val: &Value) -> (String, String) {
-    let truncate = |v: Option<&Value>, max_len: usize| -> String {
-        v.and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(max_len)
-            .collect()
+    let truncate_scrubbed = |v: Option<&Value>, max_len: usize| -> String {
+        let raw = v.and_then(Value::as_str).unwrap_or("").trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+        scrub_pii(raw).chars().take(max_len).collect()
     };
     let mut bounded_metrics = Map::new();
     if let Some(raw_m) = lead_val.get("anomaly_metrics").and_then(Value::as_object) {
         for (k, v) in raw_m.iter().take(24) {
-            let ks: String = k.trim().chars().take(64).collect();
+            let ks: String = scrub_pii(k.trim()).chars().take(64).collect();
             match v {
                 Value::Null | Value::Bool(_) | Value::Number(_) => {
                     bounded_metrics.insert(ks, v.clone());
                 }
                 Value::String(s) => {
-                    bounded_metrics.insert(ks, Value::String(s.trim().chars().take(160).collect()));
+                    let clean_val: String = scrub_pii(s.trim()).chars().take(160).collect();
+                    bounded_metrics.insert(ks, Value::String(clean_val));
                 }
                 _ => {}
             }
@@ -2404,21 +2673,21 @@ fn build_enrichment_prompt(lead_val: &Value) -> (String, String) {
             arr.iter()
                 .take(5)
                 .filter_map(Value::as_str)
-                .map(|s| s.trim().chars().take(240).collect())
+                .map(|s| scrub_pii(s.trim()).chars().take(240).collect())
                 .collect()
         })
         .unwrap_or_default();
 
     let user_payload = json!({
-        "methodology_code": truncate(lead_val.get("methodology_code"), 24),
-        "title": truncate(lead_val.get("title"), 240),
-        "entity_name": truncate(lead_val.get("entity_name"), 160),
-        "jurisdiction": truncate(lead_val.get("jurisdiction"), 80),
-        "fiscal_year": truncate(lead_val.get("fiscal_year"), 32),
-        "rule_triggered": truncate(lead_val.get("rule_triggered"), 120),
+        "methodology_code": truncate_scrubbed(lead_val.get("methodology_code"), 24),
+        "title": truncate_scrubbed(lead_val.get("title"), 240),
+        "entity_name": truncate_scrubbed(lead_val.get("entity_name"), 160),
+        "jurisdiction": truncate_scrubbed(lead_val.get("jurisdiction"), 80),
+        "fiscal_year": truncate_scrubbed(lead_val.get("fiscal_year"), 32),
+        "rule_triggered": truncate_scrubbed(lead_val.get("rule_triggered"), 120),
         "monetary_exposure_inr": lead_val.get("monetary_exposure_inr").and_then(Value::as_f64).unwrap_or(0.0),
         "anomaly_metrics": Value::Object(bounded_metrics),
-        "deterministic_summary": truncate(lead_val.get("summary"), 600),
+        "deterministic_summary": truncate_scrubbed(lead_val.get("summary"), 600),
         "existing_benign_explanations": existing_benign,
     });
     let (wrapped_record, nonce) = wrap_untrusted_data_block(
@@ -2730,9 +2999,11 @@ pub fn describe_outbound_destinations(
     } else {
         0.0
     };
-    let eff_day = daily_max_usd
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(eff_sess);
+    let eff_day = match daily_max_usd {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        Some(_) => 0.0,
+        None => eff_sess,
+    };
     let paid = is_paid_provider(provider_cfg);
 
     let (llm_status, will_contact, mode_summary) = if !paid {
@@ -3586,5 +3857,451 @@ mod tests {
         srv.abort();
         assert_eq!(text.as_deref(), Some("{\"ok\":true}"));
         assert!(usage.http_200);
+    }
+
+    #[test]
+    fn audit_03_describe_outbound_destinations_fails_closed_on_invalid_daily_max_usd() {
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let desc = describe_outbound_destinations(
+                "https://aiwatchdogs.in",
+                &paid,
+                true,
+                10.0,
+                Some(bad),
+            );
+            assert_eq!(desc["llm_provider"]["daily_max_usd"], json!(0.0));
+            assert_eq!(desc["llm_provider"]["will_contact"], json!(false));
+            assert_eq!(
+                desc["llm_provider"]["status"],
+                json!("blocked_by_guardrail")
+            );
+        }
+        // None still falls back to eff_sess
+        let inherited =
+            describe_outbound_destinations("https://aiwatchdogs.in", &paid, true, 10.0, None);
+        assert_eq!(inherited["llm_provider"]["daily_max_usd"], json!(10.0));
+        assert_eq!(inherited["llm_provider"]["will_contact"], json!(true));
+    }
+
+    #[test]
+    fn audit_06_budget_tracker_cross_midnight_reservation_and_idempotent_retry() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("audit06_ledger.json");
+        let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
+        let clock_cb = Arc::clone(&clock);
+
+        let tracker = BudgetTracker::with_date_provider(
+            1.00,
+            Some(0.20),
+            true,
+            Some(ledger.clone()),
+            None,
+            Some(Arc::new(move || clock_cb.lock().clone())),
+        )
+        .expect("tracker");
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+
+        // Call 1 reserved & reconciled on Day 1
+        let (ok1, _, rid1) = tracker.reserve_before_dispatch(&paid, 0.05).expect("res1");
+        assert!(ok1);
+        tracker.reconcile_call(&paid, rid1.as_deref(), 0.05, Some(0.05), true);
+
+        // Call 2 reserved at 23:59:58 UTC on Day 1
+        let (ok2, _, rid2) = tracker.reserve_before_dispatch(&paid, 0.10).expect("res2");
+        assert!(ok2);
+
+        // Clock rolls over to Day 2 (00:00:03 UTC) BEFORE Call 2 finishes!
+        *clock.lock() = "2026-12-02".to_string();
+
+        // Call 2 reconciles after midnight -> MUST settle against Day 1, leaving Day 2 at $0.00!
+        let c2 = tracker.reconcile_call(&paid, rid2.as_deref(), 0.10, Some(0.08), true);
+        assert!((c2 - 0.08).abs() < 1e-6);
+
+        let snap_day2 = tracker.snapshot();
+        assert!(
+            (snap_day2.daily_spent_usd - 0.0).abs() < 1e-6,
+            "Day 1 in-flight call completing after midnight must not charge Day 2, got {}",
+            snap_day2.daily_spent_usd
+        );
+        assert!((snap_day2.session_spent_usd - 0.13).abs() < 1e-6);
+        assert_eq!(snap_day2.calls_made, 2);
+
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).expect("read")).expect("json");
+        assert!(
+            raw["daily"]["2026-12-01"]["reservations"]
+                .as_object()
+                .is_some_and(|m| m.is_empty()),
+            "Day 1 reservation must NOT be orphaned: {raw}"
+        );
+        assert!((raw["daily"]["2026-12-01"]["spent_usd"].as_f64().unwrap() - 0.13).abs() < 1e-6);
+
+        // Retrying Day 1's ALREADY-RECONCILED rid1 AFTER midnight rollover MUST be idempotent!
+        let dup_cross_midnight =
+            tracker.reconcile_call(&paid, rid1.as_deref(), 0.05, Some(0.05), true);
+        assert_eq!(
+            dup_cross_midnight, 0.0,
+            "reconciled_reservations must survive UTC midnight rollover to prevent double-charging"
+        );
+        assert!((tracker.snapshot().session_spent_usd - 0.13).abs() < 1e-6);
+        assert_eq!(tracker.snapshot().calls_made, 2);
+    }
+
+    #[test]
+    fn audit_24_transient_reservation_contention_does_not_latch_hard_stopped() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("audit24_ledger.json");
+        let tracker = BudgetTracker::new(
+            0.20,
+            Some(0.20),
+            true,
+            Some(ledger.clone()),
+            Some("2026-12-01".to_string()),
+        )
+        .expect("tracker");
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+
+        // 1. Single oversized prompt estimate ($0.50 > $0.20 cap) must be rejected WITHOUT latching hard_stopped!
+        let (ok_big, reason_big, _) = tracker
+            .reserve_before_dispatch(&paid, 0.50)
+            .expect("oversized blocked");
+        assert!(!ok_big);
+        assert_eq!(reason_big.as_deref(), Some("session_budget_cap_exceeded"));
+        assert!(
+            !tracker.snapshot().hard_stopped,
+            "oversized single estimate must NOT latch hard_stopped when committed spend is $0"
+        );
+
+        // 2. Concurrent reservations ($0.10 + $0.10 = $0.20 cap): 3rd call blocked transiently without latching!
+        let (ok1, _, rid1) = tracker.reserve_before_dispatch(&paid, 0.10).expect("res1");
+        let (ok2, _, rid2) = tracker.reserve_before_dispatch(&paid, 0.10).expect("res2");
+        assert!(ok1 && ok2);
+
+        let (ok3, _, _) = tracker
+            .reserve_before_dispatch(&paid, 0.05)
+            .expect("contention blocked");
+        assert!(!ok3);
+        assert!(
+            !tracker.snapshot().hard_stopped,
+            "transient contention while reservations are unsettled must NOT latch hard_stopped"
+        );
+
+        // 3. Settle rid1 for $0.10 while rid2 ($0.10) is still unsettled: committed=$0.10 < $0.20, effective=$0.20.
+        //    MUST NOT latch hard_stopped!
+        tracker.reconcile_call(&paid, rid1.as_deref(), 0.10, Some(0.10), true);
+        assert!(
+            !tracker.snapshot().hard_stopped,
+            "reconciling while sibling reservation keeps effective==cap must NOT latch hard_stopped"
+        );
+
+        // 4. Sibling rid2 fails ($0.00 charged) -> $0.10 remains available, so next reservation MUST SUCCEED!
+        tracker.reconcile_call(&paid, rid2.as_deref(), 0.10, Some(0.0), false);
+        assert!(!tracker.snapshot().hard_stopped);
+        assert!(tracker.has_remaining_budget());
+        let (ok4, _, rid4) = tracker.reserve_before_dispatch(&paid, 0.10).expect("res4");
+        assert!(
+            ok4,
+            "remaining $0.10 budget must be usable after sibling settles"
+        );
+
+        // 5. Once committed spend actually reaches $0.20 -> NOW hard_stopped latches!
+        tracker.reconcile_call(&paid, rid4.as_deref(), 0.10, Some(0.10), true);
+        assert!(tracker.snapshot().hard_stopped);
+    }
+
+    #[tokio::test]
+    async fn audit_25_query_fragment_rejected_and_reqwest_errors_redacted() {
+        // 1. validate_provider_endpoint_url rejects query strings and fragments
+        assert!(validate_provider_endpoint_url(
+            "https://api.openai.com/v1?api_key=sk-proj-secret12345678",
+            "openai",
+            false
+        )
+        .is_err());
+        assert!(
+            validate_provider_endpoint_url("https://api.openai.com/v1#frag", "openai", false)
+                .is_err()
+        );
+        assert!(validate_provider_endpoint_url(
+            "http://127.0.0.1:11434/v1?key=secret",
+            "ollama",
+            true
+        )
+        .is_err());
+        assert!(
+            validate_provider_endpoint_url("https://api.openai.com/v1", "openai", false).is_ok()
+        );
+
+        // 2. redact_error_secrets scrubs proxy userinfo & query params
+        let raw_err = "error sending request for url (https://proxyuser:proxypass@proxy.local:8080/v1?key=MYSECRETKEY999&api_key=sk-proj-AAAABBBBCCCCDDDD)";
+        let scrubbed = redact_error_secrets(raw_err);
+        assert!(!scrubbed.contains("proxypass"));
+        assert!(!scrubbed.contains("MYSECRETKEY999"));
+        assert!(!scrubbed.contains("AAAABBBBCCCCDDDD"));
+
+        // 3. reqwest transport error from post_bounded_json_with_retry redacts URL secrets!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let unused_addr = listener.local_addr().expect("addr");
+        drop(listener); // immediately refused port
+        let client = reqwest::Client::new();
+        let err = post_bounded_json_with_retry(
+            &client,
+            &format!("http://{unused_addr}/v1?api_key=sk-proj-SUPERSECRET12345678"),
+            HeaderMap::new(),
+            &json!({}),
+            Duration::from_secs(2),
+            1024,
+            0,
+        )
+        .await
+        .expect_err("connect refused");
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("SUPERSECRET12345678"),
+            "reqwest::Error formatted into ProviderError must redact secrets: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_26_post_send_transport_error_is_not_retried_and_bills_conservatively() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // Server accepts TCP connection, reads the HTTP POST request bytes, then abruptly drops
+        // the socket without writing a response (post-send EOF / connection reset).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-model".to_string(),
+            label: "Mock Drop".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-model".to_string()],
+        };
+
+        // Direct call returns Timeout (was_potentially_billed == true) after exactly 1 attempt!
+        let err =
+            call_llm_provider_with_usage(&cfg, "sys", "usr", Duration::from_secs(5), 128, None)
+                .await
+                .expect_err("post-send EOF must fail");
+        assert!(
+            matches!(err, ProviderError::Timeout(_)),
+            "post-send transport error must map to ProviderError::Timeout, got {err:?}"
+        );
+        assert!(err.was_potentially_billed());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "post-send transport error MUST NOT auto-retry under a single reservation"
+        );
+
+        // Through enrich_finding_summary -> bills conservatively and hits server only once more!
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern",
+            "entity_name": "Dept A",
+            "summary": "Observed single bidder pattern.",
+            "monetary_exposure_inr": 10_000_000.0
+        });
+        let enriched =
+            enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None).await;
+        srv.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(enriched.actual_cost_usd > 0.0);
+        assert_eq!(tracker.snapshot().calls_made, 1);
+
+        // Contrast: pre-send connect failure (exc.is_connect()) returns Transient (was_potentially_billed == false)
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let client = reqwest::Client::new();
+        let conn_err = post_bounded_json_with_retry(
+            &client,
+            &format!("http://{closed_addr}/v1/chat/completions"),
+            HeaderMap::new(),
+            &json!({}),
+            Duration::from_secs(2),
+            1024,
+            1,
+        )
+        .await
+        .expect_err("connect refused");
+        assert!(matches!(
+            conn_err,
+            ProviderError::Transient { status: None, .. }
+        ));
+        assert!(!conn_err.was_potentially_billed());
+    }
+
+    #[tokio::test]
+    async fn audit_27_dns_resolution_blocks_non_public_ips_and_preserves_local_loopback() {
+        // 1. Private / loopback / cloud-metadata resolved IPs MUST be rejected for non-loopback endpoints
+        for disallowed in [
+            "127.0.0.1:443",
+            "10.0.0.5:443",
+            "169.254.169.254:443",
+            "192.168.1.10:443",
+            "[::1]:443",
+            "[fc00::1]:443",
+        ] {
+            let addr: SocketAddr = disallowed.parse().expect("addr");
+            let err = validate_resolved_provider_addrs(
+                "https://rebind.example.org/v1",
+                "rebind.example.org",
+                false,
+                [addr],
+            )
+            .expect_err("non-public resolved IP must be rejected");
+            assert!(matches!(err, ProviderError::InvalidEndpoint(_)));
+        }
+
+        // 2. Mixed DNS response (1 public + 1 private IP) MUST fail closed!
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().expect("pub");
+        let priv_addr: SocketAddr = "10.0.0.1:443".parse().expect("priv");
+        assert!(validate_resolved_provider_addrs(
+            "https://dual.example.org/v1",
+            "dual.example.org",
+            false,
+            [pub_addr, priv_addr],
+        )
+        .is_err());
+
+        // 3. Public-only resolved IPs pass and are pinned!
+        let pinned = validate_resolved_provider_addrs(
+            "https://api.openai.com/v1",
+            "api.openai.com",
+            false,
+            [pub_addr],
+        )
+        .expect("public IP accepted");
+        assert_eq!(pinned, vec![pub_addr]);
+
+        // 4. Local loopback Ollama/openai-compatible explicitly preserves loopback resolution
+        let (_, _, _, local_addrs) =
+            resolve_and_validate_provider_endpoint("http://127.0.0.1:11434/v1", "ollama", true)
+                .await
+                .expect("local loopback allowed");
+        assert_eq!(local_addrs.len(), 1);
+        assert!(local_addrs[0].ip().is_loopback());
+
+        // 5. Even with allow_loopback_target=true, a non-loopback IP (e.g. cloud metadata) is rejected!
+        let meta_addr: SocketAddr = "169.254.169.254:11434".parse().expect("meta");
+        assert!(validate_resolved_provider_addrs(
+            "http://localhost:11434/v1",
+            "localhost",
+            true,
+            [meta_addr],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn audit_28_currency_claim_regex_anchors_units_against_prose_words() {
+        // "INR 500 credited" must parse as INR 500 (NOT 500 crore!) and "Rs. 100 lacking" as Rs. 100 (NOT 100 lakh!)
+        let lead = json!({
+            "monetary_exposure_inr": 500.0,
+            "summary": "INR 500 credited to account; Rs. 100 lacking receipt."
+        });
+
+        // Previously, "INR 500 credited" injected 5e9 (500 crore) into verified_rupees!
+        let (ok_hallucinated_crore, _) =
+            check_editorial_numeric_consistency("This involves ₹500 crore in funds.", &lead);
+        assert!(
+            !ok_hallucinated_crore,
+            "INR 500 credited in summary must NOT authorize ₹500 crore"
+        );
+
+        let (ok_hallucinated_lakh, _) =
+            check_editorial_numeric_consistency("This involves ₹100 lakh in funds.", &lead);
+        assert!(
+            !ok_hallucinated_lakh,
+            "Rs. 100 lacking in summary must NOT authorize ₹100 lakh"
+        );
+
+        // Valid prose echoing "₹500 credited" for a ₹500 finding MUST pass!
+        let (ok_valid_prose, mm) = check_editorial_numeric_consistency(
+            "Public record notes ₹500 credited without voucher.",
+            &lead,
+        );
+        assert!(
+            ok_valid_prose,
+            "valid ₹500 credited prose must not be falsely rejected as 500 crore: {mm:?}"
+        );
+
+        // Legitimate dotted & boundary-delimited abbreviations MUST still scale properly!
+        let crore_lead = json!({"monetary_exposure_inr": 50_000_000.0});
+        assert!(check_editorial_numeric_consistency("Exposure is ₹5 cr.", &crore_lead).0);
+        assert!(check_editorial_numeric_consistency("Exposure is ₹5 crs", &crore_lead).0);
+        assert!(check_editorial_numeric_consistency("Exposure is ₹5 crore.", &crore_lead).0);
+        assert!(check_editorial_numeric_consistency("Exposure is ₹50 mn.", &crore_lead).0);
+    }
+
+    #[test]
+    fn audit_41_45_effective_max_output_tokens_sub_microdollar_reported_cost_and_prompt_pii() {
+        // Finding #41: round6 overflow guard + sub-microdollar reported_cost_usd floor >= 1e-6
+        assert_eq!(round6(f64::NAN), 0.0);
+        assert_eq!(round6(f64::INFINITY), 0.0);
+        assert_eq!(round6(1e20), 1e20);
+        assert!(round6(1e305).is_finite());
+
+        let paid =
+            resolve_provider_config(Some("openrouter"), Some("openai/gpt-4o-mini"), None, true);
+        let cost = calculate_actual_cost_usd(&paid, Some(10), Some(5), false, Some(1e-7), 0.05);
+        assert!(
+            (cost - 1e-6).abs() < 1e-12,
+            "positive reported_cost_usd < 5e-7 must floor to 1e-6 instead of rounding to 0.0 (got {cost})"
+        );
+
+        // Finding #45: non-Gemini effective_max_output_tokens enforces .max(64) floor
+        let oai = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+        assert_eq!(effective_max_output_tokens(&oai, 16), 64);
+        assert_eq!(effective_max_output_tokens(&oai, 0), 64);
+        assert_eq!(effective_max_output_tokens(&oai, 256), 256);
+
+        // Finding #45: build_enrichment_prompt scrubs PII across entity_name, jurisdiction,
+        // rule_triggered, and anomaly_metrics string values!
+        let lead_with_pii = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern",
+            "entity_name": "Contact officer@dept.gov.in (+91 9876543210)",
+            "jurisdiction": "District PAN ABCDE1234F",
+            "rule_triggered": "rule_email_victim@example.org",
+            "summary": "Observed pattern.",
+            "monetary_exposure_inr": 1000000.0,
+            "anomaly_metrics": {
+                "vendor_contact": "alice.secret@gmail.com",
+                "phone_note": "+91 9123456789",
+                "ratio": 0.95
+            }
+        });
+        let (_sys, user_prompt) = build_enrichment_prompt(&lead_with_pii);
+        assert!(!user_prompt.contains("officer@dept.gov.in"));
+        assert!(!user_prompt.contains("9876543210"));
+        assert!(!user_prompt.contains("ABCDE1234F"));
+        assert!(!user_prompt.contains("victim@example.org"));
+        assert!(!user_prompt.contains("alice.secret@gmail.com"));
+        assert!(!user_prompt.contains("9123456789"));
+        assert!(user_prompt.contains("0.95"));
     }
 }

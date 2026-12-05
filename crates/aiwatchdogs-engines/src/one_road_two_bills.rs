@@ -568,7 +568,10 @@ fn extract_amounts_inr(text: &str) -> Vec<f64> {
         } else {
             INR_THOUSAND
         };
-        amounts.push(((num * mult) * 100.0).round() / 100.0);
+        let inr = ((num * mult) * 100.0).round() / 100.0;
+        if inr.is_finite() && inr > 0.0 {
+            amounts.push(inr);
+        }
     }
     amounts
 }
@@ -663,6 +666,27 @@ fn exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
             }
         }
         preceding_signal = has_sig;
+    }
+    (unique_amounts.len() == 1).then(|| unique_amounts[0])
+}
+
+fn followup_exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
+    if has_actual_recovery(sentence) || MIXED_EXPOSURE_RE.is_match(sentence) {
+        return None;
+    }
+    if has_affirmative_signal(sentence, kind) {
+        return exposure_amount(sentence, kind);
+    }
+    let mut unique_amounts: Vec<f64> = Vec::new();
+    for (_, clause) in payment_clauses(sentence) {
+        if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
+            continue;
+        }
+        for amt in extract_amounts_inr(clause) {
+            if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
+                unique_amounts.push(amt);
+            }
+        }
     }
     (unique_amounts.len() == 1).then(|| unique_amounts[0])
 }
@@ -1263,6 +1287,25 @@ fn extract_agencies(text: &str) -> Vec<String> {
     seen
 }
 
+fn first_non_blank_val<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| {
+        map.get(*k).filter(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        })
+    })
+}
+
+fn non_empty_sha_lower(raw: Option<&Value>) -> Option<String> {
+    let s = raw.and_then(Value::as_str)?.trim().to_lowercase();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn parse_strict_i64(raw: Option<&Value>) -> Option<i64> {
     match raw {
         Some(Value::Number(n)) => n.as_i64(),
@@ -1608,7 +1651,7 @@ fn evaluate_window(
         };
     }
 
-    let mut obs_idx = matching_indices[0];
+    let obs_idx = matching_indices[0];
     let mut observation = &substantive_sentences[obs_idx];
     if is_flattened_audit_table(pages, page, observation.line, line_start, line_end) {
         return WindowOutcome::Unevaluable {
@@ -1617,19 +1660,23 @@ fn evaluate_window(
         };
     }
 
+    let mut followup_sentence: Option<&PageSentence> = None;
     let mut amount = exposure_amount(&observation.text, signal_kind);
-    if amount.is_none() {
+    if amount.is_none()
+        && !has_actual_recovery(&observation.text)
+        && !MIXED_EXPOSURE_RE.is_match(&observation.text)
+    {
         let next_idx = obs_idx + 1;
-        if next_idx < substantive_sentences.len()
-            && matching_indices.contains(&next_idx)
-            && substantive_sentences[next_idx].paragraph_start == observation.paragraph_start
-            && continues_observation(&observation.text, &substantive_sentences[next_idx].text)
-        {
-            if let Some(f_amt) = exposure_amount(&substantive_sentences[next_idx].text, signal_kind)
+        if next_idx < substantive_sentences.len() {
+            let next_sent = &substantive_sentences[next_idx];
+            if next_sent.paragraph_start == observation.paragraph_start
+                && !is_flattened_audit_table(pages, page, next_sent.line, line_start, line_end)
+                && continues_observation(&observation.text, &next_sent.text)
             {
-                obs_idx = next_idx;
-                observation = &substantive_sentences[obs_idx];
-                amount = Some(f_amt);
+                if let Some(f_amt) = followup_exposure_amount(&next_sent.text, signal_kind) {
+                    followup_sentence = Some(next_sent);
+                    amount = Some(f_amt);
+                }
             }
         }
     }
@@ -1641,21 +1688,27 @@ fn evaluate_window(
             }
             if let Some(f_amt) = exposure_amount(&cand.text, signal_kind) {
                 observation = cand;
+                followup_sentence = None;
                 amount = Some(f_amt);
                 break;
             }
         }
     }
 
-    let evidence = observation.text.clone();
+    let evidence = match followup_sentence {
+        Some(f) => format!("{} {}", observation.text, f.text),
+        None => observation.text.clone(),
+    };
     let mut matched_signals = Vec::new();
     for (_, clause) in payment_clauses(&evidence) {
         for (ms, me) in affirmative_signal_matches_in_clause(clause, signal_kind) {
-            let phrase = clause[ms..me]
-                .to_lowercase()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let phrase = neutral_text(
+                &clause[ms..me]
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
             if !matched_signals.contains(&phrase) {
                 matched_signals.push(phrase);
             }
@@ -1734,7 +1787,11 @@ fn evaluate_window(
     }
 
     let ref_section = if is_summary {
-        summary_reference(&page_lines, line_end, observation)
+        summary_reference(
+            &page_lines,
+            line_end,
+            followup_sentence.unwrap_or(observation),
+        )
     } else {
         para_number.clone()
     };
@@ -1826,42 +1883,52 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     );
 
     let validated_retrieval_url =
-        safe_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
+        safe_url(first_non_blank_val(ctx, &["retrieval_url", "dataset_url"]));
     let has_retrieval_url = !validated_retrieval_url.is_empty();
     let source_url = if has_retrieval_url {
         validated_retrieval_url
     } else {
         "https://cag.gov.in/en/audit-report".to_string()
     };
-    let mut landing_url = safe_url(
-        ctx.get("source_landing_page")
-            .or_else(|| ctx.get("source_url")),
-    );
+    let mut landing_url = safe_url(first_non_blank_val(
+        ctx,
+        &["source_landing_page", "source_url"],
+    ));
     if landing_url.is_empty() {
         landing_url = "https://cag.gov.in/en/audit-report".to_string();
     }
-    let expected_sha256 = ctx
-        .get("expected_sha256")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_lowercase();
-    let observed_sha256 = ctx
-        .get("observed_sha256")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_lowercase();
-    let primary_sha_mismatch = !expected_sha256.is_empty()
-        && !observed_sha256.is_empty()
-        && !expected_sha256.eq_ignore_ascii_case(&observed_sha256);
+    let expected_sha256 = non_empty_sha_lower(ctx.get("expected_sha256")).unwrap_or_default();
+    let observed_sha256 = non_empty_sha_lower(ctx.get("observed_sha256")).unwrap_or_default();
+    let secondary_expected_sha256 =
+        non_empty_sha_lower(ctx.get("secondary_expected_sha256")).unwrap_or_default();
+    let primary_rec_sha_mismatch = !expected_sha256.is_empty()
+        && records.iter().any(|rec| {
+            ["observed_sha256", "sha256"].iter().any(|k| {
+                non_empty_sha_lower(rec.get(*k))
+                    .is_some_and(|s| !expected_sha256.eq_ignore_ascii_case(&s))
+            })
+        });
+    let primary_sha_mismatch = primary_rec_sha_mismatch
+        || (!expected_sha256.is_empty()
+            && !observed_sha256.is_empty()
+            && !expected_sha256.eq_ignore_ascii_case(&observed_sha256));
+    let secondary_sha_mismatch = !secondary_expected_sha256.is_empty()
+        && ["secondary_observed_sha256", "secondary_sha256"]
+            .iter()
+            .any(|k| {
+                non_empty_sha_lower(ctx.get(*k))
+                    .is_some_and(|s| !secondary_expected_sha256.eq_ignore_ascii_case(&s))
+            });
 
     if ctx.get("digest_verified") == Some(&Value::Bool(false))
         || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
         || primary_sha_mismatch
+        || secondary_sha_mismatch
     {
         let reason = if primary_sha_mismatch {
             "primary_sha256_mismatch"
+        } else if secondary_sha_mismatch {
+            "secondary_sha256_mismatch"
         } else {
             "digest_verification_failed"
         };
@@ -1898,12 +1965,12 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         observed_sha256
     };
     let bound_sha256 = (has_retrieval_url && !sha256_str.is_empty()).then(|| sha256_str.clone());
-    let jurisdiction = ctx
-        .get("jurisdiction")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Union of India")
-        .to_string();
+    let jurisdiction = neutral_text(
+        ctx.get("jurisdiction")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Union of India"),
+    );
 
     if windows.is_empty() || !YEAR_RE.is_match(&report_year) {
         let uneval = windows.len().max(1);
@@ -1945,9 +2012,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let mut pages: BTreeMap<i64, String> = BTreeMap::new();
     for rec in records {
         if let Some(pg) = parse_strict_i64(rec.get("page")) {
-            let txt = rec
-                .get("raw_text")
-                .or_else(|| rec.get("text"))
+            let txt = first_non_blank_val(rec, &["raw_text", "text"])
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -2058,8 +2123,8 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 }
 
                 let mut metrics = Map::new();
-                metrics.insert("window_key".into(), Value::String(wl.key));
-                metrics.insert("report_cag_id".into(), Value::String(cag_id.clone()));
+                metrics.insert("window_key".into(), Value::String(neutral_text(&wl.key)));
+                metrics.insert("report_cag_id".into(), Value::String(neutral_text(&cag_id)));
                 metrics.insert("report_no".into(), Value::String(report_no.clone()));
                 metrics.insert("report_year".into(), Value::String(report_year.clone()));
                 metrics.insert("page".into(), json!(wl.page));
@@ -2402,5 +2467,127 @@ mod tests {
         assert_eq!(out.leads.len(), 20);
         assert_eq!(out.unevaluable_count, 2);
         assert_eq!(out.engine_meta.get("truncated_windows"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn audit13_null_alias_chains_preserve_page_text_and_urls() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 5,
+            "raw_text": null,
+            "text": "2.1 Road work\nAudit observed double payment of Rs. 2.00 crore for the same road."
+        }))
+        .expect("rec");
+        let mut ctx = base_ctx(5, 2);
+        ctx.insert("retrieval_url".into(), Value::Null);
+        ctx.insert(
+            "dataset_url".into(),
+            json!("https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2025/fallback.pdf"),
+        );
+        ctx.insert("source_landing_page".into(), Value::Null);
+        ctx.insert(
+            "source_url".into(),
+            json!("https://cag.gov.in/en/audit-report/details/777777"),
+        );
+        let out = run_or1(&[rec], &ctx).expect("or1 null fallback");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].source_url.as_deref(),
+            Some("https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2025/fallback.pdf")
+        );
+        assert!(out.leads[0].artifact_sha256.is_some());
+        assert_eq!(
+            out.leads[0].citations[0].extra.get("source_landing_page"),
+            Some(&json!("https://cag.gov.in/en/audit-report/details/777777"))
+        );
+    }
+
+    #[test]
+    fn audit45_followup_sentence_attributes_amount_without_repeating_signal_and_respects_table_guard(
+    ) {
+        // Two-sentence paragraph: sentence 1 states double payment without amount; sentence 2 gives amount via "This resulted in..."
+        let rec: Record = serde_json::from_value(json!({
+            "page": 14,
+            "raw_text": "4.3 Rural road duplication\nAudit observed double payment to contractors for the same rural road stretch. This resulted in an avoidable loss of Rs. 4.20 crore."
+        }))
+        .expect("rec");
+        let mut ctx = base_ctx(14, 2);
+        ctx.get_mut("one_road_two_bills")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("thresholds".into(), json!({"min_amount_inr": 1_000_000.0}));
+        let out = run_or1(&[rec], &ctx).expect("or1 followup");
+        assert_eq!(
+            out.leads.len(),
+            1,
+            "must attribute amount from follow-up sentence"
+        );
+        assert!((out.leads[0].monetary_exposure_inr - 42_000_000.0).abs() < 1.0);
+        assert_eq!(out.leads[0].severity, Severity::High);
+        assert!(
+            !out.leads[0].anomaly_metrics["matched_signals"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "matched_signals must remain populated"
+        );
+
+        // Flattened audit table follow-up line must NOT bypass is_flattened_audit_table
+        let table_rec: Record = serde_json::from_value(json!({
+            "page": 15,
+            "raw_text": "4.4 Narrative lead-in\nAudit observed double payment to contractors for road works.\nTable 1.1\nName of the Agency | Audit Observation\nThis resulted in double payment of Rs. 4.20 crore."
+        }))
+        .expect("table_rec");
+        let out_table = run_or1(&[table_rec], &base_ctx(15, 5)).expect("or1 table guard");
+        assert_eq!(out_table.leads.len(), 1);
+        assert_eq!(
+            out_table.leads[0].monetary_exposure_inr, 0.0,
+            "flattened audit table sentence must not supply exposure amount"
+        );
+    }
+
+    #[test]
+    fn audit48_extract_amounts_inr_rejects_post_multiplication_overflow() {
+        let huge = format!(
+            "Audit observed double payment of Rs. {} crore for road works.",
+            "9".repeat(305)
+        );
+        assert!(
+            extract_amounts_inr(&huge).is_empty(),
+            "post-multiplication infinity must be rejected"
+        );
+        let rec: Record = serde_json::from_value(json!({
+            "page": 18,
+            "raw_text": format!("5.1 Huge OCR glitch\n{huge}")
+        }))
+        .expect("rec");
+        let out = run_or1(&[rec], &base_ctx(18, 2)).expect("or1 overflow");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].monetary_exposure_inr, 0.0);
+        assert!(!out.leads[0].title.contains("inf"));
+    }
+
+    #[test]
+    fn audit12_registry_neutrality_lint_survives_forbidden_external_fields() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 19,
+            "raw_text": "6.1 Road contract\nAudit observed payment was billed for anti-corruption fraud monitoring works twice amounting to Rs. 3.00 crore."
+        }))
+        .expect("rec");
+        let mut ctx = base_ctx(19, 2);
+        let or1 = ctx
+            .get_mut("one_road_two_bills")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        or1.get_mut("report")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("cag_id".into(), json!("fraud-cag-999"));
+        or1.insert(
+            "windows".into(),
+            json!([{"key": "theft-window-1", "page": 19, "block_index": 0, "line_start": 0, "line_end": 2}]),
+        );
+        let res = crate::registry::run_engine("OR1", &[rec], &ctx)
+            .expect("OR1 via registry::run_engine must pass neutrality lint");
+        assert_eq!(res.leads.len(), 1);
     }
 }

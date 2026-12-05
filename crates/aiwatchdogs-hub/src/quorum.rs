@@ -84,8 +84,42 @@ pub fn is_known_verdict(verdict: &str) -> bool {
     v == "confirm" || KNOWN_DISPUTE_VERDICTS.contains(&v.as_str())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_REQUIRE_ATTRIBUTION_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestAttributionOverrideGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl TestAttributionOverrideGuard {
+    pub(crate) fn set(val: bool) -> Self {
+        let prev = TEST_REQUIRE_ATTRIBUTION_OVERRIDE.with(|c| {
+            let p = c.get();
+            c.set(Some(val));
+            p
+        });
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAttributionOverrideGuard {
+    fn drop(&mut self) {
+        TEST_REQUIRE_ATTRIBUTION_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
 /// Return `true` when strict harness/model attribution is enforced for peer reviews.
 pub fn is_attribution_required() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_REQUIRE_ATTRIBUTION_OVERRIDE.with(|c| c.get()) {
+        return override_val;
+    }
     let strict_prod = aiwatchdogs_core::safety::is_production_env()
         || aiwatchdogs_core::safety::is_strict_production_env();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_ATTRIBUTION") {

@@ -487,6 +487,16 @@ fn find_table_page_and_rows(
     fallback_nonempty
 }
 
+fn first_non_blank_val<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| {
+        map.get(*k).filter(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        })
+    })
+}
+
 fn safe_https_url(val: Option<&Value>) -> Option<String> {
     let s = val.and_then(Value::as_str)?.trim();
     if s.is_empty() {
@@ -515,10 +525,7 @@ fn pages_map(records: &[Record]) -> BTreeMap<i64, String> {
         let Some(page_num) = pg.filter(|&p| p > 0) else {
             continue;
         };
-        let raw_txt = rec
-            .get("raw_text")
-            .and_then(Value::as_str)
-            .or_else(|| rec.get("text").and_then(Value::as_str));
+        let raw_txt = first_non_blank_val(rec, &["raw_text", "text"]).and_then(Value::as_str);
         if let Some(txt) = raw_txt {
             out.insert(page_num, txt.to_string());
         }
@@ -740,7 +747,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             )),
     );
     let table_pages = spec.get("table_pages").and_then(Value::as_object);
-    let retrieval_url = safe_https_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")))
+    let retrieval_url = safe_https_url(first_non_blank_val(ctx, &["retrieval_url", "dataset_url"]))
         .unwrap_or_default();
     let landing_url =
         safe_https_url(ctx.get("source_landing_page")).unwrap_or_else(|| retrieval_url.clone());
@@ -748,6 +755,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let observed_sha = non_empty_sha_lower(ctx.get("observed_sha256"));
     let expected_sec_sha = non_empty_sha_lower(ctx.get("secondary_expected_sha256"));
     let observed_sec_sha = non_empty_sha_lower(ctx.get("secondary_observed_sha256"));
+    let secondary_ctx_sha = non_empty_sha_lower(ctx.get("secondary_sha256"));
     let official_publisher = sanitize_external_neutrality_text(
         ctx.get("official_publisher")
             .and_then(Value::as_str)
@@ -795,13 +803,27 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "P5 unevaluable: UDISE+ artifact SHA-256 verification failed.".into(),
         );
     }
-    let rec_sha = records
-        .iter()
-        .find_map(|r| non_empty_sha_lower(r.get("observed_sha256").or_else(|| r.get("sha256"))));
-    if let (Some(exp), Some(obs)) = (
-        expected_sha.as_deref(),
-        observed_sha.as_deref().or(rec_sha.as_deref()),
-    ) {
+    let mut first_rec_sha: Option<String> = None;
+    for r in records {
+        for key in ["observed_sha256", "sha256"] {
+            if let Some(sha) = non_empty_sha_lower(r.get(key)) {
+                if let Some(exp) = expected_sha.as_deref() {
+                    if exp != sha {
+                        return make_uneval(
+                            meta,
+                            Some("primary_sha256_mismatch"),
+                            "P5 unevaluable: observed UDISE+ artifact SHA-256 does not match expected_sha256."
+                                .into(),
+                        );
+                    }
+                }
+                if first_rec_sha.is_none() {
+                    first_rec_sha = Some(sha);
+                }
+            }
+        }
+    }
+    if let (Some(exp), Some(obs)) = (expected_sha.as_deref(), observed_sha.as_deref()) {
         if exp != obs {
             return make_uneval(
                 meta,
@@ -811,17 +833,38 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             );
         }
     }
-    if let (Some(exp), Some(obs)) = (expected_sec_sha.as_deref(), observed_sec_sha.as_deref()) {
-        if exp != obs {
-            return make_uneval(
-                meta,
-                Some("secondary_sha256_mismatch"),
-                "P5 unevaluable: observed secondary SHA-256 does not match secondary_expected_sha256."
-                    .into(),
-            );
+    if let Some(exp) = expected_sec_sha.as_deref() {
+        for obs in [observed_sec_sha.as_deref(), secondary_ctx_sha.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if exp != obs {
+                return make_uneval(
+                    meta,
+                    Some("secondary_sha256_mismatch"),
+                    "P5 unevaluable: observed secondary SHA-256 does not match secondary_expected_sha256."
+                        .into(),
+                );
+            }
+        }
+        if let Some(sec_recs) = ctx.get("secondary_records").and_then(Value::as_array) {
+            for sr in sec_recs.iter().filter_map(Value::as_object) {
+                for key in ["observed_sha256", "sha256"] {
+                    if let Some(obs) = non_empty_sha_lower(sr.get(key)) {
+                        if exp != obs {
+                            return make_uneval(
+                                meta,
+                                Some("secondary_sha256_mismatch"),
+                                "P5 unevaluable: observed secondary SHA-256 does not match secondary_expected_sha256."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
-    let resolved_sha = observed_sha.or(expected_sha).or(rec_sha);
+    let resolved_sha = observed_sha.or(expected_sha).or(first_rec_sha);
 
     let pages = pages_map(records);
     if pages.is_empty() || academic_year.is_empty() || state_name.is_empty() {
@@ -862,8 +905,11 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let (flagged, triggered, signal_category, rule_triggered, severity) =
         evaluate_state_metrics(&m);
+    let safe_academic_year = sanitize_external_neutrality_text(&academic_year);
+    let safe_state_name = sanitize_external_neutrality_text(&state_name);
+    let safe_state_key = sanitize_external_neutrality_text(&state_key);
     let source_locator = format!(
-        "UDISE+ {academic_year} Table 2.2 (p.{}), Table 3.3 (p.{}), Table 4.3 (p.{}), Table 5.2 (p.{})",
+        "UDISE+ {safe_academic_year} Table 2.2 (p.{}), Table 3.3 (p.{}), Table 4.3 (p.{}), Table 5.2 (p.{})",
         m.table_2_2_page, m.table_3_3_page, m.table_4_3_page, m.table_5_2_page
     );
     let gov_avg_str = match m.gov_primary_teachers_per_school_raw() {
@@ -917,31 +963,31 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let entity_label: String =
-        format!("{state_name} — School Education Dept (UDISE+ {academic_year})")
+        format!("{safe_state_name} — School Education Dept (UDISE+ {safe_academic_year})")
             .chars()
             .take(160)
             .collect();
     let title_full = match signal_category {
         "severe_concentration_and_overcrowding" => format!(
-            "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, {} students)",
+            "{safe_state_name} ({safe_academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, {} students)",
             format_int_commas(m.single_teacher_schools),
             format_int_commas(m.single_teacher_enrolments)
         ),
         "high_concentration_and_understaffing" => format!(
-            "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, gov primary avg {gov_avg_str} teachers/school)",
+            "{safe_state_name} ({safe_academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, gov primary avg {gov_avg_str} teachers/school)",
             format_int_commas(m.single_teacher_schools)
         ),
         "high_single_teacher_concentration" => format!(
-            "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% concentration)",
+            "{safe_state_name} ({safe_academic_year}): {} single-teacher schools ({share_pct:.1}% concentration)",
             format_int_commas(m.single_teacher_schools)
         ),
         "severe_single_teacher_overcrowding" => format!(
-            "{state_name} ({academic_year}): {per_teacher_1_str} students/single-teacher school across {} schools ({} pupils)",
+            "{safe_state_name} ({safe_academic_year}): {per_teacher_1_str} students/single-teacher school across {} schools ({} pupils)",
             format_int_commas(m.single_teacher_schools),
             format_int_commas(m.single_teacher_enrolments)
         ),
         _ => format!(
-            "{state_name} ({academic_year}): Government primary schools average {gov_avg_str} teachers/school across {} schools",
+            "{safe_state_name} ({safe_academic_year}): Government primary schools average {gov_avg_str} teachers/school across {} schools",
             format_int_commas(m.gov_primary_1_5_schools)
         ),
     };
@@ -952,7 +998,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         None => "n/a".to_string(),
     };
     let summary_full = format!(
-        "Official UDISE+ {academic_year} records for {state_name} show {} single-teacher schools out of {} total schools \
+        "Official UDISE+ {safe_academic_year} records for {safe_state_name} show {} single-teacher schools out of {} total schools \
          ({share_pct_2_str}%, {} enrolled students; {per_teacher_1_str} students per single-teacher school). \
          Government schools make up {:.1}% of all schools ({} of {}), with {} Government Primary (Classes I-V) schools staffed by {} teachers \
          ({gov_avg_str} teachers per school; Government overall PTR {gov_ptr_str} across {} Government pupils and {} teachers). \
@@ -1002,7 +1048,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             Value::String(source_locator.clone()),
         );
         let excerpt = format!(
-            "{state_name} | Schools={}, Enrolments={}, Single-Teacher Schools={} ({share_pct:.2}%), Single-Teacher Enrolments={} | Gov Schools={}, Gov Primary(1-5) Schools={}, Gov Primary(1-5) Teachers={} ({gov_avg_str}/school)",
+            "{safe_state_name} | Schools={}, Enrolments={}, Single-Teacher Schools={} ({share_pct:.2}%), Single-Teacher Enrolments={} | Gov Schools={}, Gov Primary(1-5) Schools={}, Gov Primary(1-5) Teachers={} ({gov_avg_str}/school)",
             format_int_commas(m.total_schools),
             format_int_commas(m.total_enrolments),
             format_int_commas(m.single_teacher_schools),
@@ -1023,9 +1069,12 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let mut metrics = Map::new();
-    metrics.insert("academic_year".into(), Value::String(academic_year.clone()));
-    metrics.insert("state_name".into(), Value::String(state_name.clone()));
-    metrics.insert("state_key".into(), Value::String(state_key));
+    metrics.insert(
+        "academic_year".into(),
+        Value::String(safe_academic_year.clone()),
+    );
+    metrics.insert("state_name".into(), Value::String(safe_state_name.clone()));
+    metrics.insert("state_key".into(), Value::String(safe_state_key));
     metrics.insert("is_ut".into(), json!(is_ut));
     metrics.insert(
         "signal_category".into(),
@@ -1111,8 +1160,8 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         summary: lead_summary,
         methodology_code: ONE_TEACHER_FIVE_GRADES_METHODOLOGY.into(),
         entity_name: entity_label,
-        jurisdiction: state_name.clone(),
-        fiscal_year: academic_year.clone(),
+        jurisdiction: safe_state_name.clone(),
+        fiscal_year: safe_academic_year.clone(),
         monetary_exposure_inr: 0.0,
         severity,
         rule_triggered: rule_triggered.into(),
@@ -1124,7 +1173,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "A portion of Table 2.2 single-teacher schools may include non-government managements in states with lower government school share.".into(),
         ],
         suggested_authority: format!(
-            "Department of School Education, {state_name}; Department of School Education & Literacy (MoE)"
+            "Department of School Education, {safe_state_name}; Department of School Education & Literacy (MoE)"
         ),
         source_url: if has_retrieval_url {
             Some(retrieval_url)
@@ -1544,5 +1593,119 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
             out_bad.engine_meta.get("reason"),
             Some(&json!("invalid_udise_metric_bounds"))
         );
+    }
+
+    #[test]
+    fn audit13_null_alias_fallback_and_full_record_and_secondary_sha_checks() {
+        let good_sha = "a".repeat(64);
+        let bad_sha = "b".repeat(64);
+
+        // 1. retrieval_url: null falls back to dataset_url, and raw_text: null falls back to text.
+        let recs_fallback: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 32,
+                "raw_text": null,
+                "text": "32\nTable 2.2: Single Teacher\nJharkhand 44378 7505425 209586 36 5 169 125 43 9827 440346\n",
+                "observed_sha256": null,
+                "sha256": good_sha
+            },
+            {
+                "page": 42,
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 35788 21261 11426 17 1484 74 223 407 479 350 67\n"
+            },
+            {
+                "page": 54,
+                "raw_text": "54\nTable 4.3: Government\nJharkhand 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 86,
+                "raw_text": "86\nTable 5.2: Government\nJharkhand 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("recs");
+        let ctx_null_url: Context = serde_json::from_value(json!({
+            "retrieval_url": null,
+            "dataset_url": "https://dashboard.udiseplus.gov.in/report2026.pdf",
+            "expected_sha256": good_sha,
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26",
+                "state_name": "Jharkhand"
+            }
+        }))
+        .expect("ctx");
+        let out_ok = run_p5(&recs_fallback, &ctx_null_url).expect("null alias fallback");
+        assert_eq!(out_ok.leads.len(), 1);
+        assert_eq!(
+            out_ok.leads[0].source_url.as_deref(),
+            Some("https://dashboard.udiseplus.gov.in/report2026.pdf")
+        );
+        assert_eq!(
+            out_ok.leads[0].artifact_sha256.as_deref(),
+            Some(good_sha.as_str())
+        );
+
+        // 2. Tampered record SHA on page > 1 with observed_sha256: null must fail closed even when ctx.observed_sha256 matches.
+        let mut recs_tampered_p2 = recs_fallback.clone();
+        recs_tampered_p2[1].insert("observed_sha256".into(), Value::Null);
+        recs_tampered_p2[1].insert("sha256".into(), json!(bad_sha));
+        let mut ctx_with_obs = ctx_null_url.clone();
+        ctx_with_obs.insert("observed_sha256".into(), json!(good_sha));
+        let out_tampered = run_p5(&recs_tampered_p2, &ctx_with_obs).expect("tampered p2");
+        assert!(out_tampered.leads.is_empty());
+        assert_eq!(out_tampered.unevaluable_count, 1);
+        assert_eq!(
+            out_tampered.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
+
+        // 3. Mismatched ctx.secondary_sha256 against secondary_expected_sha256 must fail closed.
+        let mut ctx_sec_mismatch = ctx_null_url.clone();
+        ctx_sec_mismatch.insert("secondary_expected_sha256".into(), json!(good_sha));
+        ctx_sec_mismatch.insert("secondary_sha256".into(), json!(bad_sha));
+        let out_sec = run_p5(&recs_fallback, &ctx_sec_mismatch).expect("secondary_sha256 mismatch");
+        assert!(out_sec.leads.is_empty());
+        assert_eq!(out_sec.unevaluable_count, 1);
+        assert_eq!(
+            out_sec.engine_meta.get("reason"),
+            Some(&json!("secondary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn audit12_registry_neutrality_lint_survives_forbidden_external_fields() {
+        let recs: Vec<Record> = serde_json::from_value(json!([
+            {
+                "page": 32,
+                "raw_text": "32\nTable 2.2: Single Teacher\nJharkhand 44378 7505425 209586 36 5 169 125 43 9827 440346\n"
+            },
+            {
+                "page": 42,
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 35788 21261 11426 17 1484 74 223 407 479 350 67\n"
+            },
+            {
+                "page": 54,
+                "raw_text": "54\nTable 4.3: Government\nJharkhand 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541\n"
+            },
+            {
+                "page": 86,
+                "raw_text": "86\nTable 5.2: Government\nJharkhand 4811600 41435 2220821 1349141 3569962 731469 468734\n"
+            }
+        ]))
+        .expect("recs");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://dashboard.udiseplus.gov.in/report2026.pdf",
+            "expected_sha256": "a".repeat(64),
+            "one_teacher_five_grades": {
+                "academic_year": "2025-26 Anti-Corruption Audit",
+                "state_name": "Jharkhand Fraud Monitoring Unit",
+                "state_key": "jharkhand",
+                "source_document_title": "UDISE+ Theft & Fraud Report"
+            }
+        }))
+        .expect("ctx");
+        // Note: rows match via state_key = "jharkhand", while external display strings carry BNS Sec 356 terms.
+        let res = crate::registry::run_engine("P5", &recs, &ctx)
+            .expect("P5 via registry::run_engine must pass neutrality lint");
+        assert_eq!(res.leads.len(), 1);
     }
 }

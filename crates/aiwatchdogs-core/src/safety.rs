@@ -141,6 +141,11 @@ fn is_cf_or_mn(ch: char) -> bool {
 }
 
 #[inline]
+fn is_devanagari_mn(ch: char) -> bool {
+    (0x0900..=0x097F).contains(&(ch as u32)) && is_cf_or_mn(ch)
+}
+
+#[inline]
 fn is_dropped_invisible_char(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_control() && !matches!(ch, '\n' | '\r' | '\t');
@@ -283,10 +288,10 @@ const DASH_CHARS: &[char] = &[
 fn aadhaar_candidate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        let space_dash = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015][^\S\n]{0,2})";
-        let alt_sep = r"(?:[^\S\n]{0,2}[./_][^\S\n]{0,2})";
-        let sep_3333 = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015./_][^\S\n]{0,2})";
-        let sep_66 = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015./_][^\S\n]{0,2})";
+        let space_dash = r"(?:[^\S\r\n]{1,4}|[^\S\r\n]{0,2}\r?\n[^\S\r\n]{0,2}|[^\S\r\n]{0,2}[\-\u2010-\u2015][^\S\r\n]{0,2})";
+        let alt_sep = r"(?:[^\S\r\n]{0,2}[./_][^\S\r\n]{0,2})";
+        let sep_3333 = r"(?:[^\S\r\n]{1,4}|[^\S\r\n]{0,2}\r?\n[^\S\r\n]{0,2}|[^\S\r\n]{0,2}[\-\u2010-\u2015./_][^\S\r\n]{0,2})";
+        let sep_66 = r"(?:[^\S\r\n]{1,4}|[^\S\r\n]{0,2}\r?\n[^\S\r\n]{0,2}|[^\S\r\n]{0,2}[\-\u2010-\u2015./_][^\S\r\n]{0,2})";
         let pat = format!(
             concat!(
                 "(",
@@ -333,7 +338,7 @@ fn pan_re() -> &'static Regex {
 fn pan_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(\b(?:pan|पैन)(?:\s*(?:no\.?|number|card|#))?\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{5}[0-9]{4}[A-Za-z])")
+        Regex::new(r"(?i)(\b(?:pan|पैन)(?:\s*(?:no\.?|number|card|#))?\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-Za-z]{5}[0-9]{4}[A-Za-z])")
             .expect("valid pan_context_re")
     })
 }
@@ -353,7 +358,7 @@ fn ifsc_re() -> &'static Regex {
 fn ifsc_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(\b(?:ifsc|आईएफएससी)(?:\s*(?:code|no\.?|number|#))?\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{4}0[A-Za-z0-9]{6})")
+        Regex::new(r"(?i)(\b(?:ifsc|आईएफएससी)(?:\s*(?:code|no\.?|number|#))?\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-Za-z]{4}0[A-Za-z0-9]{6})")
             .expect("valid ifsc_context_re")
     })
 }
@@ -362,7 +367,7 @@ fn bank_acct_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(?:bank\s*(?:account|acct|a/c)(?:\s*(?:no\.?|number|#))?|account\s*(?:no\.?|number|#)?|a/c\s*(?:no\.?|number|#)?|acct\s*(?:no\.?|number|#)?|sb\s*a/c|ca\s*no\.?|beneficiary\s*(?:account|a/c)|ifsc\s*[:\-\u2010-\u2015]?\s*\[?REDACTED_IFSC\]?)\s*[:#\-\u2010-\u2015]?\s*)(\d(?:[\s\-\u2010-\u2015]?\d){8,17})",
+            r"(?i)(\b(?:bank\s*(?:account|acct|a/c)(?:\s*(?:no\.?|number|#))?|account\s*(?:no\.?|number|#)?|a/c\s*(?:no\.?|number|#)?|acct\s*(?:no\.?|number|#)?|sb\s*a/c|ca\s*no\.?|beneficiary\s*(?:account|a/c)|ifsc\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*\[?REDACTED_IFSC\]?)\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)(\d(?:[\s\-\u2010-\u2015]?\d){8,17})",
         )
         .expect("valid bank_acct_context_re")
     })
@@ -387,8 +392,10 @@ fn fiscal_year_prefix_re() -> &'static Regex {
 fn currency_unit_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\A\s*(?:crore|cr\.?|lakh|lakhs|thousand|inr|rs\.?|rupees|usd|%|percent)\b")
-            .expect("valid currency_unit_suffix_re")
+        Regex::new(
+            r"(?i)\A\s*(?:(?:crore|cr\.?|lakh|lakhs|thousand|inr|rs\.?|rupees|usd|percent)\b|%)",
+        )
+        .expect("valid currency_unit_suffix_re")
     })
 }
 
@@ -416,7 +423,7 @@ fn card_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(?:credit\s*card|debit\s*card|payment\s*card|card\s*(?:no\.?|number|#)|rupay|visa|mastercard|amex)\s*[:#=\-\u2010-\u2015]?\s*)(\d(?:[\s\-\u2010-\u2015]?\d){12,18})",
+            r"(?i)(\b(?:credit\s*card|debit\s*card|payment\s*card|card\s*(?:no\.?|number|#)|rupay|visa|mastercard|amex)\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)(\d(?:[\s\-\u2010-\u2015]?\d){12,18})",
         )
         .expect("valid card_context_re")
     })
@@ -434,7 +441,7 @@ fn passport_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\bpassport(?:\s*(?:no\.?|number|id|#))?\s*(?:is\s+)?[:#=\-\u2010-\u2015]?\s*)([A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9])",
+            r"(?i)(\bpassport(?:\s*(?:no\.?|number|id|#))?\s*(?:is\s+)?(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9])",
         )
         .expect("valid passport_context_re")
     })
@@ -444,7 +451,7 @@ fn voter_epic_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(?:epic|voter(?:\s*id)?|elector(?:al)?\s*(?:photo\s*)?(?:id|card))(?:\s*(?:no\.?|number|#))?\s*(?:is\s+)?[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{3}\d{7})",
+            r"(?i)(\b(?:epic|voter(?:\s*id)?|elector(?:al)?\s*(?:photo\s*)?(?:id|card))(?:\s*(?:no\.?|number|#))?\s*(?:is\s+)?(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-Za-z]{3}\d{7})",
         )
         .expect("valid voter_epic_context_re")
     })
@@ -472,7 +479,7 @@ fn driving_licence_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(?:driving\s*licen[cs]e|dl(?:\s*(?:no\.?|number|#)))\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7})",
+            r"(?i)(\b(?:driving\s*licen[cs]e|dl(?:\s*(?:no\.?|number|#)))\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7})",
         )
         .expect("valid driving_licence_context_re")
     })
@@ -500,7 +507,7 @@ fn upi_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(?:upi|vpa)(?:\s*(?:id|handle|address))?\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32})",
+            r"(?i)(\b(?:upi|vpa)(?:\s*(?:id|handle|address))?\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*)([A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32})",
         )
         .expect("valid upi_context_re")
     })
@@ -588,7 +595,7 @@ fn phone_context_cue_re() -> &'static Regex {
 fn phone_prefix_cue_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:phone|mobile|mob|tel|telephone|cell|contact|call|helpline|whatsapp)(?:\s*(?:no\.?|number|#))?\s*[:=\-\u2010-\u2015]?\s*\z")
+        Regex::new(r"(?i)\b(?:phone|mobile|mob|tel|telephone|cell|contact|call|helpline|whatsapp)(?:\s*(?:no\.?|number|#))?\s*(?::\s*[\-\u2010-\u2015]|[:#=\-\u2010-\u2015])?\s*\z")
             .expect("valid phone_prefix_cue_re")
     })
 }
@@ -597,7 +604,7 @@ fn bare_phone_non_phone_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:(?:₹|inr|rs\.?|rupees|usd|\$|amount|value|budget|spend|crore|lakh|cost|allocated|allocation|sanctioned|outlay|expenditure|revenue|estimate|disbursed|released|grant|worth|total|sum|payable|paid|fund(?:s|ed|ing)?)(?:\s*(?:of|is|was|=|:|\-|₹|rs\.?|inr))*|\b(?:tender|order|ref(?:erence)?|contract|work|case|voucher|challan|bill|invoice|receipt|file|memo|docket|nit|ifb|po|wo|boq|gem|ocid|sanction|notification|gazette|advt|advertisement|scheme|project|grant|document|record|row|para|paragraph|item|lot|serial|sr\.?|sl\.?|batch|transaction|txn|utr|rrn|arn|crn|cin|din|tan|tin|grn)(?:\s*(?:id|no\.?|number|code|ref\.?|#))?)\s*[:=#\-\u2010-\u2015]?\s*\z",
+            r"(?i)(?:(?:₹|inr|rs\.?|rupees|usd|\$|amount|value|budget|spend|crore|lakh|cost|allocated|allocation|sanctioned|outlay|expenditure|revenue|estimate|disbursed|released|grant|worth|total|sum|payable|paid|fund(?:s|ed|ing)?)(?:\s*(?:of|is|was|=|:|\-|₹|rs\.?|inr))*|\b(?:tender|order|ref(?:erence)?|contract|work|case|voucher|challan|bill|invoice|receipt|file|memo|docket|nit|ifb|po|wo|boq|gem|ocid|sanction|notification|gazette|advt|advertisement|scheme|project|grant|document|record|row|para|paragraph|item|lot|serial|sr\.?|sl\.?|batch|transaction|txn|utr|rrn|arn|crn|cin|din|tan|tin|grn)(?:\s*(?:id|no\.?|number|code|ref\.?|#))?)\s*(?::\s*[\-\u2010-\u2015]|[:=#\-\u2010-\u2015])?\s*\z",
         )
         .expect("valid bare_phone_non_phone_prefix_re")
     })
@@ -689,11 +696,6 @@ fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
 }
 
 #[inline]
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-#[inline]
 fn is_ascii_email_local_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
 }
@@ -780,10 +782,17 @@ fn build_normalized_views(text: &str) -> NormalizedViews {
         let mut d_vstarts = Vec::with_capacity(keep_ostarts.len() + 1);
         let mut d_ostarts = Vec::with_capacity(keep_ostarts.len());
         let mut d_oends = Vec::with_capacity(keep_oends.len());
+        let mut actually_dropped = false;
+        let mut prev_non_ascii = false;
 
         for (i, ch) in keep_text.chars().enumerate() {
-            if is_dropped_invisible_char(ch) {
+            let keep_script_mark = prev_non_ascii && is_devanagari_mn(ch);
+            if is_dropped_invisible_char(ch) && !keep_script_mark {
+                actually_dropped = true;
                 continue;
+            }
+            if !keep_script_mark {
+                prev_non_ascii = !ch.is_ascii();
             }
             d_vstarts.push(d_text.len());
             d_ostarts.push(keep_ostarts[i]);
@@ -791,7 +800,7 @@ fn build_normalized_views(text: &str) -> NormalizedViews {
             d_text.push(ch);
         }
         d_vstarts.push(d_text.len());
-        Some(MappedView {
+        actually_dropped.then_some(MappedView {
             text: d_text,
             view_starts: d_vstarts,
             orig_starts: d_ostarts,
@@ -1694,7 +1703,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
         }
 
         // 5b. UPI VPAs
-        if cleaned.contains('@') || cleaned.contains('\u{ff20}') {
+        if cleaned.contains(['@', '\u{ff20}', '\u{fe6b}']) {
             let (next, upi_hit_1) = replace_spans_with_views(
                 &cleaned,
                 upi_context_re(),
@@ -1843,7 +1852,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             2,
             needs_view,
             |caps, v, _s, e| {
-                if next_char(v, e).is_some_and(is_word_char) {
+                if next_char(v, e).is_some_and(char::is_alphanumeric) {
                     return false;
                 }
                 let raw_num = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -1859,9 +1868,43 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             "[REDACTED_PHONE]",
             0,
             needs_view,
-            |_c, v, s, e| {
-                !prev_char(v, s).is_some_and(is_word_char)
-                    && !next_char(v, e).is_some_and(is_word_char)
+            |caps, v, s, e| {
+                if prev_char(v, s).is_some_and(char::is_alphanumeric)
+                    || next_char(v, e).is_some_and(char::is_alphanumeric)
+                {
+                    return false;
+                }
+                let raw = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let has_explicit_prefix = raw.starts_with('+') || raw.starts_with('(');
+                if !has_explicit_prefix {
+                    // Reject decimal fractions like 123.919876543210 or 123.09876543210
+                    if v.get(..s).is_some_and(|p| {
+                        p.ends_with('.')
+                            && p.len() >= 2
+                            && prev_char(p, p.len() - 1).is_some_and(|c| c.is_ascii_digit())
+                    }) {
+                        return false;
+                    }
+                    if prev_char(v, s) == Some('₹') {
+                        return false;
+                    }
+                    let prefix_window = slice_before_chars(v, s, 36);
+                    let has_phone_cue = phone_prefix_cue_re().is_match(prefix_window);
+                    if !has_phone_cue {
+                        // Reject bare single-dot `91.<10 digits>` decimal floats (percentages, longitudes, outlays)
+                        if raw.starts_with("91.") && raw.matches('.').count() == 1 {
+                            return false;
+                        }
+                        if bare_phone_non_phone_prefix_re().is_match(prefix_window) {
+                            return false;
+                        }
+                        let suffix = slice_after_chars(v, e, 24);
+                        if currency_unit_suffix_re().is_match(suffix) {
+                            return false;
+                        }
+                    }
+                }
+                true
             },
         );
         cleaned = next;
@@ -1873,8 +1916,8 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             1,
             needs_view,
             |caps, v, s, e| {
-                if prev_char(v, s).is_some_and(is_word_char)
-                    || next_char(v, e).is_some_and(is_word_char)
+                if prev_char(v, s).is_some_and(char::is_alphanumeric)
+                    || next_char(v, e).is_some_and(char::is_alphanumeric)
                 {
                     return false;
                 }
@@ -1935,8 +1978,8 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             0,
             needs_view,
             |caps, v, s, e| {
-                if prev_char(v, s).is_some_and(is_word_char)
-                    || next_char(v, e).is_some_and(is_word_char)
+                if prev_char(v, s).is_some_and(char::is_alphanumeric)
+                    || next_char(v, e).is_some_and(char::is_alphanumeric)
                 {
                     return false;
                 }
@@ -1968,8 +2011,8 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             0,
             needs_view,
             |caps, v, s, e| {
-                if prev_char(v, s).is_some_and(|c| is_word_char(c) || c == '₹')
-                    || next_char(v, e).is_some_and(is_word_char)
+                if prev_char(v, s).is_some_and(|c| c.is_alphanumeric() || c == '₹')
+                    || next_char(v, e).is_some_and(char::is_alphanumeric)
                 {
                     return false;
                 }
@@ -2031,18 +2074,16 @@ pub fn scrub_pii_with_tags(text: &str) -> (String, Vec<String>) {
         text.to_string()
     };
 
-    let (mut cleaned, mut redactions, mut kept_table_numbers) = scrub_pii_once(&initial);
-    if !kept_table_numbers || cleaned == initial {
+    let (mut cleaned, mut redactions, _kept_table_numbers) = scrub_pii_once(&initial);
+    if cleaned == initial {
         return (cleaned, redactions);
     }
 
-    // Fixed-point loop guarantees idempotency: scrub_pii(&scrub_pii(s)) == scrub_pii(s).
+    // Fixed-point loop guarantees idempotency: scrub_pii(&scrub_pii(s)) == scrub_pii(s),
+    // catching tokens newly exposed by earlier redactions (e.g., bank account + PAN/IFSC)
+    // as well as tabular-number boundary shifts.
     for _ in 0..16 {
-        if !kept_table_numbers {
-            break;
-        }
-        let (again, more, kept) = scrub_pii_once(&cleaned);
-        kept_table_numbers = kept;
+        let (again, more, _kept) = scrub_pii_once(&cleaned);
         for tag in more {
             record_redaction(&mut redactions, &tag);
         }
@@ -2325,10 +2366,21 @@ fn value_to_pii_scalar(val: &Value) -> Option<String> {
 
 fn normalize_sensitive_key(key: &str) -> String {
     let clean = normalize_pii_scalar_str(key);
-    let mut out = String::with_capacity(clean.len());
+    let chars: Vec<char> = clean.chars().collect();
+    let mut out = String::with_capacity(clean.len() + 4);
     let mut prev_sep = true;
-    for ch in clean.chars() {
+    for (i, &ch) in chars.iter().enumerate() {
         if ch.is_ascii_alphanumeric() {
+            if !prev_sep && ch.is_ascii_uppercase() && i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+                if prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower)
+                {
+                    out.push('_');
+                }
+            }
             out.push(ch.to_ascii_lowercase());
             prev_sep = false;
         } else if !prev_sep {
@@ -2575,8 +2627,8 @@ fn scrub_sensitive_string_substrings(
                 1,
                 needs_view,
                 |caps, v, s, e| {
-                    if prev_char(v, s).is_some_and(is_word_char)
-                        || next_char(v, e).is_some_and(is_word_char)
+                    if prev_char(v, s).is_some_and(char::is_alphanumeric)
+                        || next_char(v, e).is_some_and(char::is_alphanumeric)
                     {
                         return false;
                     }
@@ -2913,7 +2965,7 @@ fn neutral_statutory_exemptions_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:prevention\s+of\s+corruption(?:\s+\(amendment\))?\s+act(?:,?\s*\d{4})?|serious\s+fraud\s+investigation\s+office|anti[\s\-]+corruption\s+(?:bureau|branch|wing|unit|cell|commission|department|directorate|vigilance|ombudsman)|central\s+vigilance\s+commission|economic\s+offences?\s+wing|vigilance\s+and\s+anti[\s\-]+corruption(?:\s+(?:bureau|directorate))?|directorate\s+of\s+vigilance\s+and\s+anti[\s\-]+corruption|special\s+court\s+for\s+(?:prevention\s+of\s+)?corruption|state\s+anti[\s\-]+corruption\s+bureau|fraud\s+risk\s+management|anti[\s\-]+fraud\s+(?:cell|unit|wing|policy|guidelines|framework|mechanism)|anti[\s\-]+theft)\b",
+            r"(?i)\b(?:prevention\s+of\s+corruption(?:\s+\(amendment\))?\s+act(?:,?\s*\d{4})?|serious\s+fraud\s+investigation\s+office|anti[\s\-\u2010-\u2015]+corruption\s+(?:bureau|branch|wing|unit|cell|commission|department|directorate|vigilance|ombudsman)|central\s+vigilance\s+commission|economic\s+offences?\s+wing|vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption(?:\s+(?:bureau|directorate))?|directorate\s+of\s+vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption|special\s+court\s+for\s+(?:prevention\s+of\s+)?corruption|state\s+anti[\s\-\u2010-\u2015]+corruption\s+bureau|fraud\s+risk\s+management|anti[\s\-\u2010-\u2015]+fraud\s+(?:cell|unit|wing|policy|guidelines|framework|mechanism)|anti[\s\-\u2010-\u2015]+theft)\b",
         )
         .expect("valid neutral_statutory_exemptions_re")
     })
@@ -3092,40 +3144,73 @@ fn collapse_intraword_punct_splits(s: &str) -> String {
     out
 }
 
-/// Extract collapsed runs of `>= 4` single ASCII letters separated by single spaces
-/// (e.g., `"s c a m"`, `"f r a u d"`, `"a s c a m"`), returning `(byte_start, byte_end, word)`.
-fn spaced_single_letter_runs(view: &str) -> Vec<(usize, usize, String)> {
+fn collect_single_letter_runs(
+    view: &str,
+    chars: &[(usize, char)],
+    allow_punct: bool,
+    out: &mut Vec<(usize, usize, String)>,
+) {
     let bytes = view.as_bytes();
-    let mut out = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic()
-            && (i == 0 || !bytes[i - 1].is_ascii_alphabetic())
-            && (i + 1 == bytes.len() || !bytes[i + 1].is_ascii_alphabetic())
+    while i < chars.len() {
+        if chars[i].1.is_ascii_alphabetic()
+            && (i == 0 || !chars[i - 1].1.is_ascii_alphabetic())
+            && (i + 1 == chars.len() || !chars[i + 1].1.is_ascii_alphabetic())
         {
-            let mut starts = vec![i];
-            let mut j = i;
-            while j + 2 < bytes.len()
-                && bytes[j + 1] == b' '
-                && bytes[j + 2].is_ascii_alphabetic()
-                && (j + 3 == bytes.len() || !bytes[j + 3].is_ascii_alphabetic())
-            {
-                j += 2;
-                starts.push(j);
+            let mut starts = vec![chars[i].0];
+            let mut cur = i;
+            loop {
+                let mut k = cur + 1;
+                while k < chars.len()
+                    && (chars[k].1.is_whitespace()
+                        || (allow_punct && is_intraword_split_punct(chars[k].1)))
+                {
+                    k += 1;
+                }
+                if k > cur + 1
+                    && k < chars.len()
+                    && chars[k].1.is_ascii_alphabetic()
+                    && (k + 1 == chars.len() || !chars[k + 1].1.is_ascii_alphabetic())
+                {
+                    starts.push(chars[k].0);
+                    cur = k;
+                } else {
+                    break;
+                }
             }
             if starts.len() >= 4 {
                 let word: String = starts.iter().map(|&p| bytes[p] as char).collect();
-                let run_end = starts[starts.len() - 1] + 1;
-                out.push((starts[0], run_end, word.clone()));
-                if starts.len() >= 5 && matches!(bytes[starts[0]], b'a' | b'A' | b'i' | b'I') {
-                    out.push((starts[1], run_end, word[1..].to_string()));
+                let last_end = starts[starts.len() - 1] + 1;
+                out.push((starts[0], last_end, word.clone()));
+                let lead_ai = matches!(bytes[starts[0]], b'a' | b'A' | b'i' | b'I');
+                let trail_ai = matches!(bytes[starts[starts.len() - 1]], b'a' | b'A' | b'i' | b'I');
+                if starts.len() >= 5 && lead_ai {
+                    out.push((starts[1], last_end, word[1..].to_string()));
+                }
+                if starts.len() >= 5 && trail_ai {
+                    let prev_end = starts[starts.len() - 2] + 1;
+                    out.push((starts[0], prev_end, word[..word.len() - 1].to_string()));
+                }
+                if starts.len() >= 6 && lead_ai && trail_ai {
+                    let prev_end = starts[starts.len() - 2] + 1;
+                    out.push((starts[1], prev_end, word[1..word.len() - 1].to_string()));
                 }
             }
-            i = starts[starts.len() - 1] + 1;
+            i = cur + 1;
         } else {
             i += 1;
         }
     }
+}
+
+/// Extract collapsed runs of `>= 4` single ASCII letters separated by whitespace or spaced
+/// split punctuation (e.g., `"s  c  a  m"`, `"s\tc\ta\tm"`, `"f - r - a - u - d"`,
+/// `"s . c . a . m"`, `"s c a m a lot"`), returning `(byte_start, byte_end, word)`.
+fn spaced_single_letter_runs(view: &str) -> Vec<(usize, usize, String)> {
+    let chars: Vec<(usize, char)> = view.char_indices().collect();
+    let mut out = Vec::new();
+    collect_single_letter_runs(view, &chars, false, &mut out);
+    collect_single_letter_runs(view, &chars, true, &mut out);
     out
 }
 
@@ -4666,5 +4751,185 @@ mod tests {
         clear_crypto_env();
         assert!(verify_token_digest(token, &legacy_sha));
         assert!(!token_digest_needs_rehash(&legacy_sha, token));
+    }
+
+    #[test]
+    fn audit01_to_05_and_11_to_14_safety_regressions() {
+        // #1: Small Commercial At U+FE6B in UPI VPAs
+        for raw in [
+            "Pay rahul.sharma\u{fe6b}okhdfcbank",
+            "UPI ID: alice\u{fe6b}custombank",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(raw);
+            assert!(out.contains("[REDACTED_UPI]"), "raw={raw:?} -> {out:?}");
+            assert!(tags.contains(&"upi".to_string()), "tags={tags:?}");
+            assert_eq!(scrub_pii(&out), out);
+        }
+
+        // #2: Fixed-point pass exposes PAN/IFSC concatenated right after bank account and ensures idempotency
+        let (pan_concat, pan_tags) = scrub_pii_with_tags("Account: 123456789012ABCDE1234F");
+        assert_eq!(pan_concat, "Account: [REDACTED_BANK_ACCOUNT][REDACTED_PAN]");
+        assert!(pan_tags.contains(&"bank_account".to_string()));
+        assert!(pan_tags.contains(&"pan".to_string()));
+        assert_eq!(scrub_pii(&pan_concat), pan_concat);
+
+        let (ifsc_concat, ifsc_tags) = scrub_pii_with_tags("Account: 123456789012SBIN0001234");
+        assert_eq!(
+            ifsc_concat,
+            "Account: [REDACTED_BANK_ACCOUNT][REDACTED_IFSC]"
+        );
+        assert!(ifsc_tags.contains(&"bank_account".to_string()));
+        assert!(ifsc_tags.contains(&"ifsc".to_string()));
+        assert_eq!(scrub_pii(&ifsc_concat), ifsc_concat);
+
+        // #3: phone_prefixed_re preserves decimal floats, percentages, NE India longitudes, and financial/doc IDs
+        for safe in [
+            "Execution rate: 91.6666666667%",
+            "Guwahati longitude 91.7362345678",
+            "Outlay ₹ 91.7500000001 crore",
+            "Allocated INR 919876543210",
+            "Tender ID: 09876543210",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(safe);
+            assert_eq!(out, safe, "over-redacted {safe:?} -> {out:?} ({tags:?})");
+            assert!(tags.is_empty());
+        }
+        // Genuine prefixed phones with cue or explicit prefix/+91/multi-dot are still redacted
+        for phone in [
+            "Phone: 91.9876543210",
+            "+91.9876543210",
+            "91.98765.43210",
+            "+91-9876543210",
+            "Call 09876543210",
+        ] {
+            let out = scrub_pii(phone);
+            assert!(
+                out.contains("[REDACTED_PHONE]"),
+                "missed {phone:?} -> {out:?}"
+            );
+        }
+
+        // #4: underscore is not a phone boundary blocker
+        for raw in [
+            "phone_9876543210_alt",
+            "rahul_+919876543210",
+            "+91-9876543210_work",
+            "user_9876543210",
+            "record_011-23456789",
+        ] {
+            let out = scrub_pii(raw);
+            assert!(
+                out.contains("[REDACTED_PHONE]"),
+                "missed {raw:?} -> {out:?}"
+            );
+            assert!(!out.contains("9876543210") && !out.contains("23456789"));
+        }
+        let agent_scrub = crate::coding_agents::normalize_coding_agent("custom_agent_9876543210");
+        assert!(
+            agent_scrub.contains("[REDACTED_PHONE]"),
+            "got {agent_scrub:?}"
+        );
+        assert!(!agent_scrub.contains("9876543210"));
+
+        // #5: Aadhaar across CRLF and whitespace-around-newline line breaks
+        for raw in [
+            "2345\r\n6789\r\n0124",
+            "2345 \n6789 \n0124",
+            "2345\n 6789\n 0124",
+            "2345 \r\n 6789 \r\n 0124",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(raw);
+            assert_eq!(
+                out, "[REDACTED_AADHAAR]",
+                "missed Aadhaar {raw:?} -> {out:?}"
+            );
+            assert!(tags.contains(&"aadhaar".to_string()));
+        }
+
+        // #11: '=' in bank_acct_context_re and Indian standard ':-' label separator across contextual PII regexes
+        for (raw, expected) in [
+            ("Bank Account = 001234567890", "[REDACTED_BANK_ACCOUNT]"),
+            ("A/C = 123456789012", "[REDACTED_BANK_ACCOUNT]"),
+            ("Account No :- 001234567890", "[REDACTED_BANK_ACCOUNT]"),
+            ("Passport No :- A1234567", "[REDACTED_PASSPORT]"),
+            ("PAN :- abcde1234f", "[REDACTED_PAN]"),
+            ("IFSC :- sbin0001234", "[REDACTED_IFSC]"),
+            ("UPI ID :- alice@custombank", "[REDACTED_UPI]"),
+            ("Mobile No :- 9876500000", "[REDACTED_PHONE]"),
+        ] {
+            let out = scrub_pii(raw);
+            assert!(
+                out.contains(expected),
+                "#11 missed {raw:?} -> {out:?} (expected {expected})"
+            );
+        }
+
+        // #12: Hindi पैन (and आईएफएससी) cues preserved in views.dropped despite Devanagari Mn marks
+        let (hi_pan, hi_pan_tags) = scrub_pii_with_tags("पैन: abcde\u{200b}1234f");
+        assert_eq!(hi_pan, "पैन: [REDACTED_PAN]");
+        assert!(hi_pan_tags.contains(&"pan".to_string()));
+
+        let (hi_ifsc, hi_ifsc_tags) = scrub_pii_with_tags("आईएफएससी: sbin\u{200b}0001234");
+        assert_eq!(hi_ifsc, "आईएफएससी: [REDACTED_IFSC]");
+        assert!(hi_ifsc_tags.contains(&"ifsc".to_string()));
+
+        // Adversarial Devanagari Mn injected inside an ASCII PAN is still dropped and redacted
+        let (adv_pan, _) = scrub_pii_with_tags("पैन: abcde\u{0948}1234f");
+        assert_eq!(adv_pan, "पैन: [REDACTED_PAN]");
+
+        // #13: camelCase sensitive JSON keys in scrub_pii_in_value
+        let camel = serde_json::json!({
+            "bankAccount": "001234567890",
+            "passportNumber": "A1234567",
+            "panNumber": "abcde1234f",
+            "upiId": "alice@custombank",
+            "phoneNumber": "9876500000",
+            "userUPIId": "bob@custombank",
+            "PANNumber": "abcde1234f"
+        });
+        let (clean_camel, changed) = scrub_pii_in_value(&camel);
+        assert!(changed);
+        assert_eq!(clean_camel["bankAccount"], "[REDACTED_BANK_ACCOUNT]");
+        assert_eq!(clean_camel["passportNumber"], "[REDACTED_PASSPORT]");
+        assert_eq!(clean_camel["panNumber"], "[REDACTED_PAN]");
+        assert_eq!(clean_camel["upiId"], "[REDACTED_UPI]");
+        assert_eq!(clean_camel["phoneNumber"], "[REDACTED_PHONE]");
+        assert_eq!(clean_camel["userUPIId"], "[REDACTED_UPI]");
+        assert_eq!(clean_camel["PANNumber"], "[REDACTED_PAN]");
+
+        // #14: neutrality linter catches multi-space/tab/newline/spaced-punct/trailing-a runs
+        // AND exempts statutory names with Unicode dashes (en-dash, Unicode hyphen)
+        for obfuscated in [
+            "s  c  a  m",
+            "s\tc\ta\tm",
+            "s\nc\na\nm",
+            "f - r - a - u - d",
+            "s . c . a . m",
+            "s c a m a lot",
+            "a s c a m a lot",
+            "e.g. s c a m",
+        ] {
+            let hits = scan_forbidden_terms(obfuscated);
+            assert!(!hits.is_empty(), "#14 missed obfuscated {obfuscated:?}");
+            let sanitized = sanitize_external_neutrality_text(obfuscated);
+            assert!(
+                scan_forbidden_terms(&sanitized).is_empty(),
+                "#14 sanitizer failed on {obfuscated:?} -> {sanitized:?}"
+            );
+        }
+        for statutory_dash in [
+            "Complaint forwarded to the Anti\u{2013}Corruption Bureau",
+            "Referred to Anti\u{2010}Corruption Bureau for inquiry",
+            "Directorate of Vigilance and Anti\u{2014}Corruption report",
+        ] {
+            assert!(
+                scan_forbidden_terms(statutory_dash).is_empty(),
+                "#14 false positive on {statutory_dash:?}"
+            );
+            assert_eq!(
+                sanitize_external_neutrality_text(statutory_dash),
+                statutory_dash
+            );
+        }
     }
 }

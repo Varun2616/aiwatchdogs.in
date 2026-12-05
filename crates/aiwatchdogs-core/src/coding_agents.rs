@@ -58,7 +58,26 @@ fn canonical_agent_name(key: &str) -> Option<&'static str> {
 
 fn safe_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^\w .+()/-]").expect("valid safe_re"))
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_ .+()/-]").expect("valid safe_re"))
+}
+
+fn invisible_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Mn}]+").expect("valid invisible_re"))
+}
+
+fn strip_invisible(raw: &str) -> String {
+    let ws_norm: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    invisible_re().replace_all(&ws_norm, "").into_owned()
 }
 
 fn redaction_token_re() -> &'static Regex {
@@ -83,7 +102,12 @@ fn ws_re() -> &'static Regex {
 
 fn canonical_key(raw: &str) -> String {
     let nfkc: String = raw.nfkc().collect();
-    let lower = nfkc.to_lowercase();
+    let stripped = strip_invisible(&nfkc);
+    let folded: String = stripped
+        .chars()
+        .map(crowdsourcecompute::quorum::fold_confusable_char)
+        .collect();
+    let lower = folded.to_lowercase();
     let trimmed = lower.trim_matches(EDGE_PUNCT);
     sep_collapse_re()
         .replace_all(trimmed, " ")
@@ -165,7 +189,8 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
 /// pass) so obfuscated emails, phones, Aadhaar, and PANs can never reassemble after stripping.
 pub fn normalize_coding_agent(raw: &str) -> String {
     let nfkc: String = raw.nfkc().collect();
-    let trimmed: String = nfkc.trim().chars().take(256).collect();
+    let stripped = strip_invisible(&nfkc);
+    let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -206,7 +231,8 @@ pub fn normalize_coding_agent(raw: &str) -> String {
 /// and after character stripping, short (`<= 60` chars), and strictly idempotent.
 pub fn normalize_coding_agent_model(raw: &str) -> String {
     let nfkc: String = raw.nfkc().collect();
-    let trimmed: String = nfkc.trim().chars().take(256).collect();
+    let stripped = strip_invisible(&nfkc);
+    let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -561,5 +587,30 @@ mod tests {
                 "model not idempotent: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn audit17_homoglyph_and_invisible_join_control_normalized_and_rejected() {
+        assert_eq!(normalize_coding_agent("unknown\u{200d}"), "");
+        assert_eq!(normalize_coding_agent("unkn\u{043e}wn"), "");
+        assert_eq!(normalize_coding_agent("Cl\u{0430}ude Code"), "Claude Code");
+        assert_eq!(normalize_coding_agent("Claude\u{034f} Code"), "Claude Code");
+        assert_eq!(normalize_coding_agent("Claude\u{fe0f} Code"), "Claude Code");
+        assert_eq!(normalize_coding_agent_model("unknown\u{200d}"), "");
+        assert_eq!(normalize_coding_agent_model("n\u{043e}ne"), "");
+
+        // Non-alias custom names drop non-ASCII homoglyphs & invisible marks cleanly and stay idempotent
+        let custom = normalize_coding_agent("My\u{200d}Agent\u{034f} \u{0430}1");
+        assert!(custom.is_ascii(), "got {custom:?}");
+        assert_eq!(normalize_coding_agent(&custom), custom);
+
+        // Homoglyph Claude Code still resolves its scoped model env vars
+        let claude_env = |key: &str| -> Option<String> {
+            (key == "ANTHROPIC_MODEL").then(|| "claude-sonnet-4".to_string())
+        };
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Cl\u{0430}ude Code"), "", claude_env),
+            "claude-sonnet-4"
+        );
     }
 }

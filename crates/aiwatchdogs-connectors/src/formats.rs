@@ -55,7 +55,11 @@ const MAX_XLSX_AWARDS_PER_OCID: usize = 64;
 /// Maximum cumulative map entries across XLSX `tenders`+`awards` auto-join.
 const MAX_XLSX_JOIN_TOTAL_ENTRIES: usize = 2_000_000;
 /// Maximum cumulative stream decompression budget (bytes) across all pages in pure-Rust `lopdf`.
-const MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum cumulative bytes decompressed from PDF XMP `/Metadata` streams during PII inspection.
+const MAX_PDF_METADATA_STREAM_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum consecutive single-cell banner/title rows buffered before committing a single-column XLSX header.
+const MAX_XLSX_BANNER_LOOKAHEAD: usize = 10;
 /// Maximum DOM traversal depth for iterative HTML walkers.
 const MAX_HTML_DOM_DEPTH: usize = 256;
 /// Maximum DOM nodes visited in a single HTML walk / table extraction pass.
@@ -856,11 +860,6 @@ pub(crate) fn parse_csv_bytes_with_opts(
                 "CSV parse error at row {row_idx} in {source_ref}: {e}"
             ))
         })?;
-        if records.len() >= max_parse_rows {
-            return Err(ConnectorError::RowLimitExceeded(format!(
-                "CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
-            )));
-        }
 
         let mut cleaned_row = Map::new();
         let mut has_non_empty_val = false;
@@ -876,6 +875,11 @@ pub(crate) fn parse_csv_bytes_with_opts(
         }
         if !has_non_empty_val {
             continue;
+        }
+        if records.len() >= max_parse_rows {
+            return Err(ConnectorError::RowLimitExceeded(format!(
+                "CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
+            )));
         }
         if assume_currency_inr {
             cleaned_row
@@ -917,7 +921,7 @@ fn contains_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> bool {
     })
 }
 
-fn decode_utf16_le(bytes: &[u8]) -> String {
+pub(crate) fn decode_utf16_le(bytes: &[u8]) -> String {
     let (chunks, _) = bytes.as_chunks::<2>();
     let u16s: Vec<u16> = chunks
         .iter()
@@ -926,7 +930,7 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&u16s)
 }
 
-fn decode_utf16_be(bytes: &[u8]) -> String {
+pub(crate) fn decode_utf16_be(bytes: &[u8]) -> String {
     let (chunks, _) = bytes.as_chunks::<2>();
     let u16s: Vec<u16> = chunks
         .iter()
@@ -1267,17 +1271,25 @@ fn is_builtin_excel_date_fmt_id(id: u32) -> bool {
 }
 
 fn is_excel_date_format_code(code: &str) -> bool {
-    // Strip quoted literals ("..."), backslash-escaped chars, and bracketed color/locale tags ([...])
+    // Evaluate section 0 (positive values, which Excel serial dates always use).
+    // Strip quoted literals ("..."), backslash escapes (\x), width padding (_x),
+    // repeat fill (*x), and bracketed color/locale/condition tags ([...]), replacing
+    // each stripped construct with a non-separator token boundary (\x1f).
     let mut cleaned = String::with_capacity(code.len());
     let chars: Vec<char> = code.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '\\' {
+        if ch == ';' {
+            break;
+        }
+        if matches!(ch, '\\' | '_' | '*') {
+            cleaned.push('\x1f');
             i += 2;
             continue;
         }
         if ch == '"' {
+            cleaned.push('\x1f');
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 i += 1;
@@ -1286,6 +1298,7 @@ fn is_excel_date_format_code(code: &str) -> bool {
             continue;
         }
         if ch == '[' {
+            cleaned.push('\x1f');
             i += 1;
             while i < chars.len() && chars[i] != ']' {
                 i += 1;
@@ -1297,15 +1310,62 @@ fn is_excel_date_format_code(code: &str) -> bool {
         i += 1;
     }
 
-    // Look for genuine calendar date tokens (y or d, or m paired with date separators/y/d)
-    let has_y = cleaned.contains('y');
-    let has_d = cleaned.contains('d');
-    if has_y || has_d {
-        return true;
+    if cleaned.contains("general")
+        || cleaned.contains('#')
+        || cleaned.contains('?')
+        || cleaned.contains('@')
+    {
+        return false;
     }
-    // Month-only date format without y/d is rare, e.g. "mmm-yy" already has 'y'.
-    // Time-only formats like "h:mm:ss" have no 'y' or 'd' and return false.
-    false
+
+    // Reject numeric '0' placeholders except fractional seconds immediately after ":s." / ":ss.".
+    let bytes = cleaned.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'0' {
+            let mut j = idx;
+            while j > 0 && bytes[j - 1] == b'0' {
+                j -= 1;
+            }
+            let is_frac_sec = j >= 3
+                && bytes[j - 1] == b'.'
+                && bytes[j - 2] == b's'
+                && (bytes[j - 3] == b':'
+                    || (j >= 4 && bytes[j - 3] == b's' && bytes[j - 4] == b':'));
+            if !is_frac_sec {
+                return false;
+            }
+        }
+    }
+
+    // Remove AM/PM and A/P markers so their '/' does not act as a date separator.
+    let without_ampm = cleaned.replace("am/pm", "\x1f").replace("a/p", "\x1f");
+    let has_date_sep = without_ampm
+        .chars()
+        .any(|c| matches!(c, '/' | '-' | '.' | ' ' | ','));
+
+    let mut has_year = false;
+    let mut has_compact_date = false;
+    let mut has_multi_d = false;
+    let mut has_single_d = false;
+    let mut has_month = false;
+
+    for tok in without_ampm.split(|c: char| !c.is_ascii_alphabetic()) {
+        if tok.is_empty() {
+            continue;
+        }
+        match tok {
+            "yy" | "yyyy" => has_year = true,
+            "yyyymmdd" | "ddmmyyyy" | "mmddyyyy" | "yymmdd" | "ddmmyy" | "mmddyy" | "yyyymm" => {
+                has_compact_date = true;
+            }
+            "dd" | "ddd" | "dddd" => has_multi_d = true,
+            "d" => has_single_d = true,
+            "m" | "mm" | "mmm" | "mmmm" | "mmmmm" => has_month = true,
+            _ => {}
+        }
+    }
+
+    has_year || has_compact_date || has_multi_d || (has_single_d && (has_month || has_date_sep))
 }
 
 fn parse_xlsx_styles(
@@ -1320,7 +1380,12 @@ fn parse_xlsx_styles(
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let (e, is_empty) = match ev {
+                    Event::Start(e) => (e, false),
+                    Event::Empty(e) => (e, true),
+                    _ => unreachable!(),
+                };
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
                 if name == b"numFmt" {
@@ -1349,7 +1414,9 @@ fn parse_xlsx_styles(
                         custom_fmts.insert(id, code);
                     }
                 } else if name == b"cellXfs" {
-                    in_cell_xfs = true;
+                    if !is_empty {
+                        in_cell_xfs = true;
+                    }
                 } else if in_cell_xfs && name == b"xf" {
                     let mut fmt_id: u32 = 0;
                     let mut apply_num_fmt = true;
@@ -1454,7 +1521,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
 
     let mut reader = XmlReader::from_str(&xml_str);
     let mut headers_by_col: BTreeMap<usize, String> = BTreeMap::new();
-    let mut pending_single_banner: Option<(usize, String)> = None;
+    let mut pending_single_rows: Vec<(usize, String, Option<usize>)> = Vec::new();
     let mut records: Vec<Map<String, Value>> = Vec::new();
 
     let mut in_row = false;
@@ -1738,13 +1805,10 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                         .collect();
                     if headers_by_col.is_empty() {
                         if !non_empty.is_empty() {
-                            if non_empty.len() == 1 && pending_single_banner.is_none() {
-                                // Hold a single-cell first row (often a sheet title banner in A1)
-                                // until we inspect the next non-empty row.
-                                pending_single_banner = Some(non_empty[0].clone());
-                            } else if non_empty.len() >= 2 {
-                                // Multi-column header row supersedes any single-cell title banner.
-                                pending_single_banner = None;
+                            if non_empty.len() >= 2 {
+                                // Multi-column header row supersedes any buffered single-cell
+                                // title/subtitle banner rows.
+                                pending_single_rows.clear();
                                 let raw_names: Vec<String> =
                                     non_empty.iter().map(|(_, h)| h.clone()).collect();
                                 let deduped = deduplicate_headers(&raw_names);
@@ -1753,66 +1817,73 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                                     .zip(deduped)
                                     .map(|((col, _), h)| (col, h))
                                     .collect();
-                            } else if let Some((bcol, bhdr)) = pending_single_banner.take() {
-                                // Genuine single-column sheet: promote prior row as header and
-                                // emit the current row as data row 1.
-                                headers_by_col.insert(bcol, bhdr);
-                                if records.len() >= max_parse_rows {
-                                    return Err(ConnectorError::RowLimitExceeded(format!(
-                                        "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
-                                    )));
-                                }
-                                let mut rec = Map::new();
-                                let mut any_val = false;
-                                for (col_idx, hdr) in &headers_by_col {
-                                    let val = row_vals.get(col_idx).cloned().unwrap_or_default();
-                                    if !val.is_empty() {
-                                        any_val = true;
+                            } else if pending_single_rows.len() < MAX_XLSX_BANNER_LOOKAHEAD {
+                                // Buffer consecutive single-cell rows (e.g. Ministry title,
+                                // table subtitle, unit notes) until a multi-column header arrives
+                                // or lookahead is exhausted.
+                                let (col, val) = non_empty.into_iter().next().unwrap();
+                                pending_single_rows.push((col, val, excel_row_num));
+                            } else {
+                                // Bounded lookahead exhausted with only single-cell rows:
+                                // promote the first buffered row as a single-column header and
+                                // flush the remaining buffered rows plus the current row.
+                                let (cur_col, cur_val) = non_empty.into_iter().next().unwrap();
+                                pending_single_rows.push((cur_col, cur_val, excel_row_num));
+                                let mut drained = pending_single_rows.drain(..);
+                                if let Some((bcol, bhdr, _)) = drained.next() {
+                                    headers_by_col.insert(bcol, bhdr.clone());
+                                    for (rcol, rval, rnum) in drained {
+                                        if rcol != bcol || rval.is_empty() {
+                                            continue;
+                                        }
+                                        if records.len() >= max_parse_rows {
+                                            return Err(ConnectorError::RowLimitExceeded(format!(
+                                                "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
+                                            )));
+                                        }
+                                        *materialized_bytes = materialized_bytes
+                                            .saturating_add(bhdr.len())
+                                            .saturating_add(rval.len());
+                                        if *materialized_bytes > max_materialized_bytes {
+                                            return Err(ConnectorError::SizeLimitExceeded(format!(
+                                                "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                                            )));
+                                        }
+                                        let mut rec = Map::new();
+                                        rec.insert(bhdr.clone(), Value::String(rval));
+                                        let row_num = rnum.unwrap_or(records.len() + 2);
+                                        rec.insert(
+                                            "source_row_index".into(),
+                                            Value::Number((row_num as u64).into()),
+                                        );
+                                        records.push(rec);
                                     }
-                                    *materialized_bytes = materialized_bytes
-                                        .saturating_add(hdr.len())
-                                        .saturating_add(val.len());
-                                    if *materialized_bytes > max_materialized_bytes {
-                                        return Err(ConnectorError::SizeLimitExceeded(format!(
-                                            "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
-                                        )));
-                                    }
-                                    rec.insert(hdr.clone(), Value::String(val));
-                                }
-                                if any_val {
-                                    let row_num = excel_row_num.unwrap_or(records.len() + 2);
-                                    rec.insert(
-                                        "source_row_index".into(),
-                                        Value::Number((row_num as u64).into()),
-                                    );
-                                    records.push(rec);
                                 }
                             }
                         }
                     } else {
-                        if records.len() >= max_parse_rows {
-                            return Err(ConnectorError::RowLimitExceeded(format!(
-                                "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
-                            )));
-                        }
-                        let mut rec = Map::new();
-                        let mut any_val = false;
-                        for (col_idx, hdr) in &headers_by_col {
-                            let val = row_vals.get(col_idx).cloned().unwrap_or_default();
-                            if !val.is_empty() {
-                                any_val = true;
-                            }
-                            *materialized_bytes = materialized_bytes
-                                .saturating_add(hdr.len())
-                                .saturating_add(val.len());
-                            if *materialized_bytes > max_materialized_bytes {
-                                return Err(ConnectorError::SizeLimitExceeded(format!(
-                                    "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                        let any_val = headers_by_col
+                            .keys()
+                            .any(|col_idx| row_vals.get(col_idx).is_some_and(|v| !v.is_empty()));
+                        if any_val {
+                            if records.len() >= max_parse_rows {
+                                return Err(ConnectorError::RowLimitExceeded(format!(
+                                    "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
                                 )));
                             }
-                            rec.insert(hdr.clone(), Value::String(val));
-                        }
-                        if any_val {
+                            let mut rec = Map::new();
+                            for (col_idx, hdr) in &headers_by_col {
+                                let val = row_vals.get(col_idx).cloned().unwrap_or_default();
+                                *materialized_bytes = materialized_bytes
+                                    .saturating_add(hdr.len())
+                                    .saturating_add(val.len());
+                                if *materialized_bytes > max_materialized_bytes {
+                                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                                        "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                                    )));
+                                }
+                                rec.insert(hdr.clone(), Value::String(val));
+                            }
                             let row_num = excel_row_num.unwrap_or(records.len() + 2);
                             rec.insert(
                                 "source_row_index".into(),
@@ -1830,6 +1901,38 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 return Err(ConnectorError::Parse(format!(
                     "Malformed XML in worksheet '{sheet_path}': {err}"
                 )));
+            }
+        }
+    }
+
+    if headers_by_col.is_empty() && pending_single_rows.len() >= 2 {
+        let mut drained = pending_single_rows.into_iter();
+        if let Some((bcol, bhdr, _)) = drained.next() {
+            for (rcol, rval, rnum) in drained {
+                if rcol != bcol || rval.is_empty() {
+                    continue;
+                }
+                if records.len() >= max_parse_rows {
+                    return Err(ConnectorError::RowLimitExceeded(format!(
+                        "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
+                    )));
+                }
+                *materialized_bytes = materialized_bytes
+                    .saturating_add(bhdr.len())
+                    .saturating_add(rval.len());
+                if *materialized_bytes > max_materialized_bytes {
+                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                        "XLSX sheet '{sheet_path}' materialized record text exceeds maximum cap ({max_materialized_bytes} bytes)."
+                    )));
+                }
+                let mut rec = Map::new();
+                rec.insert(bhdr.clone(), Value::String(rval));
+                let row_num = rnum.unwrap_or(records.len() + 2);
+                rec.insert(
+                    "source_row_index".into(),
+                    Value::Number((row_num as u64).into()),
+                );
+                records.push(rec);
             }
         }
     }
@@ -4416,41 +4519,148 @@ pub fn extract_pdf_pages_with_fallback(
     Ok(pages)
 }
 
-/// Extract PDF `/Info` dictionary string values for pre-cache PII inspection.
-pub(crate) fn extract_pdf_metadata_strings(raw_bytes: &[u8]) -> Vec<String> {
-    let Ok(doc) = PdfDocument::load_mem(raw_bytes) else {
-        return Vec::new();
-    };
-    let Ok(info_ref) = doc.trailer.get(b"Info") else {
-        return Vec::new();
-    };
-    let info_dict = match info_ref {
-        lopdf::Object::Dictionary(d) => Some(d),
-        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        _ => None,
-    };
-    let Some(dict) = info_dict else {
-        return Vec::new();
-    };
+/// Decode a PDF XMP `/Metadata` stream payload into inspectable text strings.
+/// Returns `None` (fail closed) if NUL-bearing bytes cannot be decoded without embedded NULs.
+fn decode_pdf_metadata_stream_bytes(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
+    {
+        return None;
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let s = decode_utf16_be(rest);
+        return (!s.contains('\0')).then(|| vec![s]);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let s = decode_utf16_le(rest);
+        return (!s.contains('\0')).then(|| vec![s]);
+    }
+    if bytes.contains(&0u8) {
+        let le = decode_utf16_le(bytes);
+        let be = decode_utf16_be(bytes);
+        let mut out = Vec::new();
+        if !le.contains('\0') {
+            out.push(le);
+        }
+        if !be.contains('\0') {
+            out.push(be);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    Some(vec![decode_text_bytes(bytes)])
+}
+
+/// Extract PDF `/Info` dictionary string values and bounded `/Root -> /Metadata` (plus any
+/// object-level `/Metadata`) XMP streams for pre-cache PII inspection.
+/// Returns `None` on load/decompression failure so callers fail closed.
+pub(crate) fn extract_pdf_metadata_strings(raw_bytes: &[u8]) -> Option<Vec<String>> {
+    extract_pdf_metadata_strings_with_cap(raw_bytes, MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES)
+}
+
+pub(crate) fn extract_pdf_metadata_strings_with_cap(
+    raw_bytes: &[u8],
+    max_decompress_bytes: usize,
+) -> Option<Vec<String>> {
+    let doc = PdfDocument::load_mem_with_options(
+        raw_bytes,
+        PdfLoadOptions::with_max_decompressed_size(max_decompress_bytes),
+    )
+    .ok()?;
     let mut vals = Vec::new();
-    for (_, obj) in dict.iter() {
-        match obj {
-            lopdf::Object::String(bytes, _) => {
-                if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
-                    vals.push(decode_utf16_be(rest));
-                } else if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
-                    vals.push(decode_utf16_le(rest));
-                } else {
-                    vals.push(String::from_utf8_lossy(bytes).into_owned());
+
+    if let Ok(info_ref) = doc.trailer.get(b"Info") {
+        if !matches!(info_ref, lopdf::Object::Null) {
+            let info_dict = match info_ref {
+                lopdf::Object::Dictionary(d) => Some(d),
+                lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                _ => None,
+            }?;
+            for (_, obj) in info_dict.iter() {
+                let resolved = match obj {
+                    lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+                    other => other,
+                };
+                match resolved {
+                    lopdf::Object::String(bytes, _) => {
+                        vals.extend(decode_pdf_metadata_stream_bytes(bytes)?);
+                    }
+                    lopdf::Object::Name(bytes) => {
+                        vals.push(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                    _ => {}
                 }
             }
-            lopdf::Object::Name(bytes) => {
-                vals.push(String::from_utf8_lossy(bytes).into_owned());
-            }
-            _ => {}
         }
     }
-    vals
+
+    // Collect `/Root -> /Metadata` and any object-level `/Metadata` streams under a strict cap.
+    let mut remaining_meta_bytes = max_decompress_bytes.min(MAX_PDF_METADATA_STREAM_BYTES);
+    let mut seen_meta_ids: HashSet<lopdf::ObjectId> = HashSet::new();
+    let mut inspect_meta_obj = |meta_obj: &lopdf::Object| -> Option<()> {
+        if matches!(meta_obj, lopdf::Object::Null) {
+            return Some(());
+        }
+        let stream = match meta_obj {
+            lopdf::Object::Stream(st) => st,
+            lopdf::Object::Reference(id) => {
+                if !seen_meta_ids.insert(*id) {
+                    return Some(());
+                }
+                match doc.get_object(*id).ok()? {
+                    lopdf::Object::Stream(st) => st,
+                    lopdf::Object::Null => return Some(()),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let raw_meta: Vec<u8> = if stream.is_compressed() {
+            stream
+                .decompressed_content_with_limit(remaining_meta_bytes)
+                .ok()?
+        } else {
+            if stream.content.len() > remaining_meta_bytes {
+                return None;
+            }
+            stream.content.clone()
+        };
+        remaining_meta_bytes = remaining_meta_bytes.checked_sub(raw_meta.len())?;
+        let decoded_parts = decode_pdf_metadata_stream_bytes(&raw_meta)?;
+        vals.extend(decoded_parts);
+        Some(())
+    };
+
+    if let Ok(catalog) = doc.catalog() {
+        if let Ok(meta_obj) = catalog.get(b"Metadata") {
+            inspect_meta_obj(meta_obj)?;
+        }
+    } else {
+        return None;
+    }
+
+    for (&obj_id, obj) in &doc.objects {
+        let dict_opt = match obj {
+            lopdf::Object::Dictionary(d) => Some(d),
+            lopdf::Object::Stream(st) => {
+                if st.dict.get(b"Type").ok().is_some_and(
+                    |t| matches!(t, lopdf::Object::Name(n) if n.as_slice() == b"Metadata"),
+                ) {
+                    inspect_meta_obj(&lopdf::Object::Reference(obj_id))?;
+                }
+                Some(&st.dict)
+            }
+            _ => None,
+        };
+        if let Some(dict) = dict_opt {
+            if let Ok(meta_obj) = dict.get(b"Metadata") {
+                inspect_meta_obj(meta_obj)?;
+            }
+        }
+    }
+
+    Some(vals)
 }
 
 /// Convert extracted PDF pages into canonical dataset records, preview text, and `pages=1-N` locator.
@@ -5592,5 +5802,360 @@ mod tests {
             .expect_err("PDF FlateDecode bomb must return PdfLimitExceeded");
             assert!(matches!(err, ConnectorError::PdfLimitExceeded(_)));
         }
+    }
+
+    #[test]
+    fn pdf_metadata_bounded_and_xmp_extracted_audit_f1() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use lopdf::{dictionary, Object, Stream};
+
+        // 1. XMP /Root -> /Metadata stream (FlateDecode compressed) is extracted for PII scanning
+        let mut doc =
+            PdfDocument::load_mem(&build_minimal_test_pdf("Clean statutory budget text")).unwrap();
+        let xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>officer.secret@example.com</dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(xmp).unwrap();
+        let meta_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML", "Filter" => "FlateDecode" },
+            enc.finish().unwrap(),
+        ));
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_dictionary_mut(catalog_id)
+            .unwrap()
+            .set("Metadata", Object::Reference(meta_id));
+        let mut pdf_xmp = Vec::new();
+        doc.save_to(&mut pdf_xmp).unwrap();
+
+        let meta_vals =
+            extract_pdf_metadata_strings(&pdf_xmp).expect("valid PDF metadata extraction");
+        assert!(
+            meta_vals
+                .iter()
+                .any(|s| s.contains("officer.secret@example.com")),
+            "XMP /Root -> /Metadata stream content must be extracted: {meta_vals:?}"
+        );
+
+        // 2. Compressed /Metadata stream exceeding cap fails closed (None) without OOM
+        let mut bomb_doc =
+            PdfDocument::load_mem(&build_minimal_test_pdf("Clean budget text")).unwrap();
+        let huge_xmp = format!("<x:xmpmeta>{}</x:xmpmeta>", "X".repeat(64 * 1024));
+        let mut benc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        benc.write_all(huge_xmp.as_bytes()).unwrap();
+        let bomb_meta_id = bomb_doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML", "Filter" => "FlateDecode" },
+            benc.finish().unwrap(),
+        ));
+        let bcat_id = bomb_doc
+            .trailer
+            .get(b"Root")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        bomb_doc
+            .get_dictionary_mut(bcat_id)
+            .unwrap()
+            .set("Metadata", Object::Reference(bomb_meta_id));
+        let mut bomb_pdf = Vec::new();
+        bomb_doc.save_to(&mut bomb_pdf).unwrap();
+
+        assert!(
+            extract_pdf_metadata_strings_with_cap(&bomb_pdf, 4096).is_none(),
+            "oversized /Metadata stream must fail closed (None)"
+        );
+    }
+
+    #[test]
+    fn xlsx_multiple_banner_rows_and_single_column_sheets_audit_f4() {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        let build_xlsx = |sheet_xml: &str| -> Vec<u8> {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet_xml.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+
+        // 1. 3 consecutive single-cell banner rows before multi-column headers preserve ALL columns
+        let banner3_sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>Government of Assam</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>Procurement Register FY 2024-25</t></is></c></row>
+            <row r="3"><c r="A3" t="inlineStr"><is><t>(Amounts in INR)</t></is></c></row>
+            <row r="4"><c r="A4" t="inlineStr"><is><t>Dept</t></is></c><c r="B4" t="inlineStr"><is><t>Vendor</t></is></c><c r="C4" t="inlineStr"><is><t>Amount</t></is></c></row>
+            <row r="5"><c r="A5" t="inlineStr"><is><t>PWD</t></is></c><c r="B5" t="inlineStr"><is><t>Acme Works</t></is></c><c r="C5"><v>250000</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let parsed = parse_xlsx_bytes(
+            &build_xlsx(&banner3_sheet),
+            "multi_banner.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse 3-banner xlsx");
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0].get("Dept"), Some(&json!("PWD")));
+        assert_eq!(parsed.records[0].get("Vendor"), Some(&json!("Acme Works")));
+        assert_eq!(parsed.records[0].get("Amount"), Some(&json!("250000")));
+
+        // 2. Genuine short single-column sheet (4 rows) emits all 3 data rows at EOF
+        let short_single = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>Vendor</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>Alpha</t></is></c></row>
+            <row r="3"><c r="A3" t="inlineStr"><is><t>Beta</t></is></c></row>
+            <row r="4"><c r="A4" t="inlineStr"><is><t>Gamma</t></is></c></row>
+            </sheetData></worksheet>"#
+        );
+        let parsed_short = parse_xlsx_bytes(
+            &build_xlsx(&short_single),
+            "short_single.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse short single-column xlsx");
+        assert_eq!(parsed_short.records.len(), 3);
+        assert_eq!(parsed_short.records[0].get("Vendor"), Some(&json!("Alpha")));
+        assert_eq!(parsed_short.records[2].get("Vendor"), Some(&json!("Gamma")));
+
+        // 3. Genuine long single-column sheet (15 rows > lookahead) emits all 14 data rows
+        let mut long_rows =
+            String::from(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Entity</t></is></c></row>"#);
+        for r in 2..=15 {
+            long_rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Org-{r}</t></is></c></row>"#
+            ));
+        }
+        let long_single = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>{long_rows}</sheetData></worksheet>"#
+        );
+        let parsed_long = parse_xlsx_bytes(
+            &build_xlsx(&long_single),
+            "long_single.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse long single-column xlsx");
+        assert_eq!(parsed_long.records.len(), 14);
+        assert_eq!(parsed_long.records[0].get("Entity"), Some(&json!("Org-2")));
+        assert_eq!(
+            parsed_long.records[13].get("Entity"),
+            Some(&json!("Org-15"))
+        );
+    }
+
+    #[test]
+    fn xlsx_date_format_code_rejects_currency_accounting_and_empty_cell_xfs_audit_f7() {
+        for non_date in [
+            "#,##0.00 Dr;#,##0.00 Cr",
+            "USD #,##0.00",
+            "JPY #,##0",
+            "#,##0.00_d",
+            "0.00\" USD\"",
+            "General",
+            "h:mm:ss",
+            "[h]:mm:ss",
+            "mm:ss.0",
+            "USD",
+            "Dr",
+            "0.00;yyyy-mm-dd",
+            "Rs.00",
+        ] {
+            assert!(
+                !is_excel_date_format_code(non_date),
+                "financial/non-date format must NOT be classified as date: {non_date:?}"
+            );
+        }
+        for valid_date in [
+            "yyyy-mm-dd",
+            "dd-mmm-yyyy",
+            "d/m/yy",
+            "dd/mm/yyyy hh:mm:ss",
+            "yyyy-mm-dd hh:mm:ss.000",
+            "[$-409]d-mmm-yy;@",
+            "yyyy\"年\"m\"月\"d\"日\"",
+            "mmm-yy",
+        ] {
+            assert!(
+                is_excel_date_format_code(valid_date),
+                "genuine date format MUST be classified as date: {valid_date:?}"
+            );
+        }
+
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        // Empty self-closing <cellXfs/> must not leave in_cell_xfs=true for later <xf> elements
+        let empty_xfs_styles = format!(
+            r#"<?xml version="1.0"?><styleSheet xmlns="{ns}"><cellXfs count="0"/><cellStyleXfs count="1"><xf numFmtId="14" applyNumberFormat="1"/></cellStyleXfs></styleSheet>"#
+        );
+        let style_info =
+            parse_xlsx_styles(empty_xfs_styles.as_bytes(), false).expect("parse empty cellXfs");
+        assert!(
+            style_info.xf_is_date.is_empty(),
+            "empty <cellXfs/> must not absorb subsequent <xf> tags"
+        );
+
+        // End-to-end XLSX: financial amounts formatted with USD/Dr/JPY/_d stay numeric
+        let styles = format!(
+            r##"<?xml version="1.0"?><styleSheet xmlns="{ns}">
+            <numFmts count="5">
+              <numFmt numFmtId="164" formatCode="#,##0.00 Dr;#,##0.00 Cr"/>
+              <numFmt numFmtId="165" formatCode="USD #,##0.00"/>
+              <numFmt numFmtId="166" formatCode="JPY #,##0"/>
+              <numFmt numFmtId="167" formatCode="#,##0.00_d"/>
+              <numFmt numFmtId="168" formatCode="dd-mmm-yyyy"/>
+            </numFmts>
+            <cellXfs count="6">
+              <xf numFmtId="0"/>
+              <xf numFmtId="164" applyNumberFormat="1"/>
+              <xf numFmtId="165" applyNumberFormat="1"/>
+              <xf numFmtId="166" applyNumberFormat="1"/>
+              <xf numFmtId="167" applyNumberFormat="1"/>
+              <xf numFmtId="168" applyNumberFormat="1"/>
+            </cellXfs></styleSheet>"##
+        );
+        let sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>DrAmt</t></is></c><c r="B1" t="inlineStr"><is><t>UsdAmt</t></is></c><c r="C1" t="inlineStr"><is><t>JpyAmt</t></is></c><c r="D1" t="inlineStr"><is><t>PadAmt</t></is></c><c r="E1" t="inlineStr"><is><t>Dt</t></is></c></row>
+            <row r="2"><c r="A2" s="1"><v>45000</v></c><c r="B2" s="2"><v>45000</v></c><c r="C2" s="3"><v>45000</v></c><c r="D2" s="4"><v>45000</v></c><c r="E2" s="5"><v>45678</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/styles.xml", opts).unwrap();
+            zw.write_all(styles.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="Fin" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let parsed = parse_xlsx_bytes(
+            &cur.into_inner(),
+            "finance.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse finance xlsx");
+        assert_eq!(parsed.records.len(), 1);
+        let row = &parsed.records[0];
+        assert_eq!(row.get("DrAmt"), Some(&json!("45000")));
+        assert_eq!(row.get("UsdAmt"), Some(&json!("45000")));
+        assert_eq!(row.get("JpyAmt"), Some(&json!("45000")));
+        assert_eq!(row.get("PadAmt"), Some(&json!("45000")));
+        assert_eq!(row.get("Dt"), Some(&json!("2025-01-21")));
+    }
+
+    #[test]
+    fn csv_and_xlsx_blank_trailing_rows_do_not_trip_row_limit_audit_f10() {
+        // 1. CSV with exact max_parse_rows (2) + blank trailing rows succeeds
+        let csv_ok = b"Dept,Amount\nHealth,100\nPWD,200\n,\n  ,  \n,\n";
+        let (recs, _) =
+            parse_csv_bytes(csv_ok, "ok.csv", 2).expect("trailing blank CSV rows must be skipped");
+        assert_eq!(recs.len(), 2);
+
+        let csv_over = b"Dept,Amount\nHealth,100\nPWD,200\nEdu,300\n";
+        let csv_err = parse_csv_bytes(csv_over, "over.csv", 2)
+            .expect_err("3 non-empty CSV rows with cap=2 must fail");
+        assert!(matches!(csv_err, ConnectorError::RowLimitExceeded(_)));
+
+        // 2. XLSX with exact max_parse_rows (2) + blank trailing rows succeeds
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let make_sheet = |extra_row: &str| -> Vec<u8> {
+            let sheet = format!(
+                r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+                <row r="1"><c r="A1" t="inlineStr"><is><t>Dept</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>
+                <row r="2"><c r="A2" t="inlineStr"><is><t>Health</t></is></c><c r="B2"><v>100</v></c></row>
+                <row r="3"><c r="A3" t="inlineStr"><is><t>PWD</t></is></c><c r="B3"><v>200</v></c></row>
+                <row r="4"><c r="A4" t="inlineStr"><is><t>   </t></is></c><c r="B4" t="inlineStr"><is><t></t></is></c></row>
+                <row r="5"></row>
+                {extra_row}
+                </sheetData></worksheet>"#
+            );
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+
+        let parsed_ok = parse_xlsx_bytes(
+            &make_sheet(""),
+            "trailing_blank.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            2,
+            None,
+        )
+        .expect("trailing blank XLSX rows must not trigger RowLimitExceeded");
+        assert_eq!(parsed_ok.records.len(), 2);
+
+        let xlsx_err = parse_xlsx_bytes(
+            &make_sheet(
+                r#"<row r="6"><c r="A6" t="inlineStr"><is><t>Edu</t></is></c><c r="B6"><v>300</v></c></row>"#,
+            ),
+            "over.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            2,
+            None,
+        )
+        .expect_err("3 non-empty XLSX rows with cap=2 must fail");
+        assert!(matches!(xlsx_err, ConnectorError::RowLimitExceeded(_)));
     }
 }

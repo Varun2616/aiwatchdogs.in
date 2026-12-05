@@ -44,7 +44,7 @@ fn summary_years_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"for (?:BE|RE|Actuals) FY(\d{4}-\d{2}) against [\d,.]+ \w+ for (?:BE|RE|Actuals) FY(\d{4}-\d{2})",
+            r"for (?:BE|RE|Actuals) FY(\d{4}-\d{2})(?:\s*\([^)]*\))? against [\d,.]+ \w+ for (?:BE|RE|Actuals) FY(\d{4}-\d{2})",
         )
         .expect("valid summary_years_re")
     })
@@ -338,6 +338,26 @@ fn citation_is_static_ref(cit: &Value) -> bool {
 }
 
 fn has_static_context_reference(finding: &Value, figures: &[&str]) -> bool {
+    if let Some(m) = metrics(finding) {
+        if m.get("verification_basis")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "static_context_reference")
+        {
+            return true;
+        }
+        if m.get("pdf_verified_all_figures").and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+        if let Some(arr) = m.get("static_reference_figures").and_then(Value::as_array) {
+            let matched = arr.iter().filter_map(Value::as_str).any(|s| {
+                let fig = s.trim().strip_prefix("reference:").unwrap_or(s.trim());
+                !fig.is_empty() && (figures.is_empty() || figures.contains(&fig))
+            });
+            if matched {
+                return true;
+            }
+        }
+    }
     let Some(cites) = finding.get("citations").and_then(Value::as_array) else {
         return false;
     };
@@ -405,6 +425,9 @@ fn render_equal(
                 brief.push_str(&format!(" Both stand at {}.", fmt_crore_f64(be_v)));
             }
         }
+    }
+    if !scan_forbidden_terms(&format!("{headline} {brief}")).is_empty() {
+        return (String::new(), String::new());
     }
     (headline, brief)
 }
@@ -820,5 +843,77 @@ mod tests {
             !brief.contains("Goa budget papers show a budget of"),
             "must not claim PDF showed the static ref BE: {brief}"
         );
+    }
+
+    #[test]
+    fn audit21_metrics_static_ref_summary_years_and_render_equal_neutrality() {
+        // #21a: anomaly_metrics static-ref markers detected even without citations array
+        let metrics_only_static = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2023-24",
+            "rule_triggered": "P1-ACTUAL-VS-BE_OF_ACTUAL_YEAR>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "actual_vs_be_of_actual_year",
+                "actual": 125.0,
+                "be_of_actual_year": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0,
+                "verification_basis": "static_context_reference",
+                "pdf_verified_all_figures": false,
+                "static_reference_figures": ["be_of_actual_year"]
+            }
+        });
+        let (h_st, b_st) = render(&metrics_only_static);
+        assert!(!h_st.is_empty());
+        assert!(
+            b_st.contains("unverified static-reference"),
+            "b_st={b_st:?}"
+        );
+        assert!(b_st.contains("PDF not parsed"), "b_st={b_st:?}");
+
+        // #21b: summary_years_re handles police.rs parenthetical note before "against"
+        let cross_year_static = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-BE-VS-ACTUAL>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "summary": "Compares 125.00 crore for BE FY2024-25 (parsed from official budget PDF) against 100.00 crore for Actuals FY2022-23 (unverified static context reference; PDF not parsed) on Goa Police, a difference of +25.0%.",
+            "anomaly_metrics": {
+                "compare": "be_vs_actual",
+                "be": 125.0,
+                "actual": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0,
+                "verification_basis": "static_context_reference",
+                "pdf_verified_all_figures": false,
+                "static_reference_figures": ["actual"]
+            }
+        });
+        let (h_cy, b_cy) = render(&cross_year_static);
+        assert!(
+            h_cy.contains("2022-23"),
+            "expected comparison year 2022-23 in headline: {h_cy:?}"
+        );
+        assert!(
+            b_cy.contains("unverified static reference"),
+            "b_cy={b_cy:?}"
+        );
+
+        // #21c: render_equal must run scan_forbidden_terms
+        let equal_forbidden = json!({
+            "entity_name": "Corrupt Police Force",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-RE-EQUALS-BE",
+            "anomaly_metrics": {
+                "be": 100.0,
+                "re": 100.0,
+                "unit": "crore"
+            }
+        });
+        assert_eq!(render(&equal_forbidden), (String::new(), String::new()));
     }
 }

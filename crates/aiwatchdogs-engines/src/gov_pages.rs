@@ -343,6 +343,7 @@ fn collect_accessible_text(
     elem: ElementRef<'_>,
     include_root_alt_title: bool,
     allow_hidden: bool,
+    skip_form_controls: bool,
 ) -> String {
     let mut chunks = Vec::new();
     collect_accessible_chunks(
@@ -350,6 +351,7 @@ fn collect_accessible_text(
         true,
         include_root_alt_title,
         allow_hidden,
+        skip_form_controls,
         &mut chunks,
     );
     collapse_ws(&chunks.join(" "))
@@ -360,10 +362,14 @@ fn collect_accessible_chunks(
     is_root: bool,
     include_root_alt_title: bool,
     allow_hidden: bool,
+    skip_form_controls: bool,
     out: &mut Vec<String>,
 ) {
     let el = elem.value();
     if is_inert_element(el) {
+        return;
+    }
+    if skip_form_controls && !is_root && matches!(el.name(), "input" | "select" | "textarea") {
         return;
     }
     if !is_root && !allow_hidden && is_hidden_element(el) {
@@ -392,7 +398,14 @@ fn collect_accessible_chunks(
             Node::Text(t) => out.push(t.text.to_string()),
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_accessible_chunks(child_el, false, false, allow_hidden, out);
+                    collect_accessible_chunks(
+                        child_el,
+                        false,
+                        false,
+                        allow_hidden,
+                        skip_form_controls,
+                        out,
+                    );
                 }
             }
             _ => {}
@@ -447,7 +460,13 @@ fn split_href(href: &str) -> Option<(String, String, String, String)> {
     if trimmed.is_empty() {
         return Some((String::new(), String::new(), String::new(), String::new()));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         let parsed = Url::parse(trimmed).ok()?;
         return Some((
             parsed.scheme().to_ascii_lowercase(),
@@ -608,14 +627,14 @@ impl ParsedPage {
                 self.duplicate_ids = true;
             }
             if !self.element_text_by_id.contains_key(id_val) {
-                let acc_text = collect_accessible_text(elem, true, elem_hidden);
+                let acc_text = collect_accessible_text(elem, true, elem_hidden, tag == "label");
                 if !acc_text.is_empty() {
                     self.element_text_by_id.insert(id_val.to_string(), acc_text);
                 }
             }
         }
         if tag == "label" {
-            let lbl_text = collect_accessible_text(elem, false, elem_hidden);
+            let lbl_text = collect_accessible_text(elem, false, elem_hidden, true);
             if !lbl_text.is_empty() {
                 if let Some(for_id) = el.attr("for").map(str::trim).filter(|s| !s.is_empty()) {
                     self.label_for_ids.insert(for_id.to_string());
@@ -646,7 +665,7 @@ impl ParsedPage {
         }
 
         if tag == "base" && self.base.is_empty() {
-            if let Some(href) = el.attr("href") {
+            if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
                 self.base = href.to_string();
             }
         }
@@ -682,7 +701,7 @@ impl ParsedPage {
                 self.has_feedback_form = true;
             }
         } else if tag == "label" {
-            let lbl_text = collect_accessible_text(elem, false, false);
+            let lbl_text = collect_accessible_text(elem, false, false, true);
             if !lbl_text.is_empty() {
                 child_in_label = true;
             }
@@ -820,7 +839,7 @@ impl ParsedPage {
 
         // Anchors
         if tag == "a" {
-            if let Some(href) = el.attr("href").filter(|s| !s.is_empty()) {
+            if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
                 let label = collect_anchor_label(elem, el);
                 self.links.push((href.to_string(), label));
                 self.link_attrs.push(LinkAttrs {
@@ -1217,9 +1236,51 @@ pub fn has_unsupported_content_encoding(headers: &HashMap<String, String>) -> bo
     !tokens.is_empty() && tokens.iter().any(|tok| tok != "identity")
 }
 
+fn extract_content_type_medias(ct: &str) -> Vec<String> {
+    ct.split(',')
+        .map(|part| {
+            part.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
+fn has_unsupported_content_type(headers: &HashMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
+        return false;
+    };
+    let medias = extract_content_type_medias(ct);
+    !medias.is_empty()
+        && !medias
+            .iter()
+            .all(|m| matches!(m.as_str(), "text/html" | "application/xhtml+xml"))
+}
+
+fn canonical_page_key(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+            let bare_host = host.strip_prefix("www.").unwrap_or(&host);
+            let path = if u.path().is_empty() { "/" } else { u.path() };
+            Some(format!(
+                "{}://{}{}",
+                u.scheme().to_ascii_lowercase(),
+                bare_host,
+                path
+            ))
+        })
+        .unwrap_or_else(|| url.to_string())
+}
+
 /// Deterministically detect whether `robots.txt` specifies any `Visit-time:` directive for
 /// `user_agent` (or fallback `*`) — never branching on wall-clock time.
 pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
+    let robots_body = robots_body.strip_prefix('\u{feff}').unwrap_or(robots_body);
     let ua_lower = user_agent.trim().to_ascii_lowercase();
     let product_token = ua_lower
         .split(|c: char| c.is_whitespace() || c == '/')
@@ -1232,17 +1293,23 @@ pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
     let mut seen_non_agent = false;
 
     for raw_line in robots_body.lines() {
-        let line = match raw_line.find('#') {
-            Some(i) => &raw_line[..i],
-            None => raw_line,
-        }
-        .trim();
-        if line.is_empty() {
-            if !cur_agents.is_empty() {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.is_empty() {
+            if seen_non_agent && !cur_agents.is_empty() {
                 groups.push((std::mem::take(&mut cur_agents), cur_has_vt));
                 cur_has_vt = false;
                 seen_non_agent = false;
             }
+            continue;
+        }
+        if trimmed_raw.starts_with('#') {
+            continue;
+        }
+        let line = match trimmed_raw.find('#') {
+            Some(i) => trimmed_raw[..i].trim(),
+            None => trimmed_raw,
+        };
+        if line.is_empty() {
             continue;
         }
         let Some((raw_field, raw_val)) = line.split_once(':') else {
@@ -1281,10 +1348,19 @@ pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
         for agent in &agents {
             if agent == "*" {
                 is_wild = true;
-            } else if !agent.is_empty()
-                && (product_token == agent.as_str() || product_token.starts_with(agent.as_str()))
-            {
-                group_best = group_best.max(agent.len());
+            } else if !agent.is_empty() {
+                let agent_token = agent
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or(agent.as_str());
+                if !agent_token.is_empty()
+                    && (product_token == agent_token
+                        || product_token
+                            .strip_prefix(agent_token)
+                            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_')))
+                {
+                    group_best = group_best.max(agent_token.len());
+                }
             }
         }
         if group_best > 0 {
@@ -1396,7 +1472,9 @@ fn header_security_checks(
     headers: &HashMap<String, String>,
     home_url: &str,
 ) -> [(&'static str, &'static str); 4] {
-    let https_ok = home_url.starts_with("https://");
+    let https_ok = home_url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     let hsts_val = headers
         .get("strict-transport-security")
         .map(String::as_str)
@@ -1407,13 +1485,23 @@ fn header_security_checks(
         .and_then(|m| m.as_str().parse::<u64>().ok())
         .is_some_and(|v| v > 0);
 
-    let nosniff = headers
-        .get("x-content-type-options")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
-    let xfo = headers
-        .get("x-frame-options")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let nosniff = headers.get("x-content-type-options").is_some_and(|v| {
+        v.split(',')
+            .map(str::trim)
+            .find(|tok| !tok.is_empty())
+            .is_some_and(|tok| tok.eq_ignore_ascii_case("nosniff"))
+    });
+    let xfo_ok = headers.get("x-frame-options").is_some_and(|v| {
+        let tokens: Vec<String> = v
+            .split(',')
+            .map(|tok| tok.trim().to_ascii_lowercase())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        !tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|tok| matches!(tok.as_str(), "deny" | "sameorigin"))
+    });
     let csp = headers
         .get("content-security-policy")
         .map(String::as_str)
@@ -1421,7 +1509,7 @@ fn header_security_checks(
     let clickjack_ok = match inspect_csp_frame_ancestors(csp) {
         CspFrameAncestors::Restrictive => true,
         CspFrameAncestors::Permissive => false,
-        CspFrameAncestors::Absent => matches!(xfo.as_str(), "deny" | "sameorigin"),
+        CspFrameAncestors::Absent => xfo_ok,
     };
 
     let server_hdr = headers.get("server").map(String::as_str).unwrap_or("");
@@ -1836,19 +1924,10 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
         Err(reason) => return unassessable_result(&norm_domain, reason),
     };
     let home_headers = headers_to_map(home_hdr_vec);
-    if has_unsupported_content_encoding(&home_headers) {
+    if has_unsupported_content_encoding(&home_headers)
+        || has_unsupported_content_type(&home_headers)
+    {
         return unassessable_result(&norm_domain, "unsupported_page");
-    }
-    if let Some(ct) = home_headers.get("content-type") {
-        let media = ct
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if !media.is_empty() && !matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
-            return unassessable_result(&norm_domain, "unsupported_page");
-        }
     }
 
     let home = match ParsedPage::parse(home_html) {
@@ -1858,17 +1937,28 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
 
     let mut state = EvalState::from_homepage(&norm_domain, &home_url, &home, &home_headers);
     let mut evidence_pages: Vec<String> = Vec::new();
+    let mut evidence_keys: HashSet<String> = HashSet::new();
     if let Ok(ev) = public_evidence_url(&home_url, &norm_domain) {
-        evidence_pages.push(ev);
-    }
-
-    // Index supplied subpages by normalized URL.
-    let mut subpages_by_url: HashMap<String, SubpageEntry<'_>> = HashMap::new();
-    for (u, html, hdrs) in &pages[1..] {
-        if let Ok(norm_u) = page_url(&base, u, &norm_domain) {
-            subpages_by_url.insert(norm_u, (html.as_str(), hdrs.as_slice()));
+        if evidence_keys.insert(canonical_page_key(&ev)) {
+            evidence_pages.push(ev);
         }
     }
+
+    // Index supplied subpages by normalized URL and canonical bare-host key.
+    let mut subpages_by_url: HashMap<String, SubpageEntry<'_>> = HashMap::new();
+    let mut subpages_by_canon: HashMap<String, SubpageEntry<'_>> = HashMap::new();
+    for (u, html, hdrs) in &pages[1..] {
+        if let Ok(norm_u) = page_url(&base, u, &norm_domain) {
+            let entry = (html.as_str(), hdrs.as_slice());
+            subpages_by_canon
+                .entry(canonical_page_key(&norm_u))
+                .or_insert(entry);
+            subpages_by_url.insert(norm_u, entry);
+        }
+    }
+
+    let home_key = canonical_page_key(&home_url);
+    let contact_key = state.contact_url.as_deref().map(canonical_page_key);
 
     let mut contact_failed = false;
     let mut rti_failed = false;
@@ -1877,14 +1967,20 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
     if state.contact_found {
         match state.contact_url.clone() {
             None => contact_failed = true,
-            Some(cu) if cu != home_url => {
-                if let Some((html, hdrs)) = subpages_by_url.get(&cu) {
+            Some(cu) if canonical_page_key(&cu) != home_key => {
+                let cu_key = canonical_page_key(&cu);
+                if let Some((html, hdrs)) = subpages_by_url
+                    .get(&cu)
+                    .or_else(|| subpages_by_canon.get(&cu_key))
+                {
                     let hmap = headers_to_map(hdrs);
-                    if has_unsupported_content_encoding(&hmap) {
+                    if has_unsupported_content_encoding(&hmap)
+                        || has_unsupported_content_type(&hmap)
+                    {
                         contact_failed = true;
                     } else if let Ok(sub) = ParsedPage::parse(html) {
                         if let Ok(ev) = public_evidence_url(&cu, &norm_domain) {
-                            if !evidence_pages.contains(&ev) {
+                            if evidence_keys.insert(canonical_page_key(&ev)) {
                                 evidence_pages.push(ev);
                             }
                         }
@@ -1904,17 +2000,29 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
     if state.rti_found {
         match state.rti_url.clone() {
             None => rti_failed = true,
-            Some(ru) if Some(&ru) == state.contact_url.as_ref() && contact_failed => {
+            Some(ru)
+                if contact_key.as_deref() == Some(canonical_page_key(&ru).as_str())
+                    && contact_failed =>
+            {
                 rti_failed = true;
             }
-            Some(ru) if ru != home_url && Some(&ru) != state.contact_url.as_ref() => {
-                if let Some((html, hdrs)) = subpages_by_url.get(&ru) {
+            Some(ru)
+                if canonical_page_key(&ru) != home_key
+                    && contact_key.as_deref() != Some(canonical_page_key(&ru).as_str()) =>
+            {
+                let ru_key = canonical_page_key(&ru);
+                if let Some((html, hdrs)) = subpages_by_url
+                    .get(&ru)
+                    .or_else(|| subpages_by_canon.get(&ru_key))
+                {
                     let hmap = headers_to_map(hdrs);
-                    if has_unsupported_content_encoding(&hmap) {
+                    if has_unsupported_content_encoding(&hmap)
+                        || has_unsupported_content_type(&hmap)
+                    {
                         rti_failed = true;
                     } else if let Ok(sub) = ParsedPage::parse(html) {
                         if let Ok(ev) = public_evidence_url(&ru, &norm_domain) {
-                            if !evidence_pages.contains(&ev) {
+                            if evidence_keys.insert(canonical_page_key(&ev)) {
                                 evidence_pages.push(ev);
                             }
                         }
@@ -2140,17 +2248,16 @@ impl LiveReader {
         for _ in 0..3 {
             self.permission(&current).await?;
             let (status, headers, body) = self.request(&current, MAX_PAGE_BYTES).await?;
-            let media = headers
+            let ct_ok = headers
                 .get(CONTENT_TYPE.as_str())
-                .map(|s| {
-                    s.split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase()
-                })
-                .unwrap_or_default();
-            if status == 200 && matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
+                .map(|s| extract_content_type_medias(s))
+                .is_some_and(|medias| {
+                    !medias.is_empty()
+                        && medias
+                            .iter()
+                            .all(|m| matches!(m.as_str(), "text/html" | "application/xhtml+xml"))
+                });
+            if status == 200 && ct_ok {
                 self.page_headers.insert(current.clone(), headers);
                 let parsed = ParsedPage::parse(&body)?;
                 return Ok((current, parsed));
@@ -2192,13 +2299,19 @@ async fn observe_live(
         .cloned()
         .unwrap_or_default();
     let mut state = EvalState::from_homepage(domain, &home_url, &home, &home_headers);
-    let mut evidence_pages = vec![public_evidence_url(&home_url, domain)?];
+    let home_ev = public_evidence_url(&home_url, domain)?;
+    let mut evidence_keys: HashSet<String> = HashSet::new();
+    evidence_keys.insert(canonical_page_key(&home_ev));
+    let mut evidence_pages = vec![home_ev];
+
+    let home_key = canonical_page_key(&home_url);
+    let contact_key = state.contact_url.as_deref().map(canonical_page_key);
 
     let needs_rti_fetch = state.rti_found
-        && state
-            .rti_url
-            .as_deref()
-            .is_some_and(|ru| ru != home_url && Some(ru) != state.contact_url.as_deref());
+        && state.rti_url.as_deref().is_some_and(|ru| {
+            let rk = canonical_page_key(ru);
+            rk != home_key && contact_key.as_deref() != Some(rk.as_str())
+        });
 
     let mut contact_failed = false;
     let mut rti_failed = false;
@@ -2207,7 +2320,7 @@ async fn observe_live(
     if state.contact_found {
         match state.contact_url.clone() {
             None => contact_failed = true,
-            Some(cu) if cu != home_url => {
+            Some(cu) if canonical_page_key(&cu) != home_key => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 let budget = if needs_rti_fetch {
                     rem.min(Duration::from_secs_f64(SUBPAGE_BUDGET_SECONDS))
@@ -2220,7 +2333,7 @@ async fn observe_live(
                     match tokio::time::timeout(budget, reader.fetch_page(&cu)).await {
                         Ok(Ok((resolved_contact, contact_page))) => {
                             if let Ok(ev) = public_evidence_url(&resolved_contact, domain) {
-                                if !evidence_pages.contains(&ev) {
+                                if evidence_keys.insert(canonical_page_key(&ev)) {
                                     evidence_pages.push(ev);
                                 }
                             }
@@ -2238,10 +2351,16 @@ async fn observe_live(
     if state.rti_found {
         match state.rti_url.clone() {
             None => rti_failed = true,
-            Some(ru) if Some(&ru) == state.contact_url.as_ref() && contact_failed => {
+            Some(ru)
+                if contact_key.as_deref() == Some(canonical_page_key(&ru).as_str())
+                    && contact_failed =>
+            {
                 rti_failed = true;
             }
-            Some(ru) if ru != home_url && Some(&ru) != state.contact_url.as_ref() => {
+            Some(ru)
+                if canonical_page_key(&ru) != home_key
+                    && contact_key.as_deref() != Some(canonical_page_key(&ru).as_str()) =>
+            {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem <= Duration::from_millis(50) {
                     rti_failed = true;
@@ -2249,7 +2368,7 @@ async fn observe_live(
                     match tokio::time::timeout(rem, reader.fetch_page(&ru)).await {
                         Ok(Ok((resolved_rti, rti_page))) => {
                             if let Ok(ev) = public_evidence_url(&resolved_rti, domain) {
-                                if !evidence_pages.contains(&ev) {
+                                if evidence_keys.insert(canonical_page_key(&ev)) {
                                     evidence_pages.push(ev);
                                 }
                             }
@@ -2292,7 +2411,13 @@ pub async fn observe_site(spec: &Value) -> Value {
     let base = format!("https://{domain}/");
     let assigned_url = match spec.get("url") {
         None | Some(Value::Null) => base.clone(),
-        Some(Value::String(s)) if s.starts_with("https://") => s.clone(),
+        Some(Value::String(s))
+            if s.trim()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")) =>
+        {
+            s.trim().to_string()
+        }
         Some(_) => return unassessable_result(&domain, "unsupported_page"),
     };
 
@@ -2934,5 +3059,244 @@ mod tests {
             !robots_has_visit_time(robots_comment_hit, AGENT),
             "User-agent: https must not match URL comment inside AGENT"
         );
+    }
+
+    #[test]
+    fn finding50_www_and_bare_host_pages_deduplicated_for_validator() {
+        // Homepage on bare host links to Contact on www host (non-nav CMS path collapsing to /)
+        // and RTI on www host matching bare Contact path.
+        let home_html = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department of Civic Works</title></head>
+            <body><main>
+                <p>Official public information portal of the Department of Civic Works for citizen review.</p>
+                <a href="https://www.dept.gov.in/node/42">Contact Us</a>
+                <a href="https://dept.gov.in/node/42">RTI Disclosure</a>
+            </main></body></html>
+        "#;
+        let sub_html = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Contact & RTI</title></head>
+            <body><main>
+                <p>Reach the Public Information Officer (CPIO) and First Appellate Authority at info@dept.gov.in.</p>
+                <p>Office Address: Shastri Bhawan, New Delhi 110001. Phone: +91-11-23381234.</p>
+            </main></body></html>
+        "#;
+        let res = observe_html_pages(
+            "dept.gov.in",
+            &[
+                (
+                    "https://dept.gov.in/".to_string(),
+                    home_html.to_string(),
+                    utf8_hdrs(),
+                ),
+                (
+                    "https://www.dept.gov.in/node/42".to_string(),
+                    sub_html.to_string(),
+                    utf8_hdrs(),
+                ),
+            ],
+        );
+        assert_eq!(res["outcome"], "observed");
+        assert_eq!(res["pages"].as_array().unwrap().len(), 1);
+        assert!(
+            validate_website_report(&res).is_ok(),
+            "deduplicated bare/www observation must pass validate_website_report: {res:?}"
+        );
+
+        // Distinct nav Contact/RTI differing only by www. prefix must also dedup cleanly
+        let home_nav = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department of Civic Works</title></head>
+            <body><main>
+                <p>Official public information portal of the Department of Civic Works for citizen review.</p>
+                <a href="https://www.dept.gov.in/contact/">Contact Us</a>
+                <a href="https://dept.gov.in/contact/">RTI Disclosure</a>
+            </main></body></html>
+        "#;
+        let res2 = observe_html_pages(
+            "dept.gov.in",
+            &[
+                (
+                    "https://dept.gov.in/".to_string(),
+                    home_nav.to_string(),
+                    utf8_hdrs(),
+                ),
+                (
+                    "https://www.dept.gov.in/contact/".to_string(),
+                    sub_html.to_string(),
+                    utf8_hdrs(),
+                ),
+            ],
+        );
+        assert_eq!(res2["outcome"], "observed");
+        assert_eq!(res2["pages"].as_array().unwrap().len(), 2);
+        assert!(validate_website_report(&res2).is_ok());
+    }
+
+    #[test]
+    fn finding54_robots_has_visit_time_bom_comments_blank_lines_and_ua_boundaries() {
+        // BOM on line 1
+        assert!(robots_has_visit_time(
+            "\u{feff}User-agent: *\nVisit-time: 0200-0400\n",
+            AGENT
+        ));
+        // Comment line between User-agent and Visit-time must not drop the group
+        assert!(robots_has_visit_time(
+            "User-agent: *\n# off-peak crawling only\nVisit-time: 0200-0400\n",
+            AGENT
+        ));
+        // Blank line between User-agent and first non-agent directive must not drop the group
+        assert!(robots_has_visit_time(
+            "User-agent: *\n\nVisit-time: 0200-0400\n",
+            AGENT
+        ));
+        // Versioned UA token in robots.txt matches AGENT
+        assert!(robots_has_visit_time(
+            "User-agent: AIWatchdogs/1.0\nVisit-time: 0200-0400\n",
+            AGENT
+        ));
+        // Non-boundary prefix ("AIWatch") must NOT match "AIWatchdogs"
+        assert!(!robots_has_visit_time(
+            "User-agent: AIWatch\nVisit-time: 0200-0400\n\nUser-agent: *\nAllow: /\n",
+            AGENT
+        ));
+    }
+
+    #[test]
+    fn finding55_and_60_duplicate_headers_and_subpage_content_type_validation() {
+        let html = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry for citizen access and disclosure.</p>
+                <a href="/contact/">Contact Us</a>
+                <a href="/rti/">RTI</a>
+            </main></body></html>
+        "#;
+        let dup_hdrs = vec![
+            ("Content-Type".to_string(), "text/html".to_string()),
+            (
+                "Content-Type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            ),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ("X-Frame-Options".to_string(), "SAMEORIGIN".to_string()),
+            ("X-Frame-Options".to_string(), "SAMEORIGIN".to_string()),
+        ];
+        // Duplicate valid headers on homepage succeed and observe security_headers;
+        // PDF Contact subpage and plain-text RTI subpage fail closed in observe_html_pages.
+        let res = observe_html_pages(
+            "ministry.gov.in",
+            &[
+                ("https://ministry.gov.in/".to_string(), html.to_string(), dup_hdrs),
+                (
+                    "https://ministry.gov.in/contact/".to_string(),
+                    "<title>Contact</title><main>Office contact info@ministry.gov.in New Delhi 110001</main>"
+                        .to_string(),
+                    vec![("Content-Type".to_string(), "application/pdf".to_string())],
+                ),
+                (
+                    "https://ministry.gov.in/rti/".to_string(),
+                    "<title>RTI</title><main>Public Information Officer CPIO details here.</main>"
+                        .to_string(),
+                    vec![("Content-Type".to_string(), "text/plain".to_string())],
+                ),
+            ],
+        );
+        assert_eq!(res["outcome"], "observed");
+        assert_eq!(res["checks"]["security_headers"], "observed");
+        assert_eq!(res["reason"], "contact_unavailable");
+        assert_eq!(res["checks"]["email"], "unassessable");
+        assert_eq!(res["checks"]["pio_faa_disclosure"], "unassessable");
+        assert_eq!(res["pages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finding56_and_59_uppercase_schemes_and_trimmed_hrefs() {
+        // Uppercase schemes retain host in split_href
+        let (scheme, host, path, _) = split_href("HTTPS://INDIA.GOV.IN/topics").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "india.gov.in");
+        assert_eq!(path, "/topics");
+
+        // Uppercase schemes + whitespace-padded hrefs work across all checks
+        let html = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department Portal</title></head>
+            <body>
+                <a href=" #main ">Skip to main content</a>
+                <a href=" #missing ">Contact Us</a>
+                <main id="main">
+                    <p>Official public information portal with open citizen services and bilingual links.</p>
+                    <a href=" mailto:helpdesk@dept.gov.in ">Email Desk</a>
+                    <a href=" tel:+911123456789 ">Call Helpline</a>
+                    <a href=" /hi/ ">View Portal</a>
+                    <a href="HTTPS://india.gov.in/">National Portal</a>
+                    <a href="HTTPS://twitter.com/dept_in">Follow Us</a>
+                    <a href="HTTPS://external.example.org/" title="External website that opens in a new window">Partner</a>
+                </main>
+            </body></html>
+        "#;
+        let res = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res["outcome"], "observed");
+        assert_eq!(res["checks"]["skip_to_main"], "observed");
+        assert_eq!(
+            res["checks"]["contact_link"], "not_observed",
+            "dead fragment with leading space must be rejected"
+        );
+        assert_eq!(res["checks"]["email"], "observed");
+        assert_eq!(res["checks"]["gov_email_domain"], "observed");
+        assert_eq!(res["checks"]["telephone"], "observed");
+        assert_eq!(res["checks"]["hindi_english_bilingual"], "observed");
+        assert_eq!(res["checks"]["national_portal_link"], "observed");
+        assert_eq!(res["checks"]["social_media_links"], "observed");
+        assert_eq!(res["checks"]["external_link_notice"], "observed");
+    }
+
+    #[test]
+    fn finding61_wrapping_label_ignores_embedded_select_option_and_textarea_text() {
+        let html_unlabeled = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry with search filters.</p>
+                <form>
+                    <label><select><option>All States</option></select></label>
+                    <label><textarea>Default value</textarea></label>
+                </form>
+            </main></body></html>
+        "#;
+        let res_unlabeled = observe_html_pages(
+            "ministry.gov.in",
+            &[(
+                "https://ministry.gov.in/".to_string(),
+                html_unlabeled.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_unlabeled["checks"]["form_input_labels"], "not_observed");
+
+        let html_labeled = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry with search filters.</p>
+                <form>
+                    <label>State <select><option>All States</option></select></label>
+                    <label>Remarks <textarea>Default value</textarea></label>
+                </form>
+            </main></body></html>
+        "#;
+        let res_labeled = observe_html_pages(
+            "ministry.gov.in",
+            &[(
+                "https://ministry.gov.in/".to_string(),
+                html_labeled.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_labeled["checks"]["form_input_labels"], "observed");
     }
 }

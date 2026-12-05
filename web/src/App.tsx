@@ -185,31 +185,51 @@ export function backfillRecentJoinsFromHead(
     return snapshot;
   }
   const activeHandles = new Set<string>();
+  const freshestSeenByHandle = new Map<string, string>();
+  const recordSeen = (h: string, ts?: string | null) => {
+    if (!h || !ts) return;
+    const ms = Date.parse(ts);
+    if (Number.isNaN(ms)) return;
+    const prev = freshestSeenByHandle.get(h);
+    const prevMs = prev ? Date.parse(prev) : Number.NaN;
+    if (!prev || Number.isNaN(prevMs) || ms > prevMs) {
+      freshestSeenByHandle.set(h, ts);
+    }
+  };
   for (const n of snapshot.active_nodes ?? []) {
     const s = (n.status || '').toLowerCase();
-    if (s === 'working' || s === 'verifying' || s === 'active') {
-      const h = (n.handle || '').trim().toLowerCase();
-      if (h) activeHandles.add(h);
+    const h = (n.handle || '').trim().toLowerCase();
+    if (!h) continue;
+    if (s === 'working' || s === 'verifying' || s === 'active' || s === 'recent') {
+      activeHandles.add(h);
+      recordSeen(h, n.last_seen_at);
     }
   }
   for (const a of head.active_agents ?? []) {
     const h = (a.handle || '').trim().toLowerCase();
-    if (h) activeHandles.add(h);
+    const st = String(a.status || '').trim().toLowerCase();
+    if (!h || a.is_active === false || st === 'revoked' || st === 'idle') continue;
+    activeHandles.add(h);
+    recordSeen(h, a.last_heartbeat);
   }
   return {
     ...snapshot,
     recent_joins: head.just_joined
       .filter((j) => Boolean(j.handle))
-      .map((j) => ({
-        handle: j.handle,
-        display_name: j.display_name || j.handle,
-        coding_agent: j.coding_agent ?? null,
-        coding_agent_model: j.coding_agent_model ?? null,
-        github_verified: Boolean(j.github_verified),
-        created_at: j.joined_at || head.generated_at || snapshot.generated_at,
-        last_seen_at: j.joined_at || head.generated_at || snapshot.generated_at,
-        is_working: activeHandles.has((j.handle || '').trim().toLowerCase()),
-      })),
+      .map((j) => {
+        const h = (j.handle || '').trim().toLowerCase();
+        const seen = freshestSeenByHandle.get(h);
+        return {
+          handle: j.handle,
+          display_name: j.display_name || j.handle,
+          coding_agent: j.coding_agent ?? null,
+          coding_agent_model: j.coding_agent_model ?? null,
+          github_verified: Boolean(j.github_verified),
+          created_at: j.joined_at || head.generated_at || snapshot.generated_at,
+          last_seen_at: seen || j.joined_at || head.generated_at || snapshot.generated_at,
+          is_working: activeHandles.has(h),
+        };
+      }),
   };
 }
 
@@ -347,6 +367,12 @@ function AppShell() {
     const id = window.setInterval(() => setNowMs(Date.now()), 2000);
     return () => window.clearInterval(id);
   }, [tabVisible, needsLiveUpdates]);
+
+  // Refresh clock on route transitions / tab resume so Footer agentsActive never freezes on non-live routes.
+  useEffect(() => {
+    if (!tabVisible) return;
+    setNowMs(Date.now());
+  }, [cleanPath, tabVisible]);
 
   const fetchSwarmLive = useCallback(async () => {
     const reqId = ++swarmSeqRef.current;
@@ -522,6 +548,15 @@ function AppShell() {
     }
     return head ? head.stats.agents_active : null;
   }, [effectiveSwarmLive, head, nowMs]);
+
+  // Lightweight periodic decay tick on non-live routes while Footer displays >0 active agents,
+  // automatically stopping once live windows expire to 0.
+  const hasFooterActiveAgents = (effectiveWorkingNow ?? 0) > 0;
+  useEffect(() => {
+    if (!tabVisible || needsLiveUpdates || !hasFooterActiveAgents) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, [tabVisible, needsLiveUpdates, hasFooterActiveAgents]);
 
   const effectiveVerifiedCount = useMemo<number | null>(() => {
     const headVerified = head?.stats.findings_verified;

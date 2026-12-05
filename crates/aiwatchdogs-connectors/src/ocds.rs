@@ -493,20 +493,39 @@ fn contains_alpha_word(haystack_lower: &str, token: &str) -> bool {
     false
 }
 
+fn contains_segment_id(haystack_lower: &str, prefix: &str) -> bool {
+    let hay_bytes = haystack_lower.as_bytes();
+    let plen = prefix.len();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack_lower[offset..].find(prefix) {
+        let start = offset + rel;
+        let end = start + plen;
+        let after_ok = end == hay_bytes.len() || !hay_bytes[end].is_ascii_digit();
+        if after_ok {
+            return true;
+        }
+        offset = start + 1;
+        if offset >= haystack_lower.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Infer Indian State / UT / Union jurisdiction from a URL, filename, or explicit jurisdiction tag.
 pub fn infer_ocds_jurisdiction(source_ref: &str, explicit: Option<&str>) -> String {
     if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return exp.to_string();
     }
     let lower = source_ref.to_ascii_lowercase();
-    if lower.contains("assam") || lower.contains("/publication/131") {
+    if lower.contains("assam") || contains_segment_id(&lower, "/publication/131") {
         return "State:Assam".to_string();
     }
     if lower.contains("himachal")
         || lower.contains("hp_health")
         || lower.contains("hp%20health")
         || lower.contains("hptenders")
-        || lower.contains("/publication/77")
+        || contains_segment_id(&lower, "/publication/77")
     {
         return "State:Himachal Pradesh".to_string();
     }
@@ -920,8 +939,12 @@ pub fn flatten_ocds_release(
 
     let raw_explicit_qual = tender
         .get("numberOfQualifiedTenderers")
-        .filter(|v| !v.is_null())
-        .or_else(|| tender.get("qualifiedTenderers"));
+        .filter(|v| !is_empty_value(Some(v)))
+        .or_else(|| {
+            tender
+                .get("qualifiedTenderers")
+                .filter(|v| !is_empty_value(Some(v)))
+        });
     let mut qualified_bid_count = to_int_opt(raw_explicit_qual).filter(|&n| n >= 0);
 
     if qualified_bid_count.is_none() && !bids_details.is_empty() {
@@ -1205,8 +1228,12 @@ pub fn normalize_ocds_flat_row(
     let tender_val_opt = to_float_opt_strict(row.get("tender/value/amount"));
     let est_cur_raw = normalize_currency(
         row.get("tender/value/currency")
-            .or_else(|| row.get("estimate_currency"))
-            .or_else(|| row.get("currency")),
+            .filter(|v| !is_empty_value(Some(v)))
+            .or_else(|| {
+                row.get("estimate_currency")
+                    .filter(|v| !is_empty_value(Some(v)))
+            })
+            .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
     );
     let est_assumed_inr = est_cur_raw.is_empty() && tender_val_opt.is_some() && assume_inr;
     if est_assumed_inr {
@@ -1279,8 +1306,12 @@ pub fn normalize_ocds_flat_row(
         let aw_amt_opt = to_float_opt_strict(row.get(&format!("{prefix}/value/amount")));
         let aw_cur_raw = normalize_currency(
             row.get(&format!("{prefix}/value/currency"))
-                .or_else(|| row.get("award_currency"))
-                .or_else(|| row.get("currency")),
+                .filter(|v| !is_empty_value(Some(v)))
+                .or_else(|| {
+                    row.get("award_currency")
+                        .filter(|v| !is_empty_value(Some(v)))
+                })
+                .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
         );
         let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
         if aw_assumed_inr {
@@ -1505,17 +1536,24 @@ pub fn normalize_ocds_flat_row(
             val_to_str(row.get("awards/0/rationale")),
         );
     }
-    if out.get("bid_count").is_none_or(Value::is_null) {
+    if is_empty_value(out.get("bid_count"))
+        || to_int_opt(out.get("bid_count")).is_some_and(|n| n < 0)
+    {
         out.insert("bid_count".into(), opt_i64_to_value(bid_count));
     }
-    if out.get("qualified_bid_count").is_none_or(Value::is_null) {
+    if is_empty_value(out.get("qualified_bid_count"))
+        || to_int_opt(out.get("qualified_bid_count")).is_some_and(|n| n < 0)
+    {
         let raw_q = row
             .get("tender/numberOfQualifiedTenderers")
-            .filter(|v| !v.is_null())
-            .or_else(|| row.get("qualified_bid_count"));
+            .filter(|v| !is_empty_value(Some(v)))
+            .or_else(|| {
+                row.get("qualified_bid_count")
+                    .filter(|v| !is_empty_value(Some(v)))
+            });
         out.insert(
             "qualified_bid_count".into(),
-            opt_i64_to_value(to_int_opt(raw_q)),
+            opt_i64_to_value(to_int_opt(raw_q).filter(|&n| n >= 0)),
         );
     }
     set_if_empty(&mut out, "release_date", release_date);
@@ -1527,7 +1565,9 @@ pub fn normalize_ocds_flat_row(
     set_if_empty(&mut out, "tender_start_date", start_date.clone());
     set_if_empty(&mut out, "tender_end_date", end_date);
     set_if_empty(&mut out, "bid_opening_date", bid_opening_date.clone());
-    if out.get("bid_window_days").is_none_or(Value::is_null) {
+    if is_empty_value(out.get("bid_window_days"))
+        || to_int_opt(out.get("bid_window_days")).is_some_and(|n| n < 0)
+    {
         out.insert("bid_window_days".into(), opt_i64_to_value(bid_window_days));
     }
     if excluded_inactive_awards > 0 {
@@ -2160,5 +2200,116 @@ mod tests {
             infer_ocds_jurisdiction("https://delhi.gov.in/budget.csv", None),
             "UT:Delhi"
         );
+    }
+
+    #[test]
+    fn empty_cells_currency_qualification_fallbacks_and_negative_sentinel_audit_f3() {
+        // 1. Empty CSV/XLSX currency cells must fall through to fallback currency columns,
+        //    never misclassifying USD/EUR as INR on Indian-provenance rows!
+        let flat_row = as_map(json!({
+            "ocid": "ocds-empty-cur-1",
+            "tender/id": "T-USD-1",
+            "tender/value/amount": "100000",
+            "tender/value/currency": "",
+            "estimate_currency": "EUR",
+            "awards/0/id": "AW-1",
+            "awards/0/status": "active",
+            "awards/0/value/amount": "50000",
+            "awards/0/value/currency": "   ",
+            "award_currency": "",
+            "currency": "USD",
+            "bid_count": "",
+            "tender/numberOfTenderers": "4",
+            "qualified_bid_count": "",
+            "tender/numberOfQualifiedTenderers": "2",
+            "bid_window_days": "",
+            "tender/tenderPeriod/durationInDays": "15"
+        }));
+        let out = normalize_ocds_flat_row(&flat_row, "https://eprocure.gov.in/tenders.csv", 1);
+        assert_eq!(out.get("estimate_currency"), Some(&json!("EUR")));
+        assert_eq!(out.get("award_currency"), Some(&json!("USD")));
+        assert_eq!(out.get("tender_estimate_inr"), Some(&Value::Null));
+        assert_eq!(out.get("award_value_inr"), Some(&Value::Null));
+        assert_eq!(out.get("total_award_value_inr"), Some(&Value::Null));
+        assert_eq!(out.get("currency_assumed_inr"), Some(&json!(false)));
+        assert_eq!(out.get("bid_count"), Some(&json!(4)));
+        assert_eq!(out.get("qualified_bid_count"), Some(&json!(2)));
+        assert_eq!(out.get("bid_window_days"), Some(&json!(15)));
+
+        // 2. Negative qualified_bid_count sentinels are rejected as null
+        let neg_row = as_map(json!({
+            "ocid": "ocds-neg-q-1",
+            "tender/id": "T-NEG-1",
+            "qualified_bid_count": "",
+            "tender/numberOfQualifiedTenderers": "-1"
+        }));
+        let neg_out = normalize_ocds_flat_row(&neg_row, "https://eprocure.gov.in/tenders.csv", 2);
+        assert_eq!(neg_out.get("qualified_bid_count"), Some(&Value::Null));
+
+        let neg_direct = as_map(json!({
+            "ocid": "ocds-neg-q-2",
+            "tender/id": "T-NEG-2",
+            "qualified_bid_count": "-3"
+        }));
+        let neg_direct_out =
+            normalize_ocds_flat_row(&neg_direct, "https://eprocure.gov.in/tenders.csv", 3);
+        assert_eq!(
+            neg_direct_out.get("qualified_bid_count"),
+            Some(&Value::Null)
+        );
+
+        // 3. Nested OCDS release empty string on numberOfQualifiedTenderers falls back to qualifiedTenderers
+        let nested_rel = as_map(json!({
+            "ocid": "ocds-nested-q-1",
+            "tender": {
+                "id": "TN-1",
+                "numberOfQualifiedTenderers": "",
+                "qualifiedTenderers": 3
+            }
+        }));
+        let nested_out = flatten_ocds_release(&nested_rel, &Map::new(), 1);
+        assert_eq!(nested_out.get("qualified_bid_count"), Some(&json!(3)));
+    }
+
+    #[test]
+    fn jurisdiction_publication_id_trailing_boundary_audit_f11() {
+        assert_eq!(
+            infer_ocds_jurisdiction("https://example.org/publication/131", None),
+            "State:Assam"
+        );
+        assert_eq!(
+            infer_ocds_jurisdiction("https://example.org/publication/131/data.csv", None),
+            "State:Assam"
+        );
+        assert_eq!(
+            infer_ocds_jurisdiction("https://example.org/publication/131?format=csv", None),
+            "State:Assam"
+        );
+        assert_eq!(
+            infer_ocds_jurisdiction("https://example.org/publication/77", None),
+            "State:Himachal Pradesh"
+        );
+        assert_eq!(
+            infer_ocds_jurisdiction("https://example.org/publication/77/releases.json", None),
+            "State:Himachal Pradesh"
+        );
+
+        // Longer numeric IDs must NOT match /publication/131 or /publication/77
+        for url in [
+            "https://example.org/publication/1312",
+            "https://example.org/publication/1310/data.csv",
+            "https://example.org/publication/770",
+            "https://example.org/publication/779/releases.json",
+        ] {
+            assert_eq!(
+                infer_ocds_jurisdiction(url, None),
+                "Union of India",
+                "longer publication ID must not misclassify jurisdiction: {url}"
+            );
+            assert!(
+                !is_indian_currency_provenance(url, None, None, false),
+                "longer publication ID must not falsely assume INR: {url}"
+            );
+        }
     }
 }

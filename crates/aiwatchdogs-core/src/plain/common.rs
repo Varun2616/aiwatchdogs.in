@@ -232,6 +232,9 @@ pub fn fmt_num_f64(n: f64, digits: usize) -> String {
         return String::new();
     }
     let rounded = round_to(n, digits);
+    if !rounded.is_finite() {
+        return String::new();
+    }
     let sign = if rounded < 0.0 { "-" } else { "" };
     let formatted = format!("{:.*}", digits, rounded.abs());
     let (whole_raw, frac_raw) = match formatted.split_once('.') {
@@ -283,18 +286,27 @@ pub fn fmt_inr_f64(n: f64) -> String {
     }
     if n >= 1e7 {
         let crore = n / 1e7;
-        return format!(
-            "₹{} crore",
-            fmt_num_f64(crore, if crore < 100.0 { 2 } else { 0 })
-        );
+        let num_s = fmt_num_f64(crore, if crore < 100.0 { 2 } else { 0 });
+        if num_s.is_empty() {
+            return String::new();
+        }
+        return format!("₹{num_s} crore");
     }
     if n >= 1e5 || n.round() >= 100_000.0 {
         if round_to(n / 1e5, 1) >= 100.0 {
             return "₹1 crore".to_string();
         }
-        return format!("₹{} lakh", fmt_num_f64(n / 1e5, 1));
+        let num_s = fmt_num_f64(n / 1e5, 1);
+        if num_s.is_empty() {
+            return String::new();
+        }
+        return format!("₹{num_s} lakh");
     }
-    format!("₹{}", fmt_num_f64(n, 0))
+    let num_s = fmt_num_f64(n, 0);
+    if num_s.is_empty() {
+        return String::new();
+    }
+    format!("₹{num_s}")
 }
 
 pub fn fmt_inr(value: Option<&Value>) -> String {
@@ -309,12 +321,18 @@ pub fn fmt_crore_f64(n: f64) -> String {
     if !n.is_finite() {
         return String::new();
     }
-    let sign = if n < 0.0 { "-" } else { "" };
     let abs = n.abs();
-    format!(
-        "{sign}₹{} crore",
-        fmt_num_f64(abs, if abs < 100.0 { 2 } else { 0 })
-    )
+    let digits = if abs < 100.0 { 2 } else { 0 };
+    let rounded = round_to(abs, digits);
+    if !rounded.is_finite() {
+        return String::new();
+    }
+    let sign = if n < 0.0 && rounded > 0.0 { "-" } else { "" };
+    let num_s = fmt_num_f64(rounded, digits);
+    if num_s.is_empty() {
+        return String::new();
+    }
+    format!("{sign}₹{num_s} crore")
 }
 
 pub fn fmt_crore(value: Option<&Value>) -> String {
@@ -329,7 +347,11 @@ pub fn fmt_pct_f64(n: f64) -> String {
         return String::new();
     }
     let abs = n.abs();
-    format!("{}%", fmt_num_f64(abs, if abs < 100.0 { 1 } else { 0 }))
+    let num_s = fmt_num_f64(abs, if abs < 100.0 { 1 } else { 0 });
+    if num_s.is_empty() {
+        return String::new();
+    }
+    format!("{num_s}%")
 }
 
 pub fn fmt_pct(value: Option<&Value>) -> String {
@@ -378,7 +400,11 @@ pub fn fmt_days_f64(n: f64) -> String {
     if !n.is_finite() || n < 0.0 {
         return String::new();
     }
-    let days = n.round() as i64;
+    let rounded = n.round();
+    if !rounded.is_finite() || rounded > 1_000_000.0 {
+        return String::new();
+    }
+    let days = rounded as i64;
     if days == 1 {
         "1 day".to_string()
     } else {
@@ -398,10 +424,13 @@ pub fn place(finding: &Value) -> String {
     let Some(obj) = finding.as_object() else {
         return String::new();
     };
-    let m_place = metrics(finding)
-        .and_then(|m| m.get("state_or_ut"))
-        .map(|v| clean_val(Some(v)))
-        .filter(|s| !s.is_empty());
+    let m_place = metrics(finding).and_then(|m| {
+        ["state_or_ut", "state_ut"]
+            .into_iter()
+            .filter_map(|k| m.get(k))
+            .map(|v| clean_val(Some(v)))
+            .find(|s| !s.is_empty())
+    });
     let mut raw = m_place.unwrap_or_else(|| clean_val(obj.get("jurisdiction")));
     if let Some((_, rest)) = raw.split_once(':') {
         raw = clean_str(rest);
@@ -512,5 +541,26 @@ mod tests {
         );
         assert_eq!(fiscal_year(&json!({"fiscal_year": "२०२४-२५"})), "२०२४-२५");
         assert_eq!(fiscal_year(&json!({"fiscal_year": "अ"})), "अ");
+    }
+
+    #[test]
+    fn audit22_23_place_state_ut_and_numeric_edge_cases() {
+        // #22: place() falls back to anomaly_metrics.state_ut when state_or_ut and jurisdiction are absent
+        assert_eq!(
+            place(&json!({"anomaly_metrics": {"state_ut": "Tamil Nadu"}})),
+            "Tamil Nadu"
+        );
+        assert_eq!(
+            place(&json!({"anomaly_metrics": {"state_or_ut": "", "state_ut": "State:Bihar"}})),
+            "Bihar"
+        );
+
+        // #23: overflow in round_to never emits "inf", and tiny negative crore never emits "-₹0 crore"
+        assert_eq!(fmt_num_f64(1e307, 2), "");
+        assert_eq!(fmt_crore_f64(-0.004), "₹0 crore");
+        assert_eq!(fmt_crore_f64(-0.001), "₹0 crore");
+        assert_eq!(fmt_crore_f64(-0.0), "₹0 crore");
+        assert_eq!(fmt_crore_f64(-15.7), "-₹15.7 crore");
+        assert_eq!(fmt_days_f64(1e30), "");
     }
 }

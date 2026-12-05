@@ -124,7 +124,9 @@ pub async fn feed_entries(
           AND COALESCE(pv.stale, 0) = 0) AS peer_confirm_count, \
          COALESCE(f.verified_at, f.created_at) AS at \
          FROM findings f \
-         WHERE f.status IN {PUBLISHED_SQL} \
+         JOIN missions m ON m.id = f.mission_id \
+         WHERE m.status != 'archived' \
+         AND f.status IN {PUBLISHED_SQL} \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} \
          ORDER BY at DESC LIMIT ?"
@@ -190,7 +192,8 @@ pub async fn feed_entries(
     let sql_cor = format!(
         "SELECT c.id, c.finding_id, c.new_status, c.summary, c.created_at, f.title \
          FROM finding_corrections c JOIN findings f ON f.id = c.finding_id \
-         WHERE {VISIBLE_SQL} AND (\
+         JOIN missions m ON m.id = f.mission_id \
+         WHERE m.status != 'archived' AND {VISIBLE_SQL} AND (\
            f.verified_at IS NOT NULL \
            OR COALESCE(f.ever_published, 0) = 1 \
            OR f.status IN {PUBLISHED_SQL} \
@@ -222,7 +225,9 @@ pub async fn feed_entries(
     let sql_rti = format!(
         "SELECT d.id, d.finding_id, d.public_authority, d.created_at, f.title \
          FROM rti_drafts d JOIN findings f ON f.id = d.finding_id \
-         WHERE d.status NOT IN ('quarantined', 'editorial_hold') \
+         JOIN missions m ON m.id = f.mission_id \
+         WHERE m.status != 'archived' \
+         AND d.status NOT IN ('quarantined', 'editorial_hold') \
          AND f.status IN ('verified', 'rti_filed', 'corrected') \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} ORDER BY d.created_at DESC LIMIT ?"
@@ -528,5 +533,77 @@ mod tests {
             entries.iter().any(|e| e.key.contains("fnd-resp")),
             "official_response_logged must be included in published feed"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_f16_archived_missions_excluded_from_findings_corrections_and_rtis_feed() {
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-arch', 'm-arch', 'Archived Mission', 'desc', 'budget', 'M1', 'Union', 'Min', 'archived', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("archived mission");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-act', 'm-act', 'Active Mission', 'desc', 'budget', 'M1', 'Union', 'Min', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("active mission");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, ever_published, created_at) \
+                 VALUES ('fnd-arch', 'm-arch', 'm-arch', 'budget', 'M1', 'Archived Finding', 'S', 'E', 'Union', '2024-25', 0.0, 'high', 'M1', 'https://cag.gov.in', 'alice', 'verified', 1, '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("archived finding");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, ever_published, created_at) \
+                 VALUES ('fnd-act', 'm-act', 'm-act', 'budget', 'M1', 'Active Finding', 'S', 'E', 'Union', '2024-25', 0.0, 'high', 'M1', 'https://cag.gov.in', 'alice', 'verified', 1, '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("active finding");
+            tx.execute(
+                "INSERT INTO finding_corrections (id, finding_id, correction_type, previous_status, new_status, summary, created_at) \
+                 VALUES ('cor-arch', 'fnd-arch', 'clarification', 'verified', 'corrected', 'Archived cor', '2026-12-02T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("archived cor");
+            tx.execute(
+                "INSERT INTO finding_corrections (id, finding_id, correction_type, previous_status, new_status, summary, created_at) \
+                 VALUES ('cor-act', 'fnd-act', 'clarification', 'verified', 'corrected', 'Active cor', '2026-12-02T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("active cor");
+            tx.execute(
+                "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, subject, body_text, word_count, status, created_at) \
+                 VALUES ('rti-arch', 'fnd-arch', 1, 'Auth A', 'CPIO', 'https://rtionline.gov.in', 'union', 'online', 'Subj', 'Body', 5, 'draft', '2026-12-03T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("archived rti");
+            tx.execute(
+                "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, subject, body_text, word_count, status, created_at) \
+                 VALUES ('rti-act', 'fnd-act', 1, 'Auth B', 'CPIO', 'https://rtionline.gov.in', 'union', 'online', 'Subj', 'Body', 5, 'draft', '2026-12-03T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("active rti");
+            tx.commit().await.expect("commit");
+        }
+        let entries = feed_entries(&db, None, 50).await.expect("feed_entries");
+        assert!(!entries.iter().any(|e| e.key.contains("fnd-arch")));
+        assert!(!entries.iter().any(|e| e.key.contains("cor-arch")));
+        assert!(!entries.iter().any(|e| e.key.contains("rti-arch")));
+        assert!(entries.iter().any(|e| e.key.contains("fnd-act")));
+        assert!(entries.iter().any(|e| e.key.contains("cor-act")));
+        assert!(entries.iter().any(|e| e.key.contains("rti-act")));
     }
 }

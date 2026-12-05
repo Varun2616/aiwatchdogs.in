@@ -822,10 +822,24 @@ export function WebsiteAuditVisualizer({
 
         {!hasObservations ? (
           <div className="pv-zero-banner" style={{ marginBottom: 12 }}>
-            <strong>0 of {batchesTotal.toLocaleString('en-IN')} batches reported yet.</strong> Stacked{' '}
-            {foundTag.label} / {missingTag.label} / {unreachableTag.label} percentages across all{' '}
-            {checkpoints.length} automated HTTP/HTML/TLS checks fill in automatically as volunteers submit
-            website batches. Hover any check below to see what the reader verifies.
+            {batchesDone > 0 ? (
+              <>
+                <strong>
+                  Batch observation summary unavailable in this snapshot ({batchesDone.toLocaleString('en-IN')} of{' '}
+                  {batchesTotal.toLocaleString('en-IN')} batches completed).
+                </strong>{' '}
+                Per-checkpoint {foundTag.label} / {missingTag.label} / {unreachableTag.label} percentages
+                across the {checkpoints.length} automated HTTP/HTML/TLS checks will appear once the full
+                website audit summary is available.
+              </>
+            ) : (
+              <>
+                <strong>0 of {batchesTotal.toLocaleString('en-IN')} batches reported yet.</strong> Stacked{' '}
+                {foundTag.label} / {missingTag.label} / {unreachableTag.label} percentages across all{' '}
+                {checkpoints.length} automated HTTP/HTML/TLS checks fill in automatically as volunteers submit
+                website batches. Hover any check below to see what the reader verifies.
+              </>
+            )}
           </div>
         ) : null}
 

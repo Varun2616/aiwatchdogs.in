@@ -109,8 +109,6 @@ export function hasMethodologyVisualSummary(
     return false;
   }
   switch (code) {
-    case WEBSITE_METHOD:
-      return isPopulatedSummaryObject(visualSummary.website_audit);
     case UNION_BUDGET_METHOD:
       return isPopulatedSummaryObject(visualSummary.union_budget);
     case ONE_ROAD_METHOD:

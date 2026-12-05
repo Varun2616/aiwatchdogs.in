@@ -342,6 +342,7 @@ export function computeRadialLayout(rawSeatCount: number): RadialLayoutPlan {
 }
 
 export const DEFAULT_LIVE_WINDOW_SECONDS = 120;
+export const DEFAULT_IDLE_WINDOW_SECONDS = 45;
 const LIVE_CLOCK_SKEW_GRACE_MS = 15_000;
 
 export function resolveLiveWindowMs(liveWindowSeconds?: number | null): number {
@@ -387,6 +388,38 @@ export function isNodeFreshlyLive(
       ? Math.min(idleWindowSeconds, liveWindowSeconds ?? DEFAULT_LIVE_WINDOW_SECONDS)
       : liveWindowSeconds;
   return isTimestampFreshlyLive(node.last_seen_at, nowMs, effWindow);
+}
+
+/**
+ * Determine whether a contributor/fleet `AgentRecord` is freshly live right now:
+ * - Rejects explicitly inactive (`is_active === false`), `'revoked'`, and `'idle'` rows even if
+ *   their `last_heartbeat` timestamp is still recent (e.g. right after clean `disconnect`).
+ * - Honors `idleWindowSeconds` (default 45s) for between-lease `'recent'` rows and
+ *   `liveWindowSeconds` (default 120s) for leased/active rows.
+ */
+export function isAgentRecordFreshlyLive(
+  agent: {
+    status?: string | null;
+    is_active?: boolean;
+    last_heartbeat?: string | null;
+  },
+  nowMs: number,
+  liveWindowSeconds?: number | null,
+  idleWindowSeconds?: number | null,
+): boolean {
+  if (agent.is_active === false) return false;
+  const statusLower = String(agent.status || '').trim().toLowerCase();
+  if (statusLower === 'revoked' || statusLower === 'idle') return false;
+  const effectiveLive =
+    typeof liveWindowSeconds === 'number' && Number.isFinite(liveWindowSeconds) && liveWindowSeconds > 0
+      ? liveWindowSeconds
+      : DEFAULT_LIVE_WINDOW_SECONDS;
+  const effectiveIdle =
+    typeof idleWindowSeconds === 'number' && Number.isFinite(idleWindowSeconds) && idleWindowSeconds > 0
+      ? idleWindowSeconds
+      : DEFAULT_IDLE_WINDOW_SECONDS;
+  const windowSec = statusLower === 'recent' ? Math.min(effectiveIdle, effectiveLive) : effectiveLive;
+  return isTimestampFreshlyLive(agent.last_heartbeat, nowMs, windowSec);
 }
 
 export function normalizeNodeLiveState(
@@ -511,7 +544,10 @@ export function computeEffectiveWorkingNow(
       uniqueNodes.push(n);
     }
     const rawWorkingInNodes = uniqueNodes.filter(isNodeActivelyWorking).length;
-    const collapsed = collapseDuplicateIdleNodes(uniqueNodes);
+    const normalized = uniqueNodes.map((n) =>
+      normalizeNodeLiveState(n, nowMs, windowSec, idleWindowSec),
+    );
+    const collapsed = collapseDuplicateIdleNodes(normalized);
     const freshWorking = collapsed.filter((n) =>
       isNodeFreshlyLive(n, nowMs, windowSec, idleWindowSec),
     ).length;

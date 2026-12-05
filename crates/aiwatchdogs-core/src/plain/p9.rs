@@ -575,10 +575,11 @@ fn text_val(value: Option<&Value>) -> String {
 
 fn days_opt(value: Option<&Value>) -> Option<i64> {
     let n = num(value)?;
-    if n <= 0.0 {
+    let rounded = n.round();
+    if !rounded.is_finite() || !(1.0..=1_000_000.0).contains(&rounded) {
         None
     } else {
-        Some(n.round() as i64)
+        Some(rounded as i64)
     }
 }
 

@@ -191,9 +191,9 @@ fn fmt_val(value: f64, unit: &str) -> String {
 
 fn severity_for(pct: f64) -> Severity {
     let a = pct.abs();
-    if a >= 50.0 {
+    if a + 1e-9 >= 50.0 {
         Severity::High
-    } else if a >= 25.0 {
+    } else if a + 1e-9 >= 25.0 {
         Severity::Medium
     } else {
         Severity::Low
@@ -209,7 +209,14 @@ fn safe_url(raw: &str) -> String {
 }
 
 fn round2(val: f64) -> f64 {
-    (val * 100.0).round() / 100.0
+    if !val.is_finite() {
+        return val;
+    }
+    let scaled = val * 100.0;
+    if !scaled.is_finite() {
+        return scaled;
+    }
+    scaled.round() / 100.0
 }
 
 fn parse_page_val(raw: Option<&Value>) -> Option<i64> {
@@ -516,7 +523,10 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         let max_v = values.values().copied().fold(0.0f64, f64::max);
-        audited_inr = audited_inr.max(max_v * mult_val);
+        let scaled_max = max_v * mult_val;
+        if scaled_max.is_finite() {
+            audited_inr = audited_inr.max(scaled_max);
+        }
         readings.push(json!({
             "key": key,
             "status": "read",
@@ -543,6 +553,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 continue;
             }
             let pct = (a_val - b_val) / b_val * 100.0;
+            let pct_r2 = round2(pct);
+            let diff_inr = (a_val - b_val).abs() * mult_val;
+            if !pct.is_finite() || !pct_r2.is_finite() || !diff_inr.is_finite() {
+                unevaluable += 1;
+                continue;
+            }
             let threshold = comp
                 .get("threshold_pct")
                 .and_then(|v| match v {
@@ -554,8 +570,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .unwrap_or(10.0);
             let kind = comp.get("kind").and_then(Value::as_str).unwrap_or("re_be");
 
-            // Strict `>` threshold comparison: matches rule_triggered `>{threshold:.0}%`
-            if pct.abs() <= threshold {
+            // Strict `>` threshold comparison (with IEEE-754 epsilon): matches rule_triggered `>{threshold:.0}%`
+            if pct.abs() <= threshold + 1e-9 {
                 let will_flag_equal = flag_equal
                     && matches!((a_name, b_name), ("re", "be") | ("be", "re"))
                     && (a_val - b_val).abs() == 0.0;
@@ -604,16 +620,24 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     .flatten()
                     .collect();
 
+            let safe_key = neutralize_text(&key);
+            let safe_a_name = neutralize_text(a_name);
+            let safe_b_name = neutralize_text(b_name);
+            let safe_a_label = neutralize_text(&figure_label(a_name, years));
+            let safe_b_label = neutralize_text(&figure_label(b_name, years));
+            let safe_static_figs: Vec<String> =
+                static_figs.iter().map(|s| neutralize_text(s)).collect();
+
             let mut metrics = Map::new();
-            metrics.insert("line_key".into(), Value::String(key.clone()));
+            metrics.insert("line_key".into(), Value::String(safe_key));
             metrics.insert(
                 "compare".into(),
-                Value::String(format!("{a_name}_vs_{b_name}")),
+                Value::String(neutralize_text(&format!("{a_name}_vs_{b_name}"))),
             );
-            metrics.insert(a_name.to_string(), json!(a_val));
-            metrics.insert(b_name.to_string(), json!(b_val));
+            metrics.insert(safe_a_name, json!(a_val));
+            metrics.insert(safe_b_name, json!(b_val));
             metrics.insert("unit".into(), Value::String(unit.clone()));
-            metrics.insert("pct_difference".into(), json!(round2(pct)));
+            metrics.insert("pct_difference".into(), json!(pct_r2));
             metrics.insert("threshold_pct".into(), json!(threshold));
             metrics.insert(
                 "verification_basis".into(),
@@ -627,8 +651,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 ),
             );
             metrics.insert("pdf_verified_all_figures".into(), json!(!uses_static_ref));
-            if !static_figs.is_empty() {
-                metrics.insert("static_reference_figures".into(), json!(static_figs));
+            if !safe_static_figs.is_empty() {
+                metrics.insert("static_reference_figures".into(), json!(safe_static_figs));
             }
 
             let lead_summary = if uses_static_ref {
@@ -645,18 +669,18 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 format!(
                     "Compares {} for {}{a_note} against {} for {}{b_note} on {label}, a difference of {:+.1}% (threshold >{threshold:.0}%). Figures marked as static context references were supplied from task metadata rather than parsed from the cited PDF. Statistical divergence for public review, not a finding of wrongdoing.",
                     fmt_val(a_val, &unit),
-                    figure_label(a_name, years),
+                    safe_a_label,
                     fmt_val(b_val, &unit),
-                    figure_label(b_name, years),
+                    safe_b_label,
                     pct,
                 )
             } else {
                 format!(
                     "The official budget document prints {} for {} against {} for {} on {label}, a difference of {:+.1}% (threshold >{threshold:.0}%). This is a statistical divergence in published figures for public review, not a finding of wrongdoing.",
                     fmt_val(a_val, &unit),
-                    figure_label(a_name, years),
+                    safe_a_label,
                     fmt_val(b_val, &unit),
-                    figure_label(b_name, years),
+                    safe_b_label,
                     pct,
                 )
             };
@@ -671,13 +695,13 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 entity_name: entity.clone(),
                 jurisdiction: jurisdiction.clone(),
                 fiscal_year: fy,
-                monetary_exposure_inr: (a_val - b_val).abs() * mult_val,
+                monetary_exposure_inr: diff_inr,
                 severity: severity_for(pct),
-                rule_triggered: format!(
+                rule_triggered: neutralize_text(&format!(
                     "P1-{}-VS-{}>{threshold:.0}%",
                     a_name.to_uppercase(),
                     b_name.to_uppercase()
-                ),
+                )),
                 anomaly_metrics: metrics,
                 citations: cites.clone(),
                 benign_explanations: benign_for(kind),
@@ -701,7 +725,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     let re_years = if re_yr.is_empty() {
                         String::new()
                     } else {
-                        format!(" for {re_yr}")
+                        format!(" for {}", neutralize_text(re_yr))
                     };
                     let fy = if !re_yr.is_empty() {
                         re_yr.to_string()
@@ -716,7 +740,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     let eq_static =
                         static_ref_figures.contains("re") || static_ref_figures.contains("be");
                     let mut metrics = Map::new();
-                    metrics.insert("line_key".into(), Value::String(key.clone()));
+                    metrics.insert("line_key".into(), Value::String(neutralize_text(&key)));
                     metrics.insert("be".into(), json!(be_val));
                     metrics.insert("re".into(), json!(re_val));
                     metrics.insert("unit".into(), Value::String(unit.clone()));
@@ -1163,5 +1187,107 @@ mod tests {
         let out_big = run_p1(&[rec], &ctx_big).expect("run_p1 cp04");
         assert!(out_big.leads.is_empty());
         assert_eq!(out_big.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn audit_20_and_12_p1_ieee754_epsilon_finiteness_and_neutrality() {
+        // #20: Exact 10% (4.00 -> 4.40 = 10.00000000000000888%) must CLEAR (>10%),
+        // exact 15% (3.00 -> 3.45 = 15.00000000000000533%) must CLEAR (>15%),
+        // exact 50% (1.10 -> 1.65 = 49.99999999999998%) must be Severity::High,
+        // exact 25% (1.12 -> 1.40 = 24.999999999999982%) must be Severity::Medium,
+        // and non-finite pct (overflow on tiny b_val) must be unevaluable.
+        let raw_text = [
+            "LINE_10 4.00 4.40",
+            "LINE_15 3.00 3.45",
+            "LINE_50 1.10 1.65",
+            "LINE_25 1.12 1.40",
+            "LINE_INF 100.00 200.00",
+        ]
+        .join("\n");
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": raw_text
+        }))
+        .expect("rec");
+        let ctx: Context = serde_json::from_value(json!({
+            "jurisdiction": "NCT of Delhi",
+            "suggested_authority": "Directorate of Anti-Corruption and Fraud Control",
+            "budget_lines": [
+                {
+                    "key": "exact_10",
+                    "entity": "Police A",
+                    "label": "MH 2055",
+                    "unit": "crore",
+                    "parts": [{"page": 1, "pattern": "LINE_10", "values": {"be": 0, "re": 1}}]
+                },
+                {
+                    "key": "exact_50_anti_corruption_fraud",
+                    "entity": "Anti-Corruption Bureau Theft Cell",
+                    "label": "MH 2055 Fraud Wing",
+                    "unit": "crore",
+                    "years": {"re": "FY2024-25", "be": "FY2024-25"},
+                    "parts": [{"page": 1, "pattern": "LINE_50", "values": {"be": 0, "re": 1}}]
+                },
+                {
+                    "key": "exact_25",
+                    "entity": "Police C",
+                    "label": "MH 2055",
+                    "unit": "crore",
+                    "parts": [{"page": 1, "pattern": "LINE_25", "values": {"be": 0, "re": 1}}]
+                },
+                {
+                    "key": "tiny_b_overflow",
+                    "entity": "Police D",
+                    "label": "MH 2055",
+                    "unit": "crore",
+                    "parts": [{"page": 1, "pattern": "LINE_INF", "values": {"re": 1}}],
+                    "references": {
+                        "be": {"value": 1e-305},
+                        "re": {"value": 1e305}
+                    }
+                }
+            ],
+            "comparisons": [
+                {"a": "re", "b": "be", "label": "RE vs BE", "threshold_pct": 10.0}
+            ]
+        }))
+        .expect("ctx");
+
+        let out = crate::run_engine("P1", std::slice::from_ref(&rec), &ctx)
+            .expect("run_engine P1 must pass neutrality lint and handle IEEE-754 bounds");
+        assert_eq!(out.cleared_count, 1, "exact 4.00->4.40 (10%) must clear");
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "overflowing pct must be unevaluable"
+        );
+        assert_eq!(out.leads.len(), 2);
+        let lead_50 = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["be"] == json!(1.1))
+            .expect("50% lead");
+        assert_eq!(lead_50.severity, Severity::High);
+        let lead_25 = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["be"] == json!(1.12))
+            .expect("25% lead");
+        assert_eq!(lead_25.severity, Severity::Medium);
+
+        // Verify exact 15% (3.00 -> 3.45) clears at threshold 15.0
+        let ctx_15: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "exact_15",
+                "entity": "Police B",
+                "label": "MH 2055",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": "LINE_15", "values": {"be": 0, "re": 1}}]
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 15.0}]
+        }))
+        .expect("ctx_15");
+        let out_15 = crate::run_engine("P1", &[rec], &ctx_15).expect("run_engine P1 15%");
+        assert_eq!(out_15.cleared_count, 1);
+        assert!(out_15.leads.is_empty());
     }
 }

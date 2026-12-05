@@ -6,7 +6,12 @@ import { copyToClipboard, formatRelativeTime } from '../utils';
 import { AgentBadge, resolveUniqueHarnessModels } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import { JoinOneLineButton } from './JoinOneLineButton';
-import { githubProfileUrl } from '../lib/liveSwarmHelpers';
+import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
+  DEFAULT_LIVE_WINDOW_SECONDS,
+  githubProfileUrl,
+  isAgentRecordFreshlyLive,
+} from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
 
 export type LeaderboardMetric = 'points' | 'checks';
@@ -22,6 +27,8 @@ export interface PublicLeaderboardProps {
   activeHandles?: ReadonlySet<string>;
   /** Live concurrent agent counts keyed by lowercase contributor handle. */
   activeAgentCounts?: ReadonlyMap<string, number>;
+  /** Optional clock override (ms) for deterministic live-window checks. */
+  nowMs?: number;
   maxRows?: number;
   defaultMetric?: LeaderboardMetric;
   showSeeAllLink?: boolean;
@@ -225,6 +232,7 @@ export function PublicLeaderboard({
   queuedTasks = 0,
   activeHandles,
   activeAgentCounts,
+  nowMs: nowMsProp,
   maxRows = 10,
   defaultMetric = 'points',
   showSeeAllLink = true,
@@ -242,9 +250,27 @@ export function PublicLeaderboard({
   const [metric, setMetric] = useState<LeaderboardMetric>(initialSelection.metric);
   const [windowMode, setWindowMode] = useState<LeaderboardWindow>(initialSelection.windowMode);
   const [copiedYours, setCopiedYours] = useState(false);
+  const [clockMs, setClockMs] = useState(() => Date.now());
 
   const userChosenRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (activeAgentCounts !== undefined || nowMsProp !== undefined) return;
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') setClockMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVis);
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') setClockMs(Date.now());
+    }, 5000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearInterval(id);
+    };
+  }, [activeAgentCounts, nowMsProp]);
+
+  const effectiveNowMs = nowMsProp ?? clockMs;
 
   useEffect(() => {
     return () => {
@@ -585,8 +611,20 @@ export function PublicLeaderboard({
             activeAgentCounts?.get(handleLower) ?? activeAgentCounts?.get(cleanLower) ?? 0;
           const setCount =
             activeHandles?.has(handleLower) || activeHandles?.has(cleanLower) ? 1 : 0;
-          const agentCount = Math.max(0, Number(agent.active_agents_count ?? 0) || 0);
-          const activeCount = Math.max(mapCount, agentCount, setCount);
+          const freshAgentCount = isAgentRecordFreshlyLive(
+            agent,
+            effectiveNowMs,
+            DEFAULT_LIVE_WINDOW_SECONDS,
+            DEFAULT_IDLE_WINDOW_SECONDS,
+          )
+            ? Math.max(0, Number(agent.active_agents_count ?? 0) || 0)
+            : 0;
+          // Treat caller-supplied activeAgentCounts (live-aged map) as authoritative when passed;
+          // otherwise gate server-reported active_agents_count on client-side freshness.
+          const activeCount =
+            activeAgentCounts !== undefined
+              ? Math.max(mapCount, setCount)
+              : Math.max(freshAgentCount, setCount);
           const isActive = activeCount > 0;
           const metricVal = getAgentMetricValue(agent, metric, windowMode);
           const metricValStr = formatMetricValue(metricVal, windowMode);

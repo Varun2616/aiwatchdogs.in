@@ -57,6 +57,24 @@ aiwatchdogs.in {
 		}
 	}
 
+	# Long-running release scan endpoint (Hub allows up to 180s handler timeout)
+	handle /api/releases/scan {
+		request_body {
+			max_size 2MB
+		}
+		encode zstd gzip
+		reverse_proxy hub:8000 {
+			header_up -X-Vercel-Forwarded-For
+			header_up -CF-Connecting-IP
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 190s
+			}
+		}
+	}
+
 	# API, onboarding endpoints (/join.txt, /join.sh), and built React SPA
 	handle {
 		# Allow >= 1 MiB (1,048,576 B) /api/reading/verify JSON payloads without premature 413 at 1MB SI (1,000,000 B).
