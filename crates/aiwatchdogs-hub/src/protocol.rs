@@ -58,8 +58,8 @@ fn env_flag_truthy(var: &str) -> bool {
 }
 
 fn is_sse_stream_enabled() -> bool {
-    // VE-06: Use truthy VERCEL detection consistent with aiwatchdogs_core::safety::is_production_env().
-    let is_vercel = core_is_production_env() && env_flag_truthy("VERCEL");
+    // Shared truthy VERCEL detection consistent with lib.rs, router.rs, and agent_access.rs.
+    let is_vercel = crate::is_vercel_runtime();
     let sse_override = env_flag_truthy("AIWATCHDOGS_ENABLE_SSE");
     !is_vercel || sse_override
 }
@@ -406,13 +406,20 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
 
 fn map_release_reason(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "source_integrity_failed" => "digest_mismatch".to_string(),
+        "source_integrity_failed" | "digest_mismatch" => "digest_mismatch".to_string(),
+        "unreadable_source" => "unreadable_source".to_string(),
         "source_unavailable" => "source_unavailable".to_string(),
         "source_unreachable" => "source_unreachable".to_string(),
         "source_http_forbidden" | "source_http_403" | "source_403" => {
             "source_http_forbidden".to_string()
         }
-        "content_not_found" | "statement_seems_false" => "content_not_found".to_string(),
+        "content_not_found" => "content_not_found".to_string(),
+        // Keep subjective/capability skips distinct from poison-pill reasons so they cannot
+        // auto-quarantine valid tasks (`TASK_CAPABILITY_SKIP_REASONS`).
+        "statement_seems_false" => "statement_seems_false".to_string(),
+        "unsupported_task_type" => "unsupported_task_type".to_string(),
+        "unsupported_methodology" => "unsupported_methodology".to_string(),
+        "reading_verification_failed" => "reading_verification_failed".to_string(),
         "policy_blocked" => "policy_blocked".to_string(),
         "ruleset_mismatch" => "ruleset_mismatch".to_string(),
         "out_of_time" => "out_of_time".to_string(),
@@ -2227,6 +2234,138 @@ fn default_direct() -> String {
     "direct".to_string()
 }
 
+fn build_protocol_submit_payload(
+    lease_id: &str,
+    canonical_body_sha: &str,
+    raw_outcome: &str,
+    raw_outcome_display: &str,
+    art: &Map<String, Value>,
+    usage_rep: Option<&UsageReport>,
+) -> Result<Map<String, Value>, HubError> {
+    let mut submit_payload = Map::new();
+    submit_payload.insert("lease_id".into(), json!(lease_id));
+    submit_payload.insert("submission_sha256".into(), json!(canonical_body_sha));
+    if let Some(w) = art.get("whisper") {
+        submit_payload.insert("whisper".into(), w.clone());
+    }
+    if let Some(u) = usage_rep {
+        submit_payload.insert(
+            "usage".into(),
+            serde_json::to_value(u).unwrap_or_else(|_| json!({})),
+        );
+    }
+
+    match raw_outcome {
+        "discovery" | "source_discovery" => {
+            submit_payload.insert("outcome".into(), json!("source_discovery"));
+            let disc_obj = art
+                .get("discovery")
+                .or_else(|| art.get("source_discovery"))
+                .and_then(Value::as_object)
+                .filter(|_| art.get("discovered_sources").is_none() && art.get("sources").is_none())
+                .unwrap_or(art);
+            submit_payload.insert(
+                "discovered_sources".into(),
+                disc_obj
+                    .get("discovered_sources")
+                    .or_else(|| disc_obj.get("sources"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+            if let Some(so) = disc_obj
+                .get("seed_outcomes")
+                .or_else(|| art.get("seed_outcomes"))
+                .cloned()
+            {
+                submit_payload.insert("seed_outcomes".into(), so);
+            }
+            if let Some(notes) = disc_obj.get("notes").or_else(|| art.get("notes")).cloned() {
+                submit_payload.insert("notes".into(), notes);
+            }
+        }
+        "extraction" | "reading_extraction" => {
+            submit_payload.insert("outcome".into(), json!("reading_extraction"));
+            let ext_val = art
+                .get("extraction")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(art.clone()));
+            submit_payload.insert("extraction".into(), ext_val);
+            if let Some(sha) = art
+                .get("artifact_sha256")
+                .or_else(|| art.get("document_sha256"))
+                .or_else(|| art.get("source_sha256"))
+                .cloned()
+            {
+                submit_payload.insert("artifact_sha256".into(), sha);
+            }
+        }
+        "verification" | "refutation" => {
+            submit_payload.insert("outcome".into(), json!("verification"));
+            let mut ver = art
+                .get("verification")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| art.clone());
+            if raw_outcome == "refutation" {
+                ver.entry("verdict".to_string())
+                    .or_insert_with(|| json!("dispute"));
+            }
+            if ver
+                .get("verdict")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("reject"))
+            {
+                ver.insert("verdict".into(), json!("reject_false_positive"));
+            }
+            submit_payload.insert("verification".into(), Value::Object(ver));
+        }
+        "observations" => {
+            submit_payload.insert("outcome".into(), json!("observations"));
+            submit_payload.insert(
+                "observations".into(),
+                art.get("observations")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+        }
+        "cleared" => {
+            submit_payload.insert("outcome".into(), json!("cleared"));
+            let m_val = art
+                .get("metrics")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(art.clone()));
+            submit_payload.insert("metrics".into(), m_val);
+            for (k, v) in art {
+                if !matches!(
+                    k.as_str(),
+                    "lease_id" | "outcome" | "submission_sha256" | "usage" | "whisper" | "metrics"
+                ) {
+                    submit_payload.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        "result" | "finding" => {
+            submit_payload.insert("outcome".into(), json!("finding"));
+            if let Some(m) = art.get("metrics").cloned() {
+                submit_payload.insert("metrics".into(), m);
+            }
+            if let Some(arr) = art.get("findings").and_then(Value::as_array) {
+                submit_payload.insert("findings".into(), Value::Array(arr.clone()));
+            } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
+                submit_payload.insert("finding".into(), f.clone());
+            } else {
+                submit_payload.insert("finding".into(), Value::Object(art.clone()));
+            }
+        }
+        _ => {
+            return Err(HubError::unprocessable(format!(
+                "Unsupported protocol outcome '{raw_outcome_display}'"
+            )));
+        }
+    }
+    Ok(submit_payload)
+}
+
 async fn v1_submit(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -2319,123 +2458,17 @@ async fn v1_submit(
         }
     }
 
-    let mut submit_payload = Map::new();
-    submit_payload.insert("lease_id".into(), json!(lease_id));
-    submit_payload.insert("submission_sha256".into(), json!(canonical_body_sha));
-    if let Some(w) = art.get("whisper") {
-        submit_payload.insert("whisper".into(), w.clone());
-    }
-    if let Some(u) = usage_rep {
-        submit_payload.insert(
-            "usage".into(),
-            serde_json::to_value(u).unwrap_or_else(|_| json!({})),
-        );
-    }
-
-    let attach_top_sha = |_v: &mut Value| {};
-
-    match raw_outcome.as_str() {
-        "discovery" | "source_discovery" => {
-            submit_payload.insert("outcome".into(), json!("source_discovery"));
-            submit_payload.insert(
-                "discovered_sources".into(),
-                art.get("discovered_sources")
-                    .or_else(|| art.get("sources"))
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-            );
-            if let Some(so) = art.get("seed_outcomes").cloned() {
-                submit_payload.insert("seed_outcomes".into(), so);
-            }
-        }
-        "extraction" | "reading_extraction" => {
-            submit_payload.insert("outcome".into(), json!("reading_extraction"));
-            let mut ext_val = art
-                .get("extraction")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(art.clone()));
-            attach_top_sha(&mut ext_val);
-            submit_payload.insert("extraction".into(), ext_val);
-        }
-        "verification" => {
-            submit_payload.insert("outcome".into(), json!("verification"));
-            let mut ver = art
-                .get("verification")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_else(|| art.clone());
-            if ver
-                .get("verdict")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v.eq_ignore_ascii_case("reject"))
-            {
-                ver.insert("verdict".into(), json!("reject_false_positive"));
-            }
-            let mut ver_val = Value::Object(ver);
-            attach_top_sha(&mut ver_val);
-            submit_payload.insert("verification".into(), ver_val);
-        }
-        "observations" => {
-            submit_payload.insert("outcome".into(), json!("observations"));
-            submit_payload.insert(
-                "observations".into(),
-                art.get("observations")
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-            );
-        }
-        "cleared" => {
-            submit_payload.insert("outcome".into(), json!("cleared"));
-            let mut m_val = art
-                .get("metrics")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(art.clone()));
-            attach_top_sha(&mut m_val);
-            submit_payload.insert("metrics".into(), m_val);
-        }
-        "result" | "finding" | "refutation" => {
-            if raw_outcome == "refutation"
-                && art
-                    .get("verification")
-                    .and_then(|v| v.get("finding_id"))
-                    .or_else(|| art.get("finding_id"))
-                    .is_some()
-            {
-                submit_payload.insert("outcome".into(), json!("verification"));
-                let mut ver = art
-                    .get("verification")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_else(|| art.clone());
-                ver.entry("verdict".to_string())
-                    .or_insert_with(|| json!("dispute"));
-                let mut ver_val = Value::Object(ver);
-                attach_top_sha(&mut ver_val);
-                submit_payload.insert("verification".into(), ver_val);
-            } else {
-                submit_payload.insert("outcome".into(), json!("finding"));
-                if let Some(arr) = art.get("findings").and_then(Value::as_array) {
-                    let mut items = arr.clone();
-                    for item in &mut items {
-                        attach_top_sha(item);
-                    }
-                    submit_payload.insert("findings".into(), Value::Array(items));
-                } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
-                    let mut f_val = f.clone();
-                    attach_top_sha(&mut f_val);
-                    submit_payload.insert("finding".into(), f_val);
-                } else {
-                    submit_payload.insert("finding".into(), Value::Object(art.clone()));
-                }
-            }
-        }
-        _ => {
-            return protocol_error_response(HubError::unprocessable(format!(
-                "Unsupported protocol outcome '{}'",
-                body.outcome
-            )));
-        }
-    }
+    let submit_payload = match build_protocol_submit_payload(
+        &lease_id,
+        &canonical_body_sha,
+        &raw_outcome,
+        &body.outcome,
+        &art,
+        usage_rep.as_ref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return protocol_error_response(e),
+    };
 
     let idem_owned = headers
         .get("idempotency-key")
@@ -2645,7 +2678,18 @@ async fn v1_head(
     let missions_len = head
         .get("missions")
         .and_then(Value::as_array)
-        .map(Vec::len)
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    let st = m
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("active")
+                        .to_ascii_lowercase();
+                    !INACTIVE_PROJECT_STATUSES.contains(&st.as_str())
+                })
+                .count()
+        })
         .unwrap_or(0);
     let now = utc_now_iso();
     // HC-10: Cache the /v1/head tasks table aggregate scan in ReadCache instead of running a full
@@ -2659,7 +2703,7 @@ async fn v1_head(
                 let r = db.read().await;
                 let sql = format!(
                     "SELECT COUNT(*) AS total, \
-                     SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
+                     SUM(CASE WHEN t.status IN ('queued', 'parked') OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
                      SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END) AS leased_c, \
                      SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
@@ -2913,21 +2957,42 @@ async fn v1_leaderboard(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    // HC-10: Cache `/v1/leaderboard` in ReadCache keyed on canonical (window, project, limit).
-    let cache_params = format!("{mapped}:{}:{lim}", proj_opt.unwrap_or(""));
-    let cached_val = match state
-        .read_cache
-        .get_or_compute("/v1/leaderboard", &cache_params, || async {
-            if let Some(proj) = proj_opt {
-                state.desk.get_project_leaderboard(proj, mapped, lim).await
-            } else {
-                state.desk.list_contributors(mapped).await
-            }
-        })
-        .await
-    {
-        Ok(d) => d,
-        Err(e) => return protocol_error_response(e),
+    // HC-10 / F-05: Keep global `/v1/leaderboard` in the protected core ReadCache partition keyed
+    // only on `mapped` (slicing to `lim` in memory), and canonicalize/validate `?project=` on a
+    // separate dynamic route so arbitrary `?project=<random>` or `?limit=` sweeps cannot evict cache.
+    let cached_val = if let Some(raw_proj) = proj_opt {
+        if raw_proj.len() > 120
+            || !raw_proj
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return protocol_error_response(HubError::not_found(format!(
+                "Project '{raw_proj}' not found."
+            )));
+        }
+        let canon_proj = state.desk.resolve_slug(raw_proj);
+        let cache_params = format!("{mapped}:{canon_proj}");
+        match state
+            .read_cache
+            .get_or_compute("/v1/leaderboard/project", &cache_params, || {
+                state.desk.get_project_leaderboard(&canon_proj, mapped, 200)
+            })
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => return protocol_error_response(e),
+        }
+    } else {
+        match state
+            .read_cache
+            .get_or_compute("/v1/leaderboard", mapped, || {
+                state.desk.list_contributors(mapped)
+            })
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => return protocol_error_response(e),
+        }
     };
     let raw_rows: Vec<Value> = cached_val
         .get("contributors")
@@ -3830,5 +3895,257 @@ mod tests {
                 .expect("deserialize note alias");
         assert_eq!(beat_note.whisper, "Checking fiscal table");
         assert_eq!(beat_note.progress_pct, Some(40));
+    }
+
+    #[test]
+    fn audit_f03_map_release_reason_preserves_poison_pill_and_capability_reasons() {
+        assert_eq!(
+            map_release_reason("statement_seems_false"),
+            "statement_seems_false",
+            "subjective LLM skip must NOT escalate to poison-pill content_not_found"
+        );
+        assert_eq!(map_release_reason("content_not_found"), "content_not_found");
+        assert_eq!(map_release_reason("digest_mismatch"), "digest_mismatch");
+        assert_eq!(
+            map_release_reason("source_integrity_failed"),
+            "digest_mismatch"
+        );
+        assert_eq!(map_release_reason("unreadable_source"), "unreadable_source");
+        assert_eq!(
+            map_release_reason("unsupported_task_type"),
+            "unsupported_task_type"
+        );
+        assert_eq!(
+            map_release_reason("unsupported_methodology"),
+            "unsupported_methodology"
+        );
+        assert_eq!(
+            map_release_reason("reading_verification_failed"),
+            "reading_verification_failed"
+        );
+    }
+
+    #[test]
+    fn audit_f04_protocol_submit_payload_preserves_all_outcome_fields_and_routing() {
+        // 1. cleared with metrics object preserves top-level unevaluable_count & metadata
+        let cleared_art = json!({
+            "metrics": {"cleared_count": 3, "monetary_audited_inr": 1000.0},
+            "unevaluable_count": 2,
+            "entity_name": "Ministry of Finance",
+            "fiscal_year": "2024-25",
+            "source_url": "https://indiabudget.gov.in/doc.pdf",
+            "provenance": {"fetched_at": "2026-12-05T00:00:00Z"},
+            "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "is_demo_sample": true
+        });
+        let p_clr = build_protocol_submit_payload(
+            "lease-1",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cleared",
+            "cleared",
+            cleared_art.as_object().unwrap(),
+            None,
+        )
+        .expect("cleared payload");
+        assert_eq!(p_clr["outcome"], json!("cleared"));
+        assert_eq!(p_clr["unevaluable_count"], json!(2));
+        assert_eq!(p_clr["entity_name"], json!("Ministry of Finance"));
+        assert_eq!(p_clr["fiscal_year"], json!("2024-25"));
+        assert_eq!(p_clr["is_demo_sample"], json!(true));
+        assert_eq!(
+            p_clr["artifact_sha256"],
+            json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // 2. refutation without explicit finding_id routes to verification & normalizes reject
+        let ref_art = json!({"verdict": "reject", "notes": "Not reproducible"});
+        let p_ref = build_protocol_submit_payload(
+            "lease-2",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "refutation",
+            "refutation",
+            ref_art.as_object().unwrap(),
+            None,
+        )
+        .expect("refutation payload");
+        assert_eq!(p_ref["outcome"], json!("verification"));
+        assert_eq!(
+            p_ref["verification"]["verdict"],
+            json!("reject_false_positive")
+        );
+
+        // 3. refutation without verdict defaults to dispute
+        let ref_def = json!({"notes": "Disputed"});
+        let p_ref2 = build_protocol_submit_payload(
+            "lease-2b",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "refutation",
+            "refutation",
+            ref_def.as_object().unwrap(),
+            None,
+        )
+        .expect("refutation default");
+        assert_eq!(p_ref2["outcome"], json!("verification"));
+        assert_eq!(p_ref2["verification"]["verdict"], json!("dispute"));
+
+        // 4. wrapped source_discovery preserves discovered_sources & seed_outcomes
+        let disc_art = json!({
+            "discovery": {
+                "discovered_sources": [{"url": "https://cag.gov.in/report.pdf"}],
+                "seed_outcomes": [{"url": "https://cag.gov.in", "status": "found"}]
+            }
+        });
+        let p_disc = build_protocol_submit_payload(
+            "lease-3",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "source_discovery",
+            "source_discovery",
+            disc_art.as_object().unwrap(),
+            None,
+        )
+        .expect("discovery payload");
+        assert_eq!(
+            p_disc["discovered_sources"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(p_disc["seed_outcomes"].as_array().map(Vec::len), Some(1));
+
+        // 5. finding preserves sibling metrics
+        let fnd_art = json!({
+            "finding": {"title": "Lead"},
+            "metrics": {"is_demo_sample": true, "rows_checked": 5}
+        });
+        let p_fnd = build_protocol_submit_payload(
+            "lease-4",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "finding",
+            "finding",
+            fnd_art.as_object().unwrap(),
+            None,
+        )
+        .expect("finding payload");
+        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(true));
+
+        // 6. reading_extraction with nested extraction preserves sibling artifact_sha256
+        let ext_art = json!({
+            "extraction": {"rows": [{"a": 1}]},
+            "artifact_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        });
+        let p_ext = build_protocol_submit_payload(
+            "lease-5",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "reading_extraction",
+            "reading_extraction",
+            ext_art.as_object().unwrap(),
+            None,
+        )
+        .expect("extraction payload");
+        assert_eq!(
+            p_ext["artifact_sha256"],
+            json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_f05_f18_v1_head_counts_active_projects_and_parked_units_and_leaderboard_404s_unknown_project(
+    ) {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("hub.db")),
+            database_url: None,
+            projects_dir: Some(tmp.path().join("projects")),
+            web_dist: Some(tmp.path().join("web_dist")),
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: false,
+        })
+        .await
+        .expect("create_hub");
+
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-act18', 'm-act18', 'Active Mission', 'd', 'budget', 'M1', 'Union', 'Min', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-pau18', 'm-pau18', 'Paused Mission', 'd', 'budget', 'M1', 'Union', 'Min', 'paused', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                 VALUES ('t-q18', 'm-act18', 'm-act18', 'M1', 'anomaly_scan', 'Queued', 'inst', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                 VALUES ('t-p18', 'm-act18', 'm-act18', 'M1', 'anomaly_scan', 'Parked', 'inst', 'parked', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        state.read_cache.clear();
+
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let call_json = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("oneshot");
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .expect("body");
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (st, val)
+            }
+        };
+
+        let (st_h, head_json) = call_json(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/head")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert_eq!(
+            head_json["stats"]["projects_total"],
+            json!(1),
+            "v1/head projects_total must exclude paused/inactive missions"
+        );
+        assert_eq!(
+            head_json["stats"]["units_open"],
+            json!(2),
+            "v1/head units_open must include parked tasks alongside queued tasks"
+        );
+
+        let (st_lb, _) = call_json(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/leaderboard?project=does-not-exist-random-999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_lb,
+            StatusCode::NOT_FOUND,
+            "unknown ?project= on /v1/leaderboard must return 404 and not pollute ReadCache"
+        );
     }
 }

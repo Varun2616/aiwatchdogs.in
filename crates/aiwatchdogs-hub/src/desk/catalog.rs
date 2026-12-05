@@ -679,7 +679,8 @@ impl DeskService {
                         // Update mission metadata on rename/transfer without touching completed state/output
                         if ex_mid != actual_mid {
                             tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? WHERE id = ?",
+                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? \
+                                 WHERE id = ? AND status = 'completed'",
                                 &[
                                     DbValue::from(actual_mid.as_str()),
                                     DbValue::from(slug.as_str()),
@@ -719,35 +720,94 @@ impl DeskService {
                                 "estimated_tokens": est_tokens,
                                 "estimate_basis": est_basis,
                             });
-                            tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
-                                 pending_sync_json = ?, updated_at = ? \
-                                 WHERE id = ?",
-                                &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(t_title),
-                                    DbValue::from(t_instr),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis),
-                                    DbValue::from(dumps_json(&pending_sync)),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(full_tid.as_str()),
-                                ],
-                            )
-                            .await?;
+                            let updated_claimed = tx
+                                .execute(
+                                    "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
+                                     estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
+                                     pending_sync_json = ?, updated_at = ? \
+                                     WHERE id = ? AND status = 'claimed'",
+                                    &[
+                                        DbValue::from(actual_mid.as_str()),
+                                        DbValue::from(slug.as_str()),
+                                        DbValue::from(t_title),
+                                        DbValue::from(t_instr),
+                                        DbValue::from(est_tokens),
+                                        DbValue::from(est_basis),
+                                        DbValue::from(dumps_json(&pending_sync)),
+                                        DbValue::from(now.as_str()),
+                                        DbValue::from(full_tid.as_str()),
+                                    ],
+                                )
+                                .await?;
+                            if updated_claimed == 0 {
+                                // Task concurrently transitioned out of 'claimed' (e.g. released/expired/completed):
+                                // apply immediate update ONLY if idle; never clobber 'completed'!
+                                let updated_idle = tx
+                                    .execute(
+                                        "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
+                                         task_type = ?, title = ?, instructions = ?, payload_json = ?, \
+                                         status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
+                                         dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
+                                         estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
+                                         WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
+                                        &[
+                                            DbValue::from(actual_mid.as_str()),
+                                            DbValue::from(slug.as_str()),
+                                            DbValue::from(t_method),
+                                            DbValue::from(t_type),
+                                            DbValue::from(t_title),
+                                            DbValue::from(t_instr),
+                                            DbValue::from(payload_str.as_str()),
+                                            DbValue::from(dataset_key),
+                                            DbValue::from(fq_type),
+                                            DbValue::from(work_type),
+                                            DbValue::from(est_tokens),
+                                            DbValue::from(est_basis),
+                                            DbValue::from(now.as_str()),
+                                            DbValue::from(full_tid.as_str()),
+                                        ],
+                                    )
+                                    .await?;
+                                if updated_idle == 0 && ex_mid != actual_mid {
+                                    tx.execute(
+                                        "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? \
+                                         WHERE id = ? AND status = 'completed'",
+                                        &[
+                                            DbValue::from(actual_mid.as_str()),
+                                            DbValue::from(slug.as_str()),
+                                            DbValue::from(now.as_str()),
+                                            DbValue::from(full_tid.as_str()),
+                                        ],
+                                    )
+                                    .await?;
+                                }
+                            }
                         } else if ex
                             .get_opt_str("pending_sync_json")
                             .as_deref()
                             .is_some_and(|s| !s.trim().is_empty())
                         {
                             // F062: Claimed task restored unchanged to manifest — clear pending retirement!
-                            tx.execute(
-                                "UPDATE tasks SET pending_sync_json = NULL, updated_at = ? WHERE id = ?",
-                                &[DbValue::from(now.as_str()), DbValue::from(full_tid.as_str())],
-                            )
-                            .await?;
+                            let cleared_claimed = tx
+                                .execute(
+                                    "UPDATE tasks SET pending_sync_json = NULL, updated_at = ? \
+                                     WHERE id = ? AND status = 'claimed'",
+                                    &[
+                                        DbValue::from(now.as_str()),
+                                        DbValue::from(full_tid.as_str()),
+                                    ],
+                                )
+                                .await?;
+                            if cleared_claimed == 0 {
+                                tx.execute(
+                                    "UPDATE tasks SET \
+                                     status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
+                                     pending_sync_json = NULL, updated_at = ? \
+                                     WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
+                                    &[DbValue::from(now.as_str()), DbValue::from(full_tid.as_str())],
+                                )
+                                .await?;
+                            }
                         }
                     } else {
                         // Queued / retired / parked: full update when changed OR when stale pending_sync_json exists
@@ -774,30 +834,81 @@ impl DeskService {
                             && ex.get_str("estimate_basis") == est_basis
                             && ex.get_str("payload_json") == payload_str;
                         if !unchanged {
-                            tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
-                                 task_type = ?, title = ?, instructions = ?, payload_json = ?, status = ?, \
-                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? WHERE id = ?",
-                                &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(t_method),
-                                    DbValue::from(t_type),
-                                    DbValue::from(t_title),
-                                    DbValue::from(t_instr),
-                                    DbValue::from(payload_str.as_str()),
-                                    DbValue::from(next_status),
-                                    DbValue::from(dataset_key),
-                                    DbValue::from(fq_type),
-                                    DbValue::from(work_type),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(full_tid.as_str()),
-                                ],
-                            )
-                            .await?;
+                            let updated_idle = tx
+                                .execute(
+                                    "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
+                                     task_type = ?, title = ?, instructions = ?, payload_json = ?, \
+                                     status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
+                                     dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
+                                     estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
+                                     WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
+                                    &[
+                                        DbValue::from(actual_mid.as_str()),
+                                        DbValue::from(slug.as_str()),
+                                        DbValue::from(t_method),
+                                        DbValue::from(t_type),
+                                        DbValue::from(t_title),
+                                        DbValue::from(t_instr),
+                                        DbValue::from(payload_str.as_str()),
+                                        DbValue::from(dataset_key),
+                                        DbValue::from(fq_type),
+                                        DbValue::from(work_type),
+                                        DbValue::from(est_tokens),
+                                        DbValue::from(est_basis),
+                                        DbValue::from(now.as_str()),
+                                        DbValue::from(full_tid.as_str()),
+                                    ],
+                                )
+                                .await?;
+                            if updated_idle == 0 {
+                                // Task was concurrently claimed or completed under PostgreSQL READ COMMITTED:
+                                // if now 'claimed', defer via pending_sync_json; never clobber 'completed'!
+                                let pending_sync = json!({
+                                    "action": "update",
+                                    "title": t_title,
+                                    "instructions": t_instr,
+                                    "payload_json": payload_str,
+                                    "methodology_code": t_method,
+                                    "task_type": t_type,
+                                    "dataset_key": dataset_key,
+                                    "financial_quantity_type": fq_type,
+                                    "work_type": work_type,
+                                    "estimated_tokens": est_tokens,
+                                    "estimate_basis": est_basis,
+                                });
+                                let deferred = tx
+                                    .execute(
+                                        "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
+                                         estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
+                                         pending_sync_json = ?, updated_at = ? \
+                                         WHERE id = ? AND status = 'claimed'",
+                                        &[
+                                            DbValue::from(actual_mid.as_str()),
+                                            DbValue::from(slug.as_str()),
+                                            DbValue::from(t_title),
+                                            DbValue::from(t_instr),
+                                            DbValue::from(est_tokens),
+                                            DbValue::from(est_basis),
+                                            DbValue::from(dumps_json(&pending_sync)),
+                                            DbValue::from(now.as_str()),
+                                            DbValue::from(full_tid.as_str()),
+                                        ],
+                                    )
+                                    .await?;
+                                if deferred == 0 && ex_mid != actual_mid {
+                                    tx.execute(
+                                        "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? \
+                                         WHERE id = ? AND status = 'completed'",
+                                        &[
+                                            DbValue::from(actual_mid.as_str()),
+                                            DbValue::from(slug.as_str()),
+                                            DbValue::from(now.as_str()),
+                                            DbValue::from(full_tid.as_str()),
+                                        ],
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                     }
                 } else {
@@ -885,23 +996,49 @@ impl DeskService {
                 if is_hub_spawned_task(qid, &qpayload) {
                     continue;
                 }
+                let pending_retire = dumps_json(&json!({"action": "retire"}));
                 if qstatus == "claimed" {
-                    let pending_retire = dumps_json(&json!({"action": "retire"}));
-                    tx.execute(
-                        "UPDATE tasks SET pending_sync_json = ?, updated_at = ? WHERE id = ?",
-                        &[
-                            DbValue::from(pending_retire.as_str()),
-                            DbValue::from(now.as_str()),
-                            DbValue::from(qid.as_str()),
-                        ],
-                    )
-                    .await?;
+                    let deferred = tx
+                        .execute(
+                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
+                             WHERE id = ? AND status = 'claimed'",
+                            &[
+                                DbValue::from(pending_retire.as_str()),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(qid.as_str()),
+                            ],
+                        )
+                        .await?;
+                    if deferred == 0 {
+                        // Released/requeued concurrently -> retire immediately only if queued (never touch completed/quarantined)
+                        tx.execute(
+                            "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
+                             WHERE id = ? AND status = 'queued'",
+                            &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                        )
+                        .await?;
+                    }
                 } else {
-                    tx.execute(
-                        "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? WHERE id = ?",
-                        &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
-                    )
-                    .await?;
+                    let retired_now = tx
+                        .execute(
+                            "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
+                             WHERE id = ? AND status IN ('queued', 'retired')",
+                            &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                        )
+                        .await?;
+                    if retired_now == 0 {
+                        // Concurrently claimed -> defer retirement via pending_sync_json; never touch completed!
+                        tx.execute(
+                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
+                             WHERE id = ? AND status = 'claimed'",
+                            &[
+                                DbValue::from(pending_retire.as_str()),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(qid.as_str()),
+                            ],
+                        )
+                        .await?;
+                    }
                 }
             }
 

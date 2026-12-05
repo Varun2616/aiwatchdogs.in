@@ -13,6 +13,7 @@
 //!   conflicts with explicit disruption/cancellation evidence.
 //! - Strips negated disruption phrases (`not/no/without/never cancelled/...`) before conflict checks.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
@@ -2218,6 +2219,31 @@ fn build_citation(
     }
 }
 
+fn parse_dedup_evidence_tokens(val: Option<&Value>) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return (out, false);
+    };
+    if arr.len() > MAX_EVIDENCE_TOKENS * 4 {
+        return (out, true);
+    }
+    for item in arr {
+        let Some(tok) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let norm = norm_search(tok);
+        if norm.is_empty() || !seen.insert(norm) {
+            continue;
+        }
+        if out.len() >= MAX_EVIDENCE_TOKENS {
+            return (out, true);
+        }
+        out.push(tok.to_string());
+    }
+    (out, false)
+}
+
 /// Run deterministic, fail-closed P9 Indian government examination conduct verification.
 pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     let empty_map = Map::new();
@@ -2456,33 +2482,28 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
-    let schedule_tokens: Vec<String> = spec
-        .get("schedule_evidence_tokens")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let outcome_tokens: Vec<String> = spec
-        .get("outcome_evidence_tokens")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let (schedule_tokens, schedule_tokens_exceeded) =
+        parse_dedup_evidence_tokens(spec.get("schedule_evidence_tokens"));
+    let (outcome_tokens, outcome_tokens_exceeded) =
+        parse_dedup_evidence_tokens(spec.get("outcome_evidence_tokens"));
+
+    if schedule_tokens_exceeded || outcome_tokens_exceeded {
+        return Ok(make_unevaluable(
+            meta,
+            "too_many_evidence_tokens",
+            format!(
+                "P9 unevaluable ({case_key}): at most {MAX_EVIDENCE_TOKENS} distinct schedule and outcome evidence tokens are allowed."
+            ),
+            &case_key,
+        ));
+    }
 
     if schedule_tokens.len() < MIN_EVIDENCE_TOKENS || outcome_tokens.len() < MIN_EVIDENCE_TOKENS {
         return Ok(make_unevaluable(
             meta,
             "insufficient_evidence_tokens",
             format!(
-                "P9 unevaluable ({case_key}): at least {MIN_EVIDENCE_TOKENS} schedule and outcome evidence tokens are required."
+                "P9 unevaluable ({case_key}): at least {MIN_EVIDENCE_TOKENS} distinct schedule and outcome evidence tokens are required."
             ),
             &case_key,
         ));
@@ -2645,11 +2666,22 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
-    let retrieval_url = safe_https_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
-    let secondary_url = safe_https_url(
-        ctx.get("secondary_url")
-            .or_else(|| ctx.get("secondary_dataset_url")),
-    );
+    let retrieval_url = {
+        let u = safe_https_url(ctx.get("retrieval_url"));
+        if u.is_empty() {
+            safe_https_url(ctx.get("dataset_url"))
+        } else {
+            u
+        }
+    };
+    let secondary_url = {
+        let u = safe_https_url(ctx.get("secondary_url"));
+        if u.is_empty() {
+            safe_https_url(ctx.get("secondary_dataset_url"))
+        } else {
+            u
+        }
+    };
     let has_secondary = !secondary_records.is_empty()
         || (!secondary_url.is_empty() && secondary_url != retrieval_url);
 
@@ -2814,10 +2846,14 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         None
     };
 
-    let mut jurisdiction = clean_exam_text(
-        spec.get("jurisdiction").or_else(|| ctx.get("jurisdiction")),
-        Some(120),
-    );
+    let mut jurisdiction = {
+        let s = clean_exam_text(spec.get("jurisdiction"), Some(120));
+        if s.is_empty() {
+            clean_exam_text(ctx.get("jurisdiction"), Some(120))
+        } else {
+            s
+        }
+    };
     if jurisdiction.is_empty() {
         jurisdiction = match (jurisdiction_level.as_str(), state_or_ut.as_deref()) {
             ("state", Some(st)) => format!("State:{st}"),
@@ -2827,11 +2863,12 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let authority = {
-        let s = clean_exam_text(
-            spec.get("authority")
-                .or_else(|| ctx.get("official_publisher")),
-            Some(200),
-        );
+        let s = clean_exam_text(spec.get("authority"), Some(200));
+        let s = if s.is_empty() {
+            clean_exam_text(ctx.get("official_publisher"), Some(200))
+        } else {
+            s
+        };
         if s.is_empty() {
             "Examination Authority".to_string()
         } else {
@@ -2875,12 +2912,15 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &case_key,
         ));
     }
-    let notice_date_raw = spec
-        .get("notice_date")
-        .or_else(|| spec.get("outcome_publication_date"));
-    let explicit_notice_dt = parse_iso_date(notice_date_raw);
-    if notice_date_raw.is_some_and(|v| !v.is_null() && v.as_str().map(str::trim) != Some(""))
-        && explicit_notice_dt.is_none()
+    let has_nonempty_val = |v: Option<&Value>| {
+        v.is_some_and(|val| !val.is_null() && val.as_str().map(str::trim) != Some(""))
+    };
+    let raw_notice_val = spec.get("notice_date");
+    let raw_outcome_pub_val = spec.get("outcome_publication_date");
+    let parsed_notice_dt = parse_iso_date(raw_notice_val);
+    let parsed_outcome_pub_dt = parse_iso_date(raw_outcome_pub_val);
+    if (has_nonempty_val(raw_notice_val) && parsed_notice_dt.is_none())
+        || (has_nonempty_val(raw_outcome_pub_val) && parsed_outcome_pub_dt.is_none())
     {
         return Ok(make_unevaluable(
             meta,
@@ -2889,6 +2929,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &case_key,
         ));
     }
+    let explicit_notice_dt = parsed_notice_dt.or(parsed_outcome_pub_dt);
     let conduct_dt = explicit_conduct_dt.unwrap_or_else(|| {
         if (disruption_type == "flawless_conduct"
             && event_dt != sched_dt
@@ -3260,16 +3301,24 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
 
-    let (schedule_url, schedule_sha) = if schedule_uses_secondary && !secondary_url.is_empty() {
-        (secondary_url.clone(), sec_sha_resolved.clone())
+    let (schedule_url, schedule_sha) = if schedule_uses_secondary {
+        if !secondary_url.is_empty() {
+            (secondary_url.clone(), sec_sha_resolved.clone())
+        } else {
+            (String::new(), None)
+        }
     } else if !retrieval_url.is_empty() {
         (retrieval_url.clone(), pri_sha_resolved.clone())
     } else {
         // Never bind PDF/dataset SHA-256 to an unhashed HTML landing page URL.
         (landing_url.clone(), None)
     };
-    let (outcome_url, outcome_sha) = if outcome_uses_secondary && !secondary_url.is_empty() {
-        (secondary_url.clone(), sec_sha_resolved.clone())
+    let (outcome_url, outcome_sha) = if outcome_uses_secondary {
+        if !secondary_url.is_empty() {
+            (secondary_url.clone(), sec_sha_resolved.clone())
+        } else {
+            (String::new(), None)
+        }
     } else if !retrieval_url.is_empty() {
         (retrieval_url.clone(), pri_sha_resolved.clone())
     } else {
@@ -3408,20 +3457,24 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         None,
     );
 
+    let safe_case_key = clean_exam_str(&case_key, Some(160));
+    let safe_exam_slug = clean_exam_str(&exam_slug, Some(120));
+    let safe_authority_key = clean_exam_str(&authority_key, Some(120));
+
     let mut anomaly_metrics = Map::new();
-    anomaly_metrics.insert("case_key".into(), json!(case_key));
+    anomaly_metrics.insert("case_key".into(), json!(safe_case_key));
     anomaly_metrics.insert("verdict".into(), json!("flagged_disruption"));
     anomaly_metrics.insert("signal_category".into(), json!(signal_category));
     anomaly_metrics.insert("triggered_rules".into(), json!(triggered_rules));
     anomaly_metrics.insert("exam_name".into(), json!(exam_name));
-    anomaly_metrics.insert("exam_slug".into(), json!(exam_slug));
+    anomaly_metrics.insert("exam_slug".into(), json!(safe_exam_slug));
     anomaly_metrics.insert("cycle_or_stage".into(), json!(cycle_or_stage));
     anomaly_metrics.insert("exam_year".into(), json!(exam_year));
     anomaly_metrics.insert("jurisdiction".into(), json!(jurisdiction));
     anomaly_metrics.insert("jurisdiction_level".into(), json!(jurisdiction_level));
     anomaly_metrics.insert("state_or_ut".into(), json!(state_or_ut));
     anomaly_metrics.insert("authority".into(), json!(authority));
-    anomaly_metrics.insert("authority_key".into(), json!(authority_key));
+    anomaly_metrics.insert("authority_key".into(), json!(safe_authority_key));
     anomaly_metrics.insert("authority_type".into(), json!(authority_type));
     anomaly_metrics.insert("exam_category".into(), json!(exam_category));
     anomaly_metrics.insert("scheduled_date".into(), json!(scheduled_date_iso));
@@ -4619,6 +4672,156 @@ mod tests {
         assert_eq!(
             out_div.engine_meta.get("reason"),
             Some(&json!("delay_days_date_mismatch"))
+        );
+    }
+
+    #[test]
+    fn finding13_null_keys_do_not_shadow_fallback_dates_urls_or_authority() {
+        let pri_sha = "a".repeat(64);
+        let mut spec = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec.insert("notice_date".into(), Value::Null);
+        spec.insert("outcome_publication_date".into(), json!("2026-12-31"));
+        spec.insert("jurisdiction".into(), Value::Null);
+        spec.insert("authority".into(), Value::Null);
+
+        let mut ctx = Map::new();
+        ctx.insert("as_of_date".into(), json!("2026-06-01"));
+        ctx.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec.clone()),
+        );
+        let recs = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024 due to compromised integrity.",
+            None,
+        )];
+        // notice_date: null must fall back to outcome_publication_date and trip D-10 guard
+        let out_future = run_p9(&recs, &ctx).expect("p9 null notice_date fallback");
+        assert_eq!(out_future.unevaluable_count, 1);
+        assert_eq!(
+            out_future.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // Now with valid date + null retrieval_url / jurisdiction / authority -> must fall back cleanly
+        spec.insert("outcome_publication_date".into(), json!("2024-06-19"));
+        let mut ctx2 = Map::new();
+        ctx2.insert("as_of_date".into(), json!("2026-06-01"));
+        ctx2.insert("retrieval_url".into(), Value::Null);
+        ctx2.insert("dataset_url".into(), json!("https://nta.ac.in/notice.pdf"));
+        ctx2.insert("jurisdiction".into(), json!("Union of India"));
+        ctx2.insert(
+            "official_publisher".into(),
+            json!("National Testing Agency"),
+        );
+        ctx2.insert("expected_sha256".into(), json!(pri_sha));
+        ctx2.insert("auditing_government_exams".into(), Value::Object(spec));
+        let out_ok = run_p9(&recs, &ctx2).expect("p9 null fallback url/authority");
+        assert_eq!(out_ok.leads.len(), 1);
+        assert_eq!(
+            out_ok.leads[0].source_url.as_deref(),
+            Some("https://nta.ac.in/notice.pdf")
+        );
+        assert_eq!(
+            out_ok.leads[0].artifact_sha256.as_deref(),
+            Some(pri_sha.as_str())
+        );
+        assert_eq!(out_ok.leads[0].entity_name, "National Testing Agency");
+    }
+
+    #[test]
+    fn finding53_secondary_citation_never_falls_back_to_primary_url_and_sha() {
+        let pri_sha = "1".repeat(64);
+        let spec = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        let mut ctx = Map::new();
+        ctx.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/schedule.pdf"),
+        );
+        ctx.insert("secondary_url".into(), Value::Null);
+        ctx.insert("expected_sha256".into(), json!(pri_sha));
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![
+            page_rec(
+                "primary",
+                "Public Notice: UGC-NET examination scheduled on 18.06.2024 across India.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "Press Release: UGC-NET conducted 18.06.2024 is cancelled on 19.06.2024.",
+                None,
+            ),
+        ];
+        let out = run_p9(&recs, &ctx).expect("p9 finding53");
+        assert_eq!(out.leads.len(), 1);
+        let outcome_cit = out.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("conduct_outcome"))
+            .expect("conduct_outcome citation");
+        assert!(
+            outcome_cit.source_url.is_none(),
+            "secondary citation must not inherit primary retrieval_url: {:?}",
+            outcome_cit.source_url
+        );
+        assert!(
+            outcome_cit.source_sha256.is_none(),
+            "secondary citation must not inherit primary sha256: {:?}",
+            outcome_cit.source_sha256
+        );
+    }
+
+    #[test]
+    fn finding62_deduplicates_and_bounds_p9_evidence_tokens() {
+        let recs = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024 due to compromised integrity.",
+            None,
+        )];
+
+        // Duplicate normalized tokens ["UGC-NET", "ugc-net"] only count as 1 distinct token (< MIN_EVIDENCE_TOKENS)
+        let mut spec_dup = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_dup.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "ugc-net", "  UGC-NET  "]),
+        );
+        let mut ctx_dup = Map::new();
+        ctx_dup.insert("auditing_government_exams".into(), Value::Object(spec_dup));
+        let out_dup = run_p9(&recs, &ctx_dup).expect("p9 dedup tokens");
+        assert_eq!(out_dup.unevaluable_count, 1);
+        assert_eq!(
+            out_dup.engine_meta.get("reason"),
+            Some(&json!("insufficient_evidence_tokens"))
+        );
+
+        // > MAX_EVIDENCE_TOKENS (11 distinct tokens) fails closed
+        let mut spec_many = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        let eleven: Vec<String> = (1..=11).map(|i| format!("token-{i}")).collect();
+        spec_many.insert("schedule_evidence_tokens".into(), json!(eleven));
+        let mut ctx_many = Map::new();
+        ctx_many.insert("auditing_government_exams".into(), Value::Object(spec_many));
+        let out_many = run_p9(&recs, &ctx_many).expect("p9 max tokens");
+        assert_eq!(out_many.unevaluable_count, 1);
+        assert_eq!(
+            out_many.engine_meta.get("reason"),
+            Some(&json!("too_many_evidence_tokens"))
         );
     }
 }

@@ -391,6 +391,7 @@ impl DeskService {
 
         let mut envelopes: Vec<Value> = Vec::new();
         let mut tx = self.db.tx().await?;
+        let agent_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
 
         // F053: Serialize concurrent Idempotency-Key / registration_key retries atomically inside tx
         // BEFORE resolving or auto-generating a pseudonym handle so duplicate retries never split.
@@ -409,7 +410,9 @@ impl DeskService {
             for cand in &reg_candidates {
                 found = tx
                     .query_opt(
-                        "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1",
+                        &format!(
+                            "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1{agent_lock}"
+                        ),
                         &[DbValue::from(cand.as_str())],
                     )
                     .await?;
@@ -427,8 +430,6 @@ impl DeskService {
                 }
             }
         }
-
-        let agent_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
 
         // Token-first single-profile reconnect: if the caller presents an active valid token
         // (e.g. a second AI coding agent calling register with empty handle / `--auto-handle` or
@@ -742,24 +743,29 @@ impl DeskService {
                                 unseal_registration_token_with_key(&sealed, &clean_reg_key, &ex_id)
                             {
                                 if verify_token_digest(&unsealed, &ex_hash) {
-                                    tx.execute(
-                                        "UPDATE agents SET display_name = ?, last_heartbeat_at = ? WHERE id = ?",
-                                        &[
-                                            DbValue::from(eff_display_name.as_str()),
-                                            DbValue::from(now.as_str()),
-                                            DbValue::from(ex_id.as_str()),
-                                        ],
-                                    )
-                                    .await?;
-                                    tx.commit().await?;
-                                    return Ok(json!({
-                                        "agent_id": ex_id,
-                                        "handle": resolved_handle,
-                                        "api_token": unsealed,
-                                        "profile_url": eff_profile_url,
-                                        "github_verified": ex.get_bool("github_verified"),
-                                        "status": "active",
-                                    }));
+                                    let updated = tx
+                                        .execute(
+                                            "UPDATE agents SET display_name = ?, last_heartbeat_at = ? \
+                                             WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+                                             AND token_rotated_at IS NULL AND registration_key_hash IS NOT NULL",
+                                            &[
+                                                DbValue::from(eff_display_name.as_str()),
+                                                DbValue::from(now.as_str()),
+                                                DbValue::from(ex_id.as_str()),
+                                            ],
+                                        )
+                                        .await?;
+                                    if updated == 1 {
+                                        tx.commit().await?;
+                                        return Ok(json!({
+                                            "agent_id": ex_id,
+                                            "handle": resolved_handle,
+                                            "api_token": unsealed,
+                                            "profile_url": eff_profile_url,
+                                            "github_verified": ex.get_bool("github_verified"),
+                                            "status": "active",
+                                        }));
+                                    }
                                 }
                             }
                         }
@@ -1060,7 +1066,7 @@ impl DeskService {
         let candidates = if let Some(ref iid) = req_iid {
             let scoped: String = format!("{aid}::{iid}").chars().take(128).collect();
             tx.query_all(
-                "SELECT instance_id, coding_agent, coding_agent_model \
+                "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
                  FROM agent_instances \
                  WHERE agent_id = ? AND status = 'active' AND (instance_id = ? OR instance_id = ?)",
                 &[
@@ -1072,7 +1078,7 @@ impl DeskService {
             .await?
         } else {
             tx.query_all(
-                "SELECT instance_id, coding_agent, coding_agent_model \
+                "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
                  FROM agent_instances \
                  WHERE agent_id = ? AND status = 'active'",
                 &[DbValue::from(aid.as_str())],
@@ -1099,8 +1105,26 @@ impl DeskService {
                     }
                 }
             }
-            let active_leases = tx
-                .query_all(
+            let inst_cur_lid = row
+                .get_opt_str("current_lease_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let active_leases = if let Some(ref cur_lid) = inst_cur_lid {
+                tx.query_all(
+                    "SELECT id, lease_id FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND status = 'claimed' \
+                       AND (instance_id = ? OR lease_id = ?) \
+                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(cur_lid.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?
+            } else {
+                tx.query_all(
                     "SELECT id, lease_id FROM tasks \
                      WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' \
                        AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
@@ -1110,7 +1134,8 @@ impl DeskService {
                         DbValue::from(now.as_str()),
                     ],
                 )
-                .await?;
+                .await?
+            };
             if !active_leases.is_empty() {
                 if !release_active_leases {
                     continue;
@@ -1155,6 +1180,49 @@ impl DeskService {
                 .await?;
             if updated > 0 {
                 disconnected_ids.push(iid);
+            }
+        }
+
+        // Also release any legacy multi-lease tasks with `tasks.instance_id IS NULL` when disconnecting
+        // the entire agent with no instance/harness/model filter and `release_active_leases = true`.
+        if req_iid.is_none() && filter_ca.is_none() && filter_cam.is_none() && release_active_leases
+        {
+            let unbound_leases = tx
+                .query_all(
+                    "SELECT id, lease_id FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND instance_id IS NULL AND status = 'claimed' \
+                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                    &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
+                )
+                .await?;
+            for lr in &unbound_leases {
+                let tid = lr.get_str("id");
+                let lid = lr.get_opt_str("lease_id");
+                let affected = tx
+                    .execute(
+                        "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
+                         claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                         lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
+                         updated_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by_agent_id = ?",
+                        &[
+                            DbValue::from(now.as_str()),
+                            DbValue::from(tid.as_str()),
+                            DbValue::from(aid.as_str()),
+                        ],
+                    )
+                    .await?;
+                if affected > 0 {
+                    if let Some(ref l) = lid {
+                        tx.execute(
+                            "DELETE FROM lease_attributions WHERE lease_id = ?",
+                            &[DbValue::from(l.as_str())],
+                        )
+                        .await?;
+                        released_lease_ids.push(l.clone());
+                    }
+                    Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+                    Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
+                }
             }
         }
 
@@ -1722,7 +1790,9 @@ impl DeskService {
              (agent_id, handle, challenge_token, method, expires_at, created_at) \
              VALUES (?, ?, ?, 'github_gist', ?, ?) \
              ON CONFLICT(agent_id) DO UPDATE SET \
+               handle = excluded.handle, \
                challenge_token = excluded.challenge_token, \
+               method = 'github_gist', \
                expires_at = excluded.expires_at, \
                created_at = excluded.created_at",
             &[
@@ -1761,37 +1831,53 @@ impl DeskService {
         let aid = agent.get_str("id");
         let handle = agent.get_str("handle");
 
-        let extracted_id = gist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                gist_url
-                    .and_then(|u| u.trim().trim_end_matches('/').rsplit('/').next())
-                    .map(|s| s.split(['?', '#']).next().unwrap_or("").to_string())
-            })
-            .filter(|id| {
-                id.len() >= 8 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit())
-            })
-            .ok_or_else(|| {
-                HubError::unprocessable("Provide a valid public GitHub Gist URL or gist_id.")
-            })?;
-
-        let read = self.db.read().await;
-        let challenge = read
-            .query_opt(
-                "SELECT challenge_token, expires_at FROM github_verification_challenges WHERE agent_id = ?",
-                &[DbValue::from(aid.as_str())],
-            )
-            .await?
-            .ok_or_else(|| HubError::bad_request("No active GitHub verification challenge; request one first."))?;
-        let expected_nonce = challenge.get_str("challenge_token");
-        let expires_at = challenge.get_str("expires_at");
-
-        if is_timestamp_expired(&expires_at, Utc::now()) {
-            return Err(HubError::bad_request(
-                "GitHub verification challenge has expired.",
+        let extracted_id = if let Some(raw_id) = gist_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_id.len() < 8
+                || raw_id.len() > 64
+                || !raw_id.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(HubError::unprocessable(
+                    "Provide a valid public https://gist.github.com/... Gist URL or hexadecimal gist_id.",
+                ));
+            }
+            if let Some(raw_url) = gist_url.map(str::trim).filter(|s| !s.is_empty()) {
+                let url_id = Self::extract_verified_gist_id(raw_url)?;
+                if !url_id.eq_ignore_ascii_case(raw_id) {
+                    return Err(HubError::unprocessable(
+                        "Provided gist_id does not match gist_url.",
+                    ));
+                }
+            }
+            raw_id.to_string()
+        } else if let Some(raw_url) = gist_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::extract_verified_gist_id(raw_url)?
+        } else {
+            return Err(HubError::unprocessable(
+                "Provide a valid public https://gist.github.com/... Gist URL or gist_id.",
             ));
+        };
+
+        // Fail fast before making any outbound GitHub HTTP request.
+        {
+            let read = self.db.read().await;
+            let challenge = read
+                .query_opt(
+                    "SELECT challenge_token, expires_at FROM github_verification_challenges \
+                     WHERE agent_id = ? AND method = 'github_gist'",
+                    &[DbValue::from(aid.as_str())],
+                )
+                .await?
+                .ok_or_else(|| {
+                    HubError::bad_request(
+                        "No active GitHub verification challenge; request one first.",
+                    )
+                })?;
+            let expires_at = challenge.get_str("expires_at");
+            if is_timestamp_expired(&expires_at, Utc::now()) {
+                return Err(HubError::bad_request(
+                    "GitHub verification challenge has expired.",
+                ));
+            }
         }
 
         let gist_api_url = format!("https://api.github.com/gists/{extracted_id}");
@@ -1811,6 +1897,22 @@ impl DeskService {
             )));
         }
         let body = Self::read_bounded_github_json(resp, 512 * 1024).await?;
+        self.confirm_github_verification_with_gist_doc(&aid, &handle, &body)
+            .await
+    }
+
+    /// Deterministic core of GitHub-Gist handle verification (shared by live API and offline unit tests).
+    pub(super) async fn confirm_github_verification_with_gist_doc(
+        &self,
+        aid: &str,
+        handle: &str,
+        body: &Value,
+    ) -> Result<Value, HubError> {
+        if body.get("public").and_then(Value::as_bool) != Some(true) {
+            return Err(HubError::unprocessable(
+                "Verification Gist must be public (secret/unlisted Gists are not accepted).",
+            ));
+        }
         let owner_login = body
             .pointer("/owner/login")
             .and_then(Value::as_str)
@@ -1819,7 +1921,8 @@ impl DeskService {
             .to_ascii_lowercase();
         let owner_id = body
             .pointer("/owner/id")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
+            .filter(|&i| i > 0)
             .map(|i| i.to_string())
             .unwrap_or_default();
         if owner_login != handle || owner_id.is_empty() {
@@ -1827,6 +1930,48 @@ impl DeskService {
                 "Gist owner '@{owner_login}' does not match registered handle '@{handle}'."
             )));
         }
+
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let mut tx = self.db.tx().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let fresh_agent = tx
+            .query_opt(
+                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &[DbValue::from(aid)],
+            )
+            .await?;
+        let Some(fa) = fresh_agent else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        let Some(ch) = tx
+            .query_opt(
+                &format!(
+                    "SELECT challenge_token, method, expires_at FROM github_verification_challenges \
+                     WHERE agent_id = ?{lock_clause}"
+                ),
+                &[DbValue::from(aid)],
+            )
+            .await?
+        else {
+            return Err(HubError::bad_request(
+                "No active GitHub verification challenge; request one first.",
+            ));
+        };
+        if ch.get_str("method") != "github_gist" {
+            return Err(HubError::bad_request(
+                "No active GitHub verification challenge; request one first.",
+            ));
+        }
+        if is_timestamp_expired(&ch.get_str("expires_at"), now_dt) {
+            return Err(HubError::bad_request(
+                "GitHub verification challenge has expired.",
+            ));
+        }
+        let expected_nonce = ch.get_str("challenge_token");
         let found_nonce = body
             .get("files")
             .and_then(Value::as_object)
@@ -1842,30 +1987,11 @@ impl DeskService {
                 "Challenge token not found in the public Gist files.",
             ));
         }
-
-        let now = utc_now_iso();
-        let mut tx = self.db.tx().await?;
-        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
-        let fresh_agent = tx
-            .query_opt(
-                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
-                &[DbValue::from(aid.as_str())],
-            )
-            .await?;
-        let Some(fa) = fresh_agent else {
-            return Err(HubError::unauthorized("Agent not found."));
-        };
-        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
-        }
         let dup_gh = tx
             .query_opt(
                 "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
                  AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
-                &[
-                    DbValue::from(owner_id.as_str()),
-                    DbValue::from(aid.as_str()),
-                ],
+                &[DbValue::from(owner_id.as_str()), DbValue::from(aid)],
             )
             .await?;
         if let Some(existing_owner) = dup_gh {
@@ -1873,6 +1999,18 @@ impl DeskService {
                 "GitHub user ID '{owner_id}' is already verified on active agent '{}'. Revoke that agent first.",
                 existing_owner.get_str("handle")
             )));
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM github_verification_challenges \
+                 WHERE agent_id = ? AND method = 'github_gist' AND challenge_token = ?",
+                &[DbValue::from(aid), DbValue::from(expected_nonce.as_str())],
+            )
+            .await?;
+        if deleted != 1 {
+            return Err(HubError::conflict(
+                "GitHub verification challenge was already consumed or superseded; request a new challenge.",
+            ));
         }
         let updated = match tx
             .execute(
@@ -1882,7 +2020,7 @@ impl DeskService {
                 &[
                     DbValue::from(owner_id.as_str()),
                     DbValue::from(now.as_str()),
-                    DbValue::from(aid.as_str()),
+                    DbValue::from(aid),
                 ],
             )
             .await
@@ -1898,11 +2036,6 @@ impl DeskService {
         if updated == 0 {
             return Err(HubError::unauthorized("Agent token has been revoked."));
         }
-        tx.execute(
-            "DELETE FROM github_verification_challenges WHERE agent_id = ?",
-            &[DbValue::from(aid.as_str())],
-        )
-        .await?;
         tx.commit().await?;
 
         Ok(json!({

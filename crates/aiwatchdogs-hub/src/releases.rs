@@ -7,6 +7,7 @@ use crate::db::{
     dumps_json, loads_json, utc_now_iso, Database, DbError, DbValue,
     PG_RELEASE_SCAN_ADVISORY_LOCK_KEY,
 };
+use crate::desk::{HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL};
 use crate::feed::FeedEntry;
 use aiwatchdogs_core::safety::{
     compute_sha256, is_public_ip, scrub_pii, validate_safe_http_url_opts,
@@ -295,13 +296,15 @@ fn cag_anchor_re() -> &'static Regex {
 fn clean_text(raw: &str) -> String {
     let stripped = tag_re().replace_all(raw, " ");
     let collapsed = ws_re().replace_all(&stripped, " ");
+    // Replace `&amp;` LAST so double-encoded HTML tags (`&amp;lt;tag&amp;gt;`) decode to
+    // `&lt;tag&gt;` rather than literal `<tag>` after `tag_re()` already ran.
     let unescaped = collapsed
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     let scrubbed = scrub_pii(unescaped.trim());
     scrubbed
         .chars()
@@ -379,15 +382,12 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
     if href.is_empty() {
         return None;
     }
-    // Some RSS feeds (notably SEBI) emit malformed absolute URLs with a leading slash,
-    // e.g. `/https://www.sebi.gov.in/sebi_data/...`; strip leading slashes before scheme.
-    while let Some(rest) = href.strip_prefix('/') {
-        let low = rest.to_ascii_lowercase();
-        if low.starts_with("https://") || low.starts_with("http://") {
-            href = rest;
-        } else {
-            break;
-        }
+    // Some RSS feeds (notably SEBI) emit malformed absolute URLs with 1+ leading slashes,
+    // e.g. `/https://www.sebi.gov.in/...` or `//https://www.sebi.gov.in/...`; strip leading slashes before scheme.
+    let stripped = href.trim_start_matches('/');
+    let stripped_low = stripped.to_ascii_lowercase();
+    if stripped_low.starts_with("https://") || stripped_low.starts_with("http://") {
+        href = stripped;
     }
     let base_url = Url::parse(base).ok()?;
     let joined = base_url.join(href).ok()?;
@@ -423,6 +423,48 @@ fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     })
 }
 
+fn extract_link_href_and_rel(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> (Option<String>, Option<String>) {
+    let mut href: Option<String> = None;
+    let mut rel: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        if key == b"href" {
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                href = Some(trimmed.to_string());
+            }
+        } else if key == b"rel" {
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+            rel = Some(val.trim().to_ascii_lowercase());
+        }
+    }
+    (href, rel)
+}
+
+fn adopt_atom_link(
+    link: &mut String,
+    link_is_alternate: &mut bool,
+    href: String,
+    rel: Option<&str>,
+) {
+    let is_preferred = rel.is_none_or(|r| r.is_empty() || r == "alternate");
+    if is_preferred && !*link_is_alternate {
+        *link = href;
+        *link_is_alternate = true;
+    } else if link.is_empty() {
+        *link = href;
+    }
+}
+
 pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, String> {
     // HC-13: Scan full buffer case-insensitively without allocating a 3 MB lowercase string
     // and without a 4 KB bypass window for `<!DOCTYPE`.
@@ -436,6 +478,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
     let mut tag_stack: Vec<String> = Vec::new();
     let mut title = String::new();
     let mut link = String::new();
+    let mut link_is_alternate = false;
+    let mut current_link_has_href = false;
+    let mut current_link_text = String::new();
     let mut rss_pub_date = String::new();
     let mut atom_published = String::new();
     let mut atom_updated = String::new();
@@ -450,28 +495,43 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                     tag_stack.clear();
                     title.clear();
                     link.clear();
+                    link_is_alternate = false;
+                    current_link_has_href = false;
+                    current_link_text.clear();
                     rss_pub_date.clear();
                     atom_published.clear();
                     atom_updated.clear();
                 } else if in_item {
                     tag_stack.push(name.clone());
-                    // Only capture direct-child `<link href="..."/>` of `<item>`/`<entry>` (depth == 1).
-                    if tag_stack.len() == 1 && name == "link" && link.is_empty() {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"href" {
-                                link = String::from_utf8_lossy(&attr.value).into_owned();
-                            }
+                    // Only capture direct-child `<link href="...">` of `<item>`/`<entry>` (depth == 1).
+                    if tag_stack.len() == 1 && name == "link" {
+                        current_link_text.clear();
+                        let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                        if let Some(href) = href_opt {
+                            current_link_has_href = true;
+                            adopt_atom_link(
+                                &mut link,
+                                &mut link_is_alternate,
+                                href,
+                                rel_opt.as_deref(),
+                            );
+                        } else {
+                            current_link_has_href = false;
                         }
                     }
                 }
             }
             Ok(Event::Empty(e)) if in_item => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if tag_stack.is_empty() && name == "link" && link.is_empty() {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"href" {
-                            link = String::from_utf8_lossy(&attr.value).into_owned();
-                        }
+                if tag_stack.is_empty() && name == "link" {
+                    let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                    if let Some(href) = href_opt {
+                        adopt_atom_link(
+                            &mut link,
+                            &mut link_is_alternate,
+                            href,
+                            rel_opt.as_deref(),
+                        );
                     }
                 }
             }
@@ -479,7 +539,7 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 let txt = e.decode().map(|c| c.into_owned()).unwrap_or_default();
                 match tag_stack.last().map(String::as_str).unwrap_or("") {
                     "title" => title.push_str(&txt),
-                    "link" => link.push_str(&txt),
+                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
                     "pubdate" => rss_pub_date.push_str(&txt),
                     "published" => atom_published.push_str(&txt),
                     "updated" => atom_updated.push_str(&txt),
@@ -498,7 +558,7 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 };
                 match tag_stack.last().map(String::as_str).unwrap_or("") {
                     "title" => title.push_str(&txt),
-                    "link" => link.push_str(&txt),
+                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
                     "pubdate" => rss_pub_date.push_str(&txt),
                     "published" => atom_published.push_str(&txt),
                     "updated" => atom_updated.push_str(&txt),
@@ -509,7 +569,7 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 let txt = String::from_utf8_lossy(&e).into_owned();
                 match tag_stack.last().map(String::as_str).unwrap_or("") {
                     "title" => title.push_str(&txt),
-                    "link" => link.push_str(&txt),
+                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
                     "pubdate" => rss_pub_date.push_str(&txt),
                     "published" => atom_published.push_str(&txt),
                     "updated" => atom_updated.push_str(&txt),
@@ -556,6 +616,18 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                         }
                     }
                 } else if in_item {
+                    if tag_stack.len() == 1 && tag_stack.last().map(String::as_str) == Some("link")
+                    {
+                        if !current_link_has_href {
+                            let trimmed = current_link_text.trim();
+                            if !trimmed.is_empty() && !link_is_alternate {
+                                link = trimmed.to_string();
+                                link_is_alternate = true;
+                            }
+                        }
+                        current_link_has_href = false;
+                        current_link_text.clear();
+                    }
                     tag_stack.pop();
                 }
             }
@@ -1353,11 +1425,14 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
     }
 
     if !queued.is_empty() {
+        let cnt_sql = format!(
+            "SELECT COUNT(*) AS c FROM tasks t \
+             WHERE t.mission_id = ? AND t.task_type != 'peer_verify' \
+             AND t.status NOT IN ('retired', 'quarantined') \
+             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+        );
         let cnt = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status NOT IN ('retired', 'quarantined')",
-                &[DbValue::from(mission_id.as_str())],
-            )
+            .query_opt(&cnt_sql, &[DbValue::from(mission_id.as_str())])
             .await?
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
@@ -3011,5 +3086,129 @@ mod tests {
             .unwrap();
         assert!(cag_task.get_str("payload_json").contains(CAG_PDF_CDN_HOST));
         assert!(cag_task.get_str("instructions").contains(CAG_PDF_CDN_HOST));
+    }
+
+    #[test]
+    fn audit_f09_f10_atom_link_unescaping_rel_precedence_no_doubling_clean_link_and_clean_text() {
+        let sebi_feed = ReleaseFeed {
+            id: "sebi-test",
+            name: "SEBI test",
+            publisher: "SEBI",
+            url: "https://www.sebi.gov.in/sebirss.xml",
+            kind: "rss",
+            category: "regulation",
+            hosts: &["www.sebi.gov.in"],
+            exclude_pattern: None,
+            requires_env: None,
+            classify_titles: false,
+        };
+        let atom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>SEBI Circular on Mutual Funds 2026</title>
+    <link rel="self" href="https://www.sebi.gov.in/self/1"/>
+    <link rel="alternate" href="https://www.sebi.gov.in/web/?ModId=6&amp;PRID=123"/>
+  </entry>
+  <entry>
+    <title>SEBI Order With Both Href And Text</title>
+    <link href="https://www.sebi.gov.in/web/?ModId=7&amp;PRID=456">https://www.sebi.gov.in/web/?ModId=7&amp;PRID=456</link>
+  </entry>
+</feed>"#;
+        let parsed = parse_rss(atom_xml, &sebi_feed).expect("parse atom");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].url, "https://www.sebi.gov.in/web/?ModId=6&PRID=123",
+            "must unescape &amp; and prefer rel=alternate over rel=self"
+        );
+        assert_eq!(
+            parsed[1].url, "https://www.sebi.gov.in/web/?ModId=7&PRID=456",
+            "must not double URL when both href attr and element text exist"
+        );
+
+        // Finding #10: clean_link handles multiple leading slashes before https://
+        assert_eq!(
+            clean_link(
+                "//https://www.sebi.gov.in/sebi_data/doc.pdf",
+                sebi_feed.url,
+                &sebi_feed
+            )
+            .as_deref(),
+            Some("https://www.sebi.gov.in/sebi_data/doc.pdf")
+        );
+        // Finding #10: clean_text does not double-unescape `&amp;lt;tag&amp;gt;` into `<tag>`
+        assert_eq!(
+            clean_text("Report &amp;lt;script&amp;gt; <b>Title</b>"),
+            "Report &lt;script&gt; Title"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_f11_queue_release_tasks_total_tasks_excludes_hidden_and_quarantined() {
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('mis-jr11', 'just-released', 'Just Released', 'desc', 'disclosure', 'S1', 'Union of India', 'CAG', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("mission");
+            // Hidden non_english release item + linked task
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                 VALUES ('tsk-hidden-1', 'mis-jr11', 'just-released', 'S1', 'anomaly_scan', 'Hidden Task', 'inst', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("hidden task");
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status, task_id) \
+                 VALUES ('rel-noneng', 'cag', 'audit', 'Hindi Title', 'https://cag.gov.in/en/audit-report/details/1', 'CAG', '2026-12-01T00:00:00Z', 'non_english', 'tsk-hidden-1')",
+                &[],
+            )
+            .await
+            .expect("non_english rel");
+            // Task whose finding is quarantined
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                 VALUES ('tsk-qfind-1', 'mis-jr11', 'just-released', 'S1', 'anomaly_scan', 'Quarantined Finding Task', 'inst', 'completed', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("qfind task");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, quarantined, created_at) \
+                 VALUES ('fnd-q11', 'mis-jr11', 'just-released', 'disclosure', 'tsk-qfind-1', 'S1', 'Q', 'S', 'E', 'Union', '2024-25', 0.0, 'high', 'S1', 'https://cag.gov.in', 'alice', 'quarantined', 1, '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("q finding");
+            // One valid new CAG item to trigger queue_release_tasks total_tasks recalculation
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-cag-11', 'cag', 'audit', 'CAG Audit Report 11 of 2026', 'https://cag.gov.in/en/audit-report/details/111111', 'CAG', '2026-12-05T01:01:00Z', 'new')",
+                &[],
+            )
+            .await
+            .expect("new cag");
+            tx.commit().await.expect("commit");
+        }
+        let res = queue_release_tasks(&db).await.expect("queue");
+        assert_eq!(res["queued_count"], json!(1));
+        let read = db.read().await;
+        let total_tasks = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE id = 'mis-jr11'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("total_tasks");
+        assert_eq!(
+            total_tasks, 1,
+            "missions.total_tasks must exclude non_english hidden tasks and quarantined-finding tasks"
+        );
     }
 }

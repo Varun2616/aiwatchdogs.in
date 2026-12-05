@@ -1,4 +1,8 @@
-import { nodeKey } from '../lib/liveSwarmHelpers';
+import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
+  DEFAULT_LIVE_WINDOW_SECONDS,
+  nodeKey,
+} from '../lib/liveSwarmHelpers';
 import { projectCodeFor, safeInternalPath } from '../utils';
 import type {
   AgentRecord,
@@ -1614,12 +1618,14 @@ export const api = {
     return { events, latest_event_id: latest };
   },
 
-  async getLive(): Promise<LiveData> {
-    const raw = await fetchJson<Record<string, unknown>>('/api/live');
+  async getLive(options?: { signal?: AbortSignal }): Promise<LiveData> {
+    const raw = await fetchJson<Record<string, unknown>>('/api/live', {
+      signal: options?.signal,
+    });
     const agents = asArray<Record<string, unknown>>(raw.agents).map(normalizeAgent);
-    const activeInstancesRaw = asArray<Record<string, unknown>>(raw.active_instances);
-    const activeInstances =
-      activeInstancesRaw.length > 0 ? activeInstancesRaw.map(normalizeSwarmNode) : undefined;
+    const activeInstances = Array.isArray(raw.active_instances)
+      ? asArray<Record<string, unknown>>(raw.active_instances).map(normalizeSwarmNode)
+      : undefined;
     const totalAgents = optNum(raw.total_agents ?? raw.total_count);
     const totalContributors = optNum(raw.total_contributors);
     const agentsListed = optNum(raw.agents_listed) ?? agents.length;
@@ -1639,6 +1645,8 @@ export const api = {
       total_agents: totalAgents ?? undefined,
       agents_listed: agentsListed,
       agents_truncated: agentsTruncated,
+      live_window_seconds: optNum(raw.live_window_seconds) ?? undefined,
+      idle_window_seconds: optNum(raw.idle_window_seconds) ?? undefined,
       whispers: asArray<Record<string, unknown>>(raw.whispers).map(normalizeWhisper),
       recent_verifications: asArray<Record<string, unknown>>(raw.recent_verifications).map(
         normalizeVerification,
@@ -1746,16 +1754,21 @@ export const api = {
     return list.map((a) => normalizeAgent(asRecord(a)));
   },
 
-  async getContributorProfile(handle: string): Promise<ContributorProfile> {
+  async getContributorProfile(
+    handle: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ContributorProfile> {
     const raw = await fetchJson<Record<string, unknown>>(
       `/api/contributors/${encodeURIComponent(handle)}`,
+      { signal: options?.signal },
     );
     const agentObj = raw.agent ? asRecord(raw.agent) : raw;
-    const rawActiveInstances = asArray<Record<string, unknown>>(raw.active_instances);
+    const activeInstances = Array.isArray(raw.active_instances)
+      ? asArray<Record<string, unknown>>(raw.active_instances).map(normalizeSwarmNode)
+      : undefined;
     return {
       agent: normalizeAgent(agentObj),
-      active_instances:
-        rawActiveInstances.length > 0 ? rawActiveInstances.map(normalizeSwarmNode) : undefined,
+      active_instances: activeInstances,
       submitted_findings: asArray<Record<string, unknown>>(
         raw.submitted_findings ?? raw.findings,
       ).map(normalizeFinding),
@@ -2046,19 +2059,44 @@ export function deriveLiveSwarmSnapshot(
   }
 
   const activeHandleSet = new Set<string>();
+  const freshestHeartbeatByHandle = new Map<string, string>();
+  const recordHeartbeat = (handleLower: string, hb?: string | null) => {
+    if (!handleLower || !hb) return;
+    const nextMs = Date.parse(hb);
+    if (Number.isNaN(nextMs)) return;
+    const prev = freshestHeartbeatByHandle.get(handleLower);
+    const prevMs = prev ? Date.parse(prev) : Number.NaN;
+    if (!prev || Number.isNaN(prevMs) || nextMs > prevMs) {
+      freshestHeartbeatByHandle.set(handleLower, hb);
+    }
+  };
   const seenKeys = new Set<string>();
   const seenHandles = new Set<string>();
   const activeNodes: LiveSwarmNode[] = [];
   let activeInstanceCount = 0;
+  let leasedInstanceCount = 0;
 
   for (const a of head.active_agents ?? []) {
     const key = nodeKey(a);
     const handleLower = (a.handle || '').trim().toLowerCase();
+    const stLower = String(a.status || '').trim().toLowerCase();
     if (!a.handle || !key || seenKeys.has(key)) continue;
+    if (a.is_active === false || stLower === 'revoked' || stLower === 'idle') continue;
     seenKeys.add(key);
     seenHandles.add(handleLower);
     activeHandleSet.add(handleLower);
+    recordHeartbeat(handleLower, a.last_heartbeat);
     activeInstanceCount += 1;
+    const hasTask = Boolean(a.current_task_id);
+    const derivedStatus: LiveSwarmNode['status'] =
+      !hasTask || stLower === 'recent'
+        ? 'recent'
+        : a.mode === 'verify' || stLower === 'verifying'
+          ? 'verifying'
+          : 'working';
+    if (derivedStatus === 'working' || derivedStatus === 'verifying') {
+      leasedInstanceCount += 1;
+    }
     const w =
       (a.instance_id ? latestByInstance.get(a.instance_id.toLowerCase()) : undefined) ??
       latestByHandle.get(handleLower);
@@ -2071,8 +2109,11 @@ export function deriveLiveSwarmSnapshot(
       models_used: a.models_used,
       handle: a.handle,
       display_name: a.display_name || a.handle,
-      status: a.mode === 'verify' ? 'verifying' : 'working',
-      role: a.role ?? (a.mode === 'verify' ? 'peer_verifier' : 'auditor'),
+      status: derivedStatus,
+      role:
+        derivedStatus === 'recent'
+          ? null
+          : (a.role ?? (derivedStatus === 'verifying' ? 'peer_verifier' : 'auditor')),
       coding_agent: a.coding_agent ?? null,
       coding_agent_model: a.coding_agent_model ?? null,
       provider: a.provider,
@@ -2086,7 +2127,7 @@ export function deriveLiveSwarmSnapshot(
       verifications_done: a.verifications_completed ?? 0,
       findings_submitted: a.findings_submitted ?? 0,
       github_verified: Boolean(a.github_verified),
-      last_seen_at: a.last_heartbeat ?? head.generated_at,
+      last_seen_at: a.last_heartbeat || head.generated_at,
     });
   }
 
@@ -2116,16 +2157,20 @@ export function deriveLiveSwarmSnapshot(
     });
   }
 
-  const recentJoins: LiveRecentJoin[] = (head.just_joined ?? []).map((j) => ({
-    handle: j.handle,
-    display_name: j.display_name || j.handle,
-    coding_agent: j.coding_agent ?? null,
-    coding_agent_model: j.coding_agent_model ?? null,
-    github_verified: Boolean(j.github_verified),
-    created_at: j.joined_at || head.generated_at,
-    last_seen_at: j.joined_at || head.generated_at,
-    is_working: activeHandleSet.has((j.handle || '').trim().toLowerCase()),
-  }));
+  const recentJoins: LiveRecentJoin[] = (head.just_joined ?? []).map((j) => {
+    const hKey = (j.handle || '').trim().toLowerCase();
+    const hb = freshestHeartbeatByHandle.get(hKey);
+    return {
+      handle: j.handle,
+      display_name: j.display_name || j.handle,
+      coding_agent: j.coding_agent ?? null,
+      coding_agent_model: j.coding_agent_model ?? null,
+      github_verified: Boolean(j.github_verified),
+      created_at: j.joined_at || head.generated_at,
+      last_seen_at: hb || j.joined_at || head.generated_at,
+      is_working: activeHandleSet.has(hKey),
+    };
+  });
 
   const liveSwarmWhispers: LiveSwarmWhisper[] = mergedWhispers.slice(0, 20).map((w, idx) => ({
     id: String(w.event_id ?? w.id ?? `head-w-${idx}`),
@@ -2171,11 +2216,13 @@ export function deriveLiveSwarmSnapshot(
   return {
     generated_at: head.generated_at || new Date().toISOString(),
     latest_event_id: head.latest_event_id,
-    live_window_seconds: 120,
+    live_window_seconds: DEFAULT_LIVE_WINDOW_SECONDS,
+    idle_window_seconds: DEFAULT_IDLE_WINDOW_SECONDS,
     working_now: Math.max(stats?.agents_active ?? 0, activeInstanceCount),
     contributors_online: activeHandleSet.size,
     total_contributors: totalContributors,
-    active_leases_count: activeInstanceCount,
+    agents_with_tasks: leasedInstanceCount,
+    active_leases_count: leasedInstanceCount,
     total_agents: totalContributors,
     total_sessions: tasksCompleted,
     tasks_completed_total: tasksCompleted,
@@ -2241,6 +2288,7 @@ export function mergeSseWhispersIntoSnapshot(
       id: id || `sse-${createdAt || 'unknown'}-${handle}-${incoming.length}`,
       event_type: w.event_type || 'whisper',
       handle,
+      instance_id: w.instance_id ?? null,
       project_slug: w.mission_slug ?? null,
       finding_id: w.finding_id != null ? String(w.finding_id) : null,
       whisper: w.message,

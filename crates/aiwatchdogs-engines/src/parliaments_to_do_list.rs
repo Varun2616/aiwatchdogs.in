@@ -152,6 +152,19 @@ fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+fn is_non_empty_val(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn first_non_empty_val<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|k| map.get(*k).filter(|v| is_non_empty_val(v)))
+}
+
 fn val_to_str(val: Option<&Value>) -> String {
     match val {
         None | Some(Value::Null) => String::new(),
@@ -408,8 +421,7 @@ fn extract_minister_from_pdf(pdf_pages: &[Record]) -> Option<String> {
         .iter()
         .take(3)
         .map(|p| {
-            p.get("raw_text")
-                .or_else(|| p.get("text"))
+            first_non_empty_val(p, &["raw_text", "text"])
                 .and_then(Value::as_str)
                 .unwrap_or("")
         })
@@ -433,8 +445,9 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         return (1, String::new(), 0);
     }
     let mut total_chars = 0_usize;
-    let mut best_page = 1_u32;
-    let mut best_text = String::new();
+    let mut answer_match: Option<(u32, String)> = None;
+    let mut subject_fallback: Option<(u32, String)> = None;
+    let mut first_nonempty: Option<(u32, String)> = None;
     let subj_tokens: Vec<String> = SUBJ_TOKEN_RE
         .find_iter(subject)
         .take(6)
@@ -449,9 +462,7 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0)
             .unwrap_or(idx);
-        let raw_txt = rec
-            .get("raw_text")
-            .or_else(|| rec.get("text"))
+        let raw_txt = first_non_empty_val(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("");
         let compact = MULTI_SPACE_RE.replace_all(raw_txt, " ").trim().to_string();
@@ -459,41 +470,27 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         if compact.is_empty() {
             continue;
         }
-        if let Some(m) = ANSWER_HEADING_RE.find(&compact) {
-            if best_text.is_empty() {
-                best_page = page_num;
-                best_text = compact[m.start()..].chars().take(380).collect();
+        if first_nonempty.is_none() {
+            first_nonempty = Some((page_num, compact.chars().take(380).collect()));
+        }
+        if answer_match.is_none() {
+            if let Some(m) = ANSWER_HEADING_RE.find(&compact) {
+                answer_match = Some((page_num, compact[m.start()..].chars().take(380).collect()));
+                continue;
             }
-        } else if best_text.is_empty() && !subj_tokens.is_empty() {
+        }
+        if subject_fallback.is_none() && !subj_tokens.is_empty() {
             let low = compact.to_lowercase();
             if subj_tokens.iter().any(|tok| low.contains(tok)) {
-                best_page = page_num;
-                best_text = compact.chars().take(380).collect();
+                subject_fallback = Some((page_num, compact.chars().take(380).collect()));
             }
         }
     }
 
-    if best_text.is_empty() {
-        for (i, rec) in pdf_pages.iter().enumerate() {
-            let idx = (i + 1) as u32;
-            let raw_txt = rec
-                .get("raw_text")
-                .or_else(|| rec.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let compact = MULTI_SPACE_RE.replace_all(raw_txt, " ").trim().to_string();
-            if !compact.is_empty() {
-                best_page = rec
-                    .get("page")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|p| u32::try_from(p).ok())
-                    .filter(|&p| p > 0)
-                    .unwrap_or(idx);
-                best_text = compact.chars().take(380).collect();
-                break;
-            }
-        }
-    }
+    let (best_page, best_text) = answer_match
+        .or(subject_fallback)
+        .or(first_nonempty)
+        .unwrap_or((1, String::new()));
 
     (
         best_page,
@@ -552,9 +549,7 @@ fn extract_ir_pdf_summary(
     let mut cleaned_pages: Vec<String> = Vec::new();
     let mut total_chars = 0_usize;
     for rec in pdf_pages {
-        let txt = rec
-            .get("raw_text")
-            .or_else(|| rec.get("text"))
+        let txt = first_non_empty_val(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("");
         let compact = strip_eoffice_stamps(txt);
@@ -673,11 +668,11 @@ fn split_primary_and_secondary(records: &[Record]) -> (Vec<Record>, Vec<Record>,
 
         if doc_tag == "secondary" || (doc_tag != "primary" && is_pdf_row) {
             if sec_sha.is_none() {
-                if let Some(s) = rec.get("secondary_sha256").and_then(Value::as_str) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        sec_sha = Some(trimmed.to_lowercase());
-                    }
+                if let Some(s) = non_empty_sha_lower(first_non_empty_val(
+                    &rec,
+                    &["secondary_sha256", "observed_sha256", "sha256"],
+                )) {
+                    sec_sha = Some(s);
                 }
             }
             secondary.push(rec);
@@ -812,7 +807,7 @@ fn select_matching_assurance_rows<'a>(
         let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
         let has_assu = !norm_ref(row.get("assuNo")).is_empty();
         let row_ls_num = extract_int_opt(row.get("loksabha"));
-        let row_house_raw = val_to_str(row.get("house").or_else(|| row.get("house_code")))
+        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
             .trim()
             .to_uppercase();
         let is_rs_row =
@@ -828,7 +823,7 @@ fn select_matching_assurance_rows<'a>(
             let row_oassu = norm_ref(row.get("oassuNo"));
             let row_sess = val_to_str(row.get("session")).trim().to_string();
             let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(row.get("qtype").or_else(|| row.get("questionType")));
+            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
 
             if (!target_oassu.is_empty() && !row_oassu.is_empty() && row_oassu == target_oassu)
                 || (!target_ref.is_empty()
@@ -858,7 +853,7 @@ fn select_matching_assurance_rows<'a>(
             let row_ls = extract_int_opt(row.get("loksabha"));
             let row_sess = val_to_str(row.get("session")).trim().to_string();
             let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(row.get("qtype").or_else(|| row.get("questionType")));
+            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
 
             if target_ls > 0 && row_ls > 0 && row_ls != target_ls {
                 continue;
@@ -909,11 +904,10 @@ fn select_matching_assurance_rows<'a>(
                     score += 10.0;
                 }
             }
-            let txt = val_to_str(
-                r.get("textOfAssurance")
-                    .or_else(|| r.get("extent"))
-                    .or_else(|| r.get("assuranceText")),
-            );
+            let txt = val_to_str(first_non_empty_val(
+                r,
+                &["textOfAssurance", "extent", "assuranceText"],
+            ));
             let txt_trimmed = txt.trim();
             if !txt_trimmed.is_empty() {
                 score += 5.0;
@@ -1074,12 +1068,12 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .or_else(|| parse_parliament_date(spec.get("as_of_date")));
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
-    let retrieval_url = safe_http_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")))
+    let retrieval_url = safe_http_url(first_non_empty_val(ctx, &["retrieval_url", "dataset_url"]))
         .unwrap_or_default();
-    let secondary_url = safe_http_url(
-        ctx.get("secondary_url")
-            .or_else(|| ctx.get("secondary_dataset_url")),
-    )
+    let secondary_url = safe_http_url(first_non_empty_val(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ))
     .unwrap_or_default();
     let portal_url = safe_http_url(spec.get("portal_url"))
         .or_else(|| safe_http_url(ctx.get("source_landing_page")))
@@ -1091,7 +1085,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let ctx_sec_sha = non_empty_sha_lower(ctx.get("secondary_sha256"));
     let observed_sec_sha = non_empty_sha_lower(ctx.get("secondary_observed_sha256"));
     let official_publisher = {
-        let s = val_to_str(ctx.get("official_publisher")).trim().to_string();
+        let s = clean_parliament_text(&val_to_str(ctx.get("official_publisher")), Some(160));
         if s.is_empty() {
             "Parliament of India — Digital Sansad (Lok Sabha / Rajya Sabha Secretariat)".to_string()
         } else {
@@ -1141,17 +1135,19 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             );
         }
     }
-    if let (Some(exp), Some(obs)) = (
-        expected_sec_sha.as_deref(),
-        observed_sec_sha.as_deref().or(ctx_sec_sha.as_deref()),
-    ) {
-        if exp != obs {
-            return make_uneval(
-                meta,
-                Some("secondary_sha256_mismatch"),
-                "P6 unevaluable: secondary artifact observed SHA-256 does not match secondary_expected_sha256."
-                    .to_string(),
-            );
+    if let Some(exp) = expected_sec_sha.as_deref() {
+        for obs in [observed_sec_sha.as_deref(), ctx_sec_sha.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if exp != obs {
+                return make_uneval(
+                    meta,
+                    Some("secondary_sha256_mismatch"),
+                    "P6 unevaluable: secondary artifact observed SHA-256 does not match secondary_expected_sha256."
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -1166,27 +1162,40 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let (primary_rows, secondary_pages, sec_sha_from_recs) = split_primary_and_secondary(records);
-    let pri_sha_from_recs = primary_rows
-        .iter()
-        .find_map(|r| non_empty_sha_lower(r.get("observed_sha256").or_else(|| r.get("sha256"))));
-    if let (Some(exp), Some(obs)) = (expected_sha.as_deref(), pri_sha_from_recs.as_deref()) {
-        if exp != obs {
-            return make_uneval(
-                meta,
-                Some("primary_sha256_mismatch"),
-                "P6 unevaluable: primary record SHA-256 does not match expected_sha256."
-                    .to_string(),
-            );
+    let mut pri_sha_from_recs: Option<String> = None;
+    for r in &primary_rows {
+        for key in ["observed_sha256", "sha256"] {
+            if let Some(sha) = non_empty_sha_lower(r.get(key)) {
+                if let Some(exp) = expected_sha.as_deref() {
+                    if exp != sha {
+                        return make_uneval(
+                            meta,
+                            Some("primary_sha256_mismatch"),
+                            "P6 unevaluable: primary record SHA-256 does not match expected_sha256."
+                                .to_string(),
+                        );
+                    }
+                }
+                if pri_sha_from_recs.is_none() {
+                    pri_sha_from_recs = Some(sha);
+                }
+            }
         }
     }
-    if let (Some(exp), Some(obs)) = (expected_sec_sha.as_deref(), sec_sha_from_recs.as_deref()) {
-        if exp != obs {
-            return make_uneval(
-                meta,
-                Some("secondary_sha256_mismatch"),
-                "P6 unevaluable: secondary record SHA-256 does not match secondary_expected_sha256."
-                    .to_string(),
-            );
+    if let Some(exp) = expected_sec_sha.as_deref() {
+        for sr in &secondary_pages {
+            for key in ["secondary_sha256", "observed_sha256", "sha256"] {
+                if let Some(sha) = non_empty_sha_lower(sr.get(key)) {
+                    if exp != sha {
+                        return make_uneval(
+                            meta,
+                            Some("secondary_sha256_mismatch"),
+                            "P6 unevaluable: secondary record SHA-256 does not match secondary_expected_sha256."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
     }
     let resolved_pri_sha = observed_sha.or(expected_sha).or(pri_sha_from_recs);
@@ -1205,7 +1214,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let s = val_to_str(spec.get("house_code")).trim().to_uppercase();
         let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
         let has_assu = !norm_ref(row.get("assuNo")).is_empty();
-        let row_house_raw = val_to_str(row.get("house").or_else(|| row.get("house_code")))
+        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
             .trim()
             .to_uppercase();
         if !s.is_empty() {
@@ -1222,7 +1231,10 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         "Lok Sabha"
     };
-    let loksabha_raw = row.get("loksabha").or_else(|| spec.get("loksabha"));
+    let loksabha_raw = row
+        .get("loksabha")
+        .filter(|v| is_non_empty_val(v))
+        .or_else(|| spec.get("loksabha").filter(|v| is_non_empty_val(v)));
     let loksabha: Option<i64> = if house_code == "LS"
         && loksabha_raw.is_some()
         && !val_to_str(loksabha_raw).trim().is_empty()
@@ -1240,7 +1252,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
     let question_type = {
-        let r = val_to_str(row.get("qtype").or_else(|| row.get("questionType")))
+        let r = val_to_str(first_non_empty_val(row, &["qtype", "questionType"]))
             .trim()
             .to_string();
         if !r.is_empty() {
@@ -1391,39 +1403,36 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ir_extracted_date = dt;
     }
 
-    let raw_promise = val_to_str(
-        row.get("textOfAssurance")
-            .or_else(|| row.get("extent"))
-            .or_else(|| row.get("assuranceText")),
-    );
+    let raw_promise = val_to_str(first_non_empty_val(
+        row,
+        &["textOfAssurance", "extent", "assuranceText"],
+    ));
     let mut original_promise = clean_parliament_text(&raw_promise, Some(460));
     if original_promise.is_empty() && !question_pdf_excerpt.is_empty() {
         original_promise = question_pdf_excerpt.clone();
     }
     if original_promise.is_empty() {
-        original_promise = format!(
-            "Assurance recorded on {house} {assurance_ref} regarding {subject} (verbatim text field empty in Digital Sansad API)."
+        original_promise = clean_parliament_text(
+            &format!(
+                "Assurance recorded on {house} {assurance_ref} regarding {subject} (verbatim text field empty in Digital Sansad API)."
+            ),
+            Some(460),
         );
     }
 
     let supplementary_rows_count = all_matched.len().saturating_sub(1);
 
-    let extensions_count = extract_int_opt(row.get("extNo").or_else(|| row.get("extensions")));
+    let extensions_count = extract_int_opt(first_non_empty_val(row, &["extNo", "extensions"]));
     let ext_upto_dt = parse_parliament_date(row.get("extUpto"))
         .or_else(|| parse_parliament_date(row.get("egranted")))
         .or_else(|| parse_parliament_date(row.get("esought")));
     let extension_upto: Option<String> = if let Some(d) = ext_upto_dt {
         Some(d.format("%Y-%m-%d").to_string())
     } else {
-        let s = clean_parliament_text(
-            &val_to_str(row.get("extUpto").or_else(|| row.get("egranted"))),
-            Some(32),
-        );
-        if is_placeholder_extension_text(&s) {
-            None
-        } else {
-            Some(s)
-        }
+        ["extUpto", "egranted"].iter().find_map(|k| {
+            let s = clean_parliament_text(&val_to_str(row.get(*k)), Some(32));
+            (!is_placeholder_extension_text(&s)).then_some(s)
+        })
     };
     let remarks_clean = {
         let s = clean_parliament_text(&val_to_str(row.get("remarks")), Some(280));
@@ -2069,26 +2078,38 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
+    let safe_assurance_key = neutral_text(&assurance_key);
+    let safe_assurance_ref = neutral_text(&assurance_ref);
+    let safe_house_code = neutral_text(&house_code);
+    let safe_session = neutral_text(&session);
+    let safe_question_type = neutral_text(&question_type);
+    let safe_question_no = neutral_text(&question_no);
+    let safe_ministry_key = neutral_text(&ministry_key);
+    let safe_promise_date_iso = neutral_text(&promise_date_iso);
+    let safe_imp_record_no = imp_record_no.as_deref().map(neutral_text);
+    let safe_ir_url_metric = ir_url.as_deref().map(neutral_text);
+    let safe_source_locator = neutral_text(&source_locator);
+
     let mut metrics = Map::new();
-    metrics.insert("assurance_key".into(), json!(assurance_key));
-    metrics.insert("assurance_ref".into(), json!(assurance_ref));
+    metrics.insert("assurance_key".into(), json!(safe_assurance_key));
+    metrics.insert("assurance_ref".into(), json!(safe_assurance_ref));
     metrics.insert("house".into(), json!(house));
-    metrics.insert("house_code".into(), json!(house_code));
+    metrics.insert("house_code".into(), json!(safe_house_code));
     metrics.insert("loksabha".into(), json!(loksabha));
-    metrics.insert("session".into(), json!(session));
-    metrics.insert("question_type".into(), json!(question_type));
-    metrics.insert("question_no".into(), json!(question_no));
+    metrics.insert("session".into(), json!(safe_session));
+    metrics.insert("question_type".into(), json!(safe_question_type));
+    metrics.insert("question_no".into(), json!(safe_question_no));
     metrics.insert("ministry".into(), json!(ministry));
-    metrics.insert("ministry_key".into(), json!(ministry_key));
+    metrics.insert("ministry_key".into(), json!(safe_ministry_key));
     metrics.insert("member".into(), json!(member));
     metrics.insert("minister".into(), json!(minister));
     metrics.insert("subject".into(), json!(subject));
     metrics.insert(
         "promise_date".into(),
-        if promise_date_iso.is_empty() {
+        if safe_promise_date_iso.is_empty() {
             Value::Null
         } else {
-            json!(promise_date_iso)
+            json!(safe_promise_date_iso)
         },
     );
     metrics.insert("as_of_date".into(), json!(as_of_iso));
@@ -2098,8 +2119,8 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("followup_answer".into(), json!(followup_answer_clean));
     metrics.insert("followup_date".into(), json!(followup_date_iso));
     metrics.insert("followup_text_status".into(), json!(followup_text_status));
-    metrics.insert("imp_record_no".into(), json!(imp_record_no));
-    metrics.insert("ir_url".into(), json!(ir_url));
+    metrics.insert("imp_record_no".into(), json!(safe_imp_record_no));
+    metrics.insert("ir_url".into(), json!(safe_ir_url_metric));
     metrics.insert("remarks".into(), json!(remarks_clean));
     metrics.insert("days_elapsed".into(), json!(days_elapsed));
     metrics.insert("fulfillment_days".into(), json!(fulfillment_days));
@@ -2115,7 +2136,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("signal_category".into(), json!(signal_category));
     metrics.insert("triggered_rules".into(), json!(triggered_rules));
     metrics.insert("norm_days".into(), json!(PARLIAMENTARY_NORM_DAYS));
-    metrics.insert("source_locator".into(), json!(source_locator));
+    metrics.insert("source_locator".into(), json!(safe_source_locator));
     metrics.insert(
         "is_anchor_case".into(),
         json!(spec
@@ -2665,5 +2686,220 @@ mod tests {
             excerpt.starts_with("ANSWER: Detailed statement"),
             "ligatures before ANSWER must not shift byte/char slice: got {excerpt:?}"
         );
+    }
+
+    #[test]
+    fn audit38_null_alias_chains_ir_pdf_extensions_promise_and_all_record_shas() {
+        let good_sha = "a".repeat(64);
+        let bad_sha = "b".repeat(64);
+
+        // 1. Readable IR PDF with raw_text: null, text: "<readable>" must NOT falsely flag scanned_ir_pdf_no_text_layer!
+        let ir_rows = vec![
+            rec(json!({
+                "oassuNo": "RS-NULL-1",
+                "assuNo": null,
+                "status": "FIMP",
+                "date": "2024-02-01",
+                "textOfAssurance": null,
+                "extent": "Ministry will submit full implementation report on district clinics."
+            })),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": null,
+                "text": "Implementation Report\nAction taken: The assurance has been fulfilled on 01/04/2024 with full compliance across all districts."
+            })),
+        ];
+        let mut ctx_ir = Context::new();
+        ctx_ir.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_ir.insert("retrieval_url".into(), Value::Null);
+        ctx_ir.insert("dataset_url".into(), json!("https://sansad.in/api/rs"));
+        ctx_ir.insert("secondary_url".into(), Value::Null);
+        ctx_ir.insert(
+            "secondary_dataset_url".into(),
+            json!("https://sansad.in/getFile/ir-readable.pdf"),
+        );
+        ctx_ir.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-NULL-1",
+                "house_code": "RS",
+                "ministry": "Health",
+                "secondary_role": "implementation_report_pdf"
+            }),
+        );
+        let out_ir = run_p6(&ir_rows, &ctx_ir).expect("p6 readable IR with raw_text null");
+        assert!(
+            out_ir.leads.is_empty(),
+            "readable IR PDF with raw_text: null must clear, not falsely flag scanned_ir_pdf_no_text_layer"
+        );
+        assert_eq!(out_ir.cleared_count, 1);
+
+        // 2. Unified null extNo/textOfAssurance/qtype/loksabha/house fallback must preserve extensions >= 2 (Critical!) and RS promise text.
+        let ext_rows = vec![rec(json!({
+            "assuNo": null,
+            "oassuNo": null,
+            "house": null,
+            "house_code": "LS",
+            "loksabha": null,
+            "session": "3",
+            "qno": "220",
+            "qtype": null,
+            "questionType": "SQ",
+            "status": "PENDING",
+            "date": "2024-09-01",
+            "extNo": null,
+            "extensions": 3,
+            "extUpto": null,
+            "egranted": "2025-06-30",
+            "textOfAssurance": null,
+            "extent": "The Ministry will table the railway bridge safety audit report."
+        }))];
+        let mut ctx_ext = Context::new();
+        ctx_ext.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_ext.insert("retrieval_url".into(), Value::Null);
+        ctx_ext.insert("dataset_url".into(), json!("https://sansad.in/api/ls"));
+        ctx_ext.insert("expected_sha256".into(), json!(good_sha));
+        ctx_ext.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "LS-EXT-NULL",
+                "house_code": "LS",
+                "loksabha": 18,
+                "session": "3",
+                "question_no": "220",
+                "question_type": "SQ",
+                "ministry": "Railways"
+            }),
+        );
+        let out_ext = run_p6(&ext_rows, &ctx_ext).expect("p6 null alias ext");
+        assert_eq!(out_ext.leads.len(), 1);
+        assert_eq!(out_ext.leads[0].severity, Severity::Critical);
+        assert_eq!(
+            out_ext.leads[0].anomaly_metrics.get("extensions_count"),
+            Some(&json!(3))
+        );
+        assert_eq!(
+            out_ext.leads[0].anomaly_metrics.get("loksabha"),
+            Some(&json!(18))
+        );
+        assert!(out_ext.leads[0]
+            .anomaly_metrics
+            .get("original_promise")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("railway bridge safety audit report"));
+        assert_eq!(
+            out_ext.leads[0].source_url.as_deref(),
+            Some("https://sansad.in/api/ls")
+        );
+
+        // 3. Mismatched SHA on 2nd primary record with observed_sha256: null must fail closed!
+        let sha_rows = vec![
+            rec(json!({
+                "assuNo": "LS-SHA-OK",
+                "status": "PENDING",
+                "date": "2024-01-01",
+                "observed_sha256": good_sha
+            })),
+            rec(json!({
+                "assuNo": "LS-SHA-OTHER",
+                "status": "PENDING",
+                "date": "2024-01-02",
+                "observed_sha256": null,
+                "sha256": bad_sha
+            })),
+        ];
+        let mut ctx_sha = Context::new();
+        ctx_sha.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_sha.insert("expected_sha256".into(), json!(good_sha));
+        ctx_sha.insert(
+            "parliaments_to_do_list".into(),
+            json!({"assurance_ref": "LS-SHA-OK", "house_code": "LS", "ministry": "Health"}),
+        );
+        let out_sha = run_p6(&sha_rows, &ctx_sha).expect("p6 2nd rec sha mismatch");
+        assert!(out_sha.leads.is_empty());
+        assert_eq!(out_sha.unevaluable_count, 1);
+        assert_eq!(
+            out_sha.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
+
+        // 4. Mismatched SHA on 2nd secondary page must fail closed!
+        let sec_sha_rows = vec![
+            rec(json!({"assuNo": "LS-SEC-2", "status": "PENDING", "date": "2024-01-01"})),
+            rec(
+                json!({"document": "secondary", "page": 1, "secondary_sha256": good_sha, "raw_text": "Page 1 text"}),
+            ),
+            rec(
+                json!({"document": "secondary", "page": 2, "secondary_sha256": null, "sha256": bad_sha, "raw_text": "ANSWER: Page 2"}),
+            ),
+        ];
+        let mut ctx_sec = Context::new();
+        ctx_sec.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_sec.insert("secondary_expected_sha256".into(), json!(good_sha));
+        ctx_sec.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "LS-SEC-2",
+                "house_code": "LS",
+                "ministry": "Health",
+                "secondary_role": "question_pdf"
+            }),
+        );
+        let out_sec = run_p6(&sec_sha_rows, &ctx_sec).expect("p6 2nd sec sha mismatch");
+        assert!(out_sec.leads.is_empty());
+        assert_eq!(out_sec.unevaluable_count, 1);
+        assert_eq!(
+            out_sec.engine_meta.get("reason"),
+            Some(&json!("secondary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn audit49_question_pdf_excerpt_prefers_page2_answer_over_page1_subject_fallback() {
+        let pages = vec![
+            rec(json!({
+                "page": 1,
+                "raw_text": "LOK SABHA STARRED QUESTION NO. 101 REGARDING RURAL HIGHWAY BRIDGES. Will the Minister state the status?"
+            })),
+            rec(json!({
+                "page": 2,
+                "raw_text": "ANSWER (SHRI NITIN GADKARI): A detailed statement on rural highway bridges is laid on the Table of the House."
+            })),
+        ];
+        let (pg, excerpt, _) = extract_question_pdf_excerpt(&pages, "Rural Highway Bridges");
+        assert_eq!(
+            pg, 2,
+            "explicit ANSWER on page 2 must beat page-1 subject fallback"
+        );
+        assert!(excerpt.starts_with("ANSWER"));
+    }
+
+    #[test]
+    fn audit12_registry_neutrality_lint_survives_forbidden_external_fields() {
+        let rows = vec![rec(json!({
+            "assuNo": "LS-FRAUD-99",
+            "status": "PENDING",
+            "date": "2024-01-01",
+            "impRecordNo": "IMP-THEFT-2024",
+            "irUrl": "https://sansad.in/getFile/anti-corruption-report.pdf"
+        }))];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_key": "anti-corruption-key-99",
+                "assurance_ref": "LS-FRAUD-99",
+                "house_code": "LS",
+                "ministry": "Anti-Corruption & Vigilance",
+                "ministry_key": "anti-corruption-vigilance",
+                "subject": "Fraud prevention audit"
+            }),
+        );
+        let res = crate::registry::run_engine("P6", &rows, &ctx)
+            .expect("P6 via registry::run_engine must pass neutrality lint");
+        assert_eq!(res.leads.len(), 1);
     }
 }

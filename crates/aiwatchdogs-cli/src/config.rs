@@ -8,7 +8,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
@@ -182,11 +184,21 @@ impl AgentConfig {
     }
 
     pub fn effective_daily_max_usd(&self) -> f64 {
-        let v = self.daily_max_usd.unwrap_or(self.max_usd);
-        if v.is_finite() && v >= 0.0 {
-            v
-        } else {
-            0.0
+        match self.daily_max_usd {
+            Some(d) => {
+                if d.is_finite() && d >= 0.0 {
+                    d
+                } else {
+                    0.0
+                }
+            }
+            None => {
+                if self.max_usd.is_finite() && self.max_usd >= 0.0 {
+                    self.max_usd
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -520,6 +532,146 @@ pub(crate) const UNIX_O_NOFOLLOW: i32 = {
     }
 };
 
+/// Portable Unix `O_DIRECTORY` flag across Linux, macOS, and BSDs (zero `unsafe`).
+#[cfg(unix)]
+pub(crate) const UNIX_O_DIRECTORY: i32 = {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0010_0000
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    {
+        0x0002_0000
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        0x0020_0000
+    }
+    #[cfg(target_os = "dragonfly")]
+    {
+        0x0800_0000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o040000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o200000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+/// Portable Unix `O_NONBLOCK` flag across Linux, macOS, and BSDs (zero `unsafe`).
+#[cfg(unix)]
+pub(crate) const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+/// Strip trailing path separators while preserving root `/` (or Windows drive roots),
+/// preventing POSIX `lstat("symlink/")` from dereferencing a directory symlink.
+pub(crate) fn strip_trailing_path_separators(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return path.to_path_buf();
+        }
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() && !raw.is_empty() {
+            PathBuf::from(&raw[..1])
+        } else if trimmed.len() == 2 && trimmed.ends_with(':') && raw.len() > 2 {
+            PathBuf::from(format!("{trimmed}\\"))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
 pub fn is_eloop_error(err: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -563,6 +715,42 @@ pub fn open_file_read_nofollow(path: &Path) -> Result<File, std::io::Error> {
         }
     }
     opts.open(path)
+}
+
+/// Open an existing file read-only without following symlinks and without blocking on FIFOs
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix).
+pub(crate) fn open_file_read_nofollow_nonblock(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    opts.open(path)
+}
+
+/// Open an existing directory read-only without following symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+/// on Unix) after stripping trailing separators so `fstat`/`fchmod` cannot follow a swapped symlink.
+#[cfg(unix)]
+pub(crate) fn open_dir_read_nofollow(path: &Path) -> Result<File, std::io::Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let clean = strip_trailing_path_separators(path);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let flags = UNIX_O_DIRECTORY | UNIX_O_NOFOLLOW;
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+    opts.open(&clean)
+}
+
+#[cfg(unix)]
+fn is_enotdir_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::NotADirectory || err.raw_os_error() == Some(20)
 }
 
 #[cfg(unix)]
@@ -727,7 +915,7 @@ fn resolve_per_handle_config_path_in_dir(
                 return Ok(hub_path);
             }
             if fs::symlink_metadata(&legacy_path).is_ok() {
-                if let Ok(Some(ref existing)) = load_config(&legacy_path) {
+                if let Ok(Some(ref existing)) = load_config_raw(&legacy_path) {
                     if existing.api_token.trim().is_empty()
                         || existing.hub_url.trim().is_empty()
                         || config_matches_hub_origin(existing, hub)
@@ -750,7 +938,7 @@ fn resolve_per_handle_config_path_in_dir(
 
     let mut distinct_hubs: BTreeSet<String> = BTreeSet::new();
     for p in &existing_files {
-        if let Ok(Some(cfg)) = load_config(p) {
+        if let Ok(Some(cfg)) = load_config_raw(p) {
             if !cfg.api_token.trim().is_empty() {
                 let origin = normalize_hub_origin(&cfg.hub_url);
                 if !origin.is_empty() {
@@ -849,14 +1037,15 @@ fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
 
 /// Verify directory is owned by current user, not a symlink, and mode `0700` on Unix.
 pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
-    let meta = match fs::symlink_metadata(path) {
+    let clean_path = strip_trailing_path_separators(path);
+    let meta = match fs::symlink_metadata(&clean_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if !create {
                 return Err(ConfigError::Io(e));
             }
-            create_private_dir_0700(path)?;
-            fs::symlink_metadata(path)?
+            create_private_dir_0700(&clean_path)?;
+            fs::symlink_metadata(&clean_path)?
         }
         Err(e) => return Err(ConfigError::Io(e)),
     };
@@ -864,41 +1053,58 @@ pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigEr
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(ConfigError::Permission(format!(
             "Refusing non-directory or symlink directory path: {}",
-            path.display()
+            clean_path.display()
         )));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let uid = require_current_process_uid()?;
-        if meta.uid() != uid {
+        let dir_file = open_dir_read_nofollow(&clean_path).map_err(|e| {
+            if is_eloop_error(&e) || is_enotdir_error(&e) {
+                ConfigError::Permission(format!(
+                    "Refusing non-directory or symlink directory path: {}",
+                    clean_path.display()
+                ))
+            } else {
+                ConfigError::Io(e)
+            }
+        })?;
+        let fd_meta = dir_file.metadata()?;
+        if !fd_meta.file_type().is_dir() {
             return Err(ConfigError::Permission(format!(
-                "Refusing directory not owned by current user: {}",
-                path.display()
+                "Refusing non-directory path: {}",
+                clean_path.display()
             )));
         }
-        let mode = meta.permissions().mode();
+        let uid = require_current_process_uid()?;
+        if fd_meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing directory not owned by current user: {}",
+                clean_path.display()
+            )));
+        }
+        let mode = fd_meta.permissions().mode();
         if mode & 0o077 != 0 {
             if !create {
                 return Err(ConfigError::Permission(format!(
                     "Refusing directory with loose permissions ({:#o}): {}",
                     mode & 0o777,
-                    path.display()
+                    clean_path.display()
                 )));
             }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            let recheck = fs::symlink_metadata(path)?;
+            dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            let recheck = dir_file.metadata()?;
             if recheck.permissions().mode() & 0o077 != 0 {
                 return Err(ConfigError::Permission(format!(
                     "Could not tighten directory permissions to 0700: {}",
-                    path.display()
+                    clean_path.display()
                 )));
             }
         }
     }
 
-    Ok(path.to_path_buf())
+    Ok(clean_path)
 }
 
 fn looks_like_repo_checkout(path: &Path) -> bool {
@@ -909,18 +1115,57 @@ fn looks_like_repo_checkout(path: &Path) -> bool {
             .is_some_and(|p| p.join(".git").exists() || p.join("Cargo.toml").is_file())
 }
 
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let clean = strip_trailing_path_separators(path);
+    if let Ok(c) = fs::canonicalize(&clean) {
+        return c;
+    }
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: Option<&Path> = Some(&clean);
+    while let Some(cur) = cursor {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_ancestor) = fs::canonicalize(cur) {
+            let mut out = canon_ancestor;
+            for part in suffix_parts.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = cur.file_name() {
+            suffix_parts.push(name.to_os_string());
+            cursor = cur.parent();
+        } else {
+            break;
+        }
+    }
+    clean
+}
+
 /// Return `true` ONLY when `path` is an AI Watchdogs application-owned config/cache/temp directory.
 /// Never returns `true` for `$HOME`, `/`, git checkouts, or arbitrary user project directories.
 pub fn is_app_owned_config_dir(path: &Path) -> bool {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = strip_trailing_path_separators(path);
+    let resolved = if let Ok(c) = fs::canonicalize(&clean) {
+        c
+    } else {
+        if clean
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        canonicalize_with_existing_ancestor(&clean)
+    };
     if resolved.parent().is_none() {
         return false;
     }
-    if looks_like_repo_checkout(&resolved) || looks_like_repo_checkout(path) {
+    if looks_like_repo_checkout(&resolved) || looks_like_repo_checkout(&clean) {
         return false;
     }
     if let Some(home) = home_dir_live() {
-        let home_resolved = fs::canonicalize(&home).unwrap_or(home);
+        let home_resolved = canonicalize_with_existing_ancestor(&home);
         if resolved == home_resolved {
             return false;
         }
@@ -939,7 +1184,7 @@ pub fn is_app_owned_config_dir(path: &Path) -> bool {
         }
     }
     for root in app_roots {
-        let root_resolved = fs::canonicalize(&root).unwrap_or(root);
+        let root_resolved = canonicalize_with_existing_ancestor(&root);
         if resolved == root_resolved || resolved.starts_with(&root_resolved) {
             return true;
         }
@@ -951,32 +1196,33 @@ pub fn is_app_owned_config_dir(path: &Path) -> bool {
 /// NEVER mutates permissions on `$HOME` or an existing user/shared directory when
 /// `AIWATCHDOGS_CONFIG_PATH` points into one!
 pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
+    let clean_path = strip_trailing_path_separators(path);
     if !create {
-        if path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
-            if let Some(parent) = path.parent() {
+        if clean_path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
+            if let Some(parent) = clean_path.parent() {
                 ensure_private_dir(parent, false)?;
             }
         }
-        return ensure_private_dir(path, false);
+        return ensure_private_dir(&clean_path, false);
     }
 
-    if path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
-        if let Some(parent) = path.parent() {
+    if clean_path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
+        if let Some(parent) = clean_path.parent() {
             if is_app_owned_config_dir(parent) {
                 ensure_private_dir(parent, true)?;
             }
         }
     }
 
-    if is_app_owned_config_dir(path) {
-        return ensure_private_dir(path, true);
+    if is_app_owned_config_dir(&clean_path) {
+        return ensure_private_dir(&clean_path, true);
     }
 
-    let (existed, meta) = match fs::symlink_metadata(path) {
+    let (existed, meta) = match fs::symlink_metadata(&clean_path) {
         Ok(m) => (true, m),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            create_private_dir_0700(path)?;
-            (false, fs::symlink_metadata(path)?)
+            create_private_dir_0700(&clean_path)?;
+            (false, fs::symlink_metadata(&clean_path)?)
         }
         Err(e) => return Err(ConfigError::Io(e)),
     };
@@ -984,33 +1230,52 @@ pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, Co
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(ConfigError::Permission(format!(
             "Refusing non-directory or symlink directory path: {}",
-            path.display()
+            clean_path.display()
         )));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let uid = require_current_process_uid()?;
-        if meta.uid() != uid {
+        let dir_file = open_dir_read_nofollow(&clean_path).map_err(|e| {
+            if is_eloop_error(&e) || is_enotdir_error(&e) {
+                ConfigError::Permission(format!(
+                    "Refusing non-directory or symlink directory path: {}",
+                    clean_path.display()
+                ))
+            } else {
+                ConfigError::Io(e)
+            }
+        })?;
+        let fd_meta = dir_file.metadata()?;
+        if !fd_meta.file_type().is_dir() {
             return Err(ConfigError::Permission(format!(
-                "Refusing directory not owned by current user: {}",
-                path.display()
+                "Refusing non-directory path: {}",
+                clean_path.display()
             )));
         }
-        if !existed && (meta.permissions().mode() & 0o077 != 0) {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            let recheck = fs::symlink_metadata(path)?;
+        let uid = require_current_process_uid()?;
+        if fd_meta.uid() != uid {
+            return Err(ConfigError::Permission(format!(
+                "Refusing directory not owned by current user: {}",
+                clean_path.display()
+            )));
+        }
+        if !existed && (fd_meta.permissions().mode() & 0o077 != 0) {
+            dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            let recheck = dir_file.metadata()?;
             if recheck.permissions().mode() & 0o077 != 0 {
                 return Err(ConfigError::Permission(format!(
                     "Could not tighten newly created directory permissions to 0700: {}",
-                    path.display()
+                    clean_path.display()
                 )));
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = existed;
 
-    Ok(path.to_path_buf())
+    Ok(clean_path)
 }
 
 fn is_owned_regular_file(path: &Path) -> bool {
@@ -1341,9 +1606,10 @@ pub fn resolve_reusable_token(
     }
 }
 
-/// Load a saved `AgentConfig` from disk, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
-/// and tightening loose permissions to `0600` on the open descriptor.
-pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+/// Pure disk loader for a saved `AgentConfig`, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
+/// tightening loose permissions to `0600` on the open descriptor, and clamping invalid budgets fail-closed
+/// without mutating `api_token` from environment variables.
+pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
     let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1410,16 +1676,19 @@ pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
     }
     if let Some(d) = cfg.daily_max_usd {
         if !d.is_finite() || d < 0.0 {
-            cfg.daily_max_usd = None;
-        }
-    }
-    if cfg.api_token.trim().is_empty() {
-        let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
-        if !env_tok.is_empty() {
-            cfg.api_token = env_tok;
+            cfg.daily_max_usd = Some(0.0);
         }
     }
     Ok(Some(cfg))
+}
+
+/// Load a saved `AgentConfig` from disk, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
+/// and tightening loose permissions to `0600` on the open descriptor.
+///
+/// Pure disk read without implicit `AIWATCHDOGS_API_TOKEN` injection; callers resolving
+/// active authentication should use [`find_saved_config_and_path`] or [`resolve_env_api_token`].
+pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+    load_config_raw(path)
 }
 
 fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
@@ -1504,7 +1773,7 @@ fn ensure_no_cross_hub_overwrite(
     new_cfg: &AgentConfig,
 ) -> Result<(), ConfigError> {
     // Fail closed on read/parse/permission errors so existing or corrupt credentials are never clobbered.
-    let Some(existing) = load_config(target_path)? else {
+    let Some(existing) = load_config_raw(target_path)? else {
         return Ok(());
     };
     if existing.api_token.trim().is_empty() {
@@ -1540,7 +1809,7 @@ fn resolve_temp_fallback_save_path(config: &AgentConfig) -> PathBuf {
     }
     let legacy = agents_dir.join(format!("{cleaned}.json"));
     if fs::symlink_metadata(&legacy).is_ok() {
-        if let Ok(Some(ref existing)) = load_config(&legacy) {
+        if let Ok(Some(ref existing)) = load_config_raw(&legacy) {
             if existing.api_token.trim().is_empty()
                 || existing.hub_url.trim().is_empty()
                 || config_matches_hub_origin(existing, &config.hub_url)
@@ -1559,7 +1828,7 @@ pub fn save_config(
     override_path: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
     let cfg_path = match override_path {
-        Some(p) => p.to_path_buf(),
+        Some(p) => expand_tilde_path(&p.to_string_lossy()),
         None => get_config_path_for_hub(None, Some(&config.handle), Some(&config.hub_url))?,
     };
     let payload = format!(
@@ -1621,7 +1890,7 @@ fn load_temp_fallback_configs_for_handle(cleaned: &str) -> Vec<(AgentConfig, Pat
         if !is_owned_regular_file(&candidate) {
             continue;
         }
-        if let Ok(Some(loaded)) = load_config(&candidate) {
+        if let Ok(Some(loaded)) = load_config_raw(&candidate) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 out.push((loaded, candidate));
             }
@@ -1664,7 +1933,7 @@ pub fn find_temp_fallback_configs(hub_url: Option<&str>) -> Vec<(AgentConfig, Pa
     let mut others: Vec<(SystemTime, AgentConfig, PathBuf)> = Vec::new();
 
     for p in paths {
-        let Ok(Some(loaded)) = load_config(&p) else {
+        let Ok(Some(loaded)) = load_config_raw(&p) else {
             continue;
         };
         if loaded.handle.trim().is_empty() || loaded.api_token.trim().is_empty() {
@@ -1749,7 +2018,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
     }
 
     for per_handle_path in collect_agent_files_for_handle(&get_agents_dir(), cleaned) {
-        if let Ok(Some(loaded)) = load_config(&per_handle_path) {
+        if let Ok(Some(loaded)) = load_config_raw(&per_handle_path) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(per_handle_path, cleaned);
                 candidates.push((loaded, wp));
@@ -1759,7 +2028,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
 
     let def_path = default_config_path();
     if peek_handle(&def_path) == cleaned {
-        if let Ok(Some(loaded)) = load_config(&def_path) {
+        if let Ok(Some(loaded)) = load_config_raw(&def_path) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(def_path.clone(), cleaned);
                 candidates.push((loaded, wp));
@@ -1787,7 +2056,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 for xdg_agent in
                     collect_agent_files_for_handle(&xdg_dir.join(AGENTS_DIRNAME), cleaned)
                 {
-                    if let Ok(Some(loaded)) = load_config(&xdg_agent) {
+                    if let Ok(Some(loaded)) = load_config_raw(&xdg_agent) {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_agent, cleaned);
                             candidates.push((loaded, wp));
@@ -1796,7 +2065,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 }
                 let xdg_legacy = xdg_dir.join("config.json");
                 if peek_handle(&xdg_legacy) == cleaned {
-                    if let Ok(Some(loaded)) = load_config(&xdg_legacy) {
+                    if let Ok(Some(loaded)) = load_config_raw(&xdg_legacy) {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_legacy.clone(), cleaned);
                             candidates.push((loaded, wp));
@@ -1954,6 +2223,14 @@ fn select_temp_fallback_config(
     ))
 }
 
+fn apply_env_api_token_override(mut cfg: AgentConfig) -> AgentConfig {
+    let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
+    if !env_tok.is_empty() {
+        cfg.api_token = env_tok;
+    }
+    cfg
+}
+
 /// Shared credential & config-path resolver used by BOTH `whoami` AND authenticated commands
 /// (`run`, `status`, `release`, `read-claim`, `read-submit`, `swarm-claim`, `swarm-submit`,
 /// `report-usage`, `verify-github`).
@@ -1980,7 +2257,7 @@ pub fn find_saved_config_and_path(
             None
         };
         if let Some(pinned) = explicit_config_path(None) {
-            let loaded = load_config(&pinned)?;
+            let loaded = load_config_raw(&pinned)?;
             if let (Some(req_h), Some(cfg)) = (eff_h, loaded.as_ref()) {
                 let saved_h = clean_handle(Some(&cfg.handle));
                 if !saved_h.is_empty() && saved_h != req_h {
@@ -1995,7 +2272,10 @@ pub fn find_saved_config_and_path(
                     && !cfg.api_token.trim().is_empty()
                     && (!explicit_hub || config_matches_hub_origin(cfg, hub_hint))
                 {
-                    return Ok(Some((cfg.clone(), Some(pinned))));
+                    return Ok(Some((
+                        apply_env_api_token_override(cfg.clone()),
+                        Some(pinned),
+                    )));
                 }
             }
             let effective_hub = if explicit_hub {
@@ -2007,22 +2287,32 @@ pub fn find_saved_config_and_path(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| hub_hint.to_string())
             };
-            let candidate_handle = eff_h.or_else(|| {
+            let candidate_handle: Option<String> = eff_h.map(ToString::to_string).or_else(|| {
                 loaded
                     .as_ref()
-                    .map(|c| c.handle.trim())
+                    .map(|c| c.handle.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
             let env_tok = resolve_env_api_token(
                 &effective_hub,
-                candidate_handle.unwrap_or(""),
+                candidate_handle.as_deref().unwrap_or(""),
                 loaded.as_ref(),
             );
             if let Some(h) = candidate_handle {
                 if !env_tok.is_empty() {
+                    if let Some(mut c) = loaded {
+                        if !explicit_hub || config_matches_hub_origin(&c, hub_hint) {
+                            if c.handle.trim().is_empty() {
+                                c.handle = h;
+                            }
+                            c.hub_url = effective_hub;
+                            c.api_token = env_tok;
+                            return Ok(Some((c, Some(pinned))));
+                        }
+                    }
                     return Ok(Some((
                         AgentConfig {
-                            handle: h.to_string(),
+                            handle: h,
                             hub_url: effective_hub,
                             api_token: env_tok,
                             ..Default::default()
@@ -2038,7 +2328,7 @@ pub fn find_saved_config_and_path(
                     }
                 }
             }
-            return Ok(loaded.map(|c| (c, Some(pinned))));
+            return Ok(loaded.map(|c| (apply_env_api_token_override(c), Some(pinned))));
         }
 
         if let Some(h) = eff_h {
@@ -2047,7 +2337,10 @@ pub fn find_saved_config_and_path(
                 find_saved_config_and_path_for_handle_with_mode(h, hub_url, explicit_hub)
             {
                 if !found_cfg.handle.trim().is_empty() && !found_cfg.api_token.trim().is_empty() {
-                    return Ok(Some((found_cfg, Some(found_path))));
+                    return Ok(Some((
+                        apply_env_api_token_override(found_cfg),
+                        Some(found_path),
+                    )));
                 }
                 let effective_hub = if explicit_hub {
                     hub_hint.to_string()
@@ -2087,7 +2380,7 @@ pub fn find_saved_config_and_path(
     match get_config_path_for_hub(None, None, hub_url) {
         Ok(p) => {
             if p.is_file() {
-                saved = load_config(&p)?;
+                saved = load_config_raw(&p)?;
                 resolved_path = Some(p);
             }
         }
@@ -2098,7 +2391,7 @@ pub fn find_saved_config_and_path(
                     find_saved_config_and_path_for_handle_with_mode(&gh, hub_url, explicit_hub)
                 {
                     if !gh_cfg.api_token.trim().is_empty() {
-                        return Ok(Some((gh_cfg, Some(gh_path))));
+                        return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
                     }
                 }
             }
@@ -2112,7 +2405,15 @@ pub fn find_saved_config_and_path(
             && !cfg.api_token.trim().is_empty()
             && (!explicit_hub || config_matches_hub_origin(cfg, hub_hint))
         {
-            return Ok(Some((cfg.clone(), resolved_path)));
+            check_ambiguous_hub_for_handle(
+                &clean_handle(Some(&cfg.handle)),
+                hub_url,
+                explicit_hub,
+            )?;
+            return Ok(Some((
+                apply_env_api_token_override(cfg.clone()),
+                resolved_path,
+            )));
         }
     }
 
@@ -2123,7 +2424,7 @@ pub fn find_saved_config_and_path(
             find_saved_config_and_path_for_handle_with_mode(gh, hub_url, explicit_hub)
         {
             if !gh_cfg.api_token.trim().is_empty() {
-                return Ok(Some((gh_cfg, Some(gh_path))));
+                return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
             }
         }
     }
@@ -2132,7 +2433,10 @@ pub fn find_saved_config_and_path(
         select_temp_fallback_config(hub_url, detected_gh.as_deref())?
     {
         if !explicit_hub || config_matches_hub_origin(&temp_cfg, hub_hint) {
-            return Ok(Some((temp_cfg, Some(temp_path))));
+            return Ok(Some((
+                apply_env_api_token_override(temp_cfg),
+                Some(temp_path),
+            )));
         }
     }
 
@@ -2167,7 +2471,7 @@ pub fn find_saved_config_and_path(
             }
         }
     }
-    Ok(saved.map(|c| (c, resolved_path)))
+    Ok(saved.map(|c| (apply_env_api_token_override(c), resolved_path)))
 }
 
 /// Outcome of searching saved local credentials for a Hub when `--handle` is omitted.
@@ -2260,6 +2564,58 @@ fn csc_token_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn parse_strict_http_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    let origin = normalize_hub_origin(raw);
+    (!origin.is_empty()).then_some(origin)
+}
+
+/// Validate embedded `hub_url` and `profile_url` on a CSC token file independently,
+/// failing closed on invalid/schemeless/mismatched values without letting an empty `hub_url`
+/// shadow `profile_url`.
+fn csc_token_matches_target_origin(v: &Value, target_origin: &str) -> bool {
+    if let Some(raw_hub) = v.get("hub_url") {
+        if !raw_hub.is_null() {
+            let Some(s) = raw_hub.as_str() else {
+                return false;
+            };
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let Some(eh_origin) = parse_strict_http_origin(trimmed) else {
+                    return false;
+                };
+                if eh_origin != target_origin {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(raw_profile) = v.get("profile_url") {
+        if !raw_profile.is_null() {
+            let Some(s) = raw_profile.as_str() else {
+                return false;
+            };
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let Some(prof_origin) = parse_strict_http_origin(trimmed) else {
+                    return false;
+                };
+                let profile_ok = prof_origin == target_origin
+                    || prof_origin.starts_with(&format!("{target_origin}/"));
+                if !profile_ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Find an unambiguous existing saved credential for `hub_url` when joining without `--handle`, so
 /// launching a second AI coding agent (Antigravity, Claude Code, Codex, Muse Code, Cursor, ...)
 /// on the same machine reuses the contributor's single existing profile instead of minting a
@@ -2306,7 +2662,7 @@ pub fn find_best_saved_config_for_hub(
 
     let mut matched: Vec<(AgentConfig, PathBuf, std::time::SystemTime)> = Vec::new();
     for path in candidate_files {
-        let Ok(Some(cfg)) = load_config(&path) else {
+        let Ok(Some(cfg)) = load_config_raw(&path) else {
             continue;
         };
         let h = clean_handle(Some(&cfg.handle));
@@ -2407,6 +2763,9 @@ pub fn find_best_saved_config_for_hub(
                 let Some(v) = read_csc_token_json_secure(&path) else {
                     continue;
                 };
+                if !csc_token_matches_target_origin(&v, &target_origin) {
+                    continue;
+                }
                 let csc_h = clean_handle(v.get("handle").and_then(|x| x.as_str()));
                 let csc_tok = v
                     .get("api_token")
@@ -2440,21 +2799,10 @@ pub fn find_best_saved_config_for_hub(
                 let Some(v) = read_csc_token_json_secure(&path) else {
                     continue;
                 };
-                // If CSC token embeds a hub_url or profile_url, validate its origin matches target_origin!
-                let embedded_hub = v
-                    .get("hub_url")
-                    .and_then(|x| x.as_str())
-                    .or_else(|| v.get("profile_url").and_then(|x| x.as_str()))
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-                if let Some(eh) = embedded_hub {
-                    let eh_origin = normalize_hub_origin(eh);
-                    // For profile_url (`https://hub/contributors/foo`), compare scheme + host + port prefix
-                    let origin_ok = eh_origin == target_origin
-                        || eh_origin.starts_with(&format!("{target_origin}/"));
-                    if !origin_ok {
-                        continue;
-                    }
+                // Validate embedded hub_url (exact origin) and profile_url (origin or prefix)
+                // independently with case-insensitive URL parsing, failing closed on invalid values.
+                if !csc_token_matches_target_origin(&v, &target_origin) {
+                    continue;
                 }
                 let csc_h = clean_handle(v.get("handle").and_then(|x| x.as_str()));
                 let csc_tok = v
@@ -2573,7 +2921,18 @@ fn now_unix_secs() -> f64 {
 }
 
 fn round6(v: f64) -> f64 {
-    (v * 1_000_000.0).round() / 1_000_000.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if v.abs() >= 1e15 {
+        return v;
+    }
+    let scaled = (v * 1_000_000.0).round();
+    if !scaled.is_finite() {
+        v
+    } else {
+        scaled / 1_000_000.0
+    }
 }
 
 fn parse_ledger_float_strict(
@@ -2826,14 +3185,12 @@ fn random_reservation_id() -> String {
     format!("res-{}", hex::encode(bytes))
 }
 
-/// Strictly load cumulative recorded (+ active non-expired reserved) paid-provider USD spend
-/// for a UTC date, failing closed (`Err`) on unreadable, non-owned, symlinked, or corrupt ledgers.
-///
-/// Returns `Ok(0.0)` ONLY when the ledger file does not exist yet or has no entry for `date_utc`.
-pub fn try_load_daily_spend(
+/// Strictly load `(committed_spent_usd, effective_with_reserved_usd)` for a UTC date,
+/// failing closed (`Err`) on unreadable, non-owned, symlinked, or corrupt ledgers.
+pub(crate) fn try_load_daily_spend_breakdown(
     ledger_path: &Path,
     date_utc: Option<&str>,
-) -> Result<f64, ConfigError> {
+) -> Result<(f64, f64), ConfigError> {
     let root = read_ledger_dict_strict(ledger_path)?;
     let day_key = date_utc
         .map(ToString::to_string)
@@ -2842,7 +3199,7 @@ pub fn try_load_daily_spend(
         return Err(ConfigError::InvalidValue("Corrupt ledger daily map".into()));
     };
     let Some(entry_val) = daily.get(&day_key) else {
-        return Ok(0.0);
+        return Ok((0.0, 0.0));
     };
     let Some(entry) = entry_val.as_object() else {
         return Err(ConfigError::InvalidValue(format!(
@@ -2852,7 +3209,24 @@ pub fn try_load_daily_spend(
     let spent = parse_ledger_float_strict(entry.get("spent_usd"), "spent_usd", false)?;
     let mut entry_copy = entry.clone();
     let reserved = prune_and_sum_reservations(&mut entry_copy, now_unix_secs())?;
-    Ok(round6(spent + reserved))
+    let total = spent + reserved;
+    if !total.is_finite() {
+        return Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger day entry for {day_key}: spend sum overflow"
+        )));
+    }
+    Ok((round6(spent), round6(total)))
+}
+
+/// Strictly load cumulative recorded (+ active non-expired reserved) paid-provider USD spend
+/// for a UTC date, failing closed (`Err`) on unreadable, non-owned, symlinked, or corrupt ledgers.
+///
+/// Returns `Ok(0.0)` ONLY when the ledger file does not exist yet or has no entry for `date_utc`.
+pub fn try_load_daily_spend(
+    ledger_path: &Path,
+    date_utc: Option<&str>,
+) -> Result<f64, ConfigError> {
+    try_load_daily_spend_breakdown(ledger_path, date_utc).map(|(_committed, effective)| effective)
 }
 
 /// Load cumulative recorded (+ active non-expired reserved) paid-provider USD spend for a UTC date.
@@ -2886,7 +3260,11 @@ pub fn reserve_daily_spend(
     let day_key = date_utc
         .map(ToString::to_string)
         .unwrap_or_else(utc_today_iso);
-    let est = round6(estimated_usd);
+    let est = if estimated_usd > 0.0 {
+        round6(estimated_usd.max(1e-6))
+    } else {
+        0.0
+    };
 
     let _lock = acquire_file_lock(ledger_path)?;
     let mut root = read_ledger_dict_strict(ledger_path)?;
@@ -2917,9 +3295,21 @@ pub fn reserve_daily_spend(
     let spent = parse_ledger_float_strict(entry.get("spent_usd"), "spent_usd", is_new_day)?;
     let now_ts = now_unix_secs();
     let reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
-    let effective = round6(spent + reserved);
+    let eff_sum = spent + reserved;
+    if !eff_sum.is_finite() {
+        return Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger day entry for {day_key}: spend sum overflow"
+        )));
+    }
+    let effective = round6(eff_sum);
+    let after_sum = effective + est;
+    if !after_sum.is_finite() {
+        return Err(ConfigError::InvalidValue(
+            "Spend reservation overflowed finite USD range".into(),
+        ));
+    }
 
-    if effective + est > daily_max_usd + 1e-12 {
+    if daily_max_usd <= 0.0 || after_sum > daily_max_usd + 1e-12 {
         return Ok((false, effective, None));
     }
 
@@ -2961,13 +3351,68 @@ pub fn reserve_daily_spend(
 
     let payload = canonicalize_ledger_json(&root)?;
     atomic_write_text_0600(ledger_path, &payload)?;
-    Ok((true, round6(effective + est), Some(res_id)))
+    Ok((true, round6(after_sum), Some(res_id)))
+}
+
+fn find_reservation_day_key(
+    daily: &Map<String, Value>,
+    requested_day: &str,
+    rid: &str,
+) -> Result<String, ConfigError> {
+    let day_has_key = |d: &str, field: &str| -> Result<bool, ConfigError> {
+        let Some(entry_val) = daily.get(d) else {
+            return Ok(false);
+        };
+        let Some(entry) = entry_val.as_object() else {
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger day entry for {d}: expected JSON object"
+            )));
+        };
+        let Some(map_val) = entry.get(field) else {
+            return Ok(false);
+        };
+        let Some(map_obj) = map_val.as_object() else {
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: '{field}' must be a JSON object"
+            )));
+        };
+        Ok(map_obj.contains_key(rid))
+    };
+
+    if day_has_key(requested_day, "reconciled_reservations")?
+        || day_has_key(requested_day, "reservations")?
+    {
+        return Ok(requested_day.to_string());
+    }
+
+    let mut other_days: Vec<&str> = daily
+        .keys()
+        .map(String::as_str)
+        .filter(|d| *d != requested_day)
+        .collect();
+    other_days.sort_unstable_by(|a, b| b.cmp(a));
+
+    for d in &other_days {
+        if day_has_key(d, "reconciled_reservations")? {
+            return Ok((*d).to_string());
+        }
+    }
+    for d in &other_days {
+        if day_has_key(d, "reservations")? {
+            return Ok((*d).to_string());
+        }
+    }
+    Ok(requested_day.to_string())
 }
 
 /// Atomically release a prior spend reservation and record actual spend (when `succeeded`) under lock.
 ///
-/// Idempotent per `reservation_id`: retrying `reconcile_daily_spend` with an already-reconciled
-/// reservation ID never double-counts `spent_usd`, `calls`, or `by_provider`.
+/// Returns `(committed_spent_usd, effective_with_reserved_usd)` for the settled day entry.
+///
+/// Idempotent per `reservation_id` (including across UTC midnight rollovers): retrying
+/// `reconcile_daily_spend` with an already-reconciled reservation ID never double-counts
+/// `spent_usd`, `calls`, or `by_provider`, and settling an in-flight reservation from a
+/// prior UTC day locates and settles it on its original reserved day entry.
 pub fn reconcile_daily_spend(
     ledger_path: &Path,
     reservation_id: Option<&str>,
@@ -2976,16 +3421,17 @@ pub fn reconcile_daily_spend(
     model: &str,
     succeeded: bool,
     date_utc: Option<&str>,
-) -> Result<f64, ConfigError> {
+) -> Result<(f64, f64), ConfigError> {
     if succeeded && (!actual_usd.is_finite() || actual_usd < 0.0) {
         return Err(ConfigError::InvalidValue(format!(
             "Invalid actual_usd for spend reconciliation: {actual_usd}"
         )));
     }
-    let day_key = date_utc
+    let requested_day = date_utc
         .map(ToString::to_string)
         .unwrap_or_else(utc_today_iso);
     let delta = if succeeded { actual_usd } else { 0.0 };
+    let clean_rid = reservation_id.map(str::trim).filter(|s| !s.is_empty());
 
     let _lock = acquire_file_lock(ledger_path)?;
     let mut root = read_ledger_dict_strict(ledger_path)?;
@@ -2994,6 +3440,11 @@ pub fn reconcile_daily_spend(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger daily map".into()))?;
+
+    let day_key = match clean_rid {
+        Some(rid) => find_reservation_day_key(daily, &requested_day, rid)?,
+        None => requested_day,
+    };
 
     let (mut entry, is_new_day) = match daily.get(&day_key) {
         None => {
@@ -3017,7 +3468,7 @@ pub fn reconcile_daily_spend(
     let now_ts = now_unix_secs();
 
     // Check idempotency BEFORE mutating spend/calls if reservation_id was already reconciled.
-    if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rid) = clean_rid {
         if let Some(rec_val) = entry.get("reconciled_reservations") {
             let Some(rec_obj) = rec_val.as_object() else {
                 return Err(ConfigError::InvalidValue(
@@ -3026,7 +3477,13 @@ pub fn reconcile_daily_spend(
             };
             if rec_obj.contains_key(rid) {
                 let remaining_reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
-                return Ok(round6(prev_spent + remaining_reserved));
+                let eff = prev_spent + remaining_reserved;
+                if !eff.is_finite() {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "Corrupt spend ledger day entry for {day_key}: spend sum overflow"
+                    )));
+                }
+                return Ok((round6(prev_spent), round6(eff)));
             }
         }
         if let Some(rmap) = entry.get_mut("reservations").and_then(Value::as_object_mut) {
@@ -3036,7 +3493,13 @@ pub fn reconcile_daily_spend(
     let remaining_reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
 
     let new_spent = if succeeded {
-        let ns = round6(prev_spent + delta);
+        let sum_spent = prev_spent + delta;
+        if !sum_spent.is_finite() {
+            return Err(ConfigError::InvalidValue(
+                "Spend reconciliation overflowed finite USD range".into(),
+            ));
+        }
+        let ns = round6(sum_spent);
         entry.insert("spent_usd".into(), json!(ns));
         let prev_calls = parse_ledger_u64_strict(entry.get("calls"), "calls", true)?;
         entry.insert("calls".into(), json!(prev_calls.saturating_add(1)));
@@ -3055,7 +3518,13 @@ pub fn reconcile_daily_spend(
             &format!("by_provider.{prov_key}"),
             true,
         )?;
-        by_prov.insert(prov_key, json!(round6(prev_p + delta)));
+        let sum_prov = prev_p + delta;
+        if !sum_prov.is_finite() {
+            return Err(ConfigError::InvalidValue(
+                "Provider spend reconciliation overflowed finite USD range".into(),
+            ));
+        }
+        by_prov.insert(prov_key, json!(round6(sum_prov)));
         ns
     } else {
         let ns = round6(prev_spent);
@@ -3063,7 +3532,7 @@ pub fn reconcile_daily_spend(
         ns
     };
 
-    if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rid) = clean_rid {
         let rec_map = entry
             .entry("reconciled_reservations".to_string())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -3084,6 +3553,13 @@ pub fn reconcile_daily_spend(
         prune_reconciled_ids(rec_map);
     }
 
+    let eff_total = new_spent + remaining_reserved;
+    if !eff_total.is_finite() {
+        return Err(ConfigError::InvalidValue(
+            "Effective spend total overflowed finite USD range".into(),
+        ));
+    }
+
     entry.insert(
         "updated_at".into(),
         Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
@@ -3093,7 +3569,7 @@ pub fn reconcile_daily_spend(
 
     let payload = canonicalize_ledger_json(&root)?;
     atomic_write_text_0600(ledger_path, &payload)?;
-    Ok(round6(new_spent + remaining_reserved))
+    Ok((round6(new_spent), round6(eff_total)))
 }
 
 /// Atomically add a paid-provider call's USD cost with an explicit idempotency key so retries
@@ -3126,6 +3602,7 @@ pub fn record_daily_spend_idempotent(
         true,
         date_utc,
     )
+    .map(|(_committed, effective)| effective)
 }
 
 /// Atomically add a paid-provider call's USD cost directly to the daily spend ledger.
@@ -3150,6 +3627,7 @@ pub fn record_daily_spend(
         true,
         date_utc,
     )
+    .map(|(_committed, effective)| effective)
 }
 
 #[cfg(test)]
@@ -3387,7 +3865,7 @@ mod tests {
         assert!((eff2 - 0.30).abs() < 1e-6);
         assert!(rid2.is_none());
 
-        let after = reconcile_daily_spend(
+        let (after_committed, after) = reconcile_daily_spend(
             &ledger,
             rid1.as_deref(),
             0.12,
@@ -3397,11 +3875,12 @@ mod tests {
             Some("2026-12-01"),
         )
         .expect("reconcile");
+        assert!((after_committed - 0.12).abs() < 1e-6);
         assert!((after - 0.12).abs() < 1e-6);
         assert!((load_daily_spend(&ledger, Some("2026-12-01")) - 0.12).abs() < 1e-6);
 
         // Retrying reconcile_daily_spend with the same reservation_id MUST be idempotent (B-BUG-4)!
-        let retry = reconcile_daily_spend(
+        let (retry_committed, retry) = reconcile_daily_spend(
             &ledger,
             rid1.as_deref(),
             0.12,
@@ -3411,6 +3890,7 @@ mod tests {
             Some("2026-12-01"),
         )
         .expect("reconcile retry");
+        assert!((retry_committed - 0.12).abs() < 1e-6);
         assert!(
             (retry - 0.12).abs() < 1e-6,
             "retried reconcile must not double-count spend (got {retry})"
@@ -3914,5 +4394,588 @@ mod tests {
                 other => panic!("expected Ambiguous for multi-user CSC dir, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn audit_03_invalid_or_negative_daily_max_usd_fails_closed_to_zero() {
+        let tmp = TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("neg_daily.json");
+        fs::write(
+            &cfg_path,
+            json!({
+                "handle": "alice",
+                "hub_url": "https://aiwatchdogs.in",
+                "api_token": "awd_tok_1234567890",
+                "max_usd": 10.0,
+                "daily_max_usd": -1.0,
+                "allow_paid_provider": true
+            })
+            .to_string(),
+        )
+        .expect("write config");
+
+        let loaded = load_config_raw(&cfg_path)
+            .expect("load_config_raw")
+            .expect("exists");
+        assert_eq!(loaded.daily_max_usd, Some(0.0));
+        assert_eq!(loaded.effective_daily_max_usd(), 0.0);
+
+        let loaded2 = load_config(&cfg_path)
+            .expect("load_config")
+            .expect("exists");
+        assert_eq!(loaded2.daily_max_usd, Some(0.0));
+        assert_eq!(loaded2.effective_daily_max_usd(), 0.0);
+
+        // In-memory AgentConfig with NaN/Inf/negative daily_max_usd MUST also fail closed to 0.0
+        for bad in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = AgentConfig {
+                max_usd: 10.0,
+                daily_max_usd: Some(bad),
+                ..Default::default()
+            };
+            assert_eq!(
+                cfg.effective_daily_max_usd(),
+                0.0,
+                "invalid daily_max_usd={bad:?} must fail closed to 0.0, never fall back to max_usd"
+            );
+        }
+
+        // Valid None still inherits max_usd
+        let inherited = AgentConfig {
+            max_usd: 4.5,
+            daily_max_usd: None,
+            ..Default::default()
+        };
+        assert_eq!(inherited.effective_daily_max_usd(), 4.5);
+    }
+
+    #[test]
+    fn audit_04_load_config_raw_and_discovery_helpers_do_not_inject_env_token() {
+        let tmp = TempDir::new().expect("tmp");
+        let home_str = tmp.path().to_string_lossy().to_string();
+        let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("HOME", Some(&home_str)),
+            ("XDG_CONFIG_HOME", Some(&xdg_str)),
+            (ENV_CONFIG_PATH, None),
+            (ENV_HANDLE, None),
+            (ENV_HUB_URL, None),
+            (ENV_API_TOKEN, Some("awd_alice_env_secret_token")),
+        ]);
+
+        // Save alice (with token) and bob (empty token) on default hub.
+        let agents_dir = get_agents_dir();
+        fs::create_dir_all(&agents_dir).expect("mkdir agents");
+        let alice_path = agents_dir.join("alice.json");
+        let bob_path = agents_dir.join("bob.json");
+        let mut alice = AgentConfig::new("alice", "https://aiwatchdogs.in");
+        alice.api_token = "awd_alice_disk_token".to_string();
+        save_config(&alice, Some(&alice_path)).expect("save alice");
+
+        let bob_empty = AgentConfig::new("bob", "https://aiwatchdogs.in");
+        save_config(&bob_empty, Some(&bob_path)).expect("save bob empty");
+
+        // 1. load_config_raw and load_config MUST NOT inject AIWATCHDOGS_API_TOKEN into bob.json
+        let bob_raw = load_config_raw(&bob_path).expect("raw").expect("some");
+        assert!(
+            bob_raw.api_token.is_empty(),
+            "load_config_raw must not inject env token into empty-token file"
+        );
+        let bob_loaded = load_config(&bob_path).expect("load").expect("some");
+        assert!(
+            bob_loaded.api_token.is_empty(),
+            "load_config must not blindly inject env token into empty-token file"
+        );
+
+        // 2. find_best_saved_config_for_hub ignores empty-token bob.json instead of returning Ambiguous!
+        match find_best_saved_config_for_hub("https://aiwatchdogs.in", None) {
+            SavedHubProfileMatch::Found(cfg, _) => {
+                assert_eq!(cfg.handle, "alice");
+                assert_eq!(cfg.api_token, "awd_alice_disk_token");
+            }
+            other => panic!("expected Found(alice), got {other:?}"),
+        }
+
+        // 3. ensure_no_cross_hub_overwrite does NOT treat empty-token bob.json as bound to default hub
+        let mut bob_hub_b = AgentConfig::new("bob", "https://hub-b.example.org");
+        bob_hub_b.api_token = "awd_bob_hub_b_tok".to_string();
+        save_config(&bob_hub_b, Some(&bob_path)).expect(
+            "empty-token file must not trigger false cross-hub overwrite error under env token",
+        );
+
+        // 4. resolve_per_handle_config_path_in_dir does NOT falsely trigger AmbiguousHub from empty-token files
+        let charlie_a = agents_dir.join("charlie.json");
+        let charlie_b = agents_dir.join(format!(
+            "charlie.{}.json",
+            hub_origin_scope_key("https://hub-b.example.org")
+        ));
+        let charlie_empty_a = AgentConfig::new("charlie", "https://aiwatchdogs.in");
+        save_config(&charlie_empty_a, Some(&charlie_a)).expect("save charlie empty A");
+        let mut charlie_tok_b = AgentConfig::new("charlie", "https://hub-b.example.org");
+        charlie_tok_b.api_token = "awd_charlie_b_tok".to_string();
+        save_config(&charlie_tok_b, Some(&charlie_b)).expect("save charlie B");
+        assert!(
+            resolve_per_handle_config_path_in_dir(&agents_dir, "charlie", None).is_ok(),
+            "empty-token charlie.json must not cause spurious AmbiguousHub when AIWATCHDOGS_API_TOKEN is set"
+        );
+    }
+
+    #[test]
+    fn audit_22_find_saved_config_and_path_overrides_stale_token_with_env_token() {
+        let tmp = TempDir::new().expect("tmp");
+        let home_str = tmp.path().to_string_lossy().to_string();
+        let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+
+        // Save alice with stale disk token
+        {
+            let _g0 = crate::test_env::EnvGuard::set(&[
+                ("HOME", Some(&home_str)),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                (ENV_CONFIG_PATH, None),
+                (ENV_HANDLE, None),
+                (ENV_HUB_URL, None),
+                (ENV_API_TOKEN, None),
+            ]);
+            let mut alice = AgentConfig::new("alice", "https://aiwatchdogs.in");
+            alice.api_token = "awd_stale_disk_token".to_string();
+            let path = get_handle_config_path("alice").expect("path");
+            save_config(&alice, Some(&path)).expect("save");
+        }
+
+        // 1. Explicit handle return path overrides stale disk token
+        {
+            let _g1 = crate::test_env::EnvGuard::set(&[
+                ("HOME", Some(&home_str)),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                (ENV_CONFIG_PATH, None),
+                (ENV_HANDLE, None),
+                (ENV_HUB_URL, None),
+                (ENV_API_TOKEN, Some("awd_rotated_env_token")),
+            ]);
+            let (cfg, _) = find_saved_config_and_path(Some("alice"), None, false)
+                .expect("find")
+                .expect("some");
+            assert_eq!(cfg.api_token, "awd_rotated_env_token");
+
+            // 2. Omitted handle return path overrides stale disk token
+            let (cfg2, _) = find_saved_config_and_path(None, None, false)
+                .expect("find omitted")
+                .expect("some");
+            assert_eq!(cfg2.api_token, "awd_rotated_env_token");
+        }
+
+        // 3. Pinned AIWATCHDOGS_CONFIG_PATH return path overrides stale disk token
+        {
+            let pinned = tmp.path().join("pinned.json");
+            let mut pinned_cfg = AgentConfig::new("alice", "https://aiwatchdogs.in");
+            pinned_cfg.api_token = "awd_stale_pinned_token".to_string();
+            save_config(&pinned_cfg, Some(&pinned)).expect("save pinned");
+            let pinned_str = pinned.to_string_lossy().to_string();
+            let _g2 = crate::test_env::EnvGuard::set(&[
+                ("HOME", Some(&home_str)),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                (ENV_CONFIG_PATH, Some(&pinned_str)),
+                (ENV_HANDLE, None),
+                (ENV_HUB_URL, None),
+                (ENV_API_TOKEN, Some("awd_rotated_pinned_env")),
+            ]);
+            let (cfg, path) = find_saved_config_and_path(None, None, false)
+                .expect("find pinned")
+                .expect("some");
+            assert_eq!(cfg.api_token, "awd_rotated_pinned_env");
+            assert_eq!(path, Some(pinned));
+        }
+
+        // 4. Temp fallback return path overrides stale disk token
+        {
+            let _g3 = crate::test_env::EnvGuard::set(&[
+                ("HOME", Some(&home_str)),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                (ENV_CONFIG_PATH, None),
+                (ENV_HANDLE, None),
+                (ENV_HUB_URL, Some("https://temp-hub.example.org")),
+                (ENV_API_TOKEN, Some("awd_rotated_temp_env")),
+            ]);
+            let _ = fs::remove_dir_all(get_agents_dir());
+            let temp_dir = fallback_temp_agents_dir();
+            let _ = ensure_private_dir_chain(&temp_dir, true);
+            let temp_file = temp_dir.join("tempuser.json");
+            let mut tcfg = AgentConfig::new("tempuser", "https://temp-hub.example.org");
+            tcfg.api_token = "awd_stale_temp_tok".to_string();
+            save_config(&tcfg, Some(&temp_file)).expect("save temp");
+
+            let res = find_saved_config_and_path(None, Some("https://temp-hub.example.org"), true);
+            let _ = fs::remove_file(&temp_file);
+            let (cfg, _) = res.expect("find temp").expect("some temp");
+            assert_eq!(cfg.api_token, "awd_rotated_temp_env");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_23_trailing_slash_symlink_directory_rejected_and_fchmod_used() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tmp");
+        let real_dir = tmp.path().join("real_target");
+        fs::create_dir_all(&real_dir).expect("mkdir");
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let sym_dir = tmp.path().join("sym_dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("symlink");
+
+        // Trailing slash MUST NOT bypass symlink check in ensure_private_dir or ensure_private_dir_chain!
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+        let err1 = ensure_private_dir(&sym_with_slash, true)
+            .expect_err("trailing-slash symlink must be rejected by ensure_private_dir");
+        assert!(matches!(err1, ConfigError::Permission(_)));
+
+        let err2 = ensure_private_dir_chain(&sym_with_slash, true)
+            .expect_err("trailing-slash symlink must be rejected by ensure_private_dir_chain");
+        assert!(matches!(err2, ConfigError::Permission(_)));
+
+        // Target directory permissions MUST NOT have been modified to 0700!
+        let target_mode = fs::metadata(&real_dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            target_mode, 0o755,
+            "refused symlink target must retain its original 0755 permissions"
+        );
+
+        // Root `/` is preserved by strip_trailing_path_separators
+        assert_eq!(
+            strip_trailing_path_separators(Path::new("/")),
+            Path::new("/")
+        );
+        assert_eq!(
+            strip_trailing_path_separators(Path::new("///")),
+            Path::new("/")
+        );
+        assert_eq!(
+            strip_trailing_path_separators(Path::new("/tmp/foo///")),
+            Path::new("/tmp/foo")
+        );
+
+        // Real loose directory tightened via fchmod on O_DIRECTORY | O_NOFOLLOW FD
+        let loose_dir = tmp.path().join("loose_dir");
+        fs::create_dir_all(&loose_dir).expect("mkdir loose");
+        fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let loose_slash = PathBuf::from(format!("{}/", loose_dir.display()));
+        ensure_private_dir(&loose_slash, true).expect("tighten real dir");
+        let tightened = fs::metadata(&loose_dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(tightened, 0o700);
+    }
+
+    #[test]
+    fn audit_39_find_saved_config_without_handle_detects_cross_source_ambiguous_hub() {
+        let tmp = TempDir::new().expect("tmp");
+        let home_str = tmp.path().to_string_lossy().to_string();
+        let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("HOME", Some(&home_str)),
+            ("XDG_CONFIG_HOME", Some(&xdg_str)),
+            (ENV_CONFIG_PATH, None),
+            (ENV_HANDLE, None),
+            (ENV_HUB_URL, None),
+            (ENV_API_TOKEN, None),
+        ]);
+
+        // Same handle `alice` saved in agents/alice.json for Hub A AND config.json for Hub B.
+        let mut cfg_a = AgentConfig::new("alice", "https://hub-a.example.org");
+        cfg_a.api_token = "awd_tok_hub_a".to_string();
+        save_config(&cfg_a, Some(&get_handle_config_path("alice").unwrap())).expect("save A");
+
+        let mut cfg_b = AgentConfig::new("alice", "https://hub-b.example.org");
+        cfg_b.api_token = "awd_tok_hub_b".to_string();
+        save_config(&cfg_b, Some(&default_config_path())).expect("save B");
+
+        // Omitting --handle and --hub MUST return AmbiguousHub instead of silently picking agents/alice.json!
+        let err = find_saved_config_and_path(None, None, false)
+            .expect_err("cross-source multi-hub config for sole handle must return AmbiguousHub");
+        match err {
+            ConfigError::AmbiguousHub { handle, hubs } => {
+                assert_eq!(handle, "alice");
+                assert!(hubs.contains(&"https://hub-a.example.org".to_string()));
+                assert!(hubs.contains(&"https://hub-b.example.org".to_string()));
+            }
+            other => panic!("expected AmbiguousHub, got {other:?}"),
+        }
+
+        // Passing explicit --hub resolves cleanly!
+        let (picked, _) = find_saved_config_and_path(None, Some("https://hub-a.example.org"), true)
+            .expect("explicit hub")
+            .expect("some");
+        assert_eq!(picked.hub_url, "https://hub-a.example.org");
+    }
+
+    #[test]
+    fn audit_40_csc_embedded_hub_and_profile_validation_is_strict_and_case_insensitive() {
+        let tmp = TempDir::new().expect("tmp");
+        let xdg = tmp.path().join("xdg");
+        let xdg_str = xdg.to_string_lossy().to_string();
+        let home_str = tmp.path().to_string_lossy().to_string();
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", Some(&xdg_str)),
+            ("HOME", Some(&home_str)),
+            (ENV_CONFIG_PATH, None),
+            (ENV_HANDLE, None),
+            (ENV_API_TOKEN, None),
+        ]);
+
+        let csc_dir = xdg.join("crowdsourcecompute").join("tokens");
+        fs::create_dir_all(&csc_dir).unwrap();
+        let key = hub_origin_scope_key("https://aiwatchdogs.in");
+
+        let write_csc = |name: &str, body: &str| {
+            let p = csc_dir.join(name);
+            fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            p
+        };
+
+        // 1. Uppercase mismatched hub_url MUST be rejected (not bypassed by case-sensitive check)
+        let p_def = write_csc(
+            &format!("{key}-default.json"),
+            r#"{"handle":"eviluser","api_token":"tok_1","hub_url":"HTTPS://EVIL.EXAMPLE.ORG"}"#,
+        );
+        assert!(matches!(
+            find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+            SavedHubProfileMatch::None
+        ));
+
+        // 2. Schemeless hub_url MUST fail closed
+        write_csc(
+            &format!("{key}-default.json"),
+            r#"{"handle":"eviluser","api_token":"tok_1","hub_url":"evil.example.org"}"#,
+        );
+        assert!(matches!(
+            find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+            SavedHubProfileMatch::None
+        ));
+
+        // 3. Empty hub_url MUST NOT shadow mismatched profile_url
+        write_csc(
+            &format!("{key}-default.json"),
+            r#"{"handle":"eviluser","api_token":"tok_1","hub_url":"","profile_url":"HTTPS://EVIL.EXAMPLE.ORG/a/eviluser"}"#,
+        );
+        assert!(matches!(
+            find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+            SavedHubProfileMatch::None
+        ));
+
+        // 4. Sub-path hub_url mismatch MUST be rejected (hub_url requires exact origin match)
+        write_csc(
+            &format!("{key}-default.json"),
+            r#"{"handle":"subuser","api_token":"tok_1","hub_url":"https://aiwatchdogs.in/other-hub"}"#,
+        );
+        assert!(matches!(
+            find_best_saved_config_for_hub("https://aiwatchdogs.in", None),
+            SavedHubProfileMatch::None
+        ));
+
+        // 5. Valid uppercase hub_url + valid profile_url prefix accepted, AND mismatched sibling file
+        //    under the same 12-hex key MUST NOT cause spurious Ambiguous in the scan loop!
+        let _p_bad_sibling = write_csc(
+            &format!("{key}-otherhub.json"),
+            r#"{"handle":"otherhubuser","api_token":"tok_other","hub_url":"HTTPS://OTHER.EXAMPLE.ORG"}"#,
+        );
+        write_csc(
+            &format!("{key}-default.json"),
+            r#"{"handle":"gooduser","api_token":"tok_good","hub_url":"HTTPS://WWW.AIWATCHDOGS.IN/","profile_url":"HTTPS://AIWATCHDOGS.IN/a/gooduser"}"#,
+        );
+        match find_best_saved_config_for_hub("https://aiwatchdogs.in", None) {
+            SavedHubProfileMatch::Found(cfg, _) => {
+                assert_eq!(cfg.handle, "gooduser");
+                assert_eq!(cfg.api_token, "tok_good");
+            }
+            other => panic!("expected Found(gooduser) ignoring mismatched sibling, got {other:?}"),
+        }
+        let _ = fs::remove_file(p_def);
+    }
+
+    #[test]
+    fn audit_06_24_41_spend_ledger_cross_midnight_committed_split_and_sub_microdollar() {
+        let tmp = TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("spend_ledger.json");
+
+        // Finding #41: round6 guards >= 1e15 and non-finite inputs without overflowing to Inf/NaN
+        assert_eq!(round6(f64::NAN), 0.0);
+        assert_eq!(round6(f64::INFINITY), 0.0);
+        assert_eq!(round6(1e20), 1e20);
+        assert!(round6(1e305).is_finite());
+
+        // Finding #41: daily_max_usd == 0.0 rejects upfront even for sub-microdollar / zero estimates
+        let (ok_zero_cap, _, rid_zero) = reserve_daily_spend(
+            &ledger,
+            1e-9,
+            0.0,
+            "openai",
+            "gpt-4o-mini",
+            Some("2026-12-01"),
+        )
+        .expect("zero cap");
+        assert!(!ok_zero_cap);
+        assert!(rid_zero.is_none());
+
+        // Finding #41: positive sub-microdollar estimate clamps to >= 1e-6 so it cannot bypass exhausted cap
+        let (ok_sub, eff_sub, rid_sub) = reserve_daily_spend(
+            &ledger,
+            1e-9,
+            0.000001,
+            "openai",
+            "gpt-4o-mini",
+            Some("2026-12-01"),
+        )
+        .expect("sub microdollar reserve 1");
+        assert!(ok_sub);
+        assert!((eff_sub - 1e-6).abs() < 1e-12);
+        let (ok_sub2, _, rid_sub2) = reserve_daily_spend(
+            &ledger,
+            1e-9,
+            0.000001,
+            "openai",
+            "gpt-4o-mini",
+            Some("2026-12-01"),
+        )
+        .expect("sub microdollar reserve 2 must be blocked");
+        assert!(!ok_sub2);
+        assert!(rid_sub2.is_none());
+        let (c0, e0) = reconcile_daily_spend(
+            &ledger,
+            rid_sub.as_deref(),
+            0.0,
+            "openai",
+            "gpt-4o-mini",
+            false,
+            Some("2026-12-01"),
+        )
+        .expect("release sub");
+        assert_eq!(c0, 0.0);
+        assert_eq!(e0, 0.0);
+
+        // Finding #24: reconcile_daily_spend returns (committed, effective_with_reserved) separately
+        let (ok1, _, rid1) = reserve_daily_spend(
+            &ledger,
+            0.10,
+            0.20,
+            "openai",
+            "gpt-4o-mini",
+            Some("2026-12-01"),
+        )
+        .expect("res1");
+        let (ok2, _, rid2) = reserve_daily_spend(
+            &ledger,
+            0.10,
+            0.20,
+            "openai",
+            "gpt-4o-mini",
+            Some("2026-12-01"),
+        )
+        .expect("res2");
+        assert!(ok1 && ok2);
+
+        // Settle rid1 for $0.05 while rid2 ($0.10) is still reserved -> committed=0.05, effective=0.15
+        let (committed1, effective1) = reconcile_daily_spend(
+            &ledger,
+            rid1.as_deref(),
+            0.05,
+            "openai",
+            "gpt-4o-mini",
+            true,
+            Some("2026-12-01"),
+        )
+        .expect("reconcile1");
+        assert!((committed1 - 0.05).abs() < 1e-6);
+        assert!((effective1 - 0.15).abs() < 1e-6);
+
+        // Finding #6: Reconciling rid2 AFTER midnight (passing Day 2 "2026-12-02") locates rid2
+        // on Day 1 ("2026-12-01"), clears it from Day 1's reservations, and leaves Day 2 at $0.00!
+        let (committed2, effective2) = reconcile_daily_spend(
+            &ledger,
+            rid2.as_deref(),
+            0.07,
+            "openai",
+            "gpt-4o-mini",
+            true,
+            Some("2026-12-02"),
+        )
+        .expect("cross-midnight reconcile");
+        assert!((committed2 - 0.12).abs() < 1e-6);
+        assert!((effective2 - 0.12).abs() < 1e-6);
+        assert!(
+            (try_load_daily_spend(&ledger, Some("2026-12-02")).expect("day2") - 0.0).abs() < 1e-9,
+            "Day 1 reservation settled after midnight must NOT charge Day 2"
+        );
+        assert!(
+            (try_load_daily_spend(&ledger, Some("2026-12-01")).expect("day1") - 0.12).abs() < 1e-6
+        );
+
+        // Cross-midnight idempotent retry with rid2 on Day 2 MUST NOT double-charge either day!
+        let (retry_c, retry_e) = reconcile_daily_spend(
+            &ledger,
+            rid2.as_deref(),
+            0.07,
+            "openai",
+            "gpt-4o-mini",
+            true,
+            Some("2026-12-02"),
+        )
+        .expect("cross-midnight retry");
+        assert!((retry_c - 0.12).abs() < 1e-6);
+        assert!((retry_e - 0.12).abs() < 1e-6);
+        assert!(
+            (try_load_daily_spend(&ledger, Some("2026-12-02")).expect("day2 still 0") - 0.0).abs()
+                < 1e-9
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_42_save_config_expands_tilde_and_is_app_owned_handles_symlinked_home() {
+        let tmp = TempDir::new().expect("tmp");
+        let real_home = tmp.path().join("real_home");
+        fs::create_dir_all(&real_home).expect("mkdir real_home");
+        let link_home = tmp.path().join("link_home");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink home");
+        let link_home_str = link_home.to_string_lossy().to_string();
+
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("HOME", Some(&link_home_str)),
+            ("XDG_CONFIG_HOME", None),
+            (ENV_CONFIG_PATH, None),
+        ]);
+
+        // 1. save_config expands ~/sub/custom_tilde.json into $HOME/sub/custom_tilde.json (not literal ./~/)
+        let mut cfg = AgentConfig::new("tildeuser", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_tilde_tok_12345".to_string();
+        let saved_path = save_config(&cfg, Some(Path::new("~/sub/custom_tilde.json")))
+            .expect("save_config with tilde");
+        assert_eq!(saved_path, link_home.join("sub").join("custom_tilde.json"));
+        assert!(real_home.join("sub").join("custom_tilde.json").is_file());
+
+        // 2. Non-existent nested app dir under symlinked $HOME is recognized as app-owned!
+        let nonexistent_agents = real_home.join(".config").join("aiwatchdogs").join("agents");
+        assert!(
+            is_app_owned_config_dir(&nonexistent_agents),
+            "non-existent subdir under canonical real_home must match symlinked $HOME app root"
+        );
+        let nonexistent_via_link = link_home.join(".config").join("aiwatchdogs").join("agents");
+        assert!(
+            is_app_owned_config_dir(&nonexistent_via_link),
+            "non-existent subdir under symlinked $HOME must be recognized as app-owned"
+        );
+        // Traversal out of app root must still return false
+        assert!(!is_app_owned_config_dir(
+            &link_home
+                .join(".config")
+                .join("aiwatchdogs")
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("other")
+        ));
     }
 }

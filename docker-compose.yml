@@ -186,12 +186,56 @@ services:
       - sh
       - -c
       - |
+        escape_curl_dq() {
+          val="$$1"
+          out=""
+          while [ -n "$$val" ]; do
+            case "$$val" in
+              *\\*)
+                prefix="$${val%%\\*}"
+                val="$${val#*\\}"
+                out="$${out}$${prefix}\\\\"
+                ;;
+              *)
+                out="$${out}$${val}"
+                val=""
+                ;;
+            esac
+          done
+          val="$$out"
+          out=""
+          while [ -n "$$val" ]; do
+            case "$$val" in
+              *\"*)
+                prefix="$${val%%\"*}"
+                val="$${val#*\"}"
+                out="$${out}$${prefix}\\\""
+                ;;
+              *)
+                out="$${out}$${val}"
+                val=""
+                ;;
+            esac
+          done
+          printf '%s' "$$out"
+        }
+        NL="$$(printf '\n_')"
+        NL="$${NL%_}"
+        CR="$$(printf '\r')"
         while true; do
           TOKEN="$${CRON_SECRET:-$${AIWATCHDOGS_RELEASES_SECRET:-}}"
           if [ -n "$$TOKEN" ]; then
-            printf 'header = "Authorization: Bearer %s"\n' "$$TOKEN" \
-              | curl -fsS -m 120 -X POST -K - \
-                http://hub:8000/api/releases/scan >/dev/null || echo "release-scheduler: scan request failed" >&2
+            case "$$TOKEN" in
+              *"$$NL"*|*"$$CR"*)
+                echo "release-scheduler: secret token contains invalid control newline; skipping scan" >&2
+                ;;
+              *)
+                ESC_TOKEN="$$(escape_curl_dq "$$TOKEN")"
+                printf 'header = "Authorization: Bearer %s"\n' "$$ESC_TOKEN" \
+                  | curl -fsS -m 190 -X POST -K - \
+                    http://hub:8000/api/releases/scan >/dev/null || echo "release-scheduler: scan request failed" >&2
+                ;;
+            esac
           else
             echo "release-scheduler: CRON_SECRET and AIWATCHDOGS_RELEASES_SECRET are unset; skipping scan" >&2
           fi

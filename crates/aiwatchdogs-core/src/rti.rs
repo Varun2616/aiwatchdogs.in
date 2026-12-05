@@ -347,7 +347,7 @@ pub const STATE_RTI_REGISTRY: &[StateRtiInfo] = &[
         name: "West Bengal",
         code: "WB",
         is_ut: false,
-        portal_url: "https://wbic.gov.in",
+        portal_url: "",
         rules_title: "West Bengal Right to Information Rules, 2006",
         fee_note: "Rs. 10 under the West Bengal Right to Information Rules, 2006 (payable via Court Fee Stamp / IPO / DD / Treasury Challan; BPL applicants are exempt under Section 7(5))",
         filing_channel: "West Bengal State Information Commission guidance (https://wbic.gov.in) — submit by speed/registered post or in person to the concerned SPIO",
@@ -579,6 +579,18 @@ const CENTRAL_AUTHORITY_CUES: &[&str] = &[
     "national investigation agency",
     "central electricity authority",
     "central water commission",
+    // Unambiguous Central institute, PSU, regulator, and commission acronyms
+    "iit",
+    "iim",
+    "nit",
+    "bhel",
+    "nhai",
+    "ongc",
+    "ntpc",
+    "rbi",
+    "sebi",
+    "upsc",
+    "nta",
 ];
 
 const EXPLICIT_UNION_JURISDICTION_VALUES: &[&str] =
@@ -790,6 +802,11 @@ enum MatchedRegion {
     Unknown(String),
 }
 
+enum RegionScan {
+    Single(MatchedRegion),
+    Ambiguous,
+}
+
 fn strip_new_delhi_hq_suffix(lower: &str) -> String {
     if lower.contains("nct of delhi")
         || lower.contains("gnctd")
@@ -809,7 +826,7 @@ fn strip_new_delhi_hq_suffix(lower: &str) -> String {
     }
 }
 
-fn match_region(text: &str) -> Option<MatchedRegion> {
+fn scan_region(text: &str) -> Option<RegionScan> {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -820,14 +837,24 @@ fn match_region(text: &str) -> Option<MatchedRegion> {
     {
         let cand = rest.trim();
         if let Some(info) = find_registry_by_exact_name(cand) {
-            return Some(MatchedRegion::Known(info));
+            return Some(RegionScan::Single(MatchedRegion::Known(info)));
         }
     }
     let effective = strip_new_delhi_hq_suffix(&lower);
+    let mut first_idx: Option<usize> = None;
     for (alias, idx) in sorted_aliases() {
         if contains_letter_bounded(&effective, alias) {
-            return Some(MatchedRegion::Known(&STATE_RTI_REGISTRY[*idx]));
+            match first_idx {
+                None => first_idx = Some(*idx),
+                Some(prev) if prev != *idx => return Some(RegionScan::Ambiguous),
+                Some(_) => {}
+            }
         }
+    }
+    if let Some(idx) = first_idx {
+        return Some(RegionScan::Single(MatchedRegion::Known(
+            &STATE_RTI_REGISTRY[idx],
+        )));
     }
     if let Some(caps) = govt_of_re().captures(text) {
         if let Some(m) = caps.get(1) {
@@ -845,18 +872,35 @@ fn match_region(text: &str) -> Option<MatchedRegion> {
                 )
             {
                 if let Some(info) = find_registry_by_exact_name(&target) {
-                    return Some(MatchedRegion::Known(info));
+                    return Some(RegionScan::Single(MatchedRegion::Known(info)));
                 }
+                let mut t_first: Option<usize> = None;
                 for (alias, idx) in sorted_aliases() {
                     if contains_letter_bounded(&target, alias) {
-                        return Some(MatchedRegion::Known(&STATE_RTI_REGISTRY[*idx]));
+                        match t_first {
+                            None => t_first = Some(*idx),
+                            Some(prev) if prev != *idx => return Some(RegionScan::Ambiguous),
+                            Some(_) => {}
+                        }
                     }
                 }
-                return Some(MatchedRegion::Unknown(target));
+                if let Some(idx) = t_first {
+                    return Some(RegionScan::Single(MatchedRegion::Known(
+                        &STATE_RTI_REGISTRY[idx],
+                    )));
+                }
+                return Some(RegionScan::Single(MatchedRegion::Unknown(target)));
             }
         }
     }
     None
+}
+
+fn match_region_single(text: &str) -> Option<MatchedRegion> {
+    match scan_region(text) {
+        Some(RegionScan::Single(r)) => Some(r),
+        _ => None,
+    }
 }
 
 fn is_central_authority_text(text: &str) -> bool {
@@ -923,7 +967,7 @@ pub fn apply_editorial_hold_notice(body_text: &str, editorial_notice: Option<&st
     }
     let cleaned_notice = editorial_notice
         .map(|n| clean_single_line(Some(n), 320, ""))
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.is_empty() && scan_forbidden_terms(n).is_empty())
         .unwrap_or_else(|| DEFAULT_EDITORIAL_HOLD_NOTICE.to_string());
     let header = format!(
         "{EDITORIAL_HOLD_BANNER_TAG}\nNotice: {cleaned_notice}\n================================================================"
@@ -971,25 +1015,42 @@ pub fn resolve_rti_jurisdiction_with_authority(
     let mut region: Option<MatchedRegion> = None;
     let mut explicit_central = false;
     let mut explicit_ut_prefix = false;
+    let mut override_blocks_central = false;
 
-    // 1. Explicit authority override takes highest priority when clearly central, state, or UT.
+    // 1. Explicit authority override takes highest priority when clearly central, state, UT, or local.
     if !authority_text.is_empty() {
         if is_central_authority_text(authority_text) {
             explicit_central = true;
         } else {
-            region = match_region(authority_text);
+            match scan_region(authority_text) {
+                Some(RegionScan::Single(r)) => {
+                    region = Some(r);
+                }
+                Some(RegionScan::Ambiguous) => {
+                    override_blocks_central = true;
+                }
+                None => {
+                    if is_local_or_state_authority_text(authority_text) {
+                        override_blocks_central = true;
+                    }
+                }
+            }
         }
     }
 
     // 2. Check finding jurisdiction and authority/entity cues if not resolved by override.
     if !explicit_central && region.is_none() {
         let jur_lower = raw_jurisdiction.to_ascii_lowercase();
-        let explicit_central_authority = (!suggested_text.is_empty()
-            && is_central_authority_text(suggested_text))
-            || (suggested_text.is_empty() && is_central_authority_text(entity_text));
-        if EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
-            || jur_lower.starts_with("union of india (")
-            || explicit_central_authority
+        let suggested_is_state_or_local = !suggested_text.is_empty()
+            && (scan_region(suggested_text).is_some()
+                || is_local_or_state_authority_text(suggested_text));
+        let explicit_central_authority = !override_blocks_central
+            && ((!suggested_text.is_empty() && is_central_authority_text(suggested_text))
+                || (!suggested_is_state_or_local && is_central_authority_text(entity_text)));
+        if !override_blocks_central
+            && (EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
+                || jur_lower.starts_with("union of india (")
+                || explicit_central_authority)
         {
             explicit_central = true;
         } else if (jur_lower.starts_with("state:") || jur_lower.starts_with("ut:"))
@@ -1001,22 +1062,36 @@ pub fn resolve_rti_jurisdiction_with_authority(
                 .split_once(':')
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            region = match_region(raw_region).or_else(|| {
-                (!raw_region.is_empty())
-                    .then(|| MatchedRegion::Unknown(raw_region.to_ascii_lowercase()))
-            });
+            region = match scan_region(raw_region) {
+                Some(RegionScan::Single(r)) => Some(r),
+                Some(RegionScan::Ambiguous) => None,
+                None => (!raw_region.is_empty())
+                    .then(|| MatchedRegion::Unknown(raw_region.to_ascii_lowercase())),
+            };
         } else {
+            let jur_scan = scan_region(raw_jurisdiction);
+            let jur_ambiguous = matches!(jur_scan, Some(RegionScan::Ambiguous));
+            let allow_central = !override_blocks_central && !suggested_is_state_or_local;
             // Check explicit Central authority cues BEFORE state/UT aliases so Central PSUs
             // and banks naming a state/city (Punjab National Bank, Bank of Maharashtra, etc.)
             // never misroute to a State portal.
             let combined_auth = format!("{authority_text} {suggested_text} {entity_text}");
-            if is_central_authority_text(combined_auth.trim()) {
+            if allow_central && is_central_authority_text(combined_auth.trim()) {
                 explicit_central = true;
-            } else {
-                region = match_region(raw_jurisdiction)
-                    .or_else(|| match_region(suggested_text))
-                    .or_else(|| match_region(entity_text));
-                if region.is_none()
+            } else if !jur_ambiguous {
+                let jur_single = match jur_scan {
+                    Some(RegionScan::Single(r)) => Some(r),
+                    _ => None,
+                };
+                if override_blocks_central {
+                    region = jur_single;
+                } else {
+                    region = jur_single
+                        .or_else(|| match_region_single(suggested_text))
+                        .or_else(|| match_region_single(entity_text));
+                }
+                if allow_central
+                    && region.is_none()
                     && BROAD_INDIA_JURISDICTION_VALUES.contains(&jur_lower.as_str())
                     && !is_local_or_state_authority_text(combined_auth.trim())
                 {
@@ -2485,5 +2560,93 @@ mod tests {
         );
         assert!(!sub_rupee.subject.contains('\u{202e}'));
         assert!(!sub_rupee.body_text.contains('\u{200b}'));
+    }
+
+    #[test]
+    fn audit06_15_16_west_bengal_offline_jurisdiction_routing_and_hold_notice_neutrality() {
+        // #6: West Bengal must report post_or_in_person (not online_portal) with guidance URL in filing_channel
+        let wb = resolve_rti_jurisdiction(&json!({"jurisdiction": "State:West Bengal"}));
+        assert_eq!(wb.jurisdiction_level, "state");
+        assert_eq!(wb.filing_mode, "post_or_in_person");
+        assert_eq!(wb.portal_url, "");
+        assert!(wb.filing_channel.contains("https://wbic.gov.in"));
+        let wb_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "P1",
+                "jurisdiction": "State:West Bengal",
+                "entity_name": "West Bengal Police",
+                "fiscal_year": "FY2024-25"
+            }),
+            None,
+        )
+        .expect("wb draft");
+        assert_eq!(wb_draft.filing_mode, "post_or_in_person");
+        assert_eq!(wb_draft.rti_portal_url, "");
+        assert!(wb_draft.filing_channel.contains("https://wbic.gov.in"));
+
+        // #15.1: local/municipal authority_override must NOT route to Central portal via finding entity/India
+        let municipal_override = resolve_rti_jurisdiction_with_authority(
+            &json!({"jurisdiction": "India", "entity_name": "Ministry of Finance"}),
+            Some("Surat Municipal Corporation"),
+        );
+        assert_eq!(municipal_override.jurisdiction_level, "unresolved");
+        assert_eq!(municipal_override.portal_url, "");
+
+        // #15.2: generic non-state suggested_authority must not suppress Central PSU entity_name
+        let pnb = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "State:Punjab",
+            "suggested_authority": "Circle Office, Amritsar",
+            "entity_name": "Punjab National Bank"
+        }));
+        assert_eq!(pnb.jurisdiction_level, "union");
+        assert_eq!(pnb.portal_url, CENTRAL_RTI_PORTAL_URL);
+
+        // #15.3: multi-state jurisdictions must resolve to "unresolved" rather than longest alias
+        for multi in [
+            "State:Punjab, Haryana",
+            "State:Punjab & Haryana",
+            "State:Punjab and Haryana",
+        ] {
+            let res = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": multi,
+                "entity_name": "Regional Water Board"
+            }));
+            assert_eq!(
+                res.jurisdiction_level, "unresolved",
+                "multi-state {multi:?} misrouted to {:?}",
+                res.jurisdiction
+            );
+            assert_eq!(res.portal_url, "");
+        }
+
+        // #15.4: unambiguous central acronyms (IIT, IIM, NIT, BHEL, NHAI, ONGC, NTPC, RBI, SEBI, UPSC, NTA)
+        for entity in [
+            "IIT Delhi",
+            "IIM Bhopal",
+            "NIT Delhi",
+            "BHEL Bhopal",
+            "NHAI Project Implementation Unit, Bhopal",
+            "ONGC Assam Asset",
+            "NTPC Vindhyachal, Madhya Pradesh",
+            "RBI Regional Office, Bhopal",
+            "SEBI Western Regional Office, Gujarat",
+            "UPSC New Delhi",
+            "NTA Examination Cell, Delhi",
+        ] {
+            let res = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": "",
+                "entity_name": entity
+            }));
+            assert_eq!(res.jurisdiction_level, "union", "entity={entity}");
+            assert_eq!(res.portal_url, CENTRAL_RTI_PORTAL_URL, "entity={entity}");
+        }
+
+        // #16: apply_editorial_hold_notice rejects accusatory/forbidden terms in editorial_notice
+        let held =
+            apply_editorial_hold_notice("To,\nThe CPIO", Some("Held due to fraud allegations"));
+        assert!(held.starts_with(EDITORIAL_HOLD_BANNER_TAG));
+        assert!(held.contains(DEFAULT_EDITORIAL_HOLD_NOTICE));
+        assert!(!held.to_ascii_lowercase().contains("fraud"));
+        assert!(scan_forbidden_terms(&held).is_empty());
     }
 }

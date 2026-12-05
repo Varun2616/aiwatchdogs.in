@@ -42,7 +42,7 @@ use aiwatchdogs_cli::providers::{
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs_async,
+    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_async,
     resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
@@ -894,6 +894,8 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
             | "hub_busy_or_lease_cap"
             | "task_not_found"
             | "task_unavailable"
+            | "repeated_lease_gone"
+            | "provider_config_error"
     );
     let zero_completed_with_errors = summary.tasks_completed == 0
         && summary.errors > 0
@@ -954,11 +956,9 @@ fn load_authenticated_config(
         } else {
             validate_hub_url_opts(&cfg.hub_url, allow_insecure_http)?;
         }
-        if cfg.api_token.trim().is_empty() {
-            let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
-            if !env_tok.is_empty() {
-                cfg.api_token = env_tok;
-            }
+        let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
+        if !env_tok.is_empty() {
+            cfg.api_token = env_tok;
         }
         if cfg.api_token.trim().is_empty() {
             let path_label = path_opt
@@ -2004,13 +2004,14 @@ fn evaluate_live_replay_result(
 ) -> Result<(), String> {
     let engine_res =
         res.map_err(|e| format!("Live replay engine '{method}' failed on '{slug}/{tid}': {e}"))?;
-    if engine_res.leads.is_empty()
-        && engine_res.cleared_count == 0
-        && engine_res.unevaluable_count > 0
+    if engine_res.records_scanned == 0
+        || (engine_res.leads.is_empty()
+            && engine_res.cleared_count == 0
+            && engine_res.unevaluable_count > 0)
     {
         return Err(format!(
-            "Live replay of '{slug}/{tid}' ({method}) evaluated 0 records ({} unevaluable).",
-            engine_res.unevaluable_count
+            "Live replay of '{slug}/{tid}' ({method}) evaluated 0 records (records_scanned={}, {} unevaluable).",
+            engine_res.records_scanned, engine_res.unevaluable_count
         ));
     }
     Ok(())
@@ -2855,17 +2856,22 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
         );
     }
 
-    if eff_outcome == "cleared"
-        && artifact_val
+    if eff_outcome == "cleared" {
+        let records_scanned_val = artifact_val
             .get("records_scanned")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n == 0)
-    {
-        return emit_verifier_verdict(
-            "rejected",
-            "Refusing 'cleared' submission with records_scanned == 0.",
-            1,
-        );
+            .or_else(|| artifact_val.pointer("/metrics/records_scanned"))
+            .or_else(|| {
+                submission_val
+                    .as_ref()
+                    .and_then(|s| s.pointer("/metrics/records_scanned"))
+            });
+        if records_scanned_val.is_some_and(json_value_is_zero_number) {
+            return emit_verifier_verdict(
+                "rejected",
+                "Refusing 'cleared' submission with records_scanned == 0.",
+                1,
+            );
+        }
     }
 
     emit_verifier_verdict(
@@ -3169,14 +3175,73 @@ async fn load_pdf_bytes_for_scan_render(
     Ok(bytes)
 }
 
-fn select_pages_to_render_scans(
+fn json_value_is_zero_number(v: &Value) -> bool {
+    v.as_u64() == Some(0)
+        || v.as_i64() == Some(0)
+        || v.as_f64().is_some_and(|f| f.is_finite() && f == 0.0)
+}
+
+async fn run_cancellable<T, F: std::future::Future<Output = T>>(
+    fut: F,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Option<T> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    let mut rx = cancel_rx.clone();
+    tokio::select! {
+        biased;
+        _ = async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => None,
+        res = fut => Some(res),
+    }
+}
+
+fn cleanup_rendered_pngs(rendered_pngs: &BTreeMap<usize, String>) {
+    for path_str in rendered_pngs.values() {
+        let _ = fs::remove_file(path_str);
+    }
+}
+
+async fn release_claimed_lease_and_disconnect(
+    runner: &AgentRunner,
+    lease_id: &str,
+    reason: &str,
+    note: Option<&str>,
+) -> bool {
+    let released = runner
+        .release(lease_id, reason, note, None, 1, 1)
+        .await
+        .is_some();
+    if released {
+        runner.disconnect_best_effort(false).await;
+    } else {
+        eprintln!(
+            "WARNING: Failed releasing lease {lease_id} ({reason}); disconnecting with release_leases=true."
+        );
+        runner.disconnect_best_effort(true).await;
+    }
+    released
+}
+
+async fn abort_claimed_lease_on_interrupt(runner: &AgentRunner, lease_id: &str) {
+    runner.release_on_interrupt(lease_id).await;
+    runner.disconnect_best_effort(true).await;
+}
+
+fn select_pages_to_render_scans_with_mode(
     page_texts: &BTreeMap<usize, String>,
     table_pages: Option<&[usize]>,
     target_pages: Option<&[usize]>,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
     if !page_texts.is_empty() {
         if page_texts.len() <= MAX_SCAN_RENDER_PAGES {
-            return page_texts.keys().copied().collect();
+            return (page_texts.keys().copied().collect(), false);
         }
         let image_only: Vec<usize> = page_texts
             .iter()
@@ -3184,17 +3249,39 @@ fn select_pages_to_render_scans(
             .map(|(&p, _)| p)
             .collect();
         if !image_only.is_empty() {
-            return image_only;
+            return (image_only, false);
         }
-        return page_texts.keys().copied().collect();
+        return (page_texts.keys().copied().collect(), false);
+    }
+    // Mirror reading::scope_pages_strict: prioritize explicit target_pages over table_pages,
+    // and interpret 2-element table_pages = [start, end] as an inclusive page range.
+    if let Some(tp) = target_pages.filter(|p| !p.is_empty()) {
+        let valid: Vec<usize> = tp
+            .iter()
+            .copied()
+            .filter(|&p| p >= 1)
+            .take(MAX_SCAN_RENDER_PAGES)
+            .collect();
+        if !valid.is_empty() {
+            return (valid, false);
+        }
     }
     if let Some(tp) = table_pages.filter(|p| !p.is_empty()) {
-        return tp.to_vec();
+        if tp.len() == 2 && tp[0] >= 1 && tp[0] <= tp[1] {
+            let expanded: Vec<usize> = (tp[0]..=tp[1]).take(MAX_SCAN_RENDER_PAGES).collect();
+            return (expanded, false);
+        }
+        let valid: Vec<usize> = tp
+            .iter()
+            .copied()
+            .filter(|&p| p >= 1)
+            .take(MAX_SCAN_RENDER_PAGES)
+            .collect();
+        if !valid.is_empty() {
+            return (valid, false);
+        }
     }
-    if let Some(tp) = target_pages.filter(|p| !p.is_empty()) {
-        return tp.to_vec();
-    }
-    (1..=MAX_SCAN_RENDER_PAGES).collect()
+    ((1..=MAX_SCAN_RENDER_PAGES).collect(), true)
 }
 
 fn extract_reading_page_hints(
@@ -3221,6 +3308,13 @@ fn extract_reading_page_hints(
 }
 
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
+    cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
+}
+
+async fn cmd_read_claim_with_cancel(
+    args: ReadClaimArgs,
+    cancel_rx: watch::Receiver<bool>,
+) -> ExitCode {
     let (mut cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
@@ -3267,18 +3361,30 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         }
     };
 
+    if *cancel_rx.borrow() {
+        eprintln!("[read-claim] interrupted before claim; stopping cleanly.");
+        return ExitCode::from(130);
+    }
+
     let lease_opt = match runner
-        .claim_next(
+        .claim_next_with_cancel(
             args.project.as_deref(),
             args.task_id.as_deref(),
             Some(true),
             Some(false),
             Some(vec!["R1".to_string()]),
+            Some(cancel_rx.clone()),
         )
         .await
     {
         Ok(opt) => opt,
+        Err(HubError::Stopped) => {
+            runner.disconnect_best_effort(true).await;
+            eprintln!("[read-claim] interrupted during claim; cleaned up.");
+            return ExitCode::from(130);
+        }
         Err(e) => {
+            runner.disconnect_best_effort(false).await;
             eprintln!("ERROR: Failed claiming R1 reading task: {e}");
             return ExitCode::from(1);
         }
@@ -3304,6 +3410,12 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if *cancel_rx.borrow() {
+        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+        eprintln!("[read-claim] interrupted after claim; released lease {lease_id}.");
+        return ExitCode::from(130);
+    }
+
     let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
     let payload = task
         .get("payload")
@@ -3312,17 +3424,18 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         .unwrap_or_default();
 
     let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
-        let _ = runner
-            .release(
-                &lease_id,
-                "unevaluable_source",
-                Some("Missing R1 document URL"),
-                None,
-                1,
-                1,
-            )
-            .await;
-        eprintln!("ERROR: Claimed R1 task is missing document URL; lease released.");
+        let released = release_claimed_lease_and_disconnect(
+            &runner,
+            &lease_id,
+            "unevaluable_source",
+            Some("Missing R1 document URL"),
+        )
+        .await;
+        if released {
+            eprintln!("ERROR: Claimed R1 task is missing document URL; lease released.");
+        } else {
+            eprintln!("ERROR: Claimed R1 task is missing document URL; lease release failed.");
+        }
         return ExitCode::from(1);
     };
     let expected_sha = extract_expected_sha256(&payload, None);
@@ -3331,23 +3444,30 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
 
     // CL-20: Reuse AgentRunner::load_task_dataset to preserve file_format, sanitized context,
     // archival fallback URLs, and accurate release reasons (digest_mismatch/policy_blocked).
-    let dataset = match runner
-        .load_task_dataset(
+    let Some(dataset_res) = run_cancellable(
+        runner.load_task_dataset(
             &payload,
             (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
             (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
             as_of_date.as_deref(),
             true,
             Some("R1"),
-        )
-        .await
-    {
+        ),
+        &cancel_rx,
+    )
+    .await
+    else {
+        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+        eprintln!("[read-claim] interrupted while loading R1 document; released lease {lease_id}.");
+        return ExitCode::from(130);
+    };
+    let dataset = match dataset_res {
         Ok(ds) => ds,
         Err(err) => {
             let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
-            let _ = runner
-                .release(&lease_id, reason, Some(&safe_note), None, 1, 1)
-                .await;
+            let _ =
+                release_claimed_lease_and_disconnect(&runner, &lease_id, reason, Some(&safe_note))
+                    .await;
             eprintln!("ERROR: Failed loading R1 document ({reason}): {err}");
             return ExitCode::from(1);
         }
@@ -3363,16 +3483,13 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     ) {
         Ok(out) => out,
         Err(msg) => {
-            let _ = runner
-                .release(
-                    &lease_id,
-                    "reading_verification_failed",
-                    Some(&msg),
-                    None,
-                    1,
-                    1,
-                )
-                .await;
+            let _ = release_claimed_lease_and_disconnect(
+                &runner,
+                &lease_id,
+                "reading_verification_failed",
+                Some(&msg),
+            )
+            .await;
             eprintln!("ERROR: {msg}");
             return ExitCode::from(1);
         }
@@ -3388,26 +3505,31 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
 
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
     if args.render_scans {
-        let pdf_bytes = match load_pdf_bytes_for_scan_render(
-            &target_ref,
-            dataset.retrieval_url.as_deref(),
-            &dataset.sha256,
-            args.allow_local_files,
+        let Some(pdf_res) = run_cancellable(
+            load_pdf_bytes_for_scan_render(
+                &target_ref,
+                dataset.retrieval_url.as_deref(),
+                &dataset.sha256,
+                args.allow_local_files,
+            ),
+            &cancel_rx,
         )
         .await
-        {
+        else {
+            abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+            eprintln!("[read-claim] interrupted during scan fetch; released lease {lease_id}.");
+            return ExitCode::from(130);
+        };
+        let pdf_bytes = match pdf_res {
             Ok(b) => b,
             Err(e) => {
-                let _ = runner
-                    .release(
-                        &lease_id,
-                        "execution_error",
-                        Some(&format!("Scan rendering failed: {e}")),
-                        None,
-                        1,
-                        1,
-                    )
-                    .await;
+                let _ = release_claimed_lease_and_disconnect(
+                    &runner,
+                    &lease_id,
+                    "execution_error",
+                    Some(&format!("Scan rendering failed: {e}")),
+                )
+                .await;
                 eprintln!("ERROR: --render-scans failed: {e}");
                 return ExitCode::from(1);
             }
@@ -3419,47 +3541,74 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
             Ok(d) => d,
             Err(e) => {
-                let _ = runner
-                    .release(&lease_id, "execution_error", Some(&e), None, 1, 1)
-                    .await;
+                let _ = release_claimed_lease_and_disconnect(
+                    &runner,
+                    &lease_id,
+                    "execution_error",
+                    Some(&e),
+                )
+                .await;
                 eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
                 return ExitCode::from(1);
             }
         };
-        let pages = select_pages_to_render_scans(
+        let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
             &page_texts,
             table_pages.as_deref(),
             target_pages.as_deref(),
         );
-        match render_pdf_pages_to_pngs_async(pdf_bytes, pages, scan_dir, 200, MAX_SCAN_RENDER_PAGES)
-            .await
-        {
+        let Some(render_res) = run_cancellable(
+            render_pdf_pages_to_pngs_with_options_async(
+                pdf_bytes,
+                pages,
+                scan_dir,
+                200,
+                MAX_SCAN_RENDER_PAGES,
+                is_fallback_probe,
+            ),
+            &cancel_rx,
+        )
+        .await
+        else {
+            abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+            eprintln!("[read-claim] interrupted during scan render; released lease {lease_id}.");
+            return ExitCode::from(130);
+        };
+        match render_res {
             Ok(pngs) if !pngs.is_empty() => {
                 rendered_pngs = pngs;
             }
             Ok(_) => {
                 let msg = "Scan rendering produced 0 page images.";
-                let _ = runner
-                    .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
-                    .await;
+                let _ = release_claimed_lease_and_disconnect(
+                    &runner,
+                    &lease_id,
+                    "execution_error",
+                    Some(msg),
+                )
+                .await;
                 eprintln!("ERROR: --render-scans failed: {msg}");
                 return ExitCode::from(1);
             }
             Err(e) => {
-                let _ = runner
-                    .release(
-                        &lease_id,
-                        "execution_error",
-                        Some(&format!("Scan rendering failed: {e}")),
-                        None,
-                        1,
-                        1,
-                    )
-                    .await;
+                let _ = release_claimed_lease_and_disconnect(
+                    &runner,
+                    &lease_id,
+                    "execution_error",
+                    Some(&format!("Scan rendering failed: {e}")),
+                )
+                .await;
                 eprintln!("ERROR: --render-scans failed: {e}");
                 return ExitCode::from(1);
             }
         }
+    }
+
+    if *cancel_rx.borrow() {
+        cleanup_rendered_pngs(&rendered_pngs);
+        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+        eprintln!("[read-claim] interrupted before writing bundle; released lease {lease_id}.");
+        return ExitCode::from(130);
     }
 
     let bundle = build_coding_agent_reading_bundle_with_meta(
@@ -3479,20 +3628,26 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     ) {
         Ok(w) => w,
         Err(e) => {
-            let _ = runner
-                .release(
-                    &lease_id,
-                    "execution_error",
-                    Some("Failed writing reading bundle"),
-                    None,
-                    1,
-                    1,
-                )
-                .await;
+            cleanup_rendered_pngs(&rendered_pngs);
+            let _ = release_claimed_lease_and_disconnect(
+                &runner,
+                &lease_id,
+                "execution_error",
+                Some("Failed writing reading bundle"),
+            )
+            .await;
             eprintln!("ERROR: Could not write reading bundle: {e}");
             return ExitCode::from(1);
         }
     };
+
+    if *cancel_rx.borrow() {
+        let _ = fs::remove_file(&written_path);
+        cleanup_rendered_pngs(&rendered_pngs);
+        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+        eprintln!("[read-claim] interrupted; removed bundle and released lease {lease_id}.");
+        return ExitCode::from(130);
+    }
 
     println!("Claimed R1 lease: {lease_id}");
     println!("Reading bundle:   {}", written_path.display());
@@ -3676,16 +3831,17 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
 
     // ALWAYS hash supplied --pdf bytes against --sha256 / bundle document_sha256 and parse PDF!
     if let Some(ref pdf_path) = args.pdf {
-        let raw_bytes = match fs::read(pdf_path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!(
-                    "ERROR: Could not read supplied --pdf '{}': {e}",
-                    pdf_path.display()
-                );
-                return ExitCode::from(1);
-            }
-        };
+        let raw_bytes =
+            match read_bounded_regular_file_nofollow(pdf_path, MAX_SCAN_PDF_BYTES, "PDF file") {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "ERROR: Could not read supplied --pdf '{}': {e}",
+                        pdf_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
         let actual_pdf_sha = compute_sha256(&raw_bytes);
         if let Some(ref expected) = exp_sha {
             if actual_pdf_sha != *expected {
@@ -3885,6 +4041,13 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
 }
 
 async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
+    cmd_swarm_claim_with_cancel(args, spawn_signal_cancel()).await
+}
+
+async fn cmd_swarm_claim_with_cancel(
+    args: SwarmClaimArgs,
+    cancel_rx: watch::Receiver<bool>,
+) -> ExitCode {
     let methods = match args
         .stage
         .as_deref()
@@ -3947,7 +4110,6 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         }
     };
 
-    let cancel_rx = spawn_signal_cancel();
     let started = std::time::Instant::now();
     let clamp_wait_delay = |raw_delay: f64| -> Option<f64> {
         if args.wait_timeout == 0 {
@@ -3964,6 +4126,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     let mut consecutive_skips: usize = 0;
     let mut empty_polls: u32 = 0;
     let mut err_strikes: u32 = 0;
+    let mut disconnect_release_leases = false;
 
     let exit_without_lease: Option<ExitCode> = loop {
         if *cancel_rx.borrow() {
@@ -4046,7 +4209,10 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 continue;
             }
             Err(HubError::Stopped) => {
-                break Some(ExitCode::SUCCESS);
+                // Hub may have already committed POST /api/desk/next during cancellation;
+                // instruct disconnect to release any lease bound to this instance.
+                disconnect_release_leases = true;
+                break Some(ExitCode::from(130));
             }
             Err(e) => {
                 eprintln!("ERROR: Failed claiming swarm task: {e}");
@@ -4114,6 +4280,13 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if *cancel_rx.borrow() {
+            runner.release_on_interrupt(&lease_id).await;
+            disconnect_release_leases = true;
+            eprintln!("[swarm-claim] interrupted after claim; released lease {lease_id}.");
+            break Some(ExitCode::from(130));
+        }
+
         let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
         let raw_task_id = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
         let safe_task_id = sanitize_task_id_filename_component(raw_task_id, "swarm");
@@ -4138,24 +4311,30 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
         // (release_reason, safe_note, is_local_client_error)
         let mut skip_err: Option<(String, String, bool)> = None;
+        let mut cancelled_post_claim = false;
 
         if method == "R1" {
             if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
                 let expected_sha = extract_expected_sha256(&payload, None);
                 let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
                 let as_of_date = extract_as_of_date(&payload, None, true);
-                match runner
-                    .load_task_dataset(
+                match run_cancellable(
+                    runner.load_task_dataset(
                         &payload,
                         (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
                         (!expected_sec_sha.is_empty()).then_some(expected_sec_sha.as_str()),
                         as_of_date.as_deref(),
                         true,
                         Some("R1"),
-                    )
-                    .await
+                    ),
+                    &cancel_rx,
+                )
+                .await
                 {
-                    Ok(ds) => {
+                    None => {
+                        cancelled_post_claim = true;
+                    }
+                    Some(Ok(ds)) => {
                         doc_sha = Some(ds.sha256.clone());
                         let (table_pages, target_pages) = extract_reading_page_hints(&payload);
                         match extract_records_to_reading_pages(
@@ -4167,15 +4346,21 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                         ) {
                             Ok(pages_out) => {
                                 if args.render_scans {
-                                    match load_pdf_bytes_for_scan_render(
-                                        &target_ref,
-                                        ds.retrieval_url.as_deref(),
-                                        &ds.sha256,
-                                        args.allow_local_files,
+                                    match run_cancellable(
+                                        load_pdf_bytes_for_scan_render(
+                                            &target_ref,
+                                            ds.retrieval_url.as_deref(),
+                                            &ds.sha256,
+                                            args.allow_local_files,
+                                        ),
+                                        &cancel_rx,
                                     )
                                     .await
                                     {
-                                        Ok(pdf_bytes) => {
+                                        None => {
+                                            cancelled_post_claim = true;
+                                        }
+                                        Some(Ok(pdf_bytes)) => {
                                             let parent_dir = target_path
                                                 .parent()
                                                 .filter(|p| !p.as_os_str().is_empty())
@@ -4185,24 +4370,32 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                 &format!("scans-{safe_task_id}"),
                                             ) {
                                                 Ok(scan_dir) => {
-                                                    let pnums = select_pages_to_render_scans(
-                                                        &pages_out.pages,
-                                                        table_pages.as_deref(),
-                                                        target_pages.as_deref(),
-                                                    );
-                                                    match render_pdf_pages_to_pngs_async(
-                                                        pdf_bytes,
-                                                        pnums,
-                                                        scan_dir,
-                                                        200,
-                                                        MAX_SCAN_RENDER_PAGES,
+                                                    let (pnums, is_fallback_probe) =
+                                                        select_pages_to_render_scans_with_mode(
+                                                            &pages_out.pages,
+                                                            table_pages.as_deref(),
+                                                            target_pages.as_deref(),
+                                                        );
+                                                    match run_cancellable(
+                                                        render_pdf_pages_to_pngs_with_options_async(
+                                                            pdf_bytes,
+                                                            pnums,
+                                                            scan_dir,
+                                                            200,
+                                                            MAX_SCAN_RENDER_PAGES,
+                                                            is_fallback_probe,
+                                                        ),
+                                                        &cancel_rx,
                                                     )
                                                     .await
                                                     {
-                                                        Ok(pngs) if !pngs.is_empty() => {
+                                                        None => {
+                                                            cancelled_post_claim = true;
+                                                        }
+                                                        Some(Ok(pngs)) if !pngs.is_empty() => {
                                                             rendered_pngs = pngs;
                                                         }
-                                                        Ok(_) => {
+                                                        Some(Ok(_)) => {
                                                             skip_err = Some((
                                                                 "execution_error".to_string(),
                                                                 "Scan rendering produced 0 page images."
@@ -4210,7 +4403,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                                 true,
                                                             ));
                                                         }
-                                                        Err(e) => {
+                                                        Some(Err(e)) => {
                                                             skip_err = Some((
                                                                 "execution_error".to_string(),
                                                                 format!(
@@ -4232,7 +4425,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                 }
                                             }
                                         }
-                                        Err(e) => {
+                                        Some(Err(e)) => {
                                             skip_err = Some((
                                                 "execution_error".to_string(),
                                                 format!("Scan rendering failed: {e}"),
@@ -4241,7 +4434,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                         }
                                     }
                                 }
-                                if skip_err.is_none() {
+                                if !cancelled_post_claim && skip_err.is_none() {
                                     page_texts = pages_out.pages.clone();
                                     pages_meta = Some(pages_out);
                                 }
@@ -4252,7 +4445,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                             }
                         }
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
                         skip_err = Some((reason.to_string(), safe_note, false));
                     }
@@ -4267,10 +4460,27 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             }
         }
 
+        if cancelled_post_claim || *cancel_rx.borrow() {
+            cleanup_rendered_pngs(&rendered_pngs);
+            runner.release_on_interrupt(&lease_id).await;
+            disconnect_release_leases = true;
+            eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
+            break Some(ExitCode::from(130));
+        }
+
         if let Some((reason, note, is_local_error)) = skip_err {
-            let _ = runner
+            cleanup_rendered_pngs(&rendered_pngs);
+            let released = runner
                 .release(&lease_id, &reason, Some(&note), None, 1, 1)
-                .await;
+                .await
+                .is_some();
+            if !released {
+                eprintln!(
+                    "ERROR: Failed releasing lease {lease_id} after {raw_task_id} error ({reason}: {note}); disconnecting with release_leases=true and stopping."
+                );
+                disconnect_release_leases = true;
+                break Some(ExitCode::from(1));
+            }
             if is_local_error {
                 eprintln!(
                     "ERROR: Local tooling/environment error on {raw_task_id} ({reason}: {note}); released lease {lease_id} and stopping instead of cycling through the queue."
@@ -4341,11 +4551,25 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Ok(Some(fetched)) = runner.fetch_finding(fid).await {
-                        finding_detail = Some(Value::Object(fetched));
+                    match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
+                        None => {
+                            cancelled_post_claim = true;
+                        }
+                        Some(Ok(Some(fetched))) => {
+                            finding_detail = Some(Value::Object(fetched));
+                        }
+                        Some(_) => {}
                     }
                 }
             }
+        }
+
+        if cancelled_post_claim || *cancel_rx.borrow() {
+            cleanup_rendered_pngs(&rendered_pngs);
+            runner.release_on_interrupt(&lease_id).await;
+            disconnect_release_leases = true;
+            eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
+            break Some(ExitCode::from(130));
         }
 
         let bundle = build_coding_agent_swarm_bundle_with_meta(
@@ -4368,7 +4592,8 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         ) {
             Ok(w) => w,
             Err(e) => {
-                let _ = runner
+                cleanup_rendered_pngs(&rendered_pngs);
+                let released = runner
                     .release(
                         &lease_id,
                         "execution_error",
@@ -4377,18 +4602,36 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                         1,
                         1,
                     )
-                    .await;
+                    .await
+                    .is_some();
+                if !released {
+                    disconnect_release_leases = true;
+                    eprintln!(
+                        "WARNING: Failed releasing lease {lease_id} after bundle write error; disconnecting with release_leases=true."
+                    );
+                }
                 eprintln!("ERROR: {e}");
                 break Some(ExitCode::from(1));
             }
         };
+
+        if *cancel_rx.borrow() {
+            let _ = fs::remove_file(&written_path);
+            cleanup_rendered_pngs(&rendered_pngs);
+            runner.release_on_interrupt(&lease_id).await;
+            disconnect_release_leases = true;
+            eprintln!("[swarm-claim] interrupted; removed bundle and released lease {lease_id}.");
+            break Some(ExitCode::from(130));
+        }
 
         println!("Claimed swarm lease: {lease_id} (stage: {method})");
         println!("Swarm bundle:        {}", written_path.display());
         break None;
     };
     if let Some(code) = exit_without_lease {
-        runner.disconnect_best_effort(false).await;
+        runner
+            .disconnect_best_effort(disconnect_release_leases)
+            .await;
         return code;
     }
     ExitCode::SUCCESS
@@ -4407,16 +4650,17 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         }
     };
 
-    let looks_like_flat_finding = raw_obj.contains_key("title")
-        && (raw_obj.contains_key("summary")
-            || raw_obj.contains_key("citations")
-            || raw_obj.contains_key("evidence_quotes")
-            || raw_obj.contains_key("rule_triggered")
-            || raw_obj.contains_key("severity"));
-    let looks_like_cleared = raw_obj.contains_key("cleared")
-        || raw_obj.contains_key("records_scanned")
-        || raw_obj.contains_key("cleared_count")
-        || raw_obj.contains_key("metrics");
+    let has_non_null = |k: &str| raw_obj.get(k).is_some_and(|v| !v.is_null());
+    let looks_like_flat_finding = has_non_null("title")
+        && (has_non_null("summary")
+            || has_non_null("citations")
+            || has_non_null("evidence_quotes")
+            || has_non_null("rule_triggered")
+            || has_non_null("severity"));
+    let looks_like_cleared = has_non_null("cleared")
+        || has_non_null("records_scanned")
+        || has_non_null("cleared_count")
+        || has_non_null("metrics");
 
     let outcome = if let Some(explicit) = args
         .outcome
@@ -4426,21 +4670,18 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         .filter(|s| !s.is_empty())
     {
         explicit
-    } else if raw_obj.contains_key("discovered_sources") {
+    } else if has_non_null("discovered_sources") {
         "source_discovery".to_string()
-    } else if raw_obj.contains_key("verification") || raw_obj.contains_key("verdict") {
+    } else if has_non_null("verification") || has_non_null("verdict") {
         "verification".to_string()
-    } else if raw_obj.contains_key("finding")
-        || raw_obj.contains_key("findings")
-        || looks_like_flat_finding
-    {
+    } else if has_non_null("finding") || has_non_null("findings") || looks_like_flat_finding {
         "finding".to_string()
-    } else if raw_obj.contains_key("extraction")
-        || raw_obj.contains_key("rows")
-        || raw_obj.contains_key("no_qualifying_records")
+    } else if has_non_null("extraction")
+        || has_non_null("rows")
+        || has_non_null("no_qualifying_records")
     {
         "reading_extraction".to_string()
-    } else if raw_obj.contains_key("observations") {
+    } else if has_non_null("observations") {
         "observations".to_string()
     } else if looks_like_cleared {
         "cleared".to_string()
@@ -4492,7 +4733,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
     let mut discovered_sources = None;
     let mut seed_outcomes = None;
     let mut verification = None;
-    let mut metrics = raw_obj.get("metrics").cloned();
+    let mut metrics = raw_obj.get("metrics").filter(|v| v.is_object()).cloned();
 
     match outcome.as_str() {
         "source_discovery" => {
@@ -4533,18 +4774,23 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             observations = Some(obs);
         }
         "finding" => {
-            finding = raw_obj.get("finding").cloned().or_else(|| {
-                if looks_like_flat_finding {
-                    Some(Value::Object(raw_obj.clone()))
-                } else {
-                    None
-                }
-            });
+            finding = raw_obj
+                .get("finding")
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| {
+                    if looks_like_flat_finding {
+                        Some(Value::Object(raw_obj.clone()))
+                    } else {
+                        None
+                    }
+                });
             findings = raw_obj.get("findings").and_then(Value::as_array).cloned();
         }
         "verification" => {
             verification = raw_obj
                 .get("verification")
+                .filter(|v| v.is_object())
                 .cloned()
                 .or_else(|| Some(Value::Object(raw_obj.clone())));
         }
@@ -4555,8 +4801,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             if metrics
                 .as_ref()
                 .and_then(|m| m.get("records_scanned"))
-                .and_then(Value::as_u64)
-                == Some(0)
+                .is_some_and(json_value_is_zero_number)
             {
                 eprintln!("ERROR: Refusing 'cleared' submission with records_scanned == 0.");
                 return ExitCode::from(2);
@@ -5386,6 +5631,652 @@ mod tests {
                 .block_on(load_pdf_bytes_for_scan_render(&sym_str, None, &sha, true))
                 .expect_err("CL-20/CL-13: local symlink PDF must be rejected");
             assert!(err.to_lowercase().contains("symlink"));
+        }
+    }
+
+    #[test]
+    fn audit18_verify_submission_rejects_nested_zero_records_scanned() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+
+        let art_nested_zero = tmp.path().join("art_nested_zero.json");
+        fs::write(
+            &art_nested_zero,
+            r#"{"outcome":"cleared","metrics":{"records_scanned":0}}"#,
+        )
+        .expect("write");
+        let code1 = cmd_verify_submission(VerifySubmissionArgs {
+            unit_path: None,
+            artifact_path: Some(art_nested_zero),
+            submission_path: None,
+            outcome: Some("cleared".to_string()),
+            project_slug: None,
+            base_dir: None,
+        });
+        assert_eq!(
+            code1,
+            ExitCode::from(1),
+            "Audit #18: nested metrics.records_scanned == 0 must be rejected"
+        );
+
+        let art_float_zero = tmp.path().join("art_float_zero.json");
+        fs::write(
+            &art_float_zero,
+            r#"{"outcome":"cleared","metrics":{"records_scanned":0.0}}"#,
+        )
+        .expect("write");
+        let code2 = cmd_verify_submission(VerifySubmissionArgs {
+            unit_path: None,
+            artifact_path: Some(art_float_zero),
+            submission_path: None,
+            outcome: Some("cleared".to_string()),
+            project_slug: None,
+            base_dir: None,
+        });
+        assert_eq!(
+            code2,
+            ExitCode::from(1),
+            "Audit #18: nested float metrics.records_scanned == 0.0 must be rejected"
+        );
+
+        let art_empty = tmp.path().join("art_empty.json");
+        let sub_zero = tmp.path().join("sub_zero.json");
+        fs::write(&art_empty, r#"{"outcome":"cleared"}"#).expect("write");
+        fs::write(&sub_zero, r#"{"metrics":{"records_scanned":0}}"#).expect("write");
+        let code3 = cmd_verify_submission(VerifySubmissionArgs {
+            unit_path: None,
+            artifact_path: Some(art_empty),
+            submission_path: Some(sub_zero),
+            outcome: Some("cleared".to_string()),
+            project_slug: None,
+            base_dir: None,
+        });
+        assert_eq!(
+            code3,
+            ExitCode::from(1),
+            "Audit #18: submission_val metrics.records_scanned == 0 must be rejected"
+        );
+
+        let art_nonzero = tmp.path().join("art_nonzero.json");
+        fs::write(
+            &art_nonzero,
+            r#"{"outcome":"cleared","metrics":{"records_scanned":12}}"#,
+        )
+        .expect("write");
+        let code4 = cmd_verify_submission(VerifySubmissionArgs {
+            unit_path: None,
+            artifact_path: Some(art_nonzero),
+            submission_path: None,
+            outcome: Some("cleared".to_string()),
+            project_slug: None,
+            base_dir: None,
+        });
+        assert_eq!(
+            code4,
+            ExitCode::SUCCESS,
+            "Audit #18: nested metrics.records_scanned > 0 must pass"
+        );
+    }
+
+    #[test]
+    fn audit21_select_pages_to_render_scans_precedence_and_table_range_expansion() {
+        let empty = BTreeMap::new();
+
+        // target_pages takes precedence over table_pages
+        let (pages_target, is_probe) =
+            select_pages_to_render_scans_with_mode(&empty, Some(&[2, 6]), Some(&[4, 9]));
+        assert_eq!(pages_target, vec![4, 9]);
+        assert!(!is_probe);
+
+        // 2-element table_pages expands as inclusive range start..=end
+        let (pages_range, is_probe_range) =
+            select_pages_to_render_scans_with_mode(&empty, Some(&[2, 6]), None);
+        assert_eq!(pages_range, vec![2, 3, 4, 5, 6]);
+        assert!(!is_probe_range);
+
+        // Large table_pages range capped at MAX_SCAN_RENDER_PAGES
+        let (pages_capped, _) =
+            select_pages_to_render_scans_with_mode(&empty, Some(&[1, 100]), None);
+        assert_eq!(pages_capped.len(), MAX_SCAN_RENDER_PAGES);
+        assert_eq!(pages_capped.first().copied(), Some(1));
+        assert_eq!(pages_capped.last().copied(), Some(MAX_SCAN_RENDER_PAGES));
+
+        // Empty page_texts + no hints -> fallback probe 1..=MAX_SCAN_RENDER_PAGES
+        let (pages_fb, is_probe_fb) = select_pages_to_render_scans_with_mode(&empty, None, None);
+        assert_eq!(pages_fb, (1..=MAX_SCAN_RENDER_PAGES).collect::<Vec<_>>());
+        assert!(is_probe_fb);
+    }
+
+    #[test]
+    fn audit37_evaluate_live_replay_result_fails_when_records_scanned_is_zero() {
+        let zero_res = aiwatchdogs_core::models::EngineRunResult {
+            leads: Vec::new(),
+            records_scanned: 0,
+            cleared_count: 0,
+            unevaluable_count: 0,
+            engine_version: "1.0.0".to_string(),
+            ruleset_version: "TEST-v1".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_live_replay_result("slug", "tsk-1", "TEST", Ok(zero_res)).is_err(),
+            "Audit #37: records_scanned == 0 must fail live replay even when unevaluable_count == 0"
+        );
+
+        let ok_res = aiwatchdogs_core::models::EngineRunResult {
+            leads: Vec::new(),
+            records_scanned: 5,
+            cleared_count: 5,
+            unevaluable_count: 0,
+            engine_version: "1.0.0".to_string(),
+            ruleset_version: "TEST-v1".to_string(),
+            ..Default::default()
+        };
+        assert!(evaluate_live_replay_result("slug", "tsk-1", "TEST", Ok(ok_res)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit36_verify_reading_rejects_symlink_pdf() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let sub_path = tmp.path().join("sub.json");
+        fs::write(
+            &sub_path,
+            serde_json::to_string(&json!({
+                "document_sha256": "a".repeat(64),
+                "rows": [{"page": 1, "label": "Row 1", "total": 10.0, "verbatim_quote": "Row 1 10.0"}]
+            }))
+            .expect("json"),
+        )
+        .expect("write sub");
+
+        let real_pdf = tmp.path().join("real.pdf");
+        fs::write(&real_pdf, b"%PDF-1.4\n%%EOF\n").expect("write real pdf");
+        let sym_pdf = tmp.path().join("sym.pdf");
+        std::os::unix::fs::symlink(&real_pdf, &sym_pdf).expect("symlink pdf");
+
+        let code = cmd_verify_reading(VerifyReadingArgs {
+            submission_file: sub_path,
+            bundle: None,
+            pdf: Some(sym_pdf),
+            expected_sha256: None,
+            golden: None,
+        });
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "Audit #36: cmd_verify_reading --pdf must refuse symlinks via nofollow reader"
+        );
+    }
+
+    #[test]
+    fn audit22_load_authenticated_config_honors_env_token_override_over_saved_token() {
+        use aiwatchdogs_cli::config::{save_config, ENV_API_TOKEN, ENV_CONFIG_PATH};
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("saved_override.json");
+        let mut cfg = AgentConfig::new("env_override_user", "http://127.0.0.1:9999");
+        cfg.api_token = "awd_stale_saved_token_1111".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let keys = [ENV_CONFIG_PATH, ENV_API_TOKEN, ENV_HUB_URL, ENV_HANDLE];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        std::env::set_var(ENV_API_TOKEN, "awd_rotated_env_token_9999");
+        std::env::set_var(ENV_HUB_URL, "http://127.0.0.1:9999");
+        std::env::set_var(ENV_HANDLE, "env_override_user");
+
+        let res = load_authenticated_config(
+            Some("env_override_user"),
+            Some("http://127.0.0.1:9999"),
+            true,
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        let (loaded, _) = res.expect("load_authenticated_config");
+        assert_eq!(
+            loaded.api_token, "awd_rotated_env_token_9999",
+            "Audit #22: AIWATCHDOGS_API_TOKEN must override stale non-empty token in saved config"
+        );
+    }
+
+    #[test]
+    fn audit38_swarm_submit_explicit_json_null_does_not_bypass_guards_or_flat_fallback() {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let submitted = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let app = Router::new()
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(subs): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        subs.lock().push(body);
+                        axum::Json(json!({"status": "accepted"}))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&submitted));
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("null_cfg.json");
+        let mut cfg = AgentConfig::new("null_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_null_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        // 1. Cleared with `"metrics": null` and top-level `records_scanned: 0` MUST be rejected
+        let p_cleared = tmp.path().join("cleared_null_metrics.json");
+        fs::write(
+            &p_cleared,
+            r#"{"outcome":"cleared","metrics":null,"records_scanned":0}"#,
+        )
+        .expect("write");
+        let c1 = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+            lease_id: "lse-null-1".to_string(),
+            payload_file: p_cleared,
+            outcome: None,
+            whisper: None,
+            handle: Some("null_tester".to_string()),
+            hub: Some(format!("http://{addr}")),
+            allow_insecure_http: true,
+        }));
+        assert_eq!(
+            c1,
+            ExitCode::from(2),
+            "Audit #38: metrics:null must fall back to flat object and enforce records_scanned==0 guard"
+        );
+
+        // 2. Flat finding with `"finding": null` MUST fall back to flat finding object
+        let p_finding = tmp.path().join("finding_null.json");
+        fs::write(
+            &p_finding,
+            r#"{"outcome":"finding","finding":null,"title":"Neutral observation title","summary":"Neutral factual summary for flat fallback verification."}"#,
+        )
+        .expect("write");
+        let c2 = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+            lease_id: "lse-null-2".to_string(),
+            payload_file: p_finding,
+            outcome: None,
+            whisper: None,
+            handle: Some("null_tester".to_string()),
+            hub: Some(format!("http://{addr}")),
+            allow_insecure_http: true,
+        }));
+        assert_eq!(c2, ExitCode::SUCCESS);
+
+        // 3. Flat verification with `"verification": null` MUST fall back to flat verification object
+        let p_verif = tmp.path().join("verif_null.json");
+        fs::write(
+            &p_verif,
+            r#"{"outcome":"verification","verification":null,"verdict":"confirm","notes":"Independently reproduced figures from verified readings."}"#,
+        )
+        .expect("write");
+        let c3 = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+            lease_id: "lse-null-3".to_string(),
+            payload_file: p_verif,
+            outcome: None,
+            whisper: None,
+            handle: Some("null_tester".to_string()),
+            hub: Some(format!("http://{addr}")),
+            allow_insecure_http: true,
+        }));
+        assert_eq!(c3, ExitCode::SUCCESS);
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
+
+        let subs = submitted.lock();
+        assert_eq!(
+            subs.len(),
+            2,
+            "only finding and verification should have been submitted"
+        );
+        assert!(subs[0]["finding"].is_object());
+        assert_eq!(subs[0]["finding"]["title"], "Neutral observation title");
+        assert!(subs[1]["verification"].is_object());
+        assert_eq!(subs[1]["verification"]["verdict"], "confirm");
+    }
+
+    #[test]
+    fn audit11_read_claim_and_swarm_claim_release_and_disconnect_on_error_cancel_and_failed_release(
+    ) {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct MockState {
+            claims: Arc<AtomicUsize>,
+            releases: Arc<parking_lot::Mutex<Vec<Value>>>,
+            disconnects: Arc<parking_lot::Mutex<Vec<Value>>>,
+            fail_release: Arc<AtomicBool>,
+            slow_source_delay_ms: Arc<AtomicUsize>,
+            claim_missing_url: Arc<AtomicBool>,
+            slow_fetch_entered: Arc<tokio::sync::Notify>,
+        }
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let state = MockState {
+            claims: Arc::new(AtomicUsize::new(0)),
+            releases: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            disconnects: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            fail_release: Arc::new(AtomicBool::new(false)),
+            slow_source_delay_ms: Arc::new(AtomicUsize::new(0)),
+            claim_missing_url: Arc::new(AtomicBool::new(true)),
+            slow_fetch_entered: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(st): State<MockState>| async move {
+                    let n = st.claims.fetch_add(1, Ordering::SeqCst) + 1;
+                    if st.claim_missing_url.load(Ordering::SeqCst) {
+                        axum::Json(json!({
+                            "lease_id": format!("lse-audit11-{n}"),
+                            "lease_expires_at": "2026-12-31T00:00:00Z",
+                            "task": {
+                                "id": format!("tsk-audit11-{n}"),
+                                "methodology_code": "R1",
+                                "task_type": "ingest_parse",
+                                "mission_slug": "audit11",
+                                "title": "Test R1",
+                                "payload": {}
+                            }
+                        }))
+                    } else {
+                        axum::Json(json!({
+                            "lease_id": format!("lse-audit11-{n}"),
+                            "lease_expires_at": "2026-12-31T00:00:00Z",
+                            "task": {
+                                "id": format!("tsk-audit11-{n}"),
+                                "methodology_code": "X1",
+                                "task_type": "peer_verify",
+                                "target_finding_id": "f-slow-cancel",
+                                "mission_slug": "audit11",
+                                "title": "Peer verify slow cancel",
+                                "payload": {
+                                    "finding_id": "f-slow-cancel"
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/findings/{id}",
+                get(|State(st): State<MockState>| async move {
+                    st.slow_fetch_entered.notify_waiters();
+                    let ms = st.slow_source_delay_ms.load(Ordering::SeqCst);
+                    if ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
+                    }
+                    axum::Json(json!({
+                        "id": "f-slow-cancel",
+                        "title": "Slow finding detail",
+                        "verifications": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(st): State<MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        st.releases.lock().push(body);
+                        if st.fail_release.load(Ordering::SeqCst) {
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(json!({"detail": "simulated release failure"})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({"status": "released"})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(
+                    |State(st): State<MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        st.disconnects.lock().push(body);
+                        axum::Json(json!({"status": "disconnected"}))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("claim_cfg.json");
+        let mut cfg = AgentConfig::new("claim_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_claim_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        // Scenario A: read-claim post-claim error (missing URL) MUST call release + disconnect(false)
+        let (_tx_a, rx_a) = watch::channel(false);
+        let code_a = rt.block_on(cmd_read_claim_with_cancel(
+            ReadClaimArgs {
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("r1-a.json")),
+                handle: Some("claim_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: Some("inst-read-a".to_string()),
+                render_scans: false,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx_a,
+        ));
+        assert_eq!(code_a, ExitCode::from(1));
+        assert_eq!(state.releases.lock().len(), 1);
+        assert_eq!(
+            state.disconnects.lock().len(),
+            1,
+            "Audit #11: read-claim error path must call disconnect_best_effort"
+        );
+        assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(false));
+
+        // Scenario B: read-claim post-claim error where release() fails MUST call disconnect(true)
+        state.releases.lock().clear();
+        state.disconnects.lock().clear();
+        state.fail_release.store(true, Ordering::SeqCst);
+        let (_tx_b, rx_b) = watch::channel(false);
+        let code_b = rt.block_on(cmd_read_claim_with_cancel(
+            ReadClaimArgs {
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("r1-b.json")),
+                handle: Some("claim_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: Some("inst-read-b".to_string()),
+                render_scans: false,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx_b,
+        ));
+        assert_eq!(code_b, ExitCode::from(1));
+        assert_eq!(state.disconnects.lock().len(), 1);
+        assert_eq!(
+            state.disconnects.lock()[0]["release_leases"],
+            json!(true),
+            "Audit #11: failed release() must pass release_leases=true to disconnect"
+        );
+
+        // Scenario C: swarm-claim skip_err with failed release() MUST abort immediately (1 claim, not max_skip_retries!) and disconnect(true)
+        state.claims.store(0, Ordering::SeqCst);
+        state.releases.lock().clear();
+        state.disconnects.lock().clear();
+        state.fail_release.store(true, Ordering::SeqCst);
+        let (_tx_c, rx_c) = watch::channel(false);
+        let code_c = rt.block_on(cmd_swarm_claim_with_cancel(
+            SwarmClaimArgs {
+                stage: Some("R1".to_string()),
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("s-c.json")),
+                handle: Some("claim_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: Some("inst-swarm-c".to_string()),
+                render_scans: false,
+                wait: false,
+                wait_timeout: 0,
+                max_skip_retries: 5,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx_c,
+        ));
+        assert_eq!(code_c, ExitCode::from(1));
+        assert_eq!(
+            state.claims.load(Ordering::SeqCst),
+            1,
+            "Audit #11: swarm-claim must abort instead of cycling when release() fails"
+        );
+        assert_eq!(state.disconnects.lock().len(), 1);
+        assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(true));
+
+        // Scenario D: swarm-claim cancelled during post-claim R1 download MUST release with "interrupted", disconnect(true), and NOT write bundle
+        state.claims.store(0, Ordering::SeqCst);
+        state.releases.lock().clear();
+        state.disconnects.lock().clear();
+        state.fail_release.store(false, Ordering::SeqCst);
+        state.claim_missing_url.store(false, Ordering::SeqCst);
+        state.slow_source_delay_ms.store(4000, Ordering::SeqCst);
+        let bundle_d = tmp.path().join("s-d-cancelled.json");
+        let (tx_d, rx_d) = watch::channel(false);
+        let entered = Arc::clone(&state.slow_fetch_entered);
+        let code_d = rt.block_on(async {
+            let cancel_task = tokio::spawn(async move {
+                entered.notified().await;
+                let _ = tx_d.send(true);
+            });
+            let c = cmd_swarm_claim_with_cancel(
+                SwarmClaimArgs {
+                    stage: Some("X1".to_string()),
+                    project: None,
+                    task_id: None,
+                    out: Some(bundle_d.clone()),
+                    handle: Some("claim_tester".to_string()),
+                    hub: Some(format!("http://{addr}")),
+                    coding_agent: None,
+                    coding_agent_model: None,
+                    instance_id: Some("inst-swarm-d".to_string()),
+                    render_scans: false,
+                    wait: false,
+                    wait_timeout: 0,
+                    max_skip_retries: 3,
+                    allow_insecure_http: true,
+                    allow_local_files: false,
+                },
+                rx_d,
+            )
+            .await;
+            let _ = cancel_task.await;
+            c
+        });
+        assert_eq!(code_d, ExitCode::from(130));
+        assert!(
+            !bundle_d.exists(),
+            "Audit #11: cancelled swarm-claim must not leave a bundle behind"
+        );
+        assert!(
+            state
+                .releases
+                .lock()
+                .iter()
+                .any(|r| r["reason"] == "interrupted"),
+            "Audit #11: cancelled swarm-claim must release lease with reason='interrupted', got {:?}",
+            *state.releases.lock()
+        );
+        assert_eq!(state.disconnects.lock().len(), 1);
+        assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(true));
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn audit17_30_run_summary_exit_code_treats_repeated_lease_gone_and_provider_config_error_as_fatal(
+    ) {
+        for reason in ["repeated_lease_gone", "provider_config_error"] {
+            let mut summary = RunSummary::new("tester", "http://127.0.0.1:8000", "");
+            summary.aborted_410 = 5;
+            summary.stopped_reason = reason.to_string();
+            assert_eq!(
+                run_summary_exit_code(&summary, None),
+                ExitCode::from(1),
+                "stopped_reason={reason} must exit non-zero"
+            );
         }
     }
 }

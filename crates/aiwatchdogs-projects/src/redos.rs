@@ -169,6 +169,7 @@ fn escape_mask(ch: char) -> Option<CharMask> {
         'W' => Some(word_mask().complement()),
         's' => Some(space_mask()),
         'S' => Some(space_mask().complement()),
+        'a' => Some(char_mask('\x07')),
         'n' => Some(char_mask('\n')),
         'r' => Some(char_mask('\r')),
         't' => Some(char_mask('\t')),
@@ -197,6 +198,8 @@ struct GroupFrame {
     union_mask: CharMask,
     outer_prev: Option<AtomInfo>,
     outer_chain: usize,
+    alt_exit_prev: Option<AtomInfo>,
+    alt_exit_chain: usize,
 }
 
 struct ParsedQuantifier {
@@ -296,9 +299,11 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
                     next_pos: nxt,
                     is_quantifier: true,
                     can_repeat_gt1: high >= 2,
-                    is_unbounded_or_large: high > 10,
+                    is_unbounded_or_large: (low < high && high >= 2) || high > 10,
                     is_optional: low == 0 || low < high,
-                    exceeds_repeat_cap: low > MAX_BRACE_REPEAT || high > MAX_BRACE_REPEAT,
+                    exceeds_repeat_cap: low > high
+                        || low > MAX_BRACE_REPEAT
+                        || high > MAX_BRACE_REPEAT,
                 };
             }
             return ParsedQuantifier {
@@ -481,6 +486,7 @@ fn read_charclass_token(
         }
         if let Some(m) = escape_mask(nxt) {
             let esc_ord = match nxt {
+                'a' => '\x07' as u32,
                 'n' => '\n' as u32,
                 'r' => '\r' as u32,
                 't' => '\t' as u32,
@@ -599,11 +605,11 @@ fn atoms_may_overlap(a: Option<&AtomInfo>, b: Option<&AtomInfo>, chain_len: usiz
     if a.sig.is_empty() || b.sig.is_empty() {
         return false;
     }
-    if a.sig == b.sig {
-        return true;
-    }
     if !a.mask.intersects(b.mask) {
         return false;
+    }
+    if a.sig == b.sig {
+        return true;
     }
     if a.is_broad && b.is_broad {
         return true;
@@ -683,6 +689,10 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     continue;
                 }
             }
+            // Fail closed on Rust nested character classes (`[[...]]`, `[a-z--[...]]`, `[a-z&&[...]]`).
+            if ch == '[' {
+                return true;
+            }
             let min_close_idx = charclass_start + if charclass_negated { 2 } else { 1 };
             if ch == ']' && i > min_close_idx {
                 in_charclass = false;
@@ -720,7 +730,11 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 if ('1'..='9').contains(&nxt) {
                     return true;
                 }
-                if (nxt == 'g' || nxt == 'k') && i + 2 < n && chars[i + 2] == '<' {
+                if (nxt == 'g' || nxt == 'k')
+                    && i + 2 < n
+                    && (matches!(chars[i + 2], '<' | '{' | '\'' | '-' | '+')
+                        || chars[i + 2].is_ascii_digit())
+                {
                     return true;
                 }
                 if matches!(nxt, 'p' | 'P') {
@@ -753,10 +767,14 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     i = end_pos;
                     continue;
                 }
-                if matches!(nxt, 'b' | 'B' | 'A' | 'Z' | 'z') {
+                if matches!(nxt, 'A' | 'Z' | 'z') {
                     last_atom = None;
                     prev_quant_atom = None;
                     overlap_chain_len = 0;
+                } else if matches!(nxt, 'b' | 'B') {
+                    // \b and \B are zero-width assertions that can match mid-string; preserve
+                    // overlap state across them so \w+\B\w+ and [\w ]+\b[\w ]+ cannot bypass checks.
+                    last_atom = None;
                 } else if matches!(nxt, 'D' | 'S' | 'W') {
                     let mut m = escape_mask(nxt).unwrap_or(CharMask::ALL);
                     if case_insensitive {
@@ -783,8 +801,17 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     };
                     record_atom_in_group(&mut group_stack, &atom);
                     last_atom = Some(atom);
+                } else if let Some(ctrl_mask) = escape_mask(nxt) {
+                    let atom = AtomInfo {
+                        sig: format!("esc_ctrl:{nxt}"),
+                        mask: ctrl_mask,
+                        is_broad: false,
+                        is_charclass_or_group: false,
+                    };
+                    record_atom_in_group(&mut group_stack, &atom);
+                    last_atom = Some(atom);
                 } else {
-                    let mut esc_mask = escape_mask(nxt).unwrap_or_else(|| char_mask(nxt));
+                    let mut esc_mask = char_mask(nxt);
                     if case_insensitive {
                         esc_mask = esc_mask.fold_ascii_case();
                     }
@@ -834,13 +861,7 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 return true;
             }
             if starts_with_chars(&chars, i, "(?#") {
-                match find_char_from(&chars, i + 3, ')') {
-                    Some(end_c) => {
-                        i = end_c + 1;
-                        continue;
-                    }
-                    None => return true,
-                }
+                return true;
             }
             if group_stack.len() >= MAX_GROUP_DEPTH {
                 return true;
@@ -852,15 +873,20 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
 
             if i + 1 < n && chars[i + 1] == '?' {
                 if starts_with_chars(&chars, i, "(?P<") {
-                    next_i = match find_char_from(&chars, i + 4, '>') {
-                        Some(end_name) => end_name + 1,
-                        None => i + 2,
-                    };
+                    match find_char_from(&chars, i + 4, '>') {
+                        Some(end_name) if end_name > i + 4 => next_i = end_name + 1,
+                        _ => return true,
+                    }
                 } else if starts_with_chars(&chars, i, "(?<=")
                     || starts_with_chars(&chars, i, "(?<!")
                 {
                     is_zero_width = true;
                     next_i = i + 4;
+                } else if starts_with_chars(&chars, i, "(?<") {
+                    match find_char_from(&chars, i + 3, '>') {
+                        Some(end_name) if end_name > i + 3 => next_i = end_name + 1,
+                        _ => return true,
+                    }
                 } else if starts_with_chars(&chars, i, "(?=") || starts_with_chars(&chars, i, "(?!")
                 {
                     is_zero_width = true;
@@ -873,7 +899,11 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     let mut negating = false;
                     let mut enable_x = false;
                     let mut new_ci = case_insensitive;
-                    while j < n && matches!(chars[j], 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x' | '-')
+                    while j < n
+                        && matches!(
+                            chars[j],
+                            'a' | 'i' | 'L' | 'm' | 'R' | 's' | 'u' | 'U' | 'x' | '-'
+                        )
                     {
                         match chars[j] {
                             '-' => negating = true,
@@ -893,7 +923,7 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                         is_standalone_flag_directive = true;
                         next_i = j + 1;
                     } else {
-                        next_i = j;
+                        return true;
                     }
                 }
             }
@@ -904,6 +934,8 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 continue;
             }
 
+            let outer_prev = prev_quant_atom.clone();
+            let outer_chain = overlap_chain_len;
             group_stack.push(GroupFrame {
                 has_inner_q: false,
                 has_inner_alt: false,
@@ -912,11 +944,16 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 is_zero_width,
                 saved_ci,
                 union_mask: CharMask::EMPTY,
-                outer_prev: prev_quant_atom.take(),
-                outer_chain: overlap_chain_len,
+                outer_prev,
+                outer_chain,
+                alt_exit_prev: None,
+                alt_exit_chain: 0,
             });
             last_atom = None;
-            overlap_chain_len = 0;
+            if is_zero_width {
+                prev_quant_atom = None;
+                overlap_chain_len = 0;
+            }
             i = next_i;
             continue;
         }
@@ -932,6 +969,8 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 union_mask: CharMask::EMPTY,
                 outer_prev: None,
                 outer_chain: 0,
+                alt_exit_prev: None,
+                alt_exit_chain: 0,
             });
             case_insensitive = frame.saved_ci;
             let q = parse_regex_quantifier(&chars, i + 1);
@@ -1007,11 +1046,33 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     overlap_chain_len = 1;
                 }
                 prev_quant_atom = Some(grp_atom);
-            } else if (!frame.has_any_atom || frame.is_zero_width)
-                || (q.is_quantifier && q.is_optional)
-            {
+            } else if !frame.has_any_atom || frame.is_zero_width {
                 prev_quant_atom = frame.outer_prev;
                 overlap_chain_len = frame.outer_chain;
+            } else if q.is_quantifier && q.is_optional {
+                if frame.outer_prev.is_some() {
+                    prev_quant_atom = frame.outer_prev;
+                    overlap_chain_len = frame.outer_chain;
+                } else if last_atom.is_some() {
+                    prev_quant_atom = None;
+                    overlap_chain_len = 0;
+                }
+            } else if !q.is_quantifier || !q.can_repeat_gt1 {
+                // Propagate trailing quantified overlap state out of unquantified (or `{1}`) groups.
+                if !frame.has_inner_alt {
+                    if last_atom.is_some() {
+                        prev_quant_atom = None;
+                        overlap_chain_len = 0;
+                    }
+                } else if last_atom.is_none() && prev_quant_atom.is_some() {
+                    // Keep trailing quantified atom from final branch.
+                } else if let Some(alt_prev) = frame.alt_exit_prev {
+                    prev_quant_atom = Some(alt_prev);
+                    overlap_chain_len = frame.alt_exit_chain;
+                } else {
+                    prev_quant_atom = None;
+                    overlap_chain_len = 0;
+                }
             } else {
                 prev_quant_atom = None;
                 overlap_chain_len = 0;
@@ -1024,10 +1085,17 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
         if ch == '|' {
             if let Some(top) = group_stack.last_mut() {
                 top.has_inner_alt = true;
+                if last_atom.is_none() && prev_quant_atom.is_some() && top.alt_exit_prev.is_none() {
+                    top.alt_exit_prev = prev_quant_atom.clone();
+                    top.alt_exit_chain = overlap_chain_len;
+                }
+                prev_quant_atom = top.outer_prev.clone();
+                overlap_chain_len = top.outer_chain;
+            } else {
+                prev_quant_atom = None;
+                overlap_chain_len = 0;
             }
             last_atom = None;
-            prev_quant_atom = None;
-            overlap_chain_len = 0;
             i += 1;
             continue;
         }
@@ -1128,7 +1196,7 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
         i += 1;
     }
 
-    false
+    in_charclass
 }
 
 #[cfg(test)]
@@ -1248,5 +1316,103 @@ mod tests {
         // Benign case-insensitive and small-repeat patterns remain allowed
         assert!(!is_unsafe_regex(r"(?i)^total\s+\d{1,6}$"));
         assert!(!is_unsafe_regex(r"^(?:Budget|Actual)\s+[\d,]{1,20}$"));
+    }
+
+    #[test]
+    fn rejects_audit_redos_bypasses_and_fixes_control_escape_false_positives() {
+        // Finding #7: Rust inline flags U/R and (?<name>...) named capture groups
+        for pat in [
+            r"(?Ux)(a+) +",
+            r"(?Rx)(a+) +",
+            r"(?Ui)[a-z]+[A-Z]+$",
+            r"(?Ri)[a-z]+[A-Z]+$",
+            r"[a-z]+(?<a>)[a-z]+!",
+            r"(?Z)a+",
+            r"(?<unclosed",
+        ] {
+            assert!(
+                is_unsafe_regex(pat),
+                "Finding #7 bypass must be rejected: {pat:?}"
+            );
+        }
+
+        // Finding #8: Nested Rust character classes
+        for pat in [
+            r"[[\s\S]]+a[[\s\S]]+b",
+            r"[[^x]]+a[[^x]]+b",
+            r"[[a-z]]+[[a-z]]+!",
+            r"[a-z--[b]]+[a-z--[c]]+!",
+            r"[a-z&&[a-f]]+[a-z&&[a-f]]+!",
+        ] {
+            assert!(
+                is_unsafe_regex(pat),
+                "Finding #8 nested charclass bypass must be rejected: {pat:?}"
+            );
+        }
+        // Safe POSIX class and escaped literal '[' inside charclass remain allowed
+        assert!(!is_unsafe_regex(r"^[[:digit:]]+\s+[a\[b]+$"));
+
+        // Finding #9: Unquantified groups and \b/\B assertions preserving overlap state
+        for pat in [
+            r"(\w+)(\w+)(\w+)(\w+)(\w+)!$",
+            r"([a-z]+)([a-z]+)!$",
+            r"[a-z]+([a-z]+)!$",
+            r"([a-z]+)[a-z]+!$",
+            r"((?:[a-z]+))(?:[a-z]+)!$",
+            r"\w+\B\w+\B\w+\B\w+\B\w+!$",
+            r"[a-z]+\B[a-z]+!",
+            r"[\w ]+\b[\w ]+\b[\w ]+\b[\w ]+!",
+            r"(foo|[a-z]+)[a-z]+!$",
+            r"[a-z]+(foo|[a-z]+)!$",
+        ] {
+            assert!(
+                is_unsafe_regex(pat),
+                "Finding #9 group/boundary bypass must be rejected: {pat:?}"
+            );
+        }
+        // Safe unquantified groups with disjoint/separated atoms remain allowed
+        assert!(!is_unsafe_regex(r"^([a-z]+)-([a-z]+)$"));
+        assert!(!is_unsafe_regex(r"^\b(\d+)\s+([a-z]+)\b$"));
+        assert!(!is_unsafe_regex(r"^(?<head>\d+)\s+(?<tail>[a-z]+)$"));
+
+        // Finding #10: Bounded {0,10}/{1,10} chains, (?#...) comments, \g{...}/\k{...} backrefs
+        let bounded_a = format!("{}!$", "a{0,10}".repeat(9));
+        let bounded_dot = format!("{}!$", ".{0,10}".repeat(9));
+        for pat in [
+            bounded_a.as_str(),
+            bounded_dot.as_str(),
+            r"a{1,10}a{1,10}!$",
+            r".{1,10}x.{1,10}",
+            r"(a+)(?#x)+$",
+            r"(a)\g{1}",
+            r"(?P<x>a)\k{x}",
+            r"(a)\g'1'",
+            r"(a)\g-1",
+            r"(a)\g1",
+        ] {
+            assert!(
+                is_unsafe_regex(pat),
+                "Finding #10 bounded/comment/backref bypass must be rejected: {pat:?}"
+            );
+        }
+
+        // Finding #11: Control-escape + literal false positives must NOT be rejected
+        for safe in [
+            r"\t+t+",
+            r"\n+n+",
+            r"\r+r+",
+            r"\f+f+",
+            r"\v+v+",
+            r"(?i)\n+N+",
+            r"(?i)\t+T+",
+        ] {
+            assert!(
+                !is_unsafe_regex(safe),
+                "Finding #11 safe disjoint control-escape pattern falsely rejected: {safe:?}"
+            );
+        }
+        // True control-escape self-overlaps MUST still be rejected
+        assert!(is_unsafe_regex(r"\n+\n+"));
+        assert!(is_unsafe_regex(r"\t+\t+"));
     }
 }

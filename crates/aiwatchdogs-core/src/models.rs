@@ -36,7 +36,7 @@ pub const AUDIT_CONTEXT_FIELDS: &[&str] = &[
 /// Clamp a float to `>= 0.0` and finite (`NaN`, `inf`, `-inf`, and negative values become `0.0`).
 #[inline]
 pub fn clamp_nonneg_finite(value: f64) -> f64 {
-    if value.is_finite() && value >= 0.0 {
+    if value.is_finite() && value > 0.0 {
         value
     } else {
         0.0
@@ -586,6 +586,27 @@ mod tests {
         lead.monetary_exposure_inr = f64::INFINITY;
         lead.sanitize();
         assert_eq!(lead.monetary_exposure_inr, 0.0);
+
+        // Negative zero (-0.0) must normalize to positive +0.0 (never serialize as -0.0)
+        let clamped_neg_zero = clamp_nonneg_finite(-0.0);
+        assert_eq!(clamped_neg_zero, 0.0);
+        assert!(!clamped_neg_zero.is_sign_negative());
+        let neg_zero_lead: AuditLead = serde_json::from_value(serde_json::json!({
+            "title": "Sample Lead",
+            "summary": "Neutral observation.",
+            "methodology_code": "P1",
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "monetary_exposure_inr": -0.0,
+            "severity": "low",
+            "rule_triggered": "P1-RE-VS-BE>10%"
+        }))
+        .expect("deserializes -0.0");
+        assert!(!neg_zero_lead.monetary_exposure_inr.is_sign_negative());
+        assert!(!serde_json::to_string(&neg_zero_lead)
+            .expect("serialize")
+            .contains("-0.0"));
     }
 
     #[test]

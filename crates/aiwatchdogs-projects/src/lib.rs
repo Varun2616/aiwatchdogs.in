@@ -944,7 +944,7 @@ mod tests {
     fn m3_checked_in_manifests_and_coverage_parity() {
         let pdir = repo_projects_dir();
 
-        // F002 / F042: auditing-government-exams
+        // F002 / F042 / Audit #16 & #17: auditing-government-exams
         let p9: Value = serde_json::from_str(
             &fs::read_to_string(pdir.join("auditing-government-exams.json")).expect("read P9"),
         )
@@ -954,18 +954,57 @@ mod tests {
                 .expect("read P9 cov"),
         )
         .expect("parse P9 cov");
+        let p9_docs = fs::read_to_string(pdir.join("auditing-government-exams/documents.csv"))
+            .expect("read P9 documents.csv");
         let p9_tasks = p9["tasks"].as_array().expect("P9 tasks");
-        assert_eq!(p9_tasks.len(), 886);
-        assert_eq!(p9_cov["total_tasks"].as_u64(), Some(886));
+        assert_eq!(p9_tasks.len(), 885);
+        assert_eq!(p9_cov["total_tasks"].as_u64(), Some(885));
         assert_eq!(
             p9_cov["headline_counts"]["not_flawless_count"].as_u64(),
-            Some(624)
+            Some(623)
         );
         assert_eq!(
             p9_cov["headline_counts"]["flawless_count"].as_u64(),
             Some(262)
         );
+        assert_eq!(p9_cov["unique_documents_count"].as_u64(), Some(852));
+        assert_eq!(p9_cov["documents_count"].as_u64(), Some(852));
+        assert_eq!(p9_cov["unique_authorities_covered"].as_u64(), Some(134));
+        // Deduplicated documents.csv: 852 unique SHA-256 rows (plus 1 header row).
+        let p9_doc_lines: Vec<&str> = p9_docs.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(p9_doc_lines.len(), 853);
+        let mut p9_doc_shas: HashSet<String> = HashSet::new();
+        for line in &p9_doc_lines[1..] {
+            let sha = line.split(',').nth(6).unwrap_or("");
+            assert!(
+                p9_doc_shas.insert(sha.to_string()),
+                "Duplicate SHA-256 in P9 documents.csv: {sha}"
+            );
+        }
+        assert_eq!(p9_doc_shas.len(), 852);
+        let forbidden_split_auth_keys = [
+            "staff-selection-commission-ssc",
+            "ssc-india",
+            "national-testing-agency-nta",
+            "nta-india",
+            "union-public-service-commission-upsc",
+            "upsc-india",
+            "cbse-india",
+            "institute-of-banking-personnel-selection-ibps",
+        ];
         for t in p9_tasks {
+            assert_ne!(
+                t["id"].as_str(),
+                Some("p9-state-assam-csir-net-dec-2024-guwahati-assam-0561"),
+                "Duplicate Assam CSIR-NET task 0561 must be removed"
+            );
+            let akey = t["payload"]["context"]["auditing_government_exams"]["authority_key"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                !forbidden_split_auth_keys.contains(&akey),
+                "Unnormalized split authority_key in P9: {akey}"
+            );
             let u = t["payload"]["retrieval_url"].as_str().unwrap_or("");
             assert!(
                 !u.contains("AS207_6AIbm6.pdf")
@@ -974,6 +1013,32 @@ mod tests {
                 "Excluded non-disruption URL still in P9: {u}"
             );
         }
+
+        // Audit #18(a)-(b): one-road-two-bills coverage & documents.csv parity
+        let or1_cov: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("one-road-two-bills/coverage.json"))
+                .expect("read OR1 cov"),
+        )
+        .expect("parse OR1 cov");
+        let or1_sum = or1_cov["reports_used"].as_u64().unwrap_or(0)
+            + or1_cov["reports_skipped_no_pdf"].as_u64().unwrap_or(0)
+            + or1_cov["reports_excluded_state_mistag"]
+                .as_u64()
+                .unwrap_or(0)
+            + or1_cov["reports_unreadable_or_dup"].as_u64().unwrap_or(0)
+            + or1_cov["reports_skipped_hindi_dup"].as_u64().unwrap_or(0);
+        assert_eq!(or1_cov["reports_discovered"].as_u64(), Some(or1_sum));
+        let or1_docs = fs::read_to_string(pdir.join("one-road-two-bills/documents.csv"))
+            .expect("read OR1 docs");
+        let row_121970 = or1_docs
+            .lines()
+            .find(|l| l.starts_with("121970,"))
+            .expect("cag_id=121970 row");
+        assert!(
+            row_121970.contains(",2025-04-01,"),
+            "cag_id=121970 must have corrected 2025-04-01 tabled_date: {row_121970}"
+        );
+        assert!(!row_121970.contains(",2001-04-25,"));
 
         // F005 / F009 / F015: innocent-but-locked-up
         let p10: Value = serde_json::from_str(
@@ -1024,6 +1089,10 @@ mod tests {
         assert!(r235_checked);
         assert_eq!(rel_true, 429);
         assert_eq!(p10_cov["verified_release_tasks"].as_u64(), Some(429));
+        assert_eq!(
+            p10_cov["institutional_compliance_records"].as_u64(),
+            Some(248)
+        );
         assert_eq!(p10_cov["full_4_stage_tasks"].as_u64(), Some(13));
         assert_eq!(
             p10_cov["by_chain_status"]["partial_3_stage"].as_u64(),
@@ -1349,5 +1418,613 @@ mod tests {
             u1.stage, None,
             "M6 task must not emit invalid stage: Some(\"M6\")"
         );
+    }
+
+    #[test]
+    fn audit_schema_findings_1_to_6_and_15_regressions() {
+        // Finding #1: Top-level payload forbidden keys & unvalidated ref alias containers rejected
+        for (key, val) in [
+            (
+                "secondary_dataset_url",
+                json!("https://raw.githubusercontent.com/org/repo/main/evil.csv"),
+            ),
+            ("secondary_sha256", json!(SHA_B)),
+            ("allow_local_files", json!(true)),
+            ("url", json!("http://169.254.169.254/latest/meta-data/")),
+            ("file_path", json!("/etc/passwd")),
+            ("dataset_path", json!("/etc/passwd")),
+            ("artifact_path", json!("/etc/passwd")),
+            ("path", json!("/etc/passwd")),
+            ("canonical_url", json!("http://127.0.0.1/secret")),
+            ("source_ref", json!("file:///etc/passwd")),
+            (
+                "provenance",
+                json!({"secondary_url": "http://169.254.169.254/"}),
+            ),
+            ("artifact", json!({"url": "http://169.254.169.254/"})),
+        ] {
+            let mut p = make_valid_project("f01-payload-alias", "M5", "active");
+            p["tasks"][0]["payload"][key] = val;
+            let errs = validate_project(&p, Some("f01-payload-alias"));
+            assert!(
+                errs.iter().any(|e| e.contains(key)),
+                "Finding #1 must reject top-level payload.{key}, got {errs:?}"
+            );
+        }
+        // Also reject unvalidated ref alias keys inside payload.context
+        for ctx_key in [
+            "file_path",
+            "dataset_path",
+            "path",
+            "canonical_url",
+            "source_ref",
+        ] {
+            let mut p = make_valid_project("f01-ctx-alias", "M5", "active");
+            p["tasks"][0]["payload"]["context"] = json!({ ctx_key: "/etc/passwd" });
+            let errs = validate_project(&p, Some("f01-ctx-alias"));
+            assert!(
+                errs.iter().any(|e| e.contains(ctx_key)),
+                "Finding #1 must reject context.{ctx_key}, got {errs:?}"
+            );
+        }
+
+        // Finding #2: S1 discovery.allowed_domains rejects bare TLDs, IPs, internal/public suffixes, bare GitHub
+        let make_s1_project = |domains: Value| -> Value {
+            let mut p = make_valid_project("f02-s1-domains", "S1", "active");
+            p["tasks"][0]["payload"] = json!({
+                "official_publisher": "Ministry of Finance",
+                "source_landing_page": "https://www.indiabudget.gov.in/",
+                "context": {
+                    "discovery": {
+                        "audit_question": "Verify Union Budget public disclosures for FY 2025-26.",
+                        "seed_urls": ["https://www.indiabudget.gov.in/"],
+                        "allowed_domains": domains
+                    }
+                }
+            });
+            p
+        };
+        for bad_dom in [
+            "com",
+            "org",
+            "in",
+            "localhost",
+            "169.254.169.254",
+            "127.0.0.1",
+            "::1",
+            "foo.local",
+            "meta.internal",
+            "gov.in",
+            "co.in",
+            "cloudfront.net",
+            "github.com",
+            "raw.githubusercontent.com",
+            "https://cag.gov.in",
+            "cag.gov.in:443",
+            "cag.gov.in/path",
+            "github.com/only-owner",
+        ] {
+            let p = make_s1_project(json!([bad_dom]));
+            let errs = validate_project(&p, Some("f02-s1-domains"));
+            assert!(
+                errs.iter().any(|e| e.contains("allowed_domains")),
+                "Finding #2 must reject S1 allowed_domains entry {bad_dom:?}, got {errs:?}"
+            );
+        }
+        let p_s1_ok = make_s1_project(json!([
+            "cag.gov.in",
+            "cityfinance.in",
+            "d1iqs11s118g8j.cloudfront.net",
+            "github.com/aiwatchdogsindia/aiwatchdogs.in",
+            "raw.githubusercontent.com/aiwatchdogsindia/aiwatchdogs.in"
+        ]));
+        assert_eq!(
+            validate_project(&p_s1_ok, Some("f02-s1-domains")),
+            Vec::<String>::new()
+        );
+
+        // Finding #3: validate_github_immutability blocks api.github.com, gist short raw/download/archive, and unparseable URLs
+        for bad_gh in [
+            "https://api.github.com/repos/org/repo/tarball/main",
+            "https://api.github.com/repos/org/repo/zipball/main",
+            "https://api.github.com/repos/org/repo/contents/data.csv",
+            "https://api.github.com/gists/deadbeef1234",
+            "https://gist.github.com/deadbeef1234/raw",
+            "https://gist.github.com/deadbeef1234/raw/data.csv",
+            "https://gist.github.com/alice/deadbeef1234/download",
+            "https://gist.github.com/alice/deadbeef1234/archive/HEAD.zip",
+            "not a valid url",
+            "",
+        ] {
+            assert!(
+                validate_github_immutability(bad_gh).is_some(),
+                "Finding #3 must reject {bad_gh:?}"
+            );
+        }
+        assert!(validate_github_immutability(&format!(
+            "https://gist.github.com/deadbeef1234/raw/{COMMIT_40}/data.csv"
+        ))
+        .is_none());
+        assert!(validate_github_immutability(&format!(
+            "https://gist.github.com/alice/deadbeef1234/raw/{COMMIT_40}/data.csv"
+        ))
+        .is_none());
+
+        // Finding #4: S1/X1 tasks setting payload.retrieval_url or context.retrieval_url must require expected_sha256
+        let mut s1_unpinned = make_s1_project(json!(["cag.gov.in"]));
+        s1_unpinned["tasks"][0]["payload"]["retrieval_url"] = json!(format!(
+            "https://raw.githubusercontent.com/org/repo/{COMMIT_40}/a.csv"
+        ));
+        let errs_s1_u = validate_project(&s1_unpinned, Some("f02-s1-domains"));
+        assert!(
+            errs_s1_u.iter().any(|e| e.contains("expected_sha256")),
+            "Finding #4 must require expected_sha256 for S1 with payload.retrieval_url: {errs_s1_u:?}"
+        );
+        s1_unpinned["tasks"][0]["payload"]["expected_sha256"] = json!(SHA_A);
+        assert_eq!(
+            validate_project(&s1_unpinned, Some("f02-s1-domains")),
+            Vec::<String>::new()
+        );
+
+        let mut x1_ctx_unpinned = make_valid_project("f04-x1-ctx", "X1", "active");
+        x1_ctx_unpinned["tasks"][0]["payload"] = json!({
+            "official_publisher": "Ministry of Finance",
+            "source_landing_page": "https://www.indiabudget.gov.in/",
+            "context": {
+                "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/a.csv"),
+                "cross_check": { "audit_question": "Cross check budget tables." }
+            }
+        });
+        let errs_x1 = validate_project(&x1_ctx_unpinned, Some("f04-x1-ctx"));
+        assert!(
+            errs_x1.iter().any(|e| e.contains("expected_sha256")),
+            "Finding #4 must require expected_sha256 for X1 with context.retrieval_url: {errs_x1:?}"
+        );
+
+        // Finding #5: Person-anchored PII in object keys; BNS Sec 356 in object keys, dataset_key, and extra fields
+        let mut p_pii_key = make_valid_project("f05-pii-key", "M5", "active");
+        p_pii_key["tasks"][0]["payload"]["context"] =
+            json!({ "Akram S/o Maskeen Ali R/o Jojran Talab": "ok" });
+        assert!(
+            validate_project(&p_pii_key, Some("f05-pii-key"))
+                .iter()
+                .any(|e| e.contains("Remove personal data")),
+            "Finding #5 must reject person-anchored PII in object keys"
+        );
+
+        let mut p_bns_key = make_valid_project("f05-bns-key", "M5", "active");
+        p_bns_key["tasks"][0]["payload"]["context"] = json!({ "corrupt_fraud_scam": "ok" });
+        assert!(
+            validate_project(&p_bns_key, Some("f05-bns-key"))
+                .iter()
+                .any(|e| e.contains("accusatory term")),
+            "Finding #5 must reject accusatory terms in context keys"
+        );
+
+        let mut p_bns_ds = make_valid_project("f05-bns-ds", "M5", "active");
+        p_bns_ds["tasks"][0]["dataset_key"] = json!("corrupt-fraud-scam");
+        assert!(
+            validate_project(&p_bns_ds, Some("f05-bns-ds"))
+                .iter()
+                .any(|e| e.contains("dataset_key") && e.contains("accusatory term")),
+            "Finding #5 must reject accusatory terms in dataset_key"
+        );
+
+        let mut p_bns_extra = make_valid_project("f05-bns-extra", "M5", "active");
+        p_bns_extra["tasks"][0]["payload"]["notes"] = json!("guilty of bribery");
+        assert!(
+            validate_project(&p_bns_extra, Some("f05-bns-extra"))
+                .iter()
+                .any(|e| e.contains("payload.notes") && e.contains("accusatory term")),
+            "Finding #5 must reject accusatory terms in extra payload fields"
+        );
+
+        let mut p_bns_top = make_valid_project("f05-bns-top", "M5", "active");
+        p_bns_top["editorial_notes"] = json!("proof of embezzlement");
+        assert!(
+            validate_project(&p_bns_top, Some("f05-bns-top"))
+                .iter()
+                .any(|e| e.contains("editorial_notes") && e.contains("accusatory term")),
+            "Finding #5 must reject accusatory terms in extra top-level fields"
+        );
+
+        // Finding #6: Cross-engine validation gaps & bounds
+        // (a) & (c) P7 calendar date, task ID mode/year parity, and duplicate case_key
+        let make_p7 = || -> Value {
+            let mut p = make_valid_project("f06-p7-check", "P7", "active");
+            p["tasks"][0]["id"] = json!("p7-sb-2025-00001");
+            p["tasks"][0]["financial_quantity_type"] = json!("awarded_contract_values");
+            p["tasks"][0]["payload"]["context"] = json!({
+                "as_of_date": "2026-02-28",
+                "only_one_bid": {
+                    "case_key": "case-one",
+                    "audit_mode": "single_bidder",
+                    "portal": "CPPP",
+                    "portal_key": "cppp",
+                    "jurisdiction": "Union of India",
+                    "jurisdiction_level": "central",
+                    "authority": "NHAI",
+                    "authority_key": "nhai",
+                    "year": 2025,
+                    "fiscal_year": "2025-26",
+                    "record_selector": {
+                        "match_field": "tender_id",
+                        "match_value": "T-1"
+                    }
+                }
+            });
+            p
+        };
+        assert_eq!(
+            validate_project(&make_p7(), Some("f06-p7-check")),
+            Vec::<String>::new()
+        );
+        let mut p7_bad_date = make_p7();
+        p7_bad_date["tasks"][0]["payload"]["context"]["as_of_date"] = json!("2026-02-31");
+        assert!(validate_project(&p7_bad_date, Some("f06-p7-check"))
+            .iter()
+            .any(|e| e.contains("as_of_date")));
+        let mut p7_bad_mode = make_p7();
+        p7_bad_mode["tasks"][0]["payload"]["context"]["only_one_bid"]["audit_mode"] =
+            json!("repeat_winner");
+        assert!(validate_project(&p7_bad_mode, Some("f06-p7-check"))
+            .iter()
+            .any(|e| e.contains("audit_mode")));
+        let mut p7_bad_year = make_p7();
+        p7_bad_year["tasks"][0]["payload"]["context"]["only_one_bid"]["year"] = json!(2024);
+        assert!(validate_project(&p7_bad_year, Some("f06-p7-check"))
+            .iter()
+            .any(|e| e.contains("year")));
+        let mut p7_dup = make_p7();
+        let mut t2 = p7_dup["tasks"][0].clone();
+        t2["id"] = json!("p7-sb-2025-00002");
+        p7_dup["tasks"].as_array_mut().unwrap().push(t2);
+        assert!(validate_project(&p7_dup, Some("f06-p7-check"))
+            .iter()
+            .any(|e| e.contains("case_key") && e.contains("used twice")));
+
+        // (b) P6 secondary_role requires payload.secondary_url + duplicate assurance_key
+        let mut p6 = make_valid_project("f06-p6-check", "P6", "active");
+        p6["tasks"][0]["financial_quantity_type"] = json!("parliamentary_assurances");
+        p6["tasks"][0]["payload"]["context"] = json!({
+            "parliaments_to_do_list": {
+                "assurance_key": "ls-18-0001",
+                "house": "Lok Sabha",
+                "house_code": "LS",
+                "session": "Monsoon 2025",
+                "assurance_ref": "USQ 101",
+                "ministry": "Ministry of Finance",
+                "ministry_key": "ministry-of-finance",
+                "recorded_status": "pending",
+                "secondary_role": "question_pdf"
+            }
+        });
+        assert!(validate_project(&p6, Some("f06-p6-check"))
+            .iter()
+            .any(|e| e.contains("secondary_url is required")));
+
+        // (c) P1 duplicate budget_lines[*].key
+        let mut p1_dup = make_valid_project("f06-p1-dup", "P1", "active");
+        p1_dup["tasks"][0]["payload"]["context"] = json!({
+            "budget_lines": [
+                {"key": "dup-line", "parts": [{"pattern": r"^2055\s+\d"}]},
+                {"key": "dup-line", "parts": [{"pattern": r"^4055\s+\d"}]}
+            ]
+        });
+        assert!(validate_project(&p1_dup, Some("f06-p1-dup"))
+            .iter()
+            .any(|e| e.contains("dup-line") && e.contains("used twice")));
+
+        // (d) P10 release_verified vs stage_4_release_verified and release_date
+        let mut p10 = make_valid_project("f06-p10-rel", "P10", "active");
+        p10["tasks"][0]["id"] = json!("p10-court-2025-test-case-0001");
+        p10["tasks"][0]["financial_quantity_type"] = json!("custody_overrun_and_contempt");
+        p10["tasks"][0]["payload"]["context"] = json!({
+            "innocent_but_locked_up": {
+                "case_key": "p10-case-1",
+                "year": 2025,
+                "portal_category": "court_portal",
+                "court_tier": "high_court",
+                "jurisdiction_level": "state",
+                "jurisdiction": "State:Karnataka",
+                "state_ut": "Karnataka",
+                "authority": "High Court of Karnataka",
+                "authority_key": "karnataka-hc",
+                "document_ref": "WP 100/2025",
+                "document_date": "2025-05-01",
+                "case_title": "Test Custody Compliance Review",
+                "overrun_mechanism": "post_acquittal_contempt_overrun",
+                "acquittal_order_type": "acquittal",
+                "acquittal_court": "High Court of Karnataka",
+                "acquittal_case_number": "WP 100/2025",
+                "acquittal_quote": "Directed to release forthwith.",
+                "prison_name": "Central Prison Bengaluru",
+                "custody_authority": "Karnataka Prisons",
+                "non_release_reason": "Warrant transmission delay.",
+                "overrun_window": "5 days",
+                "judicial_direction_summary": "Directed immediate release.",
+                "outcome_summary": "Released after verification.",
+                "is_anchor_case": false,
+                "stage_1_acquittal_verified": true,
+                "stage_2_continued_detention_verified": true,
+                "stage_3_contempt_verified": false,
+                "stage_4_release_verified": true,
+                "release_verified": false,
+                "release_date": "2025-05-10",
+                "custody_order_evidence_tokens": ["acquitted", "release forthwith"],
+                "contempt_or_outcome_evidence_tokens": ["Central Prison", "release warrant"]
+            }
+        });
+        let p10_errs = validate_project(&p10, Some("f06-p10-rel"));
+        assert!(
+            p10_errs
+                .iter()
+                .any(|e| e.contains("must match stage_4_release_verified")),
+            "{p10_errs:?}"
+        );
+        assert!(
+            p10_errs
+                .iter()
+                .any(|e| e.contains("release_verified must be true when release_date is set")),
+            "{p10_errs:?}"
+        );
+
+        // (e) Length caps on task title/instructions/dataset_key, source name, official_publisher
+        let mut p_len = make_valid_project("f06-len-caps", "M5", "active");
+        p_len["tasks"][0]["title"] = json!("a".repeat(301));
+        p_len["tasks"][0]["instructions"] = json!("b".repeat(2001));
+        p_len["tasks"][0]["dataset_key"] = json!("c".repeat(121));
+        p_len["sources"][0]["name"] = json!("d".repeat(201));
+        p_len["tasks"][0]["payload"]["official_publisher"] = json!("e".repeat(201));
+        let len_errs = validate_project(&p_len, Some("f06-len-caps"));
+        assert!(len_errs.iter().any(|e| e.contains("tasks[0].title")));
+        assert!(len_errs.iter().any(|e| e.contains("tasks[0].instructions")));
+        assert!(len_errs.iter().any(|e| e.contains("tasks[0].dataset_key")));
+        assert!(len_errs.iter().any(|e| e.contains("sources[0]")));
+        assert!(len_errs.iter().any(|e| e.contains("official_publisher")));
+
+        // (f) formerly: invalid entry must NOT emit spurious duplicate-slug error
+        let mut p_form = make_valid_project("f06-formerly", "M5", "active");
+        p_form["formerly"] = json!(["BAD SLUG"]);
+        let form_errs = validate_project(&p_form, Some("f06-formerly"));
+        assert!(form_errs.iter().any(|e| e.contains("must be slugs")));
+        assert!(
+            !form_errs.iter().any(|e| e.contains("same slug twice")),
+            "Spurious duplicate error emitted for invalid formerly entry: {form_errs:?}"
+        );
+        p_form["formerly"] = json!(["old-slug-one", "old-slug-one"]);
+        let form_dup_errs = validate_project(&p_form, Some("f06-formerly"));
+        assert!(form_dup_errs.iter().any(|e| e.contains("same slug twice")));
+
+        // Finding #15: 1- and 2-char slugs rejected; 3-char slugs pass validate_project & export_csc_manifest
+        for short_slug in ["a", "p1", "ub"] {
+            assert!(!SLUG_RE.is_match(short_slug));
+            let p_short = make_valid_project(short_slug, "M5", "active");
+            assert!(
+                validate_project(&p_short, Some(short_slug))
+                    .iter()
+                    .any(|e| e.contains("'slug'")),
+                "Finding #15 must reject short slug {short_slug:?}"
+            );
+        }
+        for min_slug in ["abc", "a-b"] {
+            let p_min = make_valid_project(min_slug, "M5", "active");
+            assert_eq!(
+                validate_project(&p_min, Some(min_slug)),
+                Vec::<String>::new()
+            );
+            let pf = ProjectFile {
+                path: PathBuf::from(format!("{min_slug}.json")),
+                data: p_min,
+                errors: Vec::new(),
+            };
+            let exported = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
+                .expect("3-char valid slug must export cleanly to CSC");
+            assert_eq!(exported.slug, min_slug);
+        }
+    }
+
+    #[test]
+    fn audit_catalog_findings_12_to_14_regressions() {
+        // Finding #12: protocol-relative // SSRF stripping, deep nested sanitization,
+        // trailing-dot localhost origin_host, and secondary_url precedence over secondary_dataset_url.
+        let mut p = make_valid_project("f12-csc-deep", "S1", "active");
+        p["tasks"][0]["payload"] = json!({
+            "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/main.csv"),
+            "expected_sha256": SHA_A,
+            "secondary_dataset_url": "http://169.254.169.254/latest/meta-data/",
+            "secondary_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/sec.csv"),
+            "secondary_expected_sha256": SHA_B,
+            "fallback_urls": [
+                "//169.254.169.254/latest/meta-data/",
+                "/\\169.254.169.254/bypass",
+                "https://data.gov.in/safe.csv"
+            ],
+            "provenance": {
+                "secondary_url": "http://169.254.169.254/prov"
+            },
+            "official_publisher": "Ministry of Finance",
+            "source_landing_page": "https://www.indiabudget.gov.in/",
+            "context": {
+                "discovery": {
+                    "seed_urls": [
+                        "http://169.254.169.254/",
+                        "//169.254.169.254/proto-rel",
+                        "https://cag.gov.in/reports"
+                    ]
+                },
+                "budget_lines": [
+                    {
+                        "key": "l1",
+                        "references": {
+                            "r1": { "source_url": "http://127.0.0.1/private" }
+                        }
+                    }
+                ],
+                "parliaments_to_do_list": {
+                    "portal_url": "http://169.254.169.254/portal"
+                },
+                "only_one_bid": {
+                    "record_selector": {
+                        "record_url": "//169.254.169.254/rec"
+                    }
+                }
+            }
+        });
+        let pf = ProjectFile {
+            path: PathBuf::from("f12-csc-deep.json"),
+            data: p,
+            errors: Vec::new(),
+        };
+        let exported = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50).expect("export");
+        let u0 = &exported.units[0];
+        // Safe secondary_url must NOT be shadowed by unsafe secondary_dataset_url
+        assert!(
+            u0.inputs.iter().any(|i| i.name == "secondary-source"
+                && i.url.as_deref().is_some_and(|u| u.ends_with("/sec.csv"))),
+            "Valid secondary_url must not be shadowed by unsafe secondary_dataset_url: {:?}",
+            u0.inputs
+        );
+        // Protocol-relative // and /\ URLs must be stripped from fallback_urls
+        assert_eq!(
+            u0.payload["fallback_urls"],
+            json!(["https://data.gov.in/safe.csv"])
+        );
+        // Nested URLs across context.* and provenance.* must be stripped
+        assert_eq!(
+            u0.payload["context"]["discovery"]["seed_urls"],
+            json!(["https://cag.gov.in/reports"])
+        );
+        assert!(u0.payload["context"]["budget_lines"][0]["references"]["r1"]
+            .get("source_url")
+            .is_none());
+        assert!(u0.payload["context"]["parliaments_to_do_list"]
+            .get("portal_url")
+            .is_none());
+        assert!(u0.payload["context"]["only_one_bid"]["record_selector"]
+            .get("record_url")
+            .is_none());
+        assert!(u0.payload["provenance"].get("secondary_url").is_none());
+        assert!(u0.payload.get("secondary_dataset_url").is_none());
+
+        // Protocol-relative // in retrieval_url must be dropped from inputs (never mangled with origin)
+        let mut p_proto = make_valid_project("f12-proto-rel", "M5", "active");
+        p_proto["tasks"][0]["payload"]["retrieval_url"] = json!("//169.254.169.254/evil.csv");
+        let pf_proto = ProjectFile {
+            path: PathBuf::from("f12-proto-rel.json"),
+            data: p_proto,
+            errors: Vec::new(),
+        };
+        let exp_proto =
+            export_csc_manifest(&pf_proto, "https://aiwatchdogs.in", 50).expect("export proto");
+        assert!(exp_proto.units[0].inputs.is_empty());
+        assert!(exp_proto.units[0].payload.get("retrieval_url").is_none());
+
+        // Trailing-dot dev origin_host (`http://localhost.:8000`) preserves dev relative input
+        let mut p_dev = make_valid_project("f12-dev-dot", "M5", "active");
+        p_dev["tasks"][0]["payload"]["retrieval_url"] = json!("/static/dev-sample.csv");
+        let pf_dev = ProjectFile {
+            path: PathBuf::from("f12-dev-dot.json"),
+            data: p_dev,
+            errors: Vec::new(),
+        };
+        let exp_dev =
+            export_csc_manifest(&pf_dev, "http://localhost.:8000", 50).expect("export dev");
+        assert_eq!(exp_dev.units[0].inputs.len(), 1);
+        assert_eq!(
+            exp_dev.units[0].inputs[0].url.as_deref(),
+            Some("http://localhost.:8000/static/dev-sample.csv")
+        );
+
+        // Finding #13: read_header_file & list_project_headers validate header fields & strip collisions
+        let tmp = TempDir::new().expect("tmp13");
+        let pdir = tmp.path();
+
+        let mut good_a = make_valid_project("valid-alpha", "M5", "active");
+        good_a["project_code"] = json!("P50");
+        good_a["formerly"] = json!(["old-alpha", "shared-former"]);
+
+        let mut good_b = make_valid_project("valid-beta", "M5", "paused");
+        good_b["project_code"] = json!("P50"); // duplicate project_code with valid-alpha
+        good_b["formerly"] = json!(["valid-alpha", "shared-former", "unique-beta-old"]); // hijacks valid-alpha + dup shared-former
+
+        // Invalid headers that MUST be rejected outright:
+        let mut bad_code = make_valid_project("bad-code", "M5", "active");
+        bad_code["project_code"] = json!("BAD\nCODE");
+        let mut bad_status = make_valid_project("bad-status", "M5", "completed");
+        bad_status["status"] = json!("completed");
+        let mut empty_active = make_valid_project("empty-active", "M5", "active");
+        empty_active["tasks"] = json!([]);
+        let mut bad_prio = make_valid_project("bad-prio", "M5", "active");
+        bad_prio["priority"] = json!(99);
+        let mut self_former = make_valid_project("self-former", "M5", "active");
+        self_former["formerly"] = json!(["self-former"]);
+        let mut reserved_former = make_valid_project("reserved-former", "M5", "active");
+        reserved_former["formerly"] = json!(["single-bidder-procurement-scrutiny"]);
+
+        for (name, doc) in [
+            ("valid-alpha.json", &good_a),
+            ("valid-beta.json", &good_b),
+            ("bad-code.json", &bad_code),
+            ("bad-status.json", &bad_status),
+            ("empty-active.json", &empty_active),
+            ("bad-prio.json", &bad_prio),
+            ("self-former.json", &self_former),
+            ("reserved-former.json", &reserved_former),
+        ] {
+            fs::write(pdir.join(name), doc.to_string()).unwrap();
+        }
+
+        let headers = list_project_headers(pdir);
+        let h_slugs: Vec<&str> = headers.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(h_slugs, vec!["valid-alpha", "valid-beta"]);
+        // Duplicate P50 must be cleared on both; hijacking/duplicate formerly aliases stripped
+        let ha = headers.iter().find(|h| h.slug == "valid-alpha").unwrap();
+        let hb = headers.iter().find(|h| h.slug == "valid-beta").unwrap();
+        assert_eq!(ha.project_code, None);
+        assert_eq!(hb.project_code, None);
+        assert_eq!(ha.formerly, vec!["old-alpha"]);
+        assert_eq!(hb.formerly, vec!["unique-beta-old"]);
+
+        let active_only = list_active_project_headers(pdir);
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|h| h.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["valid-alpha"]
+        );
+
+        // Finding #14: try_files_fingerprint isolates an oversized (> 64 MiB) manifest instead of aborting
+        let tmp14 = TempDir::new().expect("tmp14");
+        fs::write(
+            tmp14.path().join("normal-proj.json"),
+            make_valid_project("normal-proj", "M5", "active").to_string(),
+        )
+        .unwrap();
+        let big_path = tmp14.path().join("oversized-proj.json");
+        let big_file = fs::File::create(&big_path).unwrap();
+        big_file.set_len(65 * 1024 * 1024).unwrap();
+        drop(big_file);
+
+        let fp1 = try_files_fingerprint(tmp14.path())
+            .expect("try_files_fingerprint must isolate oversized file instead of failing");
+        let fp2 = try_files_fingerprint(tmp14.path()).expect("deterministic second fingerprint");
+        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1, fp2);
+
+        // Changing oversized file size changes the sentinel fingerprint
+        let big_file2 = fs::OpenOptions::new().write(true).open(&big_path).unwrap();
+        big_file2.set_len(66 * 1024 * 1024).unwrap();
+        drop(big_file2);
+        let fp3 = try_files_fingerprint(tmp14.path()).expect("updated fingerprint");
+        assert_ne!(fp1, fp3);
+
+        // And try_load_projects isolates oversized-proj.json into invalid while loading normal-proj.json
+        let loaded14 = try_load_projects(tmp14.path()).expect("try_load_projects");
+        assert_eq!(loaded14.valid.len(), 1);
+        assert_eq!(loaded14.valid[0].slug(), "normal-proj");
+        assert_eq!(loaded14.invalid.len(), 1);
+        assert_eq!(loaded14.invalid[0].filename, "oversized-proj.json");
     }
 }

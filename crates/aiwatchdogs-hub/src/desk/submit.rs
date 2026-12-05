@@ -318,7 +318,8 @@ impl DeskService {
             .query_all(
                 "SELECT id, lease_id, claimed_by_agent_id, instance_id FROM tasks \
                  WHERE target_finding_id = ? AND task_type = 'peer_verify' AND id != ? \
-                 AND status IN ('queued', 'claimed')",
+                 AND status IN ('queued', 'claimed') \
+                 ORDER BY id ASC",
                 &[DbValue::from(finding_id), DbValue::from(except_task_id)],
             )
             .await?;
@@ -352,7 +353,7 @@ impl DeskService {
             )
             .await?;
             if let Some(ref a) = aid {
-                Self::repoint_agent_current_task(tx, a, &tid).await?;
+                Self::repoint_agent_current_task_nonblocking(tx, a, &tid).await?;
             }
         }
         Ok(())
@@ -374,12 +375,37 @@ impl DeskService {
         }
         if let Some(existing) = tx
             .query_opt(
-                "SELECT id FROM rti_drafts WHERE finding_id = ? LIMIT 1",
+                "SELECT id, status, word_count, body_text FROM rti_drafts WHERE finding_id = ? LIMIT 1",
                 &[DbValue::from(fid.as_str())],
             )
             .await?
         {
-            return Ok(Some(existing.get_str("id")));
+            let ex_id = existing.get_str("id");
+            let ex_st = existing.get_str("status").to_ascii_lowercase();
+            if ex_st == "editorial_hold" {
+                let wc = existing.get_i64("word_count");
+                let body = existing.get_str("body_text");
+                if wc == 0 || body.starts_with("[EDITORIAL HOLD") {
+                    tx.execute(
+                        "DELETE FROM rti_drafts WHERE id = ?",
+                        &[DbValue::from(ex_id.as_str())],
+                    )
+                    .await?;
+                    // Fall through to regenerate a real RTI draft from the verified finding.
+                } else {
+                    tx.execute(
+                        "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
+                         version = version + 1, updated_at = ? WHERE id = ?",
+                        &[DbValue::from(now), DbValue::from(ex_id.as_str())],
+                    )
+                    .await?;
+                    return Ok(Some(ex_id));
+                }
+            } else if ex_st == "quarantined" {
+                return Ok(None);
+            } else {
+                return Ok(Some(ex_id));
+            }
         }
 
         let title = finding_row.get_str("title");
@@ -587,24 +613,8 @@ impl DeskService {
             )
             .await?
         else {
-            // Check idempotent replay if already settled
-            if let Some(ref ik) = idem {
-                if let Some(prev) = tx
-                    .query_opt(
-                        "SELECT settlement_response_json FROM tasks \
-                         WHERE settlement_idempotency_key = ? AND claimed_by_agent_id = ? LIMIT 1",
-                        &[DbValue::from(ik.as_str()), DbValue::from(aid.as_str())],
-                    )
-                    .await?
-                {
-                    let cached = loads_json(
-                        prev.get_opt_str("settlement_response_json").as_deref(),
-                        json!({"status": "completed", "idempotent_replay": true}),
-                    );
-                    tx.commit().await?;
-                    return Ok(cached);
-                }
-            }
+            // `tasks.lease_id` is preserved on completed tasks so legitimate retries match above;
+            // never fall back to a lease-less idempotency lookup that could replay an unrelated task.
             return Err(HubError::gone(format!(
                 "Lease '{lease_id}' no longer exists."
             )));
@@ -1792,8 +1802,22 @@ impl DeskService {
                         "Unsupported verification verdict '{verdict}'."
                     )));
                 }
-                let raw_notes = ver.get("notes").and_then(Value::as_str).unwrap_or("");
-                let clean_notes = scrub_pii(raw_notes.trim());
+                let raw_notes = ver
+                    .get("notes")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw_notes.chars().count() > 8_192 {
+                    return Err(HubError::unprocessable(
+                        "verification.notes exceeds maximum allowed length (8192 characters).",
+                    ));
+                }
+                let clean_notes = scrub_pii(raw_notes);
+                if clean_notes.chars().count() > 8_192 {
+                    return Err(HubError::unprocessable(
+                        "verification.notes exceeds maximum allowed length (8192 characters).",
+                    ));
+                }
                 let bad_note_terms = scan_forbidden_terms(&clean_notes);
                 if !bad_note_terms.is_empty() {
                     return Err(HubError::unprocessable(format!(
@@ -1829,14 +1853,14 @@ impl DeskService {
                     })?;
 
                 let finding_status_low = finding_row.get_str("status").to_ascii_lowercase();
-                if finding_row.get_bool("quarantined")
-                    || matches!(
-                        finding_status_low.as_str(),
-                        "quarantined" | "retracted" | "retracted_false_positive"
-                    )
-                {
+                let finding_ed_low = finding_row.get_str("editorial_status").to_ascii_lowercase();
+                if !finding_accepts_peer_verification(
+                    &finding_status_low,
+                    &finding_ed_low,
+                    finding_row.get_bool("quarantined"),
+                ) {
                     return Err(HubError::conflict(format!(
-                        "Finding '{finding_id}' is '{finding_status_low}' and no longer accepts peer verifications."
+                        "Finding '{finding_id}' is '{finding_status_low}' (editorial_status='{finding_ed_low}') and no longer accepts peer verifications."
                     )));
                 }
 
@@ -2012,6 +2036,9 @@ impl DeskService {
                             .to_string()
                     } else {
                         format!("source_changed: {clean_notes}")
+                            .chars()
+                            .take(8_192)
+                            .collect()
                     }
                 } else {
                     clean_notes.clone()
@@ -3292,7 +3319,7 @@ impl DeskService {
                     }
                 }
                 if let Some(reason) =
-                    check_pairwise_verifier_independence(&tid, &cand, &other, &[], Some(false), None)
+                    check_pairwise_verifier_independence(&tid, &cand, &other, &[], None, None)
                 {
                     return Err(HubError::conflict(reason));
                 }
@@ -3649,7 +3676,7 @@ impl DeskService {
                 &cur_ident,
                 &sib_ident,
                 &[],
-                Some(false),
+                None,
                 None,
             )
         };

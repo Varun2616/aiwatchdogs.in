@@ -385,10 +385,11 @@ fn text_val(value: Option<&Value>) -> String {
 
 fn days_opt(value: Option<&Value>) -> Option<i64> {
     let n = num(value)?;
-    if n <= 0.0 {
+    let rounded = n.round();
+    if !rounded.is_finite() || !(1.0..=1_000_000.0).contains(&rounded) {
         None
     } else {
-        Some(n.round() as i64)
+        Some(rounded as i64)
     }
 }
 
@@ -697,7 +698,20 @@ fn render_overrun(
         }
         heads.push(format!("{who} records {span} of extra custody{after}"));
     }
-    let headline = fit(&heads);
+    let mut headline = fit(&heads);
+    if headline.is_empty() && !court.is_empty() {
+        let mut fallback_heads = Vec::new();
+        if !comp.is_empty() {
+            fallback_heads.push(format!(
+                "Court order records {span} of extra custody{after}, {comp} compensation"
+            ));
+        }
+        fallback_heads.push(format!(
+            "Court order records {span} of extra custody{after}"
+        ));
+        fallback_heads.push(format!("Court order records {span} of extra custody"));
+        headline = fit(&fallback_heads);
+    }
 
     let doc_date = fmt_date(m.get("document_date"));
     let acq_date = fmt_date(m.get("acquittal_order_date"));
@@ -746,6 +760,9 @@ fn render_overrun(
         if char_len(&candidate) <= BRIEF_SOFT {
             brief = candidate;
         }
+    }
+    if brief.is_empty() {
+        brief = format!("A court order records {span} of extra custody{anchor}.");
     }
     (headline, brief)
 }
@@ -881,12 +898,11 @@ fn render_order(
         format!(" on {when}")
     };
 
-    let mut per_court: Vec<Vec<String>> = Vec::new();
-    for c in &courts {
+    let build_court_heads = |c: &str, state_tail: &str| -> Vec<String> {
         let mut heads = Vec::new();
         let base: Vec<String> = if !comp.is_empty() {
             vec![format!(
-                "{c} ordered {comp} compensation in a custody case{in_state}"
+                "{c} ordered {comp} compensation in a custody case{state_tail}"
             )]
         } else if order_type == "detention_quashed" && verified {
             let mut b = Vec::new();
@@ -905,7 +921,7 @@ fn render_order(
                     "{c} struck down a detention order and directed the detainee's release"
                 ));
             }
-            b.push(format!("{c} struck down a detention order{in_state}"));
+            b.push(format!("{c} struck down a detention order{state_tail}"));
             b
         } else if order_type == "detention_quashed" {
             if !prison.is_empty() {
@@ -914,7 +930,7 @@ fn render_order(
                 ));
             }
             vec![format!(
-                "{c} ruled on a challenge to a detention order{in_state}"
+                "{c} ruled on a challenge to a detention order{state_tail}"
             )]
         } else if order_type == "acquittal" {
             if !prison.is_empty() {
@@ -923,11 +939,11 @@ fn render_order(
                 ));
             }
             vec![format!(
-                "{c} order refers to an acquittal in a custody case{in_state}"
+                "{c} order refers to an acquittal in a custody case{state_tail}"
             )]
         } else if order_type == "conviction_set_aside" {
             vec![format!(
-                "{c} order on custody after a conviction was set aside{in_state}"
+                "{c} order on custody after a conviction was set aside{state_tail}"
             )]
         } else if contempt {
             if !prison.is_empty() {
@@ -936,7 +952,7 @@ fn render_order(
                 ));
             }
             vec![format!(
-                "{c} heard a contempt plea over a release order{in_state}"
+                "{c} heard a contempt plea over a release order{state_tail}"
             )]
         } else if liberty {
             if !prison.is_empty() {
@@ -945,7 +961,7 @@ fn render_order(
                 ));
             }
             vec![format!(
-                "{c} directed a person's release in a custody case{in_state}"
+                "{c} directed a person's release in a custody case{state_tail}"
             )]
         } else {
             if !prison.is_empty() {
@@ -953,13 +969,18 @@ fn render_order(
                     "{c} ruled on a bail or release plea from a prisoner at {prison}"
                 ));
             }
-            vec![format!("{c} ruled on a bail or release plea{in_state}")]
+            vec![format!("{c} ruled on a bail or release plea{state_tail}")]
         };
         for b in &base {
             heads.push(format!("{b}{on_date}"));
         }
         heads.extend(base);
-        per_court.push(heads);
+        heads
+    };
+
+    let mut per_court: Vec<Vec<String>> = Vec::new();
+    for c in &courts {
+        per_court.push(build_court_heads(c, &in_state));
     }
 
     let depth = per_court.iter().map(Vec::len).max().unwrap_or(0);
@@ -971,7 +992,14 @@ fn render_order(
             }
         }
     }
-    let headline = fit(&interleaved);
+    let mut headline = fit(&interleaved);
+    if headline.is_empty() && !court.is_empty() {
+        let mut courtless = build_court_heads("A court", &in_state);
+        if !in_state.is_empty() {
+            courtless.extend(build_court_heads("A court", ""));
+        }
+        headline = fit(&courtless);
+    }
 
     let closing = if days_opt(m.get("overrun_days")).is_some() {
         "No verified count of extra days in custody is on record."
@@ -1052,7 +1080,11 @@ pub fn render(finding: &Value) -> (String, String) {
         String::new()
     };
     let prison = clean_prison_name(&text_val(m.get("prison_name")));
-    let comp = fmt_inr(m.get("compensation_inr"));
+    let comp = if m.get("compensation_inr_verified").and_then(Value::as_bool) != Some(false) {
+        fmt_inr(m.get("compensation_inr"))
+    } else {
+        String::new()
+    };
     let stage_2_verified = m
         .get("stage_2_continued_detention_verified")
         .and_then(Value::as_bool);
@@ -1069,14 +1101,16 @@ pub fn render(finding: &Value) -> (String, String) {
     };
 
     if headline.is_empty() {
-        return (String::new(), String::new());
+        headline = "Court order on custody and release".to_string();
     }
     if !scan_forbidden_terms(&headline).is_empty() || caution_re().is_match(&headline) {
+        let court_fallback = format!("{court} order on custody and release");
         let fallback = if !court.is_empty()
+            && char_len(&court_fallback) <= HEAD_HARD
             && scan_forbidden_terms(&court).is_empty()
             && !caution_re().is_match(&court)
         {
-            format!("{court} order on custody and release")
+            court_fallback
         } else {
             "Court order on custody and release".to_string()
         };
@@ -1286,5 +1320,35 @@ mod tests {
             !brief.contains("Release is recorded on"),
             "release_date_verified=false must suppress release date sentence: {brief:?}"
         );
+    }
+
+    #[test]
+    fn audit22_23_unverified_compensation_and_fractional_overrun_suppressed() {
+        // #22: compensation_inr_verified: false must suppress compensation claim
+        let unverified_comp = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-RELEASE-ORDER-CONTEMPT-OVERRUN",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "High Court of Karnataka",
+                "state_ut": "Karnataka",
+                "document_date": "2026-01-23",
+                "compensation_inr": 200000.0,
+                "compensation_inr_verified": false
+            }
+        });
+        let (h, b) = render(&unverified_comp);
+        let combined = format!("{h} {b}");
+        assert!(!combined.contains("₹2 lakh"), "got {combined:?}");
+        assert!(
+            !combined.to_ascii_lowercase().contains("compensation"),
+            "got {combined:?}"
+        );
+
+        // #23: fractional overrun_days (0.4) and huge overrun_days (1e30) never render "0 days" or saturate
+        assert_eq!(days_opt(Some(&json!(0.4))), None);
+        assert_eq!(days_opt(Some(&json!(1e30))), None);
+        assert_eq!(days_opt(Some(&json!(0.5))), Some(1));
     }
 }

@@ -19,6 +19,8 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
     "/api/graph",
     "/api/contributors",
     "/api/reading/backlog",
+    "/v1/head/units",
+    "/v1/leaderboard",
 ];
 
 const PROTECTED_CORE_PREFIXES: &[&str] = &["head:", "missions:", "mission:"];
@@ -203,6 +205,56 @@ mod tests {
             .await
             .expect("cached head");
         assert_eq!(v, json!({"v": 1}));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn audit_f05_v1_head_units_and_base_leaderboard_are_protected_core_routes() {
+        assert!(is_protected_route("/v1/head/units"));
+        assert!(is_protected_route("/v1/leaderboard"));
+        assert!(!is_protected_route("/v1/leaderboard/project"));
+        assert!(!is_protected_route("/api/missions/{slug}/page"));
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let cache = ReadCache::with_limits(Arc::clone(&gen), Some(Duration::from_secs(30)), 4, 8);
+        let _ = cache
+            .get_or_compute("/v1/head/units", "", || async {
+                Ok::<_, ()>(json!({"open_c": 7}))
+            })
+            .await;
+        let _ = cache
+            .get_or_compute("/v1/leaderboard", "all", || async {
+                Ok::<_, ()>(json!({"contributors": []}))
+            })
+            .await;
+        for i in 0..20 {
+            let _ = cache
+                .get_or_compute(
+                    "/v1/leaderboard/project",
+                    &format!("all:p-{i}"),
+                    || async move { Ok::<_, ()>(json!({"i": i})) },
+                )
+                .await;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&calls);
+        let hu = cache
+            .get_or_compute("/v1/head/units", "", || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(json!({"open_c": 99}))
+            })
+            .await
+            .expect("cached head units");
+        assert_eq!(hu, json!({"open_c": 7}));
+        let c2 = Arc::clone(&calls);
+        let lb = cache
+            .get_or_compute("/v1/leaderboard", "all", || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(json!({"contributors": ["miss"]}))
+            })
+            .await
+            .expect("cached leaderboard");
+        assert_eq!(lb, json!({"contributors": []}));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

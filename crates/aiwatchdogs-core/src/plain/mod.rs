@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plain::common::{
-    char_len, clean_str, clean_val, clip, fmt_days, fmt_inr, fmt_pct_f64, generic, metrics, num,
-    BRIEF_MAX, HEADLINE_MAX,
+    char_len, clean_str, clean_val, clip, fmt_days_f64, fmt_inr, fmt_pct_f64, generic, metrics,
+    num, round_to, BRIEF_MAX, HEADLINE_MAX,
 };
 use crate::safety::scan_forbidden_terms;
 
@@ -97,18 +97,25 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
         if key == "overrun_days" && !overrun_verified {
             continue;
         }
-        if num(m.get(key)).is_some_and(|v| v > 0.0) {
-            let d = fmt_days(m.get(key));
-            if !d.is_empty() {
-                return Some(d);
+        if let Some(v) = num(m.get(key)) {
+            let rounded = v.round();
+            if rounded.is_finite() && (1.0..=1_000_000.0).contains(&rounded) {
+                let d = fmt_days_f64(rounded);
+                if !d.is_empty() {
+                    return Some(d);
+                }
             }
         }
     }
     if let Some(v) = num(m.get("pct_difference")) {
         if v.is_finite() && v != 0.0 {
-            let p = fmt_pct_f64(v);
-            if !p.is_empty() {
-                return Some(if v < 0.0 { format!("-{p}") } else { p });
+            let abs = v.abs();
+            let rounded = round_to(abs, if abs < 100.0 { 1 } else { 0 });
+            if rounded.is_finite() && rounded > 0.0 {
+                let p = fmt_pct_f64(v);
+                if !p.is_empty() {
+                    return Some(if v < 0.0 { format!("-{p}") } else { p });
+                }
             }
         }
     }
@@ -120,9 +127,12 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
     ] {
         if let Some(v) = num(m.get(key)) {
             if v.is_finite() && v > 0.0 && v <= 100.0 {
-                let p = fmt_pct_f64(v);
-                if !p.is_empty() {
-                    return Some(p);
+                let rounded = round_to(v, if v < 100.0 { 1 } else { 0 });
+                if rounded.is_finite() && rounded > 0.0 {
+                    let p = fmt_pct_f64(v);
+                    if !p.is_empty() {
+                        return Some(p);
+                    }
                 }
             }
         }
@@ -151,13 +161,15 @@ fn methodology_caution(code: &str) -> Option<String> {
     Some(note.to_string())
 }
 
-/// Render `PlainBrief { headline, brief }` matching Python's `plain_brief(finding)`.
-pub fn plain_brief(finding: &Value) -> PlainBrief {
+fn plain_brief_internal(finding: &Value) -> (PlainBrief, bool) {
     if !finding.is_object() {
-        return PlainBrief {
-            headline: "Public record observation".to_string(),
-            brief: String::new(),
-        };
+        return (
+            PlainBrief {
+                headline: "Public record observation".to_string(),
+                brief: String::new(),
+            },
+            false,
+        );
     }
     let code = clean_val(finding.get("methodology_code")).to_ascii_uppercase();
     let (mut headline, mut brief) = dispatch_writer(&code, finding);
@@ -167,6 +179,8 @@ pub fn plain_brief(finding: &Value) -> PlainBrief {
         headline.clear();
         brief.clear();
     }
+    let mut suppress_raw_summary =
+        !clean_str(&headline).is_empty() || matches!(code.as_str(), "P9" | "P10");
     if clean_str(&headline).is_empty() {
         let (gh, gb) = generic(finding);
         headline = if scan_forbidden_terms(&gh).is_empty() {
@@ -177,13 +191,31 @@ pub fn plain_brief(finding: &Value) -> PlainBrief {
         brief = if scan_forbidden_terms(&gb).is_empty() {
             gb
         } else {
+            suppress_raw_summary = true;
             String::new()
         };
     }
-    PlainBrief {
-        headline: clip(&headline, HEADLINE_MAX),
-        brief: finalize_brief(&brief),
+    let mut final_headline = clip(&headline, HEADLINE_MAX);
+    if !scan_forbidden_terms(&final_headline).is_empty() {
+        final_headline = "Public record observation".to_string();
     }
+    let mut final_brief = finalize_brief(&brief);
+    if !final_brief.is_empty() && !scan_forbidden_terms(&final_brief).is_empty() {
+        final_brief.clear();
+        suppress_raw_summary = true;
+    }
+    (
+        PlainBrief {
+            headline: final_headline,
+            brief: final_brief,
+        },
+        suppress_raw_summary,
+    )
+}
+
+/// Render `PlainBrief { headline, brief }` matching Python's `plain_brief(finding)`.
+pub fn plain_brief(finding: &Value) -> PlainBrief {
+    plain_brief_internal(finding).0
 }
 
 /// Render a full [`PlainExplanation`] for a serialized finding JSON value.
@@ -191,7 +223,7 @@ pub fn plain_brief(finding: &Value) -> PlainBrief {
 /// Guarantees `brief.chars().count() <= 260`, `headline.chars().count() <= 110`,
 /// and zero BNS Sec 356 forbidden terms.
 pub fn render_plain_finding(finding: &Value) -> PlainExplanation {
-    let pb = plain_brief(finding);
+    let (pb, suppress_raw_summary) = plain_brief_internal(finding);
     let code = if finding.is_object() {
         clean_val(finding.get("methodology_code")).to_ascii_uppercase()
     } else {
@@ -201,7 +233,10 @@ pub fn render_plain_finding(finding: &Value) -> PlainExplanation {
     let raw_summary = clean_val(finding.get("summary"));
     let detail = if !pb.brief.is_empty() {
         pb.brief.clone()
-    } else if !raw_summary.is_empty() && scan_forbidden_terms(&raw_summary).is_empty() {
+    } else if !suppress_raw_summary
+        && !raw_summary.is_empty()
+        && scan_forbidden_terms(&raw_summary).is_empty()
+    {
         raw_summary
     } else {
         pb.headline.clone()
@@ -616,6 +651,210 @@ mod tests {
         assert!(
             b5.contains("1.8 teachers each"),
             "VE-07 P5 brief missing GOV sentence: {b5:?}"
+        );
+    }
+
+    #[test]
+    fn audit08_09_10_20_23_plain_regressions() {
+        // #8: P10 cleared brief must NOT fall back to unfiltered finding["summary"] in detail
+        let p10_cleared = json!({
+            "methodology_code": "P10",
+            "title": "Custody order",
+            "summary": "Unfiltered raw summary alleging arrest misconduct and unlawful detention.",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "High Court of Allahabad",
+                "prison_name": "Illegal Detention Cell Jail"
+            }
+        });
+        let expl10 = render_plain_finding(&p10_cleared);
+        assert!(
+            expl10.brief.is_empty(),
+            "expected cleared brief, got {:?}",
+            expl10.brief
+        );
+        assert_eq!(expl10.detail, expl10.headline);
+        assert!(!expl10.detail.to_ascii_lowercase().contains("unlawful"));
+        assert!(!expl10.detail.to_ascii_lowercase().contains("arrest"));
+
+        // #8: P9 cleared brief must NOT fall back to unfiltered finding["summary"] in detail
+        let p9_cleared = json!({
+            "methodology_code": "P9",
+            "rule_triggered": "P9-POSTPONED",
+            "summary": "Raw summary alleging paper leak and cheating arrest.",
+            "anomaly_metrics": {
+                "authority": "Anti-Cheating Examination Board",
+                "exam_name": "Paper Leak Recruitment Exam",
+                "disruption_type": "postponed",
+                "delay_days": 10
+            }
+        });
+        let expl9 = render_plain_finding(&p9_cleared);
+        assert!(!expl9.detail.to_ascii_lowercase().contains("cheating"));
+        assert!(!expl9.detail.to_ascii_lowercase().contains("leak"));
+        assert!(!expl9.detail.to_ascii_lowercase().contains("arrest"));
+
+        // #9: Long court name in P10 must NOT return ("", "") and fall back to generic()
+        let p10_long_court = json!({
+            "methodology_code": "P10",
+            "title": "Custodial death and alleged unlawful detention",
+            "summary": "Unverified 208 days overrun in alleged illegal custody.",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "Special Court of the Additional District and Sessions Judge-cum-Special Judge (SC/ST Act), Muzaffarpur",
+                "overrun_days": 208,
+                "stage_2_continued_detention_verified": false
+            }
+        });
+        let expl_long = render_plain_finding(&p10_long_court);
+        let low_long = format!(
+            "{} {} {}",
+            expl_long.headline, expl_long.brief, expl_long.detail
+        )
+        .to_ascii_lowercase();
+        assert!(!expl_long.headline.is_empty());
+        assert!(!low_long.contains("custodial death"), "got {expl_long:?}");
+        assert!(!low_long.contains("unlawful"), "got {expl_long:?}");
+        assert!(!low_long.contains("illegal"), "got {expl_long:?}");
+        assert!(!low_long.contains("208"), "got {expl_long:?}");
+
+        // #10: P6-FOLLOWUP-GAP with missing_followup_reference + fulfillment_days must not fabricate statement laid
+        let p6_missing = json!({
+            "methodology_code": "P6",
+            "entity_name": "Ministry of Finance",
+            "rule_triggered": "P6-FOLLOWUP-GAP",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "PUBLIC SECTOR BANK COMPLIANCE",
+                "recorded_status": "fully_implemented",
+                "followup_date": "2024-03-20",
+                "fulfillment_days": 50,
+                "norm_days": 90,
+                "followup_text_status": "missing_followup_reference"
+            }
+        });
+        let (h6, b6) = p6::render(&p6_missing);
+        assert!(
+            h6.contains("missing") || h6.contains("no follow-up"),
+            "h6={h6:?}"
+        );
+        assert!(!b6.contains("in a statement laid on"), "b6={b6:?}");
+        assert!(
+            b6.contains("no follow-up statement is on record"),
+            "b6={b6:?}"
+        );
+
+        // #10: P6 fulfillment_days=0 / days_elapsed=0 must not render "0 days"
+        let p6_zero = json!({
+            "methodology_code": "P6",
+            "entity_name": "Ministry of Finance",
+            "rule_triggered": "P6-OVERDUE-PENDING",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "DIGITAL AUDIT",
+                "recorded_status": "pending",
+                "days_elapsed": 0
+            }
+        });
+        let (h6z, b6z) = p6::render(&p6_zero);
+        assert!(
+            !format!("{h6z} {b6z}").contains("0 days"),
+            "got {h6z:?} / {b6z:?}"
+        );
+
+        // #20: clipping a statutory exemption phrase must not leak a forbidden term
+        let long_title = format!(
+            "{} under the Prevention of Corruption Act, 1988",
+            "Routine procurement review record ".repeat(3).trim()
+        );
+        assert!(scan_forbidden_terms(&long_title).is_empty());
+        assert!(char_len(&long_title) > HEADLINE_MAX);
+        let pb_clip = plain_brief(&json!({
+            "methodology_code": "M1",
+            "title": long_title,
+            "summary": format!(
+                "{} under the Prevention of Corruption Act, 1988.",
+                "Routine review observation ".repeat(9).trim()
+            )
+        }));
+        assert!(
+            scan_forbidden_terms(&pb_clip.headline).is_empty(),
+            "clipped headline leaked forbidden term: {:?}",
+            pb_clip.headline
+        );
+        assert!(
+            scan_forbidden_terms(&pb_clip.brief).is_empty(),
+            "clipped brief leaked forbidden term: {:?}",
+            pb_clip.brief
+        );
+
+        // #23: sub-unit fractional days/pct and huge floats must never emit "0 days", "0%", "-0%"
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "P9",
+                "anomaly_metrics": {"delay_days": 0.4}
+            }))
+            .headline_metric,
+            None
+        );
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "P9",
+                "anomaly_metrics": {"delay_days": 1e30}
+            }))
+            .headline_metric,
+            None
+        );
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "P1",
+                "anomaly_metrics": {"pct_difference": -0.01}
+            }))
+            .headline_metric,
+            None
+        );
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "UB1",
+                "anomaly_metrics": {"unspent_pct": 0.01}
+            }))
+            .headline_metric,
+            None
+        );
+        let ub_tiny = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Rural Roads (Ministry of Rural Development)",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 100.0,
+                "actual": 99.99,
+                "unspent": 0.01,
+                "unspent_pct": 0.01,
+                "actual_printed": true
+            }
+        });
+        let (uh, ub) = ub1::render(&ub_tiny);
+        assert!(!format!("{uh} {ub}").contains("0%"), "got {uh:?} / {ub:?}");
+
+        let p9_frac = json!({
+            "methodology_code": "P9",
+            "rule_triggered": "P9-POSTPONED",
+            "anomaly_metrics": {
+                "authority": "UPSC",
+                "exam_name": "Civil Services Examination 2025",
+                "disruption_type": "postponed",
+                "delay_days": 0.4
+            }
+        });
+        let (h9f, b9f) = p9::render(&p9_frac);
+        assert!(
+            !format!("{h9f} {b9f}").contains("0 days"),
+            "got {h9f:?} / {b9f:?}"
         );
     }
 }

@@ -36,7 +36,9 @@ impl DeskService {
         let mut tx = self.db.tx_no_bump().await?;
         let row = tx
             .query_opt(
-                "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 WHERE id = ? RETURNING view_count",
+                "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 \
+                 WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                 RETURNING view_count",
                 &[DbValue::from(finding_id)],
             )
             .await?

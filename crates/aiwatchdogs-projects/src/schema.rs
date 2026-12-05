@@ -156,6 +156,88 @@ const HUB_SPAWNED_REF_KEYS: &[&str] = &[
     "discovered_by_task_id",
 ];
 
+const FORBIDDEN_PAYLOAD_ALIAS_KEYS: &[&str] = &[
+    "url",
+    "file_path",
+    "dataset_path",
+    "artifact_path",
+    "path",
+    "canonical_url",
+    "source_ref",
+    "provenance",
+    "artifact",
+    "finding",
+    "allow_secondary_pages",
+    "methodology",
+];
+
+const FORBIDDEN_CONTEXT_ALIAS_KEYS: &[&str] = &[
+    "file_path",
+    "dataset_path",
+    "artifact_path",
+    "path",
+    "canonical_url",
+    "source_ref",
+];
+
+const S1_INTERNAL_TLD_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "internal",
+    "lan",
+    "home",
+    "arpa",
+    "localdomain",
+    "corp",
+    "intranet",
+    "test",
+    "invalid",
+    "example",
+    "onion",
+    "alt",
+];
+
+const S1_BARE_PUBLIC_SUFFIXES: &[&str] = &[
+    "gov.in",
+    "nic.in",
+    "co.in",
+    "org.in",
+    "ac.in",
+    "edu.in",
+    "net.in",
+    "res.in",
+    "mil.in",
+    "gen.in",
+    "firm.in",
+    "ind.in",
+    "co.uk",
+    "gov.uk",
+    "org.uk",
+    "ac.uk",
+    "com.au",
+    "gov.au",
+    "org.au",
+    "edu.au",
+    "co.jp",
+    "go.jp",
+    "com.sg",
+    "gov.sg",
+    "com.cn",
+    "gov.cn",
+    "github.io",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "workers.dev",
+    "blogspot.com",
+    "herokuapp.com",
+    "appspot.com",
+    "azurewebsites.net",
+];
+
 const URL_LIKE_CTX_KEYS: &[&str] = &[
     "url",
     "retrieval_url",
@@ -164,6 +246,13 @@ const URL_LIKE_CTX_KEYS: &[&str] = &[
     "source_landing_page",
     "secondary_url",
     "seed_urls",
+    "archive_url",
+    "secondary_archive_url",
+    "mirror_catalog_url",
+    "fallback_urls",
+    "secondary_fallback_urls",
+    "portal_url",
+    "record_url",
 ];
 
 /// All ASCII stems covering every forbidden term family in `aiwatchdogs_core::safety::scan_forbidden_terms`.
@@ -172,9 +261,11 @@ const TERM_STEMS: &[&str] = &[
     "rigg", "crook", "loot", "embezzl", "siphon", "collud", "collus",
 ];
 
-/// Strict `\A...\z` slug regex (rejects trailing `\n` / `\r`).
-pub static SLUG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\z").expect("valid SLUG_RE"));
+/// Strict `\A...\z` slug regex (3+ chars, lowercase words joined by hyphens; rejects trailing `\n` / `\r`).
+pub static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[a-z0-9]{3,}|[a-z0-9]{1,2}-[a-z0-9]+)(?:-[a-z0-9]+)*\z")
+        .expect("valid SLUG_RE")
+});
 
 /// Strict `\A...\z` project code regex (`P1`, `P2`, ...).
 pub static PROJECT_CODE_RE: LazyLock<Regex> =
@@ -305,7 +396,7 @@ pub fn former_slugs(data: &Value) -> Vec<String> {
     };
     arr.iter()
         .filter_map(Value::as_str)
-        .filter(|s| SLUG_RE.is_match(s) && s.chars().count() <= 64)
+        .filter(|s| SLUG_RE.is_match(s) && (3..=64).contains(&s.chars().count()))
         .map(ToString::to_string)
         .collect()
 }
@@ -361,7 +452,10 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
     if trimmed.contains('\\') {
         return Some("must not contain backslash characters.".to_string());
     }
-    let parsed = Url::parse(trimmed).ok()?;
+    let parsed = match Url::parse(trimmed) {
+        Ok(u) => u,
+        Err(_) => return Some("must be a valid URL.".to_string()),
+    };
     let host = parsed
         .host_str()
         .unwrap_or("")
@@ -459,16 +553,60 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
             );
         }
     }
+    if host == "api.github.com" {
+        for cand in [&decoded_path, &parsed_decoded] {
+            let parts: Vec<String> = cand
+                .split('/')
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_ascii_lowercase())
+                .collect();
+            let is_mutable_repo_endpoint = parts.iter().any(|p| {
+                matches!(
+                    p.as_str(),
+                    "tarball" | "zipball" | "contents" | "releases" | "archive"
+                )
+            });
+            let is_unpinned_gist_api = parts.first().map(String::as_str) == Some("gists")
+                && !parts.get(2).is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
+            if is_mutable_repo_endpoint || is_unpinned_gist_api {
+                return Some(
+                    "must not use mutable api.github.com download/content endpoints; pin a 40-character commit SHA on raw.githubusercontent.com."
+                        .to_string(),
+                );
+            }
+        }
+    }
     if host == "gist.github.com" {
         for cand in [&decoded_path, &parsed_decoded] {
             let parts: Vec<&str> = cand.split('/').filter(|p| !p.is_empty()).collect();
-            if parts.len() >= 3 && parts[2].eq_ignore_ascii_case("raw") {
-                let valid_gist = parts.len() >= 4 && COMMIT_SHA40_RE.is_match(parts[3]);
-                if !valid_gist {
+            for (idx, seg) in parts.iter().enumerate() {
+                if seg.eq_ignore_ascii_case("download") {
                     return Some(
-                        "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
+                        "must not use mutable gist.github.com /download URLs; pin a 40-character commit SHA."
                             .to_string(),
                     );
+                }
+                if seg.eq_ignore_ascii_case("archive") {
+                    let next_sha = parts
+                        .get(idx + 1)
+                        .is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
+                    if !next_sha {
+                        return Some(
+                            "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com /archive/ URLs."
+                                .to_string(),
+                        );
+                    }
+                }
+                if seg.eq_ignore_ascii_case("raw") {
+                    let next_sha = parts
+                        .get(idx + 1)
+                        .is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
+                    if !next_sha {
+                        return Some(
+                            "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -1107,6 +1245,7 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
         }
     };
     for (k, v) in pairs {
+        check_person_anchored(&k);
         if let ScalarKey::Str(ref s) = v {
             check_person_anchored(s);
         }
@@ -1156,12 +1295,23 @@ fn validate_p1_context<'a>(
         ));
         return;
     }
+    let mut seen_bl_keys: HashSet<&str> = HashSet::new();
     for (bi, spec_val) in budget_lines.iter().enumerate() {
         let bwhere = format!("{where_}.payload.context.budget_lines[{bi}]");
         let Some(spec) = spec_val.as_object() else {
             errors.push(format!("{bwhere} must be an object."));
             continue;
         };
+        if let Some(bkey) = spec
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seen_bl_keys.insert(bkey) {
+                errors.push(format!("{bwhere}.key '{bkey}' is used twice."));
+            }
+        }
         let parts_val = spec.get("parts");
         let parts_opt = match parts_val {
             None | Some(Value::Null) => Some(&[][..]),
@@ -1428,6 +1578,94 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
 }
 
+fn is_valid_s1_allowed_domain(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || raw != trimmed
+        || trimmed.len() > 253
+        || !trimmed.is_ascii()
+        || trimmed.contains("://")
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'?' | b'#' | b'\\' | b':')
+        })
+    {
+        return false;
+    }
+    let entry = trimmed.to_ascii_lowercase();
+    if entry.contains('/') {
+        let parts: Vec<&str> = entry.split('/').collect();
+        if parts.len() != 3 {
+            return false;
+        }
+        if !matches!(parts[0], "github.com" | "raw.githubusercontent.com") {
+            return false;
+        }
+        let owner = parts[1];
+        let repo = parts[2];
+        let owner_ok = (1..=39).contains(&owner.len())
+            && !owner.starts_with('-')
+            && !owner.ends_with('-')
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let repo_ok = (1..=100).contains(&repo.len())
+            && repo != "."
+            && repo != ".."
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        return owner_ok && repo_ok;
+    }
+
+    if entry.starts_with('.') || entry.ends_with('.') || entry.contains("..") {
+        return false;
+    }
+    if entry.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if matches!(
+        entry.as_str(),
+        "github.com"
+            | "www.github.com"
+            | "raw.githubusercontent.com"
+            | "raw.github.com"
+            | "gist.github.com"
+            | "gist.githubusercontent.com"
+            | "codeload.github.com"
+            | "api.github.com"
+    ) {
+        return false;
+    }
+    let labels: Vec<&str> = entry.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if !(1..=63).contains(&label.len())
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    let tld_ok = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (tld.starts_with("xn--") && tld.len() >= 6);
+    if !tld_ok {
+        return false;
+    }
+    if S1_INTERNAL_TLD_SUFFIXES.contains(&tld) || S1_BARE_PUBLIC_SUFFIXES.contains(&entry.as_str())
+    {
+        return false;
+    }
+    validate_safe_http_url_opts(&format!("https://{entry}/"), true, false, 2048).is_ok()
+}
+
 fn validate_s1_context<'a>(
     ctx: Option<&'a Map<String, Value>>,
     where_: &str,
@@ -1480,11 +1718,11 @@ fn validate_s1_context<'a>(
                 arr.len() <= 20
                     && arr
                         .iter()
-                        .all(|d| d.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        .all(|d| d.as_str().is_some_and(is_valid_s1_allowed_domain))
             });
             if !ok {
                 errors.push(format!(
-                    "{where_}.payload.context.discovery.allowed_domains must be a list of up to 20 domain strings."
+                    "{where_}.payload.context.discovery.allowed_domains must be a list of up to 20 valid public multi-label domains or scoped github.com/<owner>/<repo> entries."
                 ));
             }
         }
@@ -2089,10 +2327,10 @@ fn validate_p7_context<'a>(
     if !is_null_or_empty_str(as_of)
         && !as_of
             .and_then(Value::as_str)
-            .is_some_and(|s| ISO_DATE_RE.is_match(s.trim()))
+            .is_some_and(|s| parse_iso_date(s).is_some())
     {
         errors.push(format!(
-            "{where_}.payload.context.as_of_date must be YYYY-MM-DD when provided."
+            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
         ));
     }
     if !spec
@@ -3409,6 +3647,23 @@ fn validate_p10_context<'a>(
     let co_dt = parse_opt_date("contempt_order_date", d_2000, errors);
     let rel_dt = parse_opt_date("release_date", d_2000, errors);
 
+    let rel_ver = spec.get("release_verified").and_then(Value::as_bool);
+    let s4_rel_ver = spec
+        .get("stage_4_release_verified")
+        .and_then(Value::as_bool);
+    if let (Some(rv), Some(s4)) = (rel_ver, s4_rel_ver) {
+        if rv != s4 {
+            errors.push(format!(
+                "{prefix}.release_verified ({rv}) must match stage_4_release_verified ({s4})."
+            ));
+        }
+    }
+    if !is_null_or_empty_str(spec.get("release_date")) && rel_ver == Some(false) {
+        errors.push(format!(
+            "{prefix}.release_verified must be true when release_date is set."
+        ));
+    }
+
     if let (Some(a), Some(r)) = (acq_dt, rel_dt) {
         if r < a {
             errors.push(format!(
@@ -3677,9 +3932,9 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             None => errors
                 .push("'slug' must be a string (lowercase words joined by hyphens).".to_string()),
             Some(slug) => {
-                if !SLUG_RE.is_match(slug) || slug.chars().count() > 64 {
+                if !SLUG_RE.is_match(slug) || !(3..=64).contains(&slug.chars().count()) {
                     errors.push(
-                        "'slug' must be lowercase words joined by hyphens (max 64 characters)."
+                        "'slug' must be lowercase words joined by hyphens (3 to 64 characters)."
                             .to_string(),
                     );
                 }
@@ -3715,9 +3970,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         match formerly_val.as_array() {
             Some(arr) if arr.len() <= MAX_FORMER_SLUGS => {
                 let mut distinct: HashSet<&str> = HashSet::new();
+                let mut valid_count = 0usize;
                 for old_val in arr {
                     match old_val.as_str() {
-                        Some(old) if SLUG_RE.is_match(old) && old.chars().count() <= 64 => {
+                        Some(old)
+                            if SLUG_RE.is_match(old) && (3..=64).contains(&old.chars().count()) =>
+                        {
+                            valid_count += 1;
                             distinct.insert(old);
                             if Some(old) == slug_str {
                                 errors.push(
@@ -3736,7 +3995,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         ),
                     }
                 }
-                if distinct.len() != arr.len() {
+                if distinct.len() != valid_count {
                     errors.push("'formerly' lists the same slug twice.".to_string());
                 }
             }
@@ -3866,12 +4125,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     let has_name = src
                         .get("name")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    has_name && caches.is_https_val(src.get("url"))
+                        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 200);
+                    let pub_ok = src.get("publisher").is_none_or(|p| {
+                        p.is_null() || p.as_str().is_some_and(|s| s.chars().count() <= 300)
+                    });
+                    has_name && pub_ok && caches.is_https_val(src.get("url"))
                 });
                 if !valid {
                     errors.push(format!(
-                        "sources[{i}] needs a 'name' and a public https:// 'url'."
+                        "sources[{i}] needs a 'name' (<= 200 chars) and a public https:// 'url'."
                     ));
                 }
             }
@@ -3963,7 +4225,11 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
     }
 
     let mut seen_task_ids: HashSet<&str> = HashSet::new();
+    let mut seen_p6_assurance_keys: HashSet<String> = HashSet::new();
+    let mut seen_p7_case_keys: HashSet<String> = HashSet::new();
+    let mut seen_p8_case_keys: HashSet<String> = HashSet::new();
     let mut seen_p9_case_keys: HashSet<String> = HashSet::new();
+    let mut seen_p10_case_keys: HashSet<String> = HashSet::new();
 
     for (i, task_val) in tasks.iter().enumerate() {
         let where_ = format!("tasks[{i}]");
@@ -3982,18 +4248,21 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 "{where_}.id must be lowercase words joined by hyphens."
             )),
         }
-        for req_k in [
-            "title",
-            "instructions",
-            "dataset_key",
-            "financial_quantity_type",
+        for (req_k, max_len) in [
+            ("title", 300usize),
+            ("instructions", 2000usize),
+            ("dataset_key", 120usize),
+            ("financial_quantity_type", 80usize),
         ] {
-            let ok = task
-                .get(req_k)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !ok {
-                errors.push(format!("{where_}.{req_k} is required."));
+            match task.get(req_k).and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => {
+                    if s.chars().count() > max_len {
+                        errors.push(format!(
+                            "{where_}.{req_k} must be at most {max_len} characters."
+                        ));
+                    }
+                }
+                _ => errors.push(format!("{where_}.{req_k} is required.")),
             }
         }
         let fqt_val = task.get("financial_quantity_type");
@@ -4133,6 +4402,21 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             continue;
         };
 
+        let mut forbidden_payload_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
+            .iter()
+            .chain(FORBIDDEN_PAYLOAD_ALIAS_KEYS.iter())
+            .copied()
+            .filter(|k| payload.contains_key(*k))
+            .collect();
+        forbidden_payload_present.sort_unstable();
+        forbidden_payload_present.dedup();
+        if !forbidden_payload_present.is_empty() {
+            errors.push(format!(
+                "{where_}.payload must not set forbidden loader or unvalidated reference alias keys: {}.",
+                forbidden_payload_present.join(", ")
+            ));
+        }
+
         let url_val = payload.get("retrieval_url");
         let requires_pinned_file = !matches!(
             code,
@@ -4239,7 +4523,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         }
 
         let sha_val = payload.get("expected_sha256");
-        if requires_pinned_file || !is_null_or_empty_str(sha_val) {
+        let ctx_obj_pre = payload.get("context").and_then(Value::as_object);
+        let has_any_primary_url = !is_null_or_empty_str(url_val)
+            || !is_null_or_empty_str(payload.get("dataset_url"))
+            || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("retrieval_url")))
+            || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("dataset_url")))
+            || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("url")));
+        if requires_pinned_file || has_any_primary_url || !is_null_or_empty_str(sha_val) {
             let sha_ok = sha_val
                 .and_then(Value::as_str)
                 .is_some_and(|s| SHA256_RE.is_match(s));
@@ -4250,12 +4540,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
         }
 
-        let pub_ok = payload
-            .get("official_publisher")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !pub_ok {
-            errors.push(format!("{where_}.payload.official_publisher is required."));
+        match payload.get("official_publisher").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => {
+                if s.chars().count() > 200 {
+                    errors.push(format!(
+                        "{where_}.payload.official_publisher must be at most 200 characters."
+                    ));
+                }
+            }
+            _ => errors.push(format!("{where_}.payload.official_publisher is required.")),
         }
         if !caches.is_https_val(payload.get("source_landing_page")) {
             errors.push(format!(
@@ -4288,6 +4581,18 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         errors.push(format!(
                             "{where_}.payload.context must not override loader controls: {}.",
                             forbidden_present.join(", ")
+                        ));
+                    }
+                    let mut forbidden_ctx_aliases: Vec<&str> = FORBIDDEN_CONTEXT_ALIAS_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|k| ctx.contains_key(*k))
+                        .collect();
+                    forbidden_ctx_aliases.sort_unstable();
+                    if !forbidden_ctx_aliases.is_empty() {
+                        errors.push(format!(
+                            "{where_}.payload.context must not set unvalidated reference alias keys: {}.",
+                            forbidden_ctx_aliases.join(", ")
                         ));
                     }
 
@@ -4557,9 +4862,83 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         }
         if code == Some(PARLIAMENTS_TO_DO_LIST_METHODOLOGY) {
             validate_p6_context(ctx_map, &where_, &mut caches, &mut errors);
+            if let Some(p6_spec) = ctx_map
+                .and_then(|c| c.get("parliaments_to_do_list"))
+                .and_then(Value::as_object)
+            {
+                if let Some(akey) = p6_spec
+                    .get("assurance_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_p6_assurance_keys.insert(akey.to_string()) {
+                        errors.push(format!(
+                            "{where_}.payload.context.parliaments_to_do_list.assurance_key '{akey}' is used twice."
+                        ));
+                    }
+                }
+                let sec_role = p6_spec
+                    .get("secondary_role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !sec_role.is_empty() && is_null_or_empty_str(sec_url) {
+                    errors.push(format!(
+                        "{where_}.payload.secondary_url is required when payload.context.parliaments_to_do_list.secondary_role is '{sec_role}'."
+                    ));
+                }
+            }
         }
         if code == Some(ONLY_ONE_BID_METHODOLOGY) {
             validate_p7_context(ctx_map, &where_, &mut caches, &mut errors);
+            if let Some(p7_spec) = ctx_map
+                .and_then(|c| c.get("only_one_bid"))
+                .and_then(Value::as_object)
+            {
+                if let Some(id) = tid {
+                    if let Some(caps) = P7_TASK_ID_RE.captures(id) {
+                        let id_mode = caps.get(1).map(|m| m.as_str());
+                        let id_year = caps.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+                        let expected_mode = match p7_spec.get("audit_mode").and_then(Value::as_str)
+                        {
+                            Some("single_bidder") => Some("sb"),
+                            Some("repeat_winner") => Some("rw"),
+                            Some("both") => Some("bo"),
+                            _ => None,
+                        };
+                        if expected_mode.is_some() && id_mode != expected_mode {
+                            errors.push(format!(
+                                "{where_}.id mode '{}' does not match payload.context.only_one_bid.audit_mode '{}' (expected '{}').",
+                                id_mode.unwrap_or(""),
+                                p7_spec.get("audit_mode").and_then(Value::as_str).unwrap_or(""),
+                                expected_mode.unwrap_or("")
+                            ));
+                        }
+                        if let (Some(iy), Some(sy)) =
+                            (id_year, p7_spec.get("year").and_then(Value::as_i64))
+                        {
+                            if iy != sy {
+                                errors.push(format!(
+                                    "{where_}.id year '{iy}' does not match payload.context.only_one_bid.year {sy}."
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(ckey) = p7_spec
+                    .get("case_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_p7_case_keys.insert(ckey.to_string()) {
+                        errors.push(format!(
+                            "{where_}.payload.context.only_one_bid.case_key '{ckey}' is used twice."
+                        ));
+                    }
+                }
+            }
         }
         if code == Some(SOVEREIGN_LIES_METHODOLOGY) {
             validate_p8_context(ctx_map, &where_, &mut caches, &mut errors);
@@ -4578,6 +4957,18 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                                 jlevel.unwrap_or("")
                             ));
                         }
+                    }
+                }
+                if let Some(ckey) = p8_spec
+                    .get("case_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_p8_case_keys.insert(ckey.to_string()) {
+                        errors.push(format!(
+                            "{where_}.payload.context.sovereign_lies.case_key '{ckey}' is used twice."
+                        ));
                     }
                 }
                 let sec_role = p8_spec
@@ -4673,6 +5064,18 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         }
                     }
                 }
+                if let Some(ckey) = p10_spec
+                    .get("case_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_p10_case_keys.insert(ckey.to_string()) {
+                        errors.push(format!(
+                            "{where_}.payload.context.innocent_but_locked_up.case_key '{ckey}' is used twice."
+                        ));
+                    }
+                }
                 let sec_role = p10_spec
                     .get("secondary_role")
                     .and_then(Value::as_str)
@@ -4761,6 +5164,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
             Value::Object(map) => {
                 for (ck, cv) in map {
+                    let child_prefix = format!("{prefix}.{ck}");
+                    if !ck.trim().is_empty() {
+                        let key_terms: Vec<String> = caches.scan_terms_str(ck.as_str()).to_vec();
+                        for term in key_terms {
+                            errors.push(format!(
+                                "{child_prefix} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                            ));
+                        }
+                    }
                     if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
                         let is_validated_https = match cv {
                             Value::String(_) => caches.is_https_val(Some(cv)),
@@ -4782,7 +5194,6 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         && (in_ub_printed_matcher
                             || (matches!(ck.as_str(), "estimates" | "actuals")
                                 && prefix.contains(".union_budget.lines[")));
-                    let child_prefix = format!("{prefix}.{ck}");
                     scan_context_blobs(
                         cv,
                         &child_prefix,
@@ -4812,6 +5223,75 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         }
     }
 
+    // Scan any extra top-level keys/fields (and extra keys on posted_by / sources) for BNS Sec 356 neutrality.
+    if let Some(pb) = posted_by.and_then(Value::as_object) {
+        for (pk, pv) in pb {
+            if matches!(pk.as_str(), "name" | "handle") {
+                continue;
+            }
+            if pk == "url" && (pv.is_null() || caches.is_https_val(Some(pv))) {
+                continue;
+            }
+            let key_terms: Vec<String> = caches.scan_terms_str(pk.as_str()).to_vec();
+            for term in key_terms {
+                errors.push(format!(
+                    "posted_by.{pk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                ));
+            }
+            let label = format!("posted_by.{pk}");
+            scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
+        }
+    }
+    if let Some(sources) = sources_arr {
+        for (i, src_val) in sources.iter().enumerate() {
+            if let Some(src) = src_val.as_object() {
+                for (sk, sv) in src {
+                    let key_terms: Vec<String> = caches.scan_terms_str(sk.as_str()).to_vec();
+                    for term in key_terms {
+                        errors.push(format!(
+                            "sources[{i}].{sk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                        ));
+                    }
+                    if sk == "url" && (sv.is_null() || caches.is_https_val(Some(sv))) {
+                        continue;
+                    }
+                    if !sv.is_string() {
+                        let label = format!("sources[{i}].{sk}");
+                        scan_context_blobs(sv, &label, false, false, 0, &mut caches, &mut errors);
+                    }
+                }
+            }
+        }
+    }
+    for (tk, tv) in data {
+        if matches!(
+            tk.as_str(),
+            "title"
+                | "summary"
+                | "authority"
+                | "jurisdiction"
+                | "scope"
+                | "out_of_scope"
+                | "statutory_anchors"
+                | "posted_by"
+                | "sources"
+                | "tasks"
+                | "planned_tasks"
+        ) {
+            continue;
+        }
+        let key_terms: Vec<String> = caches.scan_terms_str(tk.as_str()).to_vec();
+        for term in key_terms {
+            errors.push(format!(
+                "{tk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+            ));
+        }
+        if tk == "enlisted_pr_url" && (tv.is_null() || caches.is_https_val(Some(tv))) {
+            continue;
+        }
+        scan_context_blobs(tv, tk, false, false, 0, &mut caches, &mut errors);
+    }
+
     for (i, task_val) in tasks.iter().enumerate() {
         if let Some(task) = task_val.as_object() {
             let proj_method = data.get("methodology_code").and_then(Value::as_str);
@@ -4820,7 +5300,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 .and_then(Value::as_str)
                 .or(proj_method);
             let is_ub1_task = task_code == Some(UNION_BUDGET_METHODOLOGY);
-            for fk in ["title", "instructions", "estimate_basis"] {
+            for fk in ["title", "instructions", "dataset_key", "estimate_basis"] {
                 if let Some(s) = task.get(fk).and_then(Value::as_str) {
                     let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
                     for term in terms {
@@ -4830,22 +5310,60 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     }
                 }
             }
+            for (tk, tv) in task {
+                if matches!(
+                    tk.as_str(),
+                    "title"
+                        | "instructions"
+                        | "dataset_key"
+                        | "estimate_basis"
+                        | "payload"
+                        | "id"
+                        | "type"
+                        | "methodology_code"
+                        | "financial_quantity_type"
+                        | "estimated_tokens"
+                ) {
+                    continue;
+                }
+                let key_terms: Vec<String> = caches.scan_terms_str(tk.as_str()).to_vec();
+                for term in key_terms {
+                    errors.push(format!(
+                        "tasks[{i}].{tk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                    ));
+                }
+                let label = format!("tasks[{i}].{tk}");
+                scan_context_blobs(tv, &label, false, false, 0, &mut caches, &mut errors);
+            }
             if let Some(pl) = task.get("payload").and_then(Value::as_object) {
-                for pfk in [
-                    "artifact_title",
-                    "official_publisher",
-                    "mirror_name",
-                    "description",
-                    "known_caveats",
-                ] {
-                    if let Some(s) = pl.get(pfk).and_then(Value::as_str) {
-                        let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
-                        for term in terms {
-                            errors.push(format!(
-                                "tasks[{i}].payload.{pfk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
-                            ));
+                for (pk, pv) in pl {
+                    if pk == "context" {
+                        continue;
+                    }
+                    let key_terms: Vec<String> = caches.scan_terms_str(pk.as_str()).to_vec();
+                    for term in key_terms {
+                        errors.push(format!(
+                            "tasks[{i}].payload.{pk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                        ));
+                    }
+                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str()) {
+                        let is_validated_https = match pv {
+                            Value::String(_) => caches.is_https_val(Some(pv)),
+                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
+                            Value::Null => true,
+                            _ => false,
+                        };
+                        if is_validated_https {
+                            continue;
                         }
                     }
+                    if matches!(pk.as_str(), "expected_sha256" | "secondary_expected_sha256")
+                        && pv.as_str().is_some_and(|s| SHA256_RE.is_match(s))
+                    {
+                        continue;
+                    }
+                    let label = format!("tasks[{i}].payload.{pk}");
+                    scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
                 }
                 if let Some(ctx_val) = pl.get("context").filter(|v| v.is_object()) {
                     let prefix = format!("tasks[{i}].payload.context");
@@ -4874,6 +5392,22 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         ));
                     }
                 }
+            }
+            for (pk, pv) in item {
+                if matches!(
+                    pk.as_str(),
+                    "title" | "estimate_basis" | "type" | "estimated_tokens"
+                ) {
+                    continue;
+                }
+                let key_terms: Vec<String> = caches.scan_terms_str(pk.as_str()).to_vec();
+                for term in key_terms {
+                    errors.push(format!(
+                        "planned_tasks[{i}].{pk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                    ));
+                }
+                let label = format!("planned_tasks[{i}].{pk}");
+                scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
             }
         }
     }

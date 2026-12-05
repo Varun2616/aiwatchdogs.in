@@ -212,6 +212,83 @@ impl SSEBroker {
         self.state.lock().global_cursor_id
     }
 
+    /// Pre-authentication IP open-rate gate so fake Bearer token floods cannot hit the DB
+    /// when an IP has already exhausted its connection-open budget.
+    pub fn check_ip_open_rate(
+        &self,
+        raw_client_key: &str,
+        has_credentials: bool,
+    ) -> Result<(), SseLimitError> {
+        if crate::is_rate_limit_disabled() {
+            return Ok(());
+        }
+        let collapsed = collapse_client_ip_for_sse(raw_client_key);
+        let now_sec = chrono::Utc::now().timestamp();
+        let win_start = (now_sec / 60) * 60;
+        let open_limit = if has_credentials {
+            self.max_opens_per_min.saturating_mul(4).max(30)
+        } else {
+            self.max_opens_per_min
+        };
+        let mut st = self.state.lock();
+        if let Some(entry) = st.connect_windows.get_mut(&collapsed) {
+            if entry.0 != win_start {
+                entry.0 = win_start;
+                entry.1 = 0;
+                entry.2 = entry.2.saturating_sub(1);
+            }
+            if entry.1 >= open_limit {
+                entry.2 = entry.2.saturating_add(1).min(6);
+                let retry_after = (10_u64 << entry.2.saturating_sub(1).min(3)).min(60);
+                return Err(SseLimitError {
+                    status_code: 429,
+                    message: "Too many live stream connection attempts; please back off and retry."
+                        .to_string(),
+                    retry_after_secs: retry_after,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Charge a failed credentialed SSE open attempt against the IP open window so invalid
+    /// Bearer token floods are throttled before hitting the database.
+    pub fn record_failed_auth_open(&self, raw_client_key: &str) {
+        if crate::is_rate_limit_disabled() {
+            return;
+        }
+        let collapsed = collapse_client_ip_for_sse(raw_client_key);
+        let now_sec = chrono::Utc::now().timestamp();
+        let win_start = (now_sec / 60) * 60;
+        let mut st = self.state.lock();
+        if st.connect_windows.len() >= MAX_CONNECT_TRACKER_KEYS
+            && !st.connect_windows.contains_key(&collapsed)
+        {
+            let cutoff = win_start - 300;
+            st.connect_windows.retain(|_, (ws, _, _)| *ws >= cutoff);
+            if st.connect_windows.len() >= MAX_CONNECT_TRACKER_KEYS {
+                if let Some(evict_key) = st
+                    .connect_windows
+                    .iter()
+                    .min_by_key(|(_, (ws, count, strikes))| (*ws, *strikes, *count))
+                    .map(|(k, _)| k.clone())
+                {
+                    st.connect_windows.remove(&evict_key);
+                }
+            }
+        }
+        let entry = st
+            .connect_windows
+            .entry(collapsed)
+            .or_insert((win_start, 0, 0));
+        if entry.0 != win_start {
+            entry.0 = win_start;
+            entry.1 = 0;
+            entry.2 = entry.2.saturating_sub(1);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+
     /// Acquire a per-client + global unauthenticated SSE slot using IPv6 `/64` collapsing.
     pub fn acquire_client_slot(&self, raw_client_key: &str) -> Result<SseSlotGuard, SseLimitError> {
         self.acquire_client_slot_with_tier(raw_client_key, false)
@@ -686,11 +763,14 @@ impl SSEBroker {
                             .iter()
                             .filter_map(|ev| ev.get("id").and_then(Value::as_i64))
                             .collect();
+                        let mut page_suppressed: Vec<i64> = Vec::new();
                         for cid in committed_ids {
                             if !visible_ids.contains(&cid) {
                                 self.record_suppressed(cid);
+                                page_suppressed.push(cid);
                             }
                         }
+                        page_suppressed.sort_unstable();
                         if last_raw_id > cursor {
                             cursor = last_raw_id;
                         }
@@ -731,6 +811,17 @@ impl SSEBroker {
                                 return false;
                             }
                         }
+                        // Advance contiguous cursor past committed-but-suppressed tail IDs so
+                        // `db_head > contiguous_id` never loops forever on a quarantined tail event.
+                        let now_after = Instant::now();
+                        for cid in page_suppressed {
+                            if cid > self.initial_floor && cid > self.tracker.contiguous_id {
+                                self.tracker
+                                    .observe(cid, now_after, &self.replay_suppressed);
+                            }
+                        }
+                        self.tracker.expire(now_after, &self.replay_suppressed);
+                        self.prune_suppressed_below_contiguous();
                         if raw_count < batch_size {
                             break;
                         }
@@ -921,6 +1012,8 @@ impl SSEBroker {
                         // Multi-instance DB tailing & open-gap resolution
                         if tick.saturating_duration_since(last_db_poll) >= poll_interval {
                             last_db_poll = tick;
+                            sub.tracker.expire(tick, &sub.replay_suppressed);
+                            sub.prune_suppressed_below_contiguous();
                             let db_head = broker.latest_event_id_debounced().await;
                             if (db_head > sub.tracker.contiguous_id || sub.tracker.has_gaps())
                                 && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
@@ -1216,6 +1309,114 @@ mod tests {
         assert!(
             end.is_none(),
             "stream must end right after server_shutdown reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_f06_suppressed_tail_event_advances_contiguous_id_without_polling_stall() {
+        use tokio_stream::StreamExt;
+
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db.clone(), 10, 5)
+            .with_db_poll_interval(Duration::from_millis(25));
+
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('m-s6', 'm-s6', 'SSE Test', 'desc', 'budget', 'M1', 'Union', 'Min', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, quarantined, created_at) \
+                 VALUES ('fnd-q6', 'm-s6', 'm-s6', 'budget', 'M1', 'Quarantined', 'S', 'E', 'Union', '2024-25', 0.0, 'high', 'M1', 'https://cag.gov.in', 'alice', 'quarantined', 1, '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("quarantined finding");
+
+            // Event #1: visible
+            let mut m1 = Map::new();
+            m1.insert("msg".into(), json!("visible-1"));
+            broker
+                .persist_event(&mut tx, "whisper", m1, None, None)
+                .await
+                .expect("ev1");
+
+            // Event #2: suppressed (quarantined finding) at DB tail
+            let mut m2 = Map::new();
+            m2.insert("msg".into(), json!("hidden-tail-2"));
+            broker
+                .persist_event(&mut tx, "whisper", m2, None, Some("fnd-q6"))
+                .await
+                .expect("ev2");
+            tx.commit().await.expect("commit");
+        }
+
+        // 1. Replay with since_id=0 must emit visible #1 and advance reconnect last_event_id to #2
+        let slot = broker.acquire_client_slot("198.51.100.81").expect("slot");
+        let mut stream = Box::pin(broker.subscribe(slot, 15.0, None, Some(0.55), Some(0)));
+        let _connected = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("connected")
+            .expect("item")
+            .expect("ok");
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("ev1")
+            .expect("item")
+            .expect("ok");
+        let ev1_dbg = format!("{ev1:?}");
+        assert!(
+            ev1_dbg.contains("visible-1"),
+            "expected visible-1: {ev1_dbg}"
+        );
+        let rec = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("reconnect")
+            .expect("item")
+            .expect("ok");
+        let rec_dbg = format!("{rec:?}");
+        assert!(
+            rec_dbg.contains("reconnect") && rec_dbg.contains("\\\"last_event_id\\\":2"),
+            "reconnect frame must advance past suppressed tail #2: {rec_dbg}"
+        );
+
+        // 2. Live subscriber seeing a newly inserted suppressed tail event #3 via DB tail poll
+        let slot2 = broker.acquire_client_slot("198.51.100.82").expect("slot2");
+        let mut stream2 = Box::pin(broker.subscribe(slot2, 15.0, None, Some(5.0), None));
+        let _connected2 = tokio::time::timeout(Duration::from_secs(2), stream2.next())
+            .await
+            .expect("connected2")
+            .expect("item")
+            .expect("ok");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            let mut m3 = Map::new();
+            m3.insert("msg".into(), json!("hidden-tail-3"));
+            broker
+                .persist_event(&mut tx, "whisper", m3, None, Some("fnd-q6"))
+                .await
+                .expect("ev3");
+            tx.commit().await.expect("commit");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        broker.shutdown();
+        let rec2 = tokio::time::timeout(Duration::from_secs(2), stream2.next())
+            .await
+            .expect("shutdown reconnect")
+            .expect("item")
+            .expect("ok");
+        let rec2_dbg = format!("{rec2:?}");
+        assert!(
+            !rec2_dbg.contains("hidden-tail-3"),
+            "suppressed tail event must never be emitted to subscriber"
+        );
+        assert!(
+            rec2_dbg.contains("server_shutdown") && rec2_dbg.contains("\\\"last_event_id\\\":3"),
+            "live subscriber must advance contiguous_id past suppressed tail #3: {rec2_dbg}"
         );
     }
 }

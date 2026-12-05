@@ -123,9 +123,9 @@ fn is_in_review_finding_status(status: &str) -> bool {
     matches!(status, "peer_review" | "raw_lead" | "needs_adjudication")
 }
 
-fn load_project_coverage(projects_dir: &std::path::Path, canon_slug: &str) -> Option<Value> {
+async fn load_project_coverage(projects_dir: &std::path::Path, canon_slug: &str) -> Option<Value> {
     let path = projects_dir.join(canon_slug).join("coverage.json");
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = tokio::fs::read_to_string(path).await.ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -436,7 +436,7 @@ async fn load_visual_corpus(
         .unwrap_or(0)
         .max(0);
     let unevaluable_tasks = mission_unevaluable.max(unevaluable_from_tasks);
-    let coverage = load_project_coverage(projects_dir, canon_slug);
+    let coverage = load_project_coverage(projects_dir, canon_slug).await;
 
     Ok(LoadedVisualCorpus {
         tasks,

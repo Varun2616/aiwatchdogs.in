@@ -302,27 +302,27 @@ fn row_num_for(rec: &Record, idx: usize) -> i64 {
 
 fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let mut used_ommas_crore = false;
-    let sanctioned_cost = if to_float_opt(rec.get("sanctioned_cost_inr")).is_some()
-        || to_float_opt(rec.get("sanctioned_inr")).is_some()
-    {
-        first_num(rec, &["sanctioned_cost_inr", "sanctioned_inr"], 0.0)
-    } else {
-        if !val_to_clean_str(rec.get("COST_OF_WORKS_SANCTIONED")).is_empty() {
+    let sanctioned_opt =
+        if let Some(v) = first_num_opt(rec, &["sanctioned_cost_inr", "sanctioned_inr"]) {
+            Some(v)
+        } else if let Some(cr) = to_float_opt(rec.get("COST_OF_WORKS_SANCTIONED")) {
             used_ommas_crore = true;
-        }
-        to_float(rec.get("COST_OF_WORKS_SANCTIONED"), 0.0) * INR_CRORE
-    };
+            Some(cr * INR_CRORE)
+        } else {
+            None
+        };
+    let sanctioned_cost = sanctioned_opt.unwrap_or(0.0);
 
-    let expenditure = if to_float_opt(rec.get("expenditure_inr")).is_some()
-        || to_float_opt(rec.get("released_inr")).is_some()
+    let expenditure_opt = if let Some(v) = first_num_opt(rec, &["expenditure_inr", "released_inr"])
     {
-        first_num(rec, &["expenditure_inr", "released_inr"], 0.0)
+        Some(v)
+    } else if let Some(cr) = to_float_opt(rec.get("EXPENDITURE_OCCURED")) {
+        used_ommas_crore = true;
+        Some(cr * INR_CRORE)
     } else {
-        if !val_to_clean_str(rec.get("EXPENDITURE_OCCURED")).is_empty() {
-            used_ommas_crore = true;
-        }
-        to_float(rec.get("EXPENDITURE_OCCURED"), 0.0) * INR_CRORE
+        None
     };
+    let expenditure = expenditure_opt.unwrap_or(0.0);
 
     let dpr_cost = first_num(rec, &["dpr_cost_inr"], sanctioned_cost);
     let awarded_cost = first_num(rec, &["awarded_cost_inr"], sanctioned_cost);
@@ -337,8 +337,12 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let explicit_fin_pct = to_float_opt(rec.get("financial_progress_pct"));
     let fin_pct: Option<f64> = if let Some(ef) = explicit_fin_pct {
         Some(ef)
-    } else if sanctioned_cost > 0.0 && expenditure >= 0.0 {
-        Some((expenditure / sanctioned_cost) * 100.0)
+    } else if let (Some(sanc), Some(exp)) = (sanctioned_opt, expenditure_opt) {
+        if sanc > 0.0 && exp >= 0.0 {
+            Some((exp / sanc) * 100.0)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -364,14 +368,18 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
 
     let mut triggers: Vec<String> = Vec::new();
+    let mut gap_fired = false;
+    let mut low_bid_delay_fired = false;
     if let (Some(fp), Some(pp)) = (fin_pct, phys_pct) {
         if fp >= 90.0 && pp < 70.0 {
+            gap_fired = true;
             triggers.push(format!(
                 "financial_expenditure_vs_sanctioned={fp:.1}% (>=90%) vs completed_road_km_vs_sanctioned={pp:.1}% (<70%)"
             ));
         }
     }
     if low_bid_discount_pct > 25.0 && delay_months >= 6.0 {
+        low_bid_delay_fired = true;
         triggers.push(format!(
             "low_bid={low_bid_discount_pct:.1}%_below_DPR_with_{delay_months:.0}m_delay"
         ));
@@ -472,23 +480,49 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         (Some(pp), _, _) => format!("{pp:.1}% physical progress reported"),
         _ => "physical completion unrecorded in source row".to_string(),
     };
-    let fin_clause = match fin_pct {
-        Some(fp) => format!(
+    let fin_clause = match (fin_pct, expenditure_opt, sanctioned_opt) {
+        (Some(fp), Some(exp), Some(sanc)) => format!(
             "{fp:.1}% cumulative expenditure vs sanctioned cost (INR {} of INR {}; unit: {financial_unit})",
-            format_commas_0(expenditure),
-            format_commas_0(sanctioned_cost)
+            format_commas_0(exp),
+            format_commas_0(sanc)
         ),
-        None => format!(
+        (Some(fp), Some(exp), None) => format!(
+            "{fp:.1}% financial progress reported (cumulative expenditure INR {}; sanctioned cost unrecorded; unit: {financial_unit})",
+            format_commas_0(exp)
+        ),
+        (Some(fp), None, Some(sanc)) => format!(
+            "{fp:.1}% financial progress reported (sanctioned cost INR {}; cumulative expenditure unrecorded; unit: {financial_unit})",
+            format_commas_0(sanc)
+        ),
+        (Some(fp), None, None) => format!(
+            "{fp:.1}% financial progress reported (cumulative expenditure and sanctioned cost unrecorded)"
+        ),
+        (None, Some(exp), _) => format!(
             "cumulative expenditure INR {} (sanctioned cost unrecorded)",
-            format_commas_0(expenditure)
+            format_commas_0(exp)
         ),
+        (None, None, Some(sanc)) => format!(
+            "cumulative expenditure unrecorded (sanctioned cost INR {}; unit: {financial_unit})",
+            format_commas_0(sanc)
+        ),
+        (None, None, None) => {
+            "cumulative expenditure and sanctioned cost unrecorded in source row".to_string()
+        }
     };
 
-    let title = match (fin_pct, phys_pct) {
-        (Some(fp), Some(pp)) => format!(
-            "PMGSY Physical-Financial Gap Lead ({fp:.0}% Expended vs {pp:.0}% Road km) — {safe_work_id}"
-        ),
-        _ => format!("PMGSY Scheme Verification Lead — {safe_work_id}"),
+    let title = if gap_fired {
+        match (fin_pct, phys_pct) {
+            (Some(fp), Some(pp)) => format!(
+                "PMGSY Physical-Financial Gap Lead ({fp:.0}% Expended vs {pp:.0}% Road km) — {safe_work_id}"
+            ),
+            _ => format!("PMGSY Scheme Verification Lead — {safe_work_id}"),
+        }
+    } else if dlp_unsat && !low_bid_delay_fired {
+        format!("PMGSY DLP Quality Verification Lead — {safe_work_id}")
+    } else if low_bid_delay_fired && !dlp_unsat {
+        format!("PMGSY Low-Bid Delay Verification Lead — {safe_work_id}")
+    } else {
+        format!("PMGSY Scheme Verification Lead — {safe_work_id}")
     };
 
     let mut metrics = Map::new();
@@ -504,9 +538,16 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     metrics.insert("physical_unit".into(), json!(physical_unit));
     metrics.insert(
         "sanctioned_cost_inr".into(),
-        json!(round_dp(sanctioned_cost, 2)),
+        sanctioned_opt
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
     );
-    metrics.insert("expenditure_inr".into(), json!(round_dp(expenditure, 2)));
+    metrics.insert(
+        "expenditure_inr".into(),
+        expenditure_opt
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
     metrics.insert(
         "financial_progress_pct".into(),
         fin_pct
@@ -554,10 +595,13 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         .map(|v| v.to_string())
         .unwrap_or_else(|| "N/A".to_string());
 
+    let safe_jurisdiction = neutralize_text(&jurisdiction);
+    let safe_fiscal_year = neutralize_text(&fiscal_year);
+
     let lead = AuditLead {
         title,
         summary: format!(
-            "Public record anomaly on PMGSY {scope_desc} under {entity} ({jurisdiction}, {fiscal_year}): OMMAS aggregate shows {fin_clause} against {phys_clause} (unit: {physical_unit}). Dated package-level sanction, bridge/cross-drainage, and measurement records are required before inferring loss or contractor performance. Indicators: {}.",
+            "Public record anomaly on PMGSY {scope_desc} under {entity} ({safe_jurisdiction}, {safe_fiscal_year}): OMMAS aggregate shows {fin_clause} against {phys_clause} (unit: {physical_unit}). Dated package-level sanction, bridge/cross-drainage, and measurement records are required before inferring loss or contractor performance. Indicators: {}.",
             triggers.join("; ")
         ),
         methodology_code: "M7".to_string(),
@@ -626,6 +670,7 @@ fn eval_mplads(
 
     let status_raw =
         first_nonempty_str(rec, &["work_status", "status", "STATUS"], "").to_lowercase();
+    let safe_status = neutralize_text(&status_raw);
     let status_norm = STATUS_SEP_RE
         .replace_all(&status_raw, "_")
         .trim_matches('_')
@@ -705,7 +750,7 @@ fn eval_mplads(
                     .map(|d| d.format("%Y-%m-%d").to_string())
                     .unwrap_or_else(|| "recorded".to_string());
                 triggers.push(format!(
-                    "status={status_raw}_exceeding_12m_guideline ({me:.1}m since recommendation as of {asof_s})"
+                    "status={safe_status}_exceeding_12m_guideline ({me:.1}m since recommendation as of {asof_s})"
                 ));
             }
         }
@@ -827,12 +872,12 @@ fn eval_mplads(
             (None, None, _) => "release figures partially unrecorded".to_string(),
         };
         format!(
-            "{funds_clause}; status is '{status_raw}' ({elapsed_str}, as_of_date={}) with {geotag_str}.",
+            "{funds_clause}; status is '{safe_status}' ({elapsed_str}, as_of_date={}) with {geotag_str}.",
             as_of_iso.as_deref().unwrap_or("unrecorded")
         )
     } else {
         format!(
-            "allocated outlay INR {} remains in '{status_raw}' status after {elapsed_str} since recommendation (as_of_date={}; portal extract omits disbursement/geotag fields).",
+            "allocated outlay INR {} remains in '{safe_status}' status after {elapsed_str} since recommendation (as_of_date={}; portal extract omits disbursement/geotag fields).",
             format_commas_0(sanctioned),
             as_of_iso.as_deref().unwrap_or("unrecorded")
         )
@@ -893,7 +938,7 @@ fn eval_mplads(
             .unwrap_or(Value::Null),
     );
     metrics.insert("as_of_date".into(), json!(as_of_iso));
-    metrics.insert("work_status".into(), json!(status_raw));
+    metrics.insert("work_status".into(), json!(safe_status));
     metrics.insert("has_geotag_photo".into(), json!(geotag_opt));
     metrics.insert(
         "amount_type".into(),
@@ -909,10 +954,13 @@ fn eval_mplads(
         .map(|m| format!("{m:.1}m"))
         .unwrap_or_else(|| "N/A".to_string());
 
+    let safe_jurisdiction = neutralize_text(&jurisdiction);
+    let safe_fiscal_year = neutralize_text(&fiscal_year);
+
     let lead = AuditLead {
         title,
         summary: format!(
-            "Public record anomaly on MPLADS work {work_id} under {entity} ({jurisdiction}, {fiscal_year}): {detail_clause} Indicators: {}.",
+            "Public record anomaly on MPLADS work {work_id} under {entity} ({safe_jurisdiction}, {safe_fiscal_year}): {detail_clause} Indicators: {}.",
             triggers.join("; ")
         ),
         methodology_code: "M7".to_string(),
@@ -933,7 +981,7 @@ fn eval_mplads(
         citations: vec![Citation {
             source_url: Some(norm_str(rec.get("source_url"), "https://mplads.mospi.gov.in")),
             excerpt: Some(format!(
-                "MPLADS {work_id} ({entity}): status={status_raw}, elapsed={me_ex} (as_of={}), allocated={allocated_excerpt}",
+                "MPLADS {work_id} ({entity}): status={safe_status}, elapsed={me_ex} (as_of={}), allocated={allocated_excerpt}",
                 as_of_iso.as_deref().unwrap_or("N/A")
             )),
             extra: cit_extra,
@@ -1062,11 +1110,11 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     } else {
         format!("MGNREGA-{}", idx + 1)
     };
-    let work_id = if !explicit_wid.is_empty() {
+    let work_id = neutralize_text(&if !explicit_wid.is_empty() {
         explicit_wid.clone()
     } else {
         default_wid
-    };
+    });
     let default_entity = if !district_raw.is_empty() && !state_raw.is_empty() {
         format!(
             "{} District MGNREGA ({})",
@@ -1104,8 +1152,8 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         0.0
     };
     let exposure = clamp_nonneg_finite((excess_material + sa_unrecovered_for_exposure).max(0.0));
-    let severity = if material_share_pct.is_some_and(|p| p >= 55.0)
-        || unrecovered.is_some_and(|u| u >= 5_000_000.0)
+    let severity = if (has_ratio_breach && material_share_pct.is_some_and(|p| p >= 55.0))
+        || (has_sa_breach && unrecovered.is_some_and(|u| u >= 5_000_000.0))
         || exposure >= 100_000_000.0
     {
         Severity::Critical
@@ -1279,10 +1327,13 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     cit_extra.insert("work_id".into(), json!(work_id));
     cit_extra.insert("row_id".into(), json!(row_num));
 
+    let safe_jurisdiction = neutralize_text(&jurisdiction);
+    let safe_fiscal_year = neutralize_text(&fiscal_year);
+
     let lead = AuditLead {
         title: lead_title,
         summary: format!(
-            "Public record anomaly in MGNREGA expenditure & social audit records for {entity} ({jurisdiction}, {fiscal_year}): {ratio_clause}; {sa_clause}. Indicators: {}.",
+            "Public record anomaly in MGNREGA expenditure & social audit records for {entity} ({safe_jurisdiction}, {safe_fiscal_year}): {ratio_clause}; {sa_clause}. Indicators: {}.",
             triggers.join("; ")
         ),
         methodology_code: "M7".to_string(),
@@ -1615,5 +1666,140 @@ mod tests {
         assert_eq!(out_n.leads.len(), 1);
         let ex = out_n.leads[0].citations[0].excerpt.as_deref().unwrap_or("");
         assert!(aiwatchdogs_core::safety::scan_forbidden_terms(ex).is_empty());
+    }
+
+    #[test]
+    fn audit_26_and_31_pmgsy_missing_expenditure_unevaluable_and_honest_title() {
+        // #26: Missing/"NA" expenditure must NOT default to 0.0 (fin_pct=0%), must be unevaluable
+        let na_exp = vec![rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PM-NA-EXP",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "expenditure_inr": "NA",
+            "sanctioned_km": 10.0,
+            "completed_km": 10.0
+        }))];
+        let out_na = run_m7(&na_exp, &Context::new()).expect("m7 #26 na");
+        assert!(out_na.leads.is_empty());
+        assert_eq!(out_na.cleared_count, 0);
+        assert_eq!(out_na.unevaluable_count, 1);
+
+        // #26 + #31: DLP-only lead with missing expenditure must NOT fabricate "INR 0" or "Physical-Financial Gap Lead"
+        let dlp_na = vec![rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PM-DLP-NA",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "expenditure_inr": "NA",
+            "sanctioned_km": 10.0,
+            "completed_km": 10.0,
+            "dlp_quality_unsatisfactory": true
+        }))];
+        let out_dlp =
+            crate::run_engine("M7", &dlp_na, &Context::new()).expect("run_engine M7 #26/#31");
+        assert_eq!(out_dlp.leads.len(), 1);
+        assert!(!out_dlp.leads[0].summary.contains("INR 0"));
+        assert!(out_dlp.leads[0]
+            .summary
+            .contains("cumulative expenditure unrecorded"));
+        assert_eq!(
+            out_dlp.leads[0].anomaly_metrics.get("expenditure_inr"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            out_dlp.leads[0]
+                .anomaly_metrics
+                .get("financial_progress_pct"),
+            Some(&Value::Null)
+        );
+        assert!(!out_dlp.leads[0]
+            .title
+            .contains("Physical-Financial Gap Lead"));
+        assert!(out_dlp.leads[0]
+            .title
+            .contains("DLP Quality Verification Lead"));
+
+        // #31: 100%-complete road flagged solely for DLP quality or low-bid delay must NOT be titled Physical-Financial Gap Lead
+        let non_gap = vec![
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-DLP-100",
+                "sanctioned_cost_inr": 10_000_000.0,
+                "expenditure_inr": 10_000_000.0,
+                "sanctioned_km": 10.0,
+                "completed_km": 10.0,
+                "dlp_quality_unsatisfactory": true
+            })),
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-LOWBID-100",
+                "sanctioned_cost_inr": 10_000_000.0,
+                "expenditure_inr": 10_000_000.0,
+                "dpr_cost_inr": 10_000_000.0,
+                "awarded_cost_inr": 7_000_000.0,
+                "delay_months": 8.0,
+                "sanctioned_km": 10.0,
+                "completed_km": 10.0
+            })),
+        ];
+        let out_ng = crate::run_engine("M7", &non_gap, &Context::new()).expect("run_engine M7 #31");
+        assert_eq!(out_ng.leads.len(), 2);
+        for lead in &out_ng.leads {
+            assert!(
+                !lead.title.contains("Physical-Financial Gap Lead"),
+                "must not mislabel non-gap lead: {}",
+                lead.title
+            );
+        }
+    }
+
+    #[test]
+    fn audit_27_and_12_mgnrega_non_breaching_sa_severity_and_neutrality() {
+        // #27: Minor 42% material breach (excess 20L -> Medium) paired with 90%-recovered social audit
+        // (unrecovered = 5M, 10% < 50%, has_sa_breach = false) must NOT escalate to Critical!
+        let ratio_plus_ok_sa = vec![rec(json!({
+            "scheme": "MGNREGA",
+            "work_id": "MGN-FRAUD-AUDIT-01",
+            "entity_name": "Anti-Corruption Block Office",
+            "wage_spend_inr": 58_000_000.0,
+            "material_spend_inr": 42_000_000.0,
+            "social_audit_flagged_inr": 50_000_000.0,
+            "social_audit_recovered_inr": 45_000_000.0,
+            "jurisdiction": "Anti-Corruption State",
+            "fiscal_year": "FY-THEFT-2024"
+        }))];
+        let out = crate::run_engine("M7", &ratio_plus_ok_sa, &Context::new())
+            .expect("run_engine M7 must pass neutrality lint on MGNREGA work_id");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].severity,
+            Severity::Medium,
+            "non-breaching 10% social-audit unrecovered amount must not escalate severity to Critical"
+        );
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(
+            out.leads[0].anomaly_metrics["work_id"]
+                .as_str()
+                .unwrap_or("")
+        )
+        .is_empty());
+
+        // #12: MPLADS status_raw containing a forbidden term must pass run_engine neutrality lint
+        let mplads_toxic = vec![rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-SCAM-01",
+            "work_status": "stalled pending anti-corruption fraud inquiry",
+            "sanctioned_inr": 2_000_000.0,
+            "released_inr": 1_800_000.0,
+            "months_elapsed": 18.0,
+            "has_geotag_photo": false
+        }))];
+        let out_mp = crate::run_engine("M7", &mplads_toxic, &Context::new())
+            .expect("run_engine M7 must pass neutrality lint on MPLADS status_raw");
+        assert_eq!(out_mp.leads.len(), 1);
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(
+            out_mp.leads[0].anomaly_metrics["work_status"]
+                .as_str()
+                .unwrap_or("")
+        )
+        .is_empty());
     }
 }

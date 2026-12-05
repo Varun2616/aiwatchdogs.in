@@ -139,7 +139,7 @@ static ATN_UNRESOLVED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PAC_ATR_NOT_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bpac\s+atr\b[^\n.]{0,40}?\b(?:(?:not\s+(?:yet\s+)?|yet\s+to\s+be\s+)(?:tabled|filed|submitted)|pending|awaited)\b",
+        r"(?i)(?:\bpac\s+atr\b[^\n.;:]{0,70}?\b(?:(?:(?:not|never)(?:\s+(?:yet|still|so\s+far|as\s+yet|however|been|be)){0,4}(?:\s*,\s*[^.,;:\n]{1,40},)?(?:\s+(?:yet|still|so\s+far|as\s+yet|however|been|be)){0,4}|yet\s+to\s+be)\s+(?:tabled|filed|submitted)|pending|awaited|not\s+(?:yet\s+)?(?:received|furnished))\b|\bno\s+pac\s+atr\b[^\n.;:]{0,50}?\b(?:tabled|filed|submitted|received|furnished)\b)",
     )
     .expect("valid static regex")
 });
@@ -152,6 +152,13 @@ static PAC_ATR_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
 static ATN_SENTENCE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:atn|action\s+taken\s+note|reply|awaited|pending|unresolved)\b")
         .expect("valid static regex")
+});
+
+static ATN_PENDING_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:pending|unresolved|awaited|still\s+awaited|overdue|not\s+furnished|not\s+received|no\s+reply)\b",
+    )
+    .expect("valid static regex")
 });
 
 static REPORT_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -309,6 +316,14 @@ fn title_case(s: &str) -> String {
 
 fn neutralize_text(text: &str) -> String {
     sanitize_external_neutrality_text(text)
+}
+
+fn neutralize_opt_value(val: Option<&Value>) -> Value {
+    match val {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) => Value::String(neutralize_text(s)),
+        Some(other) => other.clone(),
+    }
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -601,12 +616,19 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         let month_raw = first_nonempty_str(rec, &["Month", "month"], "");
         let prefix: String = month_raw.chars().take(3).collect::<String>().to_uppercase();
         let m_num = month_prefix_to_num(&prefix);
-        let year_val = safe_int(rec.get("Year").or_else(|| rec.get("year")), 0);
-        let amt = to_float(rec.get("Amount").or_else(|| rec.get("amount")), 0.0);
+        let year_val = to_float_opt(rec.get("Year"))
+            .or_else(|| to_float_opt(rec.get("year")))
+            .map(|f| f.round() as i64)
+            .unwrap_or(0);
+        let amt_opt = to_float_opt(rec.get("Amount")).or_else(|| to_float_opt(rec.get("amount")));
         if m_num == 0 || year_val <= 1900 {
             skipped_unevaluable += 1;
             continue;
         }
+        let Some(amt) = amt_opt else {
+            skipped_unevaluable += 1;
+            continue;
+        };
 
         let fy_start = if m_num >= 4 { year_val } else { year_val - 1 };
         let fy_label = format!("FY {fy_start}-{:02}", (fy_start + 1).rem_euclid(100));
@@ -1017,10 +1039,13 @@ fn eval_cga_monthly_accounts(
             &fallback_ent,
         ));
         let fallback_d = format!("CGA-{}", idx + 1);
-        let demand_no = norm_str(rec.get("demand_no"), &fallback_d);
+        let demand_no = neutralize_text(&norm_str(rec.get("demand_no"), &fallback_d));
         let fy = norm_str(rec.get("fiscal_year"), "FY 2024-25");
-        let period = norm_str(rec.get("report_period"), "Mid-Year");
-        let months_elapsed = safe_int(rec.get("months_elapsed_fy"), 9).clamp(1, 12);
+        let safe_fy = neutralize_text(&fy);
+        let period = neutralize_text(&norm_str(rec.get("report_period"), "Mid-Year"));
+        let months_elapsed_opt: Option<i64> = to_float_opt(rec.get("months_elapsed_fy"))
+            .map(|f| f.round() as i64)
+            .filter(|&m| (1..=12).contains(&m));
         let be_inr = get_inr(rec, "be_inr", "be_crore");
         let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
 
@@ -1044,31 +1069,41 @@ fn eval_cga_monthly_accounts(
         let effective_actual_inr = actual_opt.unwrap_or_else(|| be_inr * (actual_pct / 100.0));
         total_audited += be_inr.abs().max(effective_actual_inr.abs());
 
-        let pro_rata_pct = (months_elapsed as f64 / 12.0) * 100.0;
+        let pro_rata_pct: Option<f64> = months_elapsed_opt.map(|m| (m as f64 / 12.0) * 100.0);
         let implied_remaining_pct = (100.0 - actual_pct).max(0.0);
-        let pacing_gap_pp = actual_pct - pro_rata_pct;
+        let pacing_gap_pp: Option<f64> = pro_rata_pct.map(|pr| actual_pct - pr);
 
         let lower_ent = entity.to_lowercase();
-        let is_expenditure = [
-            "expenditure",
-            "subsidy",
-            "loan",
-            "capital",
-            "revenue expenditure",
-        ]
-        .iter()
-        .any(|kw| lower_ent.contains(kw));
+        let is_receipt_or_financing = ["receipt", "recovery", "borrowing", "market loan"]
+            .iter()
+            .any(|kw| lower_ent.contains(kw));
+        let is_expenditure = !is_receipt_or_financing
+            && [
+                "expenditure",
+                "subsidy",
+                "subsidies",
+                "capital outlay",
+                "grants",
+                "loans and advances",
+            ]
+            .iter()
+            .any(|kw| lower_ent.contains(kw));
 
-        let q4_backlog_flag = months_elapsed == 9
+        let q4_backlog_flag = months_elapsed_opt == Some(9)
             && is_expenditure
             && implied_remaining_pct > q4_ceiling_pct
             && be_inr >= 5000.0 * INR_CRORE;
         let be_exceeded_flag = actual_pct > 100.0 && effective_actual_inr > be_inr;
-        let pro_rata_divergence_flag =
-            pacing_gap_pp.abs() > variance_ceiling_pct && be_inr >= 5000.0 * INR_CRORE;
+        let pro_rata_divergence_flag = pacing_gap_pp
+            .is_some_and(|gap| gap.abs() > variance_ceiling_pct)
+            && be_inr >= 5000.0 * INR_CRORE;
 
         if !(q4_backlog_flag || be_exceeded_flag || pro_rata_divergence_flag) {
-            cleared_count += 1;
+            if months_elapsed_opt.is_none() {
+                unevaluable_count += 1;
+            } else {
+                cleared_count += 1;
+            }
             continue;
         }
 
@@ -1084,14 +1119,16 @@ fn eval_cga_monthly_accounts(
             ));
         }
         if pro_rata_divergence_flag {
-            rules_hit.push(format!(
-                "pro_rata_pacing_gap={pacing_gap_pp:+.1}pp (actual={actual_pct:.1}% vs {pro_rata_pct:.1}% linear pace)"
-            ));
+            if let (Some(gap), Some(pr)) = (pacing_gap_pp, pro_rata_pct) {
+                rules_hit.push(format!(
+                    "pro_rata_pacing_gap={gap:+.1}pp (actual={actual_pct:.1}% vs {pr:.1}% linear pace)"
+                ));
+            }
         }
 
         let remaining_inr = (be_inr - effective_actual_inr).max(0.0);
         let excess_over_be = (effective_actual_inr - be_inr).max(0.0);
-        let pro_rata_inr = be_inr * (pro_rata_pct / 100.0);
+        let pro_rata_inr = pro_rata_pct.map(|pr| be_inr * (pr / 100.0)).unwrap_or(0.0);
         let exposure_inr = (if q4_backlog_flag { remaining_inr } else { 0.0 })
             .max(if be_exceeded_flag {
                 excess_over_be
@@ -1112,8 +1149,12 @@ fn eval_cga_monthly_accounts(
             Severity::Medium
         };
 
+        let pro_rata_summary_clause = match pro_rata_pct {
+            Some(pr) => format!(" vs {pr:.1}% pro-rata benchmark"),
+            None => " (months_elapsed_fy unrecorded)".to_string(),
+        };
         let summary = format!(
-            "CGA Union Monthly Accounts pacing signal for '{entity}' ({fy}, up to {period}): actual utilization stands at INR {} Cr ({actual_pct:.1}% of BE INR {} Cr vs {pro_rata_pct:.1}% pro-rata benchmark; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
+            "CGA Union Monthly Accounts pacing signal for '{entity}' ({safe_fy}, up to {period}): actual utilization stands at INR {} Cr ({actual_pct:.1}% of BE INR {} Cr{pro_rata_summary_clause}; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
             format_commas_2(effective_actual_inr / INR_CRORE),
             format_commas_2(be_inr / INR_CRORE),
             rules_hit.join("; ")
@@ -1133,15 +1174,20 @@ fn eval_cga_monthly_accounts(
             json!(round_dp(effective_actual_inr, 2)),
         );
         metrics.insert("actual_to_be_pct".into(), json!(round_dp(actual_pct, 2)));
-        metrics.insert("pro_rata_pct".into(), json!(round_dp(pro_rata_pct, 2)));
+        metrics.insert(
+            "pro_rata_pct".into(),
+            pro_rata_pct
+                .map(|pr| json!(round_dp(pr, 2)))
+                .unwrap_or(Value::Null),
+        );
         metrics.insert(
             "implied_remaining_pct".into(),
             json!(round_dp(implied_remaining_pct, 2)),
         );
-        metrics.insert("months_elapsed_fy".into(), json!(months_elapsed));
+        metrics.insert("months_elapsed_fy".into(), json!(months_elapsed_opt));
         metrics.insert(
             "coppy_pct".into(),
-            rec.get("coppy_pct").cloned().unwrap_or(Value::Null),
+            neutralize_opt_value(rec.get("coppy_pct")),
         );
         metrics.insert(
             "amount_type".into(),
@@ -1294,9 +1340,15 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &fallback_dept,
         ));
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
+        let safe_jurisdiction = neutralize_text(&jurisdiction);
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+        let safe_fiscal_year = neutralize_text(&fiscal_year);
         let fallback_grant = format!("Grant-{}", idx + 1);
-        let demand_no = first_nonempty_str(rec, &["demand_no", "grant_no"], &fallback_grant);
+        let demand_no = neutralize_text(&first_nonempty_str(
+            rec,
+            &["demand_no", "grant_no"],
+            &fallback_grant,
+        ));
 
         let be_inr = get_inr_opt(rec, "be_inr", "be_crore");
         let re_inr = get_inr_opt(rec, "re_inr", "re_crore");
@@ -1427,13 +1479,20 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let q4_breach = mof_waiver != Some(true) && q4_pct.is_some_and(|p| p > q4_ceiling_pct);
         let march_breach =
             mof_waiver != Some(true) && march_pct.is_some_and(|p| p > march_ceiling_pct);
-        let variance_breach = be_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct)
-            || re_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct)
-            || be_re_shift_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
+        let be_var_breach = be_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
+        let re_var_breach = re_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
+        let be_re_shift_breach = be_re_shift_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
+        let variance_breach = be_var_breach || re_var_breach || be_re_shift_breach;
+        let has_any_check = q4_pct.is_some()
+            || march_pct.is_some()
+            || be_var_pct.is_some()
+            || re_var_pct.is_some()
+            || be_re_shift_pct.is_some();
 
         if !(q4_breach || march_breach || variance_breach) {
-            if actual_is_partial_year {
-                // Incomplete-year spending cannot be certified as full-year cleared.
+            if actual_is_partial_year || !has_any_check {
+                // Incomplete-year spending or rows with zero evaluable pacing/variance checks
+                // (e.g. BE-only rows) cannot be certified as cleared.
                 unevaluable_count += 1;
             } else {
                 total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
@@ -1474,18 +1533,25 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         let mut comparable_vars: Vec<f64> = Vec::new();
-        if let (true, true, Some(act), Some(re)) = (has_actual, has_re, actual_inr, re_inr) {
-            if !actual_is_partial_year || act > re {
-                comparable_vars.push((act - re).abs());
+        if re_var_breach {
+            if let (true, true, Some(act), Some(re)) = (has_actual, has_re_pos, actual_inr, re_inr)
+            {
+                if !actual_is_partial_year || act > re {
+                    comparable_vars.push((act - re).abs());
+                }
             }
         }
-        if let (true, true, Some(act), Some(be)) = (has_actual, has_be, actual_inr, be_inr) {
-            if !actual_is_partial_year || act > be {
-                comparable_vars.push((act - be).abs());
+        if be_var_breach {
+            if let (true, true, Some(act), Some(be)) = (has_actual, has_be, actual_inr, be_inr) {
+                if !actual_is_partial_year || act > be {
+                    comparable_vars.push((act - be).abs());
+                }
             }
         }
-        if let (true, true, Some(be), Some(re)) = (has_be, has_re, be_inr, re_inr) {
-            comparable_vars.push((re - be).abs());
+        if be_re_shift_breach {
+            if let (true, true, Some(be), Some(re)) = (has_be, has_re, be_inr, re_inr) {
+                comparable_vars.push((re - be).abs());
+            }
         }
         let abs_var_inr: Option<f64> = comparable_vars
             .into_iter()
@@ -1521,8 +1587,8 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             0.0
         });
 
-        let severity = if march_pct.is_some_and(|p| p >= 25.0)
-            || q4_pct.is_some_and(|p| p >= 45.0)
+        let severity = if (march_breach && march_pct.is_some_and(|p| p >= 25.0))
+            || (q4_breach && q4_pct.is_some_and(|p| p >= 45.0))
             || exposure_inr >= 500.0 * INR_CRORE
         {
             Severity::Critical
@@ -1610,7 +1676,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let summary = format!(
-            "Public record anomaly in fiscal pacing/variance for {entity} ({demand_no}, {jurisdiction}, {fiscal_year}): {pacing_clause} (BE={be_str}, RE={re_str}, same-year Actual={act_str}; PAC explanatory note status={pac_str}). Rule markers: {}.",
+            "Public record anomaly in fiscal pacing/variance for {entity} ({demand_no}, {safe_jurisdiction}, {safe_fiscal_year}): {pacing_clause} (BE={be_str}, RE={re_str}, same-year Actual={act_str}; PAC explanatory note status={pac_str}). Rule markers: {}.",
             rules_hit.join("; ")
         );
 
@@ -1726,19 +1792,19 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         metrics.insert(
             "obds_agency".into(),
-            rec.get("obds_agency").cloned().unwrap_or(Value::Null),
+            neutralize_opt_value(rec.get("obds_agency")),
         );
         metrics.insert(
             "obds_major_head".into(),
-            rec.get("obds_major_head").cloned().unwrap_or(Value::Null),
+            neutralize_opt_value(rec.get("obds_major_head")),
         );
         metrics.insert(
             "obds_unit".into(),
-            rec.get("obds_unit").cloned().unwrap_or(Value::Null),
+            neutralize_opt_value(rec.get("obds_unit")),
         );
         metrics.insert(
             "prior_audited_fy".into(),
-            rec.get("prior_audited_fy").cloned().unwrap_or(Value::Null),
+            neutralize_opt_value(rec.get("prior_audited_fy")),
         );
         metrics.insert(
             "prior_audited_actuals_inr".into(),
@@ -1779,7 +1845,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             citations: vec![Citation {
                 source_url: Some(norm_str(rec.get("source_url"), "https://cga.nic.in")),
                 excerpt: Some(format!(
-                    "{entity} ({demand_no}, {fiscal_year}): BE={be_str}, RE={re_str}, Actual={act_str}, Q4={q4_cite}, March={mar_cite}"
+                    "{entity} ({demand_no}, {safe_fiscal_year}): BE={be_str}, RE={re_str}, Actual={act_str}, Q4={q4_cite}, March={mar_cite}"
                 )),
                 extra: cit_extra,
                 ..Default::default()
@@ -2112,9 +2178,9 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
         atn_status = "unresolved".to_string();
     }
 
-    let pac_atr_filed = if PAC_ATR_NOT_FILED_RE.is_match(text) {
+    let pac_atr_filed = if PAC_ATR_NOT_FILED_RE.is_match(&norm_text) {
         Some(false)
-    } else if PAC_ATR_FILED_RE.is_match(text) {
+    } else if PAC_ATR_FILED_RE.is_match(&norm_text) {
         Some(true)
     } else {
         None
@@ -2123,7 +2189,7 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
     let mut years_pending: Option<f64> = None;
     let mut evidence_date: Option<String> = None;
 
-    if let Some(dur_match) = EXPLICIT_PENDING_DURATION_RE.captures(text) {
+    if let Some(dur_match) = EXPLICIT_PENDING_DURATION_RE.captures(&norm_text) {
         if let (Some(num_m), Some(unit_m)) = (dur_match.get(1), dur_match.get(2)) {
             if let Ok(val) = num_m.as_str().parse::<f64>() {
                 let unit = unit_m.as_str().to_lowercase();
@@ -2135,9 +2201,12 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
                 evidence_date = Some("explicit_duration_in_text".to_string());
             }
         }
-    } else {
-        for sent in split_sentences(text) {
+    } else if atn_status != "settled" {
+        for sent in split_sentences(&norm_text) {
             if !ATN_SENTENCE_HINT_RE.is_match(&sent) {
+                continue;
+            }
+            if atn_status != "unresolved" && !ATN_PENDING_CUE_RE.is_match(&sent) {
                 continue;
             }
             let mut found_dates: Vec<NaiveDate> = Vec::new();
@@ -2378,17 +2447,7 @@ fn extract_paras_from_pages(
         })
         .collect();
 
-    let mut candidate_passes: Vec<(bool, Vec<HeaderMatch>)> = Vec::new();
-    if !numbered_matches.is_empty()
-        && (legacy_matches.is_empty() || numbered_matches.len() >= 3.max(legacy_matches.len() + 1))
-    {
-        candidate_passes.push((true, numbered_matches));
-        if !legacy_matches.is_empty() {
-            candidate_passes.push((false, legacy_matches));
-        }
-    } else if !legacy_matches.is_empty() {
-        candidate_passes.push((false, legacy_matches));
-    } else {
+    if numbered_matches.is_empty() && legacy_matches.is_empty() {
         return Vec::new();
     }
 
@@ -2500,13 +2559,35 @@ fn extract_paras_from_pages(
         extracted
     };
 
-    for (use_numbered, pass_matches) in candidate_passes {
-        let extracted = extract_pass(use_numbered, &pass_matches);
-        if !extracted.is_empty() {
-            return extracted;
-        }
+    let numbered_extracted = if !numbered_matches.is_empty() {
+        extract_pass(true, &numbered_matches)
+    } else {
+        Vec::new()
+    };
+    let legacy_extracted = if !legacy_matches.is_empty() {
+        extract_pass(false, &legacy_matches)
+    } else {
+        Vec::new()
+    };
+
+    let legacy_actionable = legacy_extracted
+        .iter()
+        .filter(|r| {
+            to_float_opt(r.get("quantified_impact_inr")).is_some_and(|v| v > 0.0)
+                || to_float_opt(r.get("years_pending")).is_some_and(|v| v >= 2.0)
+                || safe_int(r.get("repeat_cycle_count"), 1) >= 2
+        })
+        .count();
+
+    if numbered_extracted.len() > legacy_extracted.len()
+        || (!numbered_extracted.is_empty() && legacy_actionable == 0)
+    {
+        numbered_extracted
+    } else if !legacy_extracted.is_empty() {
+        legacy_extracted
+    } else {
+        numbered_extracted
     }
-    Vec::new()
 }
 
 /// M6: CAG Audit Para extraction and quantified observation tracker.
@@ -2550,13 +2631,14 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let status =
             first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
+        let safe_status = neutralize_text(&status);
         let mut years_pending_val = to_float_opt(rec.get("years_pending"));
         let mut disposition_date = {
             let s = norm_str(rec.get("disposition_evidence_date"), "");
             if s.is_empty() {
                 None
             } else {
-                Some(s)
+                Some(neutralize_text(&s))
             }
         };
 
@@ -2586,7 +2668,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             "unrecorded"
         };
-        let amount_linkage = norm_str(rec.get("amount_linkage"), default_linkage);
+        let amount_linkage = neutralize_text(&norm_str(rec.get("amount_linkage"), default_linkage));
         let linked_sentence = {
             let s = norm_str(rec.get("linked_evidence_sentence"), "");
             if s.is_empty() {
@@ -2627,7 +2709,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if triggers.is_empty() {
-            if impact_inr.is_none() && status == "unrecorded" {
+            if impact_inr.is_none() && years_pending_val.is_none() {
                 unevaluable_count += 1;
             } else {
                 cleared_count += 1;
@@ -2636,7 +2718,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         let fallback_pid = format!("Para-{}", idx + 1);
-        let para_id = norm_str(rec.get("para_id"), &fallback_pid);
+        let para_id = neutralize_text(&norm_str(rec.get("para_id"), &fallback_pid));
         let report_no = neutralize_text(&norm_str(rec.get("report_no"), "CAG Audit Report"));
         let entity = neutralize_text(&first_nonempty_str(
             rec,
@@ -2650,8 +2732,10 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .filter(|s| !s.is_empty())
             .unwrap_or("Union of India");
         let jurisdiction = norm_str(rec.get("jurisdiction"), ctx_juris);
+        let safe_jurisdiction = neutralize_text(&jurisdiction);
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
-        let typology = norm_str(rec.get("typology"), "compliance_observation");
+        let safe_fiscal_year = neutralize_text(&fiscal_year);
+        let typology = neutralize_text(&norm_str(rec.get("typology"), "compliance_observation"));
         let default_title = format!("{report_no} {para_id}");
         let para_title = neutralize_text(&norm_str(rec.get("title"), &default_title));
         let raw_excerpt = linked_sentence
@@ -2698,7 +2782,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let summary = format!(
-            "Public record audit follow-up lead on {report_no} ({para_id}, PDF p. {page_num}) concerning {entity} ({jurisdiction}, {fiscal_year}): typology '{typology}' with linked fiscal impact {impact_text}; ATN status='{status}' ({age_text}, {repeat_cycles} audit cycle(s), PAC ATR={pac_text}). Evidence excerpt: {para_excerpt}"
+            "Public record audit follow-up lead on {report_no} ({para_id}, PDF p. {page_num}) concerning {entity} ({safe_jurisdiction}, {safe_fiscal_year}): typology '{typology}' with linked fiscal impact {impact_text}; ATN status='{safe_status}' ({age_text}, {repeat_cycles} audit cycle(s), PAC ATR={pac_text}). Evidence excerpt: {para_excerpt}"
         );
 
         let fy_opt = if fiscal_year != "Unspecified" {
@@ -2729,7 +2813,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "linked_evidence_sentence".into(),
             json!(linked_sentence.as_deref().map(neutralize_text)),
         );
-        metrics.insert("atn_status".into(), json!(status));
+        metrics.insert("atn_status".into(), json!(safe_status));
         metrics.insert("years_pending".into(), json!(years_pending_val));
         metrics.insert("disposition_evidence_date".into(), json!(disposition_date));
         metrics.insert("repeat_cycle_count".into(), json!(repeat_cycles));
@@ -3181,5 +3265,303 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or("");
         assert!(aiwatchdogs_core::safety::scan_forbidden_terms(sent).is_empty());
+    }
+
+    #[test]
+    fn audit_19_and_25_m6_pac_atr_negation_line_wrap_and_reply_not_pending() {
+        // #19: Passive negations ("has not been tabled", "had not been filed", "was never tabled",
+        // parentheticals, and line-wrapped text) must return Some(false), NEVER Some(true)!
+        for neg_case in [
+            "PAC ATR has not been tabled in Parliament.",
+            "PAC ATR had not been filed by the ministry.",
+            "PAC ATR has not yet been submitted to the Committee.",
+            "PAC ATR was never tabled before the House.",
+            "PAC ATR has not, however, been filed.",
+            "PAC ATR has not\nbeen tabled in Parliament.",
+        ] {
+            let (_, _, _, pac) = extract_dated_disposition(neg_case);
+            assert_eq!(
+                pac,
+                Some(false),
+                "negated PAC ATR must be Some(false): {neg_case}"
+            );
+        }
+        let (_, _, _, pac_pos) = extract_dated_disposition("PAC ATR was tabled in Parliament.");
+        assert_eq!(pac_pos, Some(true));
+
+        // #19: Line-wrapped pending duration must extract years_pending from norm_text
+        let (_, yp_wrap, _, _) = extract_dated_disposition("ATN remained\npending for 3 years.");
+        assert_eq!(yp_wrap, Some(3.0));
+
+        // #25: Furnished reply sentence with two dates when atn_status == "unrecorded" must NOT compute years_pending
+        let (st_reply, yp_reply, _, _) = extract_dated_disposition(
+            "The department furnished its reply in May 2024 on the audit observation of January 2021.",
+        );
+        assert_eq!(st_reply, "unrecorded");
+        assert_eq!(
+            yp_reply, None,
+            "submitted reply with unrecorded status must not fabricate years_pending"
+        );
+
+        // Truly unresolved sentence with two dates still computes years_pending
+        let (st_unres, yp_unres, _, _) = extract_dated_disposition(
+            "Audit issued the observation in January 2021 and the departmental reply remained awaited as of May 2024.",
+        );
+        assert_eq!(st_unres, "unresolved");
+        assert!(yp_unres.is_some_and(|y| y > 3.0));
+    }
+
+    #[test]
+    fn audit_21_monthly_treasury_na_amount_not_coerced_to_zero() {
+        // #21: Apr-Feb "NA" + March 10M must NOT roll up as 12 months / 100% March Rush!
+        let mut rows: Vec<Record> = [
+            "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb",
+        ]
+        .into_iter()
+        .map(|m| {
+            let yr = if matches!(m, "Jan" | "Feb") {
+                2025
+            } else {
+                2024
+            };
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Major Head Description": "Medical",
+                "Year": yr,
+                "Month": m,
+                "Amount": "NA"
+            }))
+        })
+        .collect();
+        rows.push(rec(json!({
+            "District": "Guntur",
+            "Major Head": "2210",
+            "Major Head Description": "Medical",
+            "Year": 2025,
+            "Month": "Mar",
+            "Amount": 10_000_000.0
+        })));
+        let out = run_m5(&rows, &Context::new()).expect("m5 #21");
+        assert!(
+            out.leads.is_empty(),
+            "11 NA months + 1 March row must not fabricate a Critical 100% March Rush lead: {:?}",
+            out.leads
+        );
+        assert!(out.unevaluable_count >= 12);
+    }
+
+    #[test]
+    fn audit_22_cga_receipts_not_expenditure_and_missing_months_elapsed_not_fabricated() {
+        // #22(a): Capital/loan receipt rows must NOT fire GFR Rule 62(3) Q4 expenditure backlog alerts
+        let receipt_rows = vec![
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Non-Debt Capital Receipts",
+                "be_crore": 50_000.0,
+                "actual_crore": 25_000.0,
+                "months_elapsed_fy": 9
+            })),
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Recovery of Loans",
+                "be_crore": 20_000.0,
+                "actual_crore": 10_000.0,
+                "months_elapsed_fy": 9
+            })),
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Market Loans",
+                "be_crore": 100_000.0,
+                "actual_crore": 50_000.0,
+                "months_elapsed_fy": 9
+            })),
+        ];
+        let out_rcpt = run_m5(&receipt_rows, &Context::new()).expect("m5 #22 receipts");
+        for lead in &out_rcpt.leads {
+            assert!(
+                !lead.rule_triggered.contains("implied_Q4_remaining"),
+                "receipt/financing row must not trigger GFR Rule 62(3) expenditure backlog: {}",
+                lead.rule_triggered
+            );
+        }
+
+        // #22(b): Missing/null months_elapsed_fy must NOT fabricate months_elapsed=9 (75% benchmark)
+        let null_month_rows = vec![
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Capital Expenditure",
+                "be_crore": 10_000.0,
+                "actual_crore": 1_500.0,
+                "months_elapsed_fy": Value::Null
+            })),
+            rec(json!({
+                "record_type": "cga_monthly_account",
+                "ministry_name": "Revenue Expenditure",
+                "be_crore": 10_000.0,
+                "actual_crore": 12_000.0,
+                "months_elapsed_fy": Value::Null
+            })),
+        ];
+        let out_nm = run_m5(&null_month_rows, &Context::new()).expect("m5 #22 null months");
+        assert_eq!(
+            out_nm.unevaluable_count, 1,
+            "missing months_elapsed_fy without BE overrun must be unevaluable"
+        );
+        assert_eq!(out_nm.cleared_count, 0);
+        assert_eq!(
+            out_nm.leads.len(),
+            1,
+            "BE overrun still fires even when months_elapsed_fy is null"
+        );
+        assert!(out_nm.leads[0]
+            .rule_triggered
+            .contains("mid_year_BE_exceeded"));
+        assert!(!out_nm.leads[0]
+            .rule_triggered
+            .contains("pro_rata_pacing_gap"));
+        assert_eq!(
+            out_nm.leads[0].anomaly_metrics.get("months_elapsed_fy"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[test]
+    fn audit_23_m5_be_only_and_m6_unresolved_impactless_are_unevaluable() {
+        // #23 M5: BE-only row has 0 computable ratios -> unevaluable, NOT cleared
+        let be_only = vec![rec(json!({
+            "ministry_name": "BE Only Ministry",
+            "be_crore": 500.0
+        }))];
+        let out_m5 = run_m5(&be_only, &Context::new()).expect("m5 #23");
+        assert!(out_m5.leads.is_empty());
+        assert_eq!(out_m5.cleared_count, 0);
+        assert_eq!(out_m5.unevaluable_count, 1);
+
+        // #23 M6: Unresolved/pending CAG para with neither quantified_impact_inr nor years_pending -> unevaluable, NOT cleared!
+        let m6_unresolved = vec![
+            rec(json!({
+                "para_id": "Para 4.1",
+                "ministry_name": "Ministry of Finance",
+                "atn_status": "unresolved"
+            })),
+            rec(json!({
+                "para_id": "Para 4.2",
+                "ministry_name": "Ministry of Finance",
+                "atn_status": "pending"
+            })),
+        ];
+        let out_m6 = run_m6(&m6_unresolved, &Context::new()).expect("m6 #23");
+        assert!(out_m6.leads.is_empty());
+        assert_eq!(out_m6.cleared_count, 0);
+        assert_eq!(out_m6.unevaluable_count, 2);
+    }
+
+    #[test]
+    fn audit_24_m5_waived_pacing_severity_and_non_breaching_variance_exposure() {
+        // #24(a): MoF-waived 26% March spend on a small variance lead must NOT escalate severity to Critical
+        let waived = vec![rec(json!({
+            "ministry_name": "Waived Dept",
+            "be_crore": 100.0,
+            "re_crore": 130.0,
+            "march_pct": 26.0,
+            "mof_waiver_recorded": true
+        }))];
+        let out_w = run_m5(&waived, &Context::new()).expect("m5 #24 waived");
+        assert_eq!(out_w.leads.len(), 1);
+        assert_eq!(
+            out_w.leads[0].severity,
+            Severity::Medium,
+            "MoF-waived March spend must not escalate variance lead to Critical"
+        );
+
+        // #24(b): BE=1000 Cr, RE=760 Cr (-24%, non-breaching, diff 240 Cr), Actual=955 Cr (+25.66% vs RE, breaching, diff 195 Cr)
+        // Exposure must be 195 Cr from breaching pair, NOT 240 Cr from non-breaching BE-vs-RE pair!
+        let non_breach_pair = vec![rec(json!({
+            "ministry_name": "Variance Dept",
+            "be_crore": 1000.0,
+            "re_crore": 760.0,
+            "actual_crore": 955.0
+        }))];
+        let out_v = run_m5(&non_breach_pair, &Context::new()).expect("m5 #24 pair");
+        assert_eq!(out_v.leads.len(), 1);
+        assert!(
+            (out_v.leads[0].monetary_exposure_inr - 195.0 * INR_CRORE).abs() < 1.0,
+            "exposure must come from breaching RE-vs-Actual pair (195 Cr), not non-breaching BE-vs-RE (240 Cr): {}",
+            out_v.leads[0].monetary_exposure_inr
+        );
+    }
+
+    #[test]
+    fn audit_30_m6_short_pdf_falls_back_to_numbered_matches() {
+        // #30: Short CAG PDF with 1 unquantified legacy "Para 1.1" reference + 2 quantified numbered findings
+        let raw_text = [
+            "Para 1.1 Overview of departmental audit background",
+            "This report covers audit observations for FY 2023-24.",
+            "2.1 Infructuous expenditure on stalled bridge works",
+            "Audit observed infructuous expenditure of Rs. 12.50 crore on incomplete piers.",
+            "2.2 Avoidable expenditure on delayed procurement",
+            "The department incurred avoidable expenditure of Rs. 8.00 crore due to contract delays.",
+        ]
+        .join("\n");
+        let pages = vec![rec(json!({
+            "page": 1,
+            "raw_text": raw_text
+        }))];
+        let out = run_m6(&pages, &Context::new()).expect("m6 #30");
+        assert_eq!(
+            out.leads.len(),
+            2,
+            "short PDF with 2 quantified numbered findings and 1 inline Para 1.1 ref must extract both findings"
+        );
+    }
+
+    #[test]
+    fn audit_12_fiscal_m5_and_m6_pass_run_engine_neutrality_lint() {
+        // #12 M5 OBDS: Real Assam OBDS row with "Directorate of Vigilance and Anti-Corruption"
+        let obds_rows = vec![rec(json!({
+            "demand_grant_no_en": "CORRUPTION-12",
+            "demand_grant_desc_en": "Vigilance and Anti-Corruption Directorate",
+            "state_ut_name_eng": "Assam",
+            "budget_financial_year": "2024-25",
+            "budget_amount_unit": "Rs. in Lakhs",
+            "dept_name_en": "Directorate of Vigilance and Anti-Corruption",
+            "major_head_code": "2055",
+            "major_head_desc_en": "Anti-Corruption and Fraud Control",
+            "budget_estimates_previous_financial_year": 100.0,
+            "revised_estimates_previous_financial_year": 200.0
+        }))];
+        let out_obds = crate::run_engine("M5", &obds_rows, &Context::new())
+            .expect("run_engine M5 must neutralize obds_agency/obds_major_head/demand_no");
+        assert_eq!(out_obds.leads.len(), 1);
+
+        // #12 M5 CGA: Forbidden term in demand_no / report_period
+        let cga_toxic = vec![rec(json!({
+            "record_type": "cga_monthly_account",
+            "demand_no": "CGA-FRAUD-01",
+            "ministry_name": "Capital Expenditure (Anti-Corruption)",
+            "report_period": "Dec 2024 Anti-Theft Review",
+            "be_crore": 10_000.0,
+            "actual_crore": 12_000.0,
+            "months_elapsed_fy": 9
+        }))];
+        let out_cga = crate::run_engine("M5", &cga_toxic, &Context::new())
+            .expect("run_engine M5 CGA must pass neutrality lint");
+        assert_eq!(out_cga.leads.len(), 1);
+
+        // #12 M6: Forbidden terms in para_id, typology, status, amount_linkage, disposition_evidence_date
+        let m6_toxic = vec![rec(json!({
+            "para_id": "Para-FRAUD-1.1",
+            "ministry_name": "Directorate of Anti-Corruption",
+            "typology": "anti_corruption_fraud_review",
+            "atn_status": "unresolved_bribery_inquiry",
+            "amount_linkage": "theft_audit_table",
+            "disposition_evidence_date": "2024-05-01-scam-note",
+            "quantified_impact_inr": 5.0 * INR_CRORE,
+            "years_pending": 3.0
+        }))];
+        let out_m6 = crate::run_engine("M6", &m6_toxic, &Context::new())
+            .expect("run_engine M6 must pass neutrality lint on para_id/typology/status/amount_linkage/disposition_date");
+        assert_eq!(out_m6.leads.len(), 1);
     }
 }

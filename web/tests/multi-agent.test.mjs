@@ -909,7 +909,7 @@ test('Regression (#18): LiveSwarmPage /api/live fallback deduplicates tasks_comp
   assert.equal(snap.active_nodes.length, 4, 'All 4 live instances must appear in active_nodes');
   assert.equal(snap.tasks_completed_total, 35, 'Must sum unique contributor tasks (25 + 10 = 35), not 3x25 + 10 = 85');
   assert.equal(snap.progress.tasks_completed, 35);
-  assert.equal(snap.progress.tasks_total, 35);
+  assert.equal(snap.progress.tasks_total, 0, 'Must not fabricate 100% completion (35/35) when mission totals are absent');
   assert.equal(snap.recent_joins.length, 2, 'recent_joins must be deduplicated to 1 entry per handle');
   assert.deepEqual(
     snap.recent_joins.map((j) => j.handle),

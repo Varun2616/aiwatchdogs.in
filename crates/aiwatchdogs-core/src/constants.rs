@@ -231,7 +231,7 @@ fn handle_sep_re() -> &'static Regex {
 
 /// Return `true` if `handle` (normalizing `_`/`-` variants and collapsed forms) is a reserved system handle.
 pub fn is_reserved_handle(handle: &str) -> bool {
-    let raw = handle.trim().to_ascii_lowercase();
+    let raw = handle.trim().trim_start_matches('@').to_ascii_lowercase();
     if raw.is_empty() {
         return false;
     }
@@ -324,18 +324,31 @@ pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
     }
 
     // Pattern C: `<person>-<strict-ai-agent>` or `<person>-<ai-agent-pair>`
-    // (optionally followed by a short numeric/hex suffix). Never blocks ambiguous human names/words.
+    // (optionally followed by short numeric/hex, version, or generic agent role suffixes).
+    // Check before peeling each suffix so pairs ending in a generic suffix (e.g. `claude-code`,
+    // `gemini-cli`, `hermes-agent`) match before their second token can be stripped.
+    // Never blocks ambiguous human names/words.
     let mut end = tokens.len();
-    while end > 1 && is_numeric_or_hex_suffix(tokens[end - 1]) {
-        end -= 1;
-    }
-    if end >= 2 {
-        if is_strict_ai_token(tokens[end - 1]) {
+    loop {
+        if end >= 2 && is_strict_ai_token(tokens[end - 1]) {
             return true;
         }
         if end >= 3 && is_unambiguous_ai_pair(tokens[end - 2], tokens[end - 1]) {
             return true;
         }
+        if end > 1 {
+            let tail = tokens[end - 1];
+            let is_suffix = is_numeric_or_hex_suffix(tail)
+                || AI_HANDLE_GENERIC_SUFFIXES.contains(&tail)
+                || (tail.len() == 2
+                    && tail.starts_with('v')
+                    && tail.as_bytes()[1].is_ascii_digit());
+            if is_suffix {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
     }
 
     false
@@ -406,6 +419,8 @@ mod tests {
         assert!(is_reserved_handle("editorial_review"));
         assert!(is_reserved_handle("editorial---review"));
         assert!(is_reserved_handle("  aiwatchdogs  "));
+        assert!(is_reserved_handle("@admin"));
+        assert!(is_reserved_handle("  @Editorial_Review  "));
         assert!(!is_reserved_handle("civic_auditor"));
         assert!(!is_reserved_handle(""));
     }
@@ -437,6 +452,11 @@ mod tests {
             "claude-code-user",
             "codex-2",
             "codex-bot",
+            "piyush-codex-bot",
+            "piyush-claude-code-agent",
+            "piyush-antigravity-worker",
+            "piyush-gemini-cli-runner",
+            "piyush-codex-v2",
         ] {
             assert!(
                 is_generic_agent_handle(bad),

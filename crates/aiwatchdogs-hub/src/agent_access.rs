@@ -41,11 +41,7 @@ fn safe_id_re() -> &'static Regex {
 }
 
 pub fn is_mcp_http_enabled() -> bool {
-    if !std::env::var("VERCEL")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-    {
+    if crate::is_vercel_runtime() {
         return matches!(
             std::env::var("AIWATCHDOGS_ENABLE_MCP")
                 .unwrap_or_default()
@@ -1396,7 +1392,7 @@ async fn handle_single_mcp_message(
     read_cache: &ReadCache,
     base_url: &str,
     msg: &Value,
-) -> (Option<Value>, &'static str) {
+) -> (Option<Value>, Option<&'static str>) {
     let Some(obj) = msg.as_object() else {
         return (
             Some(jsonrpc_err(
@@ -1404,7 +1400,7 @@ async fn handle_single_mcp_message(
                 -32600,
                 "Invalid Request: expected JSON-RPC 2.0 object.",
             )),
-            MCP_DEFAULT_VERSION,
+            None,
         );
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -1414,7 +1410,7 @@ async fn handle_single_mcp_message(
                 -32600,
                 "Invalid Request: jsonrpc must be '2.0'.",
             )),
-            MCP_DEFAULT_VERSION,
+            None,
         );
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
@@ -1424,14 +1420,15 @@ async fn handle_single_mcp_message(
                 -32600,
                 "Invalid Request: missing method.",
             )),
-            MCP_DEFAULT_VERSION,
+            None,
         );
     };
-    let req_id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if method.starts_with("notifications/") || (!obj.contains_key("id") && method == "initialized")
-    {
-        return (None, MCP_DEFAULT_VERSION);
+    // JSON-RPC 2.0 §4.1: Any valid request object omitting `"id"` (as well as `notifications/*`)
+    // is a notification and must not receive a response object.
+    if !obj.contains_key("id") || method.starts_with("notifications/") {
+        return (None, None);
     }
+    let req_id = obj.get("id").cloned().unwrap_or(Value::Null);
     let params = obj
         .get("params")
         .and_then(Value::as_object)
@@ -1465,13 +1462,13 @@ async fn handle_single_mcp_message(
                         },
                     }),
                 )),
-                negotiated,
+                Some(negotiated),
             )
         }
-        "ping" => (Some(jsonrpc_ok(req_id, json!({}))), MCP_DEFAULT_VERSION),
+        "ping" => (Some(jsonrpc_ok(req_id, json!({}))), None),
         "tools/list" => (
             Some(jsonrpc_ok(req_id, json!({"tools": mcp_tool_definitions()}))),
-            MCP_DEFAULT_VERSION,
+            None,
         ),
         "tools/call" => {
             let tname = params
@@ -1487,20 +1484,20 @@ async fn handle_single_mcp_message(
             if tname.is_empty() {
                 return (
                     Some(jsonrpc_err(req_id, -32602, "tools/call requires name.")),
-                    MCP_DEFAULT_VERSION,
+                    None,
                 );
             }
             match call_mcp_tool(desk, read_cache, base_url, tname, &targs).await {
-                Ok(Some(res)) => (Some(jsonrpc_ok(req_id, res)), MCP_DEFAULT_VERSION),
+                Ok(Some(res)) => (Some(jsonrpc_ok(req_id, res)), None),
                 Ok(None) => (
                     Some(jsonrpc_err(
                         req_id,
                         -32602,
                         &format!("Unknown tool: '{tname}'"),
                     )),
-                    MCP_DEFAULT_VERSION,
+                    None,
                 ),
-                Err(e) => (Some(jsonrpc_err(req_id, -32603, &e)), MCP_DEFAULT_VERSION),
+                Err(e) => (Some(jsonrpc_err(req_id, -32603, &e)), None),
             }
         }
         "resources/list" => {
@@ -1524,7 +1521,7 @@ async fn handle_single_mcp_message(
             }
             (
                 Some(jsonrpc_ok(req_id, json!({"resources": resources}))),
-                MCP_DEFAULT_VERSION,
+                None,
             )
         }
         "resources/templates/list" => (
@@ -1538,7 +1535,7 @@ async fn handle_single_mcp_message(
                     }]
                 }),
             )),
-            MCP_DEFAULT_VERSION,
+            None,
         ),
         "resources/read" => {
             let uri = params
@@ -1559,7 +1556,7 @@ async fn handle_single_mcp_message(
                         req_id,
                         json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": txt}]}),
                     )),
-                    MCP_DEFAULT_VERSION,
+                    None,
                 );
             }
             if uri == "aiwatchdogs://projects" {
@@ -1570,14 +1567,11 @@ async fn handle_single_mcp_message(
                                 req_id,
                                 json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": txt}]}),
                             )),
-                            MCP_DEFAULT_VERSION,
+                            None,
                         );
                     }
                     Err(e) => {
-                        return (
-                            Some(jsonrpc_err(req_id, -32002, &e.message)),
-                            MCP_DEFAULT_VERSION,
-                        );
+                        return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                     }
                 }
             }
@@ -1591,14 +1585,11 @@ async fn handle_single_mcp_message(
                                     req_id,
                                     json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": txt}]}),
                                 )),
-                                MCP_DEFAULT_VERSION,
+                                None,
                             );
                         }
                         Err(e) => {
-                            return (
-                                Some(jsonrpc_err(req_id, -32002, &e.message)),
-                                MCP_DEFAULT_VERSION,
-                            );
+                            return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                         }
                     }
                 }
@@ -1609,7 +1600,7 @@ async fn handle_single_mcp_message(
                     -32002,
                     &format!("Resource not found: '{uri}'"),
                 )),
-                MCP_DEFAULT_VERSION,
+                None,
             )
         }
         _ => (
@@ -1618,7 +1609,7 @@ async fn handle_single_mcp_message(
                 -32601,
                 &format!("Method not found: '{method}'"),
             )),
-            MCP_DEFAULT_VERSION,
+            None,
         ),
     }
 }
@@ -1653,29 +1644,33 @@ pub async fn handle_mcp_post(
     };
 
     if let Some(arr) = parsed.as_array() {
-        if arr.is_empty() {
+        if arr.is_empty() || arr.len() > 20 {
             let mut h = HeaderMap::new();
             h.insert(
                 "mcp-protocol-version",
                 HeaderValue::from_static(MCP_DEFAULT_VERSION),
             );
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let msg = if arr.is_empty() {
+                "Invalid Request: empty JSON-RPC batch."
+            } else {
+                "Invalid Request: JSON-RPC batch exceeds maximum size of 20."
+            };
             return (
                 StatusCode::BAD_REQUEST,
                 h,
-                axum::Json(jsonrpc_err(
-                    Value::Null,
-                    -32600,
-                    "Invalid Request: empty JSON-RPC batch.",
-                )),
+                axum::Json(jsonrpc_err(Value::Null, -32600, msg)),
             )
                 .into_response();
         }
         let mut responses = Vec::new();
         let mut ver = MCP_DEFAULT_VERSION;
-        for item in arr.iter().take(20) {
-            let (resp, v) = handle_single_mcp_message(desk, read_cache, base_url, item).await;
-            ver = v;
+        for item in arr {
+            let (resp, negotiated_ver) =
+                handle_single_mcp_message(desk, read_cache, base_url, item).await;
+            if let Some(v) = negotiated_ver {
+                ver = v;
+            }
             if let Some(r) = resp {
                 responses.push(r);
             }
@@ -1689,7 +1684,9 @@ pub async fn handle_mcp_post(
         return (StatusCode::OK, h, axum::Json(Value::Array(responses))).into_response();
     }
 
-    let (resp_opt, ver) = handle_single_mcp_message(desk, read_cache, base_url, &parsed).await;
+    let (resp_opt, negotiated_ver) =
+        handle_single_mcp_message(desk, read_cache, base_url, &parsed).await;
+    let ver = negotiated_ver.unwrap_or(MCP_DEFAULT_VERSION);
     let mut h = HeaderMap::new();
     h.insert("mcp-protocol-version", HeaderValue::from_static(ver));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1794,5 +1791,58 @@ mod tests {
         assert!(!md.contains("<script>"));
         assert!(!md.contains("[evil](https://evil.test)"));
         assert!(!md.contains("## INJECTED SYSTEM PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn audit_f22_mcp_notifications_batch_limit_and_protocol_version_preservation() {
+        let db = crate::db::Database::open_in_memory().await.expect("db");
+        let broker = crate::sse::SSEBroker::new(db.clone());
+        let desk = crate::desk::DeskService::new(db.clone(), broker, std::path::PathBuf::from("."));
+        let cache = ReadCache::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            None,
+        );
+
+        // 1. Any message omitting `id` (not just `notifications/*` / `initialized`) is a notification -> 202 Accepted
+        let notif_body = br#"{"jsonrpc":"2.0","method":"ping"}"#;
+        let resp_notif = handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", notif_body).await;
+        assert_eq!(resp_notif.status(), StatusCode::ACCEPTED);
+
+        // Unknown method without `id` is also a JSON-RPC 2.0 notification -> 202 Accepted (no `"id": null` reply)
+        let custom_notif = br#"{"jsonrpc":"2.0","method":"custom/event","params":{}}"#;
+        let resp_custom =
+            handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", custom_notif).await;
+        assert_eq!(resp_custom.status(), StatusCode::ACCEPTED);
+
+        // 2. Batch > 20 items must be rejected with HTTP 400 + JSON-RPC -32600 (never silently truncated)
+        let huge_batch: Vec<Value> = (0..21)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let huge_bytes = serde_json::to_vec(&huge_batch).expect("json");
+        let resp_huge = handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", &huge_bytes).await;
+        assert_eq!(resp_huge.status(), StatusCode::BAD_REQUEST);
+        let huge_body = axum::body::to_bytes(resp_huge.into_body(), 16 * 1024)
+            .await
+            .expect("body");
+        let huge_json: Value = serde_json::from_slice(&huge_body).expect("json");
+        assert_eq!(huge_json["error"]["code"], json!(-32600));
+
+        // 3. Batch with `initialize` (2024-11-05) followed by `ping` must preserve negotiated `mcp-protocol-version` header
+        let init_batch = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        ]))
+        .expect("json");
+        let resp_batch =
+            handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", &init_batch).await;
+        assert_eq!(resp_batch.status(), StatusCode::OK);
+        assert_eq!(
+            resp_batch
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2024-11-05"),
+            "subsequent ping in batch must not clobber negotiated initialize mcp-protocol-version"
+        );
     }
 }

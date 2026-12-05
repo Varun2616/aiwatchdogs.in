@@ -1,26 +1,35 @@
 import { getFindingTag, getTaskTag, getWorkTypeTag } from './lib/tags';
 import type { EpistemicStatus } from './types';
 
+function roundToPrecision(abs: number, maxFractionDigits: number): number {
+  return abs < 1e20 ? Number(abs.toFixed(maxFractionDigits)) : abs;
+}
+
 export function formatInrCr(cr: number | null | undefined): string {
   if (cr == null || !Number.isFinite(cr)) return '—';
-  const sign = cr < 0 ? '-' : '';
   const abs = Math.abs(cr);
-  if (abs >= 1000) return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
-  if (abs >= 10) return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 1 })} Cr`;
-  return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+  const maxFrac = abs >= 1000 ? 0 : abs >= 10 ? 1 : 2;
+  const roundedAbs = roundToPrecision(abs, maxFrac);
+  const sign = cr < 0 && roundedAbs > 0 ? '-' : '';
+  return `${sign}₹${roundedAbs.toLocaleString('en-IN', { maximumFractionDigits: maxFrac })} Cr`;
 }
 
 export function formatInr(amount: number | null | undefined): string {
   if (amount == null || !Number.isFinite(amount)) return '—';
   const abs = Math.abs(amount);
-  const sign = amount < 0 ? '-' : '';
   if (abs >= 1e7) {
-    return `${sign}₹${(abs / 1e7).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+    const scaled = roundToPrecision(abs / 1e7, 2);
+    const sign = amount < 0 && scaled > 0 ? '-' : '';
+    return `${sign}₹${scaled.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
   }
   if (abs >= 1e5) {
-    return `${sign}₹${(abs / 1e5).toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
+    const scaled = roundToPrecision(abs / 1e5, 2);
+    const sign = amount < 0 && scaled > 0 ? '-' : '';
+    return `${sign}₹${scaled.toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
   }
-  return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+  const roundedAbs = roundToPrecision(abs, 0);
+  const sign = amount < 0 && roundedAbs > 0 ? '-' : '';
+  return `${sign}₹${roundedAbs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
 }
 
 export function formatInrExact(amount: number | null | undefined): string {
@@ -995,14 +1004,24 @@ export function resolveCitationHref(
 ): string | null {
   const role = (cit.role || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (role === 'statutory_benchmark') {
-    return safeExternalUrl(cit.source_landing_page || cit.source_url || cit.retrieval_url || cit.source_ref);
+    return (
+      safeExternalUrl(cit.source_landing_page) ||
+      safeExternalUrl(cit.source_url) ||
+      safeExternalUrl(cit.retrieval_url) ||
+      safeExternalUrl(cit.source_ref)
+    );
   }
-  const ownUrl = cit.source_url || cit.retrieval_url || null;
+  const ownUrl = safeExternalUrl(cit.source_url) || safeExternalUrl(cit.retrieval_url);
   const ownDocument =
     ownUrl && cit.sha256 && artifactSha && cit.sha256 !== artifactSha
       ? ownUrl
       : null;
-  return safeExternalUrl(ownDocument || cit.source_ref || ownUrl || cit.source_landing_page);
+  return (
+    ownDocument ||
+    safeExternalUrl(cit.source_ref) ||
+    ownUrl ||
+    safeExternalUrl(cit.source_landing_page)
+  );
 }
 
 export function formatProcurementAmountType(raw?: string | null): string {

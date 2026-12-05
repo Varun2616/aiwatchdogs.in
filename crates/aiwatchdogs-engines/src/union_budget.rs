@@ -259,7 +259,14 @@ pub fn financial_year(start: i32) -> String {
 }
 
 fn round2(val: f64) -> f64 {
-    (val * 100.0).round() / 100.0
+    if !val.is_finite() {
+        return val;
+    }
+    let scaled = val * 100.0;
+    if !scaled.is_finite() {
+        return scaled;
+    }
+    scaled.round() / 100.0
 }
 
 fn format_commas_2dp(value: f64) -> String {
@@ -707,7 +714,12 @@ fn add_rows(rows: &[&SbeRow]) -> [Option<f64>; VALUES_PER_ROW] {
             }
         }
         if any {
-            *slot = Some(round2(sum));
+            let rounded = round2(sum);
+            *slot = Some(if rounded.is_finite() {
+                rounded
+            } else {
+                f64::INFINITY
+            });
         }
     }
     out
@@ -718,9 +730,11 @@ fn same_figures(
     b: &[Option<f64>; VALUES_PER_ROW],
     tolerance: f64,
 ) -> bool {
-    a.iter()
-        .zip(b.iter())
-        .all(|(x, y)| (x.unwrap_or(0.0) - y.unwrap_or(0.0)).abs() <= tolerance)
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        let xv = x.unwrap_or(0.0);
+        let yv = y.unwrap_or(0.0);
+        xv.is_finite() && yv.is_finite() && (xv - yv).abs() <= tolerance
+    })
 }
 
 fn heading_name(head: &SbeRow, block: &[&SbeRow]) -> String {
@@ -1097,7 +1111,9 @@ fn pair_allocations<'a>(
         if let Some(ec) = est_common {
             if let Some(idx) = unmatched_actuals.iter().position(|act| {
                 normalise_name(&act.name) == name
-                    && act.values[COL_BUDGET_PREV].is_some_and(|v| (v - ec).abs() <= 0.01)
+                    && act.values[COL_BUDGET_PREV].is_some_and(|v| {
+                        v.is_finite() && ec.is_finite() && (v - ec).abs() <= FIGURE_TOLERANCE
+                    })
             }) {
                 let act = unmatched_actuals.remove(idx);
                 pairs.push((row, act));
@@ -1128,7 +1144,11 @@ fn pair_allocations<'a>(
         if let Some(est_common) = row.values[COL_BUDGET] {
             if est_common > 0.0 {
                 if let Some(idx) = unmatched_actuals.iter().position(|act| {
-                    act.values[COL_BUDGET_PREV].is_some_and(|v| (v - est_common).abs() <= 0.01)
+                    act.values[COL_BUDGET_PREV].is_some_and(|v| {
+                        v.is_finite()
+                            && est_common.is_finite()
+                            && (v - est_common).abs() <= FIGURE_TOLERANCE
+                    })
                 }) {
                     let act = unmatched_actuals.remove(idx);
                     pairs.push((row, act));
@@ -1160,10 +1180,16 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
         }
         let comp_re = est_row.values[COL_REVISED_PREV].unwrap_or(0.0);
         let comp_carried = match (est_row.values[COL_BUDGET], act_row.values[COL_BUDGET_PREV]) {
-            (Some(ce), Some(ca)) => (ce - ca).abs() <= FIGURE_TOLERANCE,
+            (Some(ce), Some(ca)) => {
+                ce.is_finite() && ca.is_finite() && (ce - ca).abs() <= FIGURE_TOLERANCE
+            }
             _ => false,
         };
-        if !comp_carried || comp_re > NIL_ACTUAL_MAX_REVISED_SHARE * comp_be {
+        if !comp_be.is_finite()
+            || !comp_re.is_finite()
+            || !comp_carried
+            || comp_re > NIL_ACTUAL_MAX_REVISED_SHARE * comp_be
+        {
             bad.push(act_row.number.clone());
         }
     }
@@ -1418,18 +1444,34 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             }));
             continue;
         };
-        if budget_estimate <= 0.0 {
+        if !budget_estimate.is_finite()
+            || budget_estimate <= 0.0
+            || !(budget_estimate * CRORE).is_finite()
+        {
             unevaluable += 1;
             readings.push(json!({
                 "key": key,
                 "status": "unevaluable",
-                "reason": "no budget estimate is printed for the year",
+                "reason": if !budget_estimate.is_finite() || !(budget_estimate * CRORE).is_finite() {
+                    "the printed budget estimate overflows representable currency bounds"
+                } else {
+                    "no budget estimate is printed for the year"
+                },
             }));
             continue;
         }
 
         let revised_printed = column_sum(&est_rows, COL_REVISED_PREV);
         let revised = revised_printed.unwrap_or(0.0);
+        if !revised.is_finite() || !(revised * CRORE).is_finite() {
+            unevaluable += 1;
+            readings.push(json!({
+                "key": key,
+                "status": "unevaluable",
+                "reason": "the printed revised estimate overflows representable currency bounds",
+            }));
+            continue;
+        }
 
         let raw_name = item
             .get("name")
@@ -1558,7 +1600,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             let common_act = column_sum(&act_rows, COL_BUDGET_PREV);
             let both_printed = common_est.is_some() && common_act.is_some();
             if let (Some(ce), Some(ca)) = (common_est, common_act) {
-                if (ce - ca).abs() > FIGURE_TOLERANCE {
+                if !ce.is_finite() || !ca.is_finite() || (ce - ca).abs() > FIGURE_TOLERANCE {
                     unevaluable += 1;
                     reading_obj.insert("status".into(), Value::String("unevaluable".into()));
                     reading_obj.insert(
@@ -1612,6 +1654,18 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         if let (false, Some(act_doc)) = (act_rows.is_empty(), actuals_doc.as_ref()) {
             let actual_printed = column_sum(&act_rows, COL_ACTUAL);
             let actual = actual_printed.unwrap_or(0.0);
+            if !actual.is_finite() || !(actual * CRORE).is_finite() {
+                unevaluable += 1;
+                reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+                reading_obj.insert(
+                    "reason".into(),
+                    Value::String(
+                        "the printed actual overflows representable currency bounds".into(),
+                    ),
+                );
+                readings.push(Value::Object(reading_obj));
+                continue;
+            }
             if actual < 0.0 {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
@@ -1623,7 +1677,22 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 continue;
             }
             let unspent = round2(budget_estimate - actual);
-            let pct = unspent * 100.0 / budget_estimate;
+            let pct = (unspent / budget_estimate) * 100.0;
+            let pct_r2 = round2(pct);
+            if !unspent.is_finite()
+                || !pct.is_finite()
+                || !pct_r2.is_finite()
+                || !(unspent * CRORE).is_finite()
+            {
+                unevaluable += 1;
+                reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+                reading_obj.insert(
+                    "reason".into(),
+                    Value::String("computed unspent variance is not finite".into()),
+                );
+                readings.push(Value::Object(reading_obj));
+                continue;
+            }
             let link_val = reading_obj
                 .get("link")
                 .and_then(Value::as_str)
@@ -1631,9 +1700,11 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 .to_string();
             reading_obj.insert("actual".into(), json!(actual));
             reading_obj.insert("unspent".into(), json!(unspent));
-            reading_obj.insert("unspent_pct".into(), json!(round2(pct)));
+            reading_obj.insert("unspent_pct".into(), json!(pct_r2));
             readings.push(Value::Object(reading_obj));
-            audited_crore += budget_estimate;
+            if ((audited_crore + budget_estimate) * CRORE).is_finite() {
+                audited_crore += budget_estimate;
+            }
 
             // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
             if unspent + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
@@ -1692,7 +1763,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 format_crore(unspent),
             );
             let mut metrics = Map::new();
-            metrics.insert("line_key".into(), Value::String(key));
+            metrics.insert("line_key".into(), Value::String(neutral_text(&key)));
             metrics.insert(
                 "compare".into(),
                 Value::String("actual_vs_budget_estimate".into()),
@@ -1767,11 +1838,25 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             continue;
         }
         let cut = round2(budget_estimate - revised);
-        let pct = cut * 100.0 / budget_estimate;
+        let pct = (cut / budget_estimate) * 100.0;
+        let pct_r2 = round2(pct);
+        if !cut.is_finite() || !pct.is_finite() || !pct_r2.is_finite() || !(cut * CRORE).is_finite()
+        {
+            unevaluable += 1;
+            reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+            reading_obj.insert(
+                "reason".into(),
+                Value::String("computed revised variance is not finite".into()),
+            );
+            readings.push(Value::Object(reading_obj));
+            continue;
+        }
         reading_obj.insert("revised_cut".into(), json!(cut));
-        reading_obj.insert("revised_cut_pct".into(), json!(round2(pct)));
+        reading_obj.insert("revised_cut_pct".into(), json!(pct_r2));
         readings.push(Value::Object(reading_obj));
-        audited_crore += budget_estimate;
+        if ((audited_crore + budget_estimate) * CRORE).is_finite() {
+            audited_crore += budget_estimate;
+        }
 
         // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
         if cut + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
@@ -1803,7 +1888,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             format_crore(cut),
         );
         let mut metrics = Map::new();
-        metrics.insert("line_key".into(), Value::String(key));
+        metrics.insert("line_key".into(), Value::String(neutral_text(&key)));
         metrics.insert(
             "compare".into(),
             Value::String("revised_vs_budget_estimate".into()),
@@ -2553,5 +2638,155 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("revised estimate is negative"));
+    }
+
+    #[test]
+    fn audit_29_pair_allocations_uses_figure_tolerance_for_ieee754_0_01_diffs() {
+        // #29: In IEEE-754 f64, (1.01 - 1.00).abs() = 0.010000000000000009 > 0.01 and
+        // (10.03 - 10.02).abs() = 0.010000000000001563 > 0.01. Both Pass 1 (duplicate names)
+        // and Pass 3 (renamed component) must use FIGURE_TOLERANCE (0.011).
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1.01 Duplicate Line 5.00 ... 5.00 10.00 ... 10.00 8.00 ... 8.00 1.00 ... 1.00",
+            "1.02 Duplicate Line 5.00 ... 5.00 10.00 ... 10.00 8.00 ... 8.00 50.00 ... 50.00",
+            "2.01 Old Name Comp 5.00 ... 5.00 20.00 ... 20.00 15.00 ... 15.00 10.02 ... 10.02",
+            "2.02 Other Comp 5.00 ... 5.00 20.00 ... 20.00 15.00 ... 15.00 30.00 ... 30.00",
+            "Grand Total 20.00 ... 20.00 60.00 ... 60.00 46.00 ... 46.00 91.02 ... 91.02",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1.01 Duplicate Line 2.00 ... 2.00 50.00 ... 50.00 50.00 ... 50.00 50.00 ... 50.00",
+            "1.02 Duplicate Line 4.00 ... 4.00 1.01 ... 1.01 1.01 ... 1.01 1.01 ... 1.01",
+            "2.01 Renamed Comp 8.00 ... 8.00 10.03 ... 10.03 10.03 ... 10.03 10.03 ... 10.03",
+            "2.02 Other Comp 10.00 ... 10.00 30.00 ... 30.00 30.00 ... 30.00 30.00 ... 30.00",
+            "Grand Total 24.00 ... 24.00 91.04 ... 91.04 91.04 ... 91.04 91.04 ... 91.04",
+        ]
+        .join("\n");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"}))
+                .expect("r2");
+
+        // Verify direct pair_allocations disambiguates Pass 1 (1.00 <-> 1.01) and Pass 3 (10.02 <-> 10.03)
+        let est_doc = parse_statement(&BTreeMap::from([(1, est.clone())]));
+        let act_doc = parse_statement(&BTreeMap::from([(1, act.clone())]));
+        let est_map: HashMap<String, LineReading> = numbered_lines(&est_doc)
+            .into_iter()
+            .map(|r| (r.number.clone(), r))
+            .collect();
+        let act_map: HashMap<String, LineReading> = numbered_lines(&act_doc)
+            .into_iter()
+            .map(|r| (r.number.clone(), r))
+            .collect();
+
+        let (pairs_p1, miss_p1, extra_p1) = pair_allocations(
+            &[&est_map["1.01"], &est_map["1.02"]],
+            &[&act_map["1.01"], &act_map["1.02"]],
+        );
+        assert!(miss_p1.is_empty() && extra_p1.is_empty());
+        assert_eq!(pairs_p1.len(), 2);
+        assert_eq!(pairs_p1[0].0.number, "1.01");
+        assert_eq!(
+            pairs_p1[0].1.number, "1.02",
+            "Pass 1 must pair 1.00 with 1.01 within FIGURE_TOLERANCE"
+        );
+
+        let (pairs_p3, miss_p3, extra_p3) = pair_allocations(
+            &[&est_map["2.01"], &est_map["2.02"]],
+            &[&act_map["2.01"], &act_map["2.02"]],
+        );
+        assert!(miss_p3.is_empty() && extra_p3.is_empty());
+        assert_eq!(pairs_p3.len(), 2);
+
+        // End-to-end UB1 evaluation succeeds instead of unevaluable
+        let ctx: Context = serde_json::from_value(json!({
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [
+                    {
+                        "key": "dup",
+                        "name": "Duplicate Scheme",
+                        "estimates": [{"number": "1.01"}, {"number": "1.02"}],
+                        "actuals": [{"number": "1.01"}, {"number": "1.02"}]
+                    },
+                    {
+                        "key": "renamed",
+                        "name": "Renamed Scheme",
+                        "estimates": [{"number": "2.01"}, {"number": "2.02"}],
+                        "actuals": [{"number": "2.01"}, {"number": "2.02"}]
+                    }
+                ]
+            }
+        }))
+        .expect("ctx");
+        let out = crate::run_engine("UB1", &[r1, r2], &ctx).expect("run_engine UB1");
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(out.leads.len(), 2);
+    }
+
+    #[test]
+    fn audit_33_and_12_ub1_rejects_overflow_tokens_and_neutralizes_line_key() {
+        // #33: 307-digit BE token overflows round2 (val * 100.0 -> Inf -> NaN pct); must be unevaluable!
+        let huge_num = format!("1{}.00", "0".repeat(306));
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF ANTI-CORRUPTION AND FRAUD AFFAIRS",
+            "DEMAND NO. 42",
+            "Department of Anti-Corruption",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            &format!("1. Corrupted Huge Token 10.00 ... 10.00 {huge_num} ... {huge_num} 5.00 ... 5.00 10.00 ... 10.00"),
+            "2. Fraud Detection Scheme 50.00 ... 50.00 100.00 ... 100.00 60.00 ... 60.00 120.00 ... 120.00",
+            "Grand Total 60.00 ... 60.00 110.00 ... 110.00 65.00 ... 65.00 130.00 ... 130.00",
+        ]
+        .join("\n");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let ctx: Context = serde_json::from_value(json!({
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "lines": [
+                    {"key": "overflow_line", "estimates": [{"number": "1"}]},
+                    {"key": "anti_corruption_fraud_cell", "estimates": [{"number": "2"}]}
+                ]
+            }
+        }))
+        .expect("ctx");
+
+        let out = crate::run_engine("UB1", &[r1], &ctx)
+            .expect("run_engine UB1 must neutralize external keys/fields and reject overflow");
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "oversized 307-digit token must be unevaluable, not emit NaN lead"
+        );
+        assert_eq!(out.leads.len(), 1);
+        assert!(out.leads[0].monetary_exposure_inr.is_finite());
+        assert!(!out.leads[0].title.contains("NaN"));
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(
+            out.leads[0].anomaly_metrics["line_key"]
+                .as_str()
+                .unwrap_or("")
+        )
+        .is_empty());
     }
 }

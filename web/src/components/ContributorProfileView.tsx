@@ -8,8 +8,10 @@ import { copyToClipboard, formatRelativeTime } from '../utils';
 import { ProviderModelBadge, resolveUniqueHarnessModels } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
+  DEFAULT_LIVE_WINDOW_SECONDS,
   githubProfileUrl,
-  isNodeActivelyWorking,
+  isNodeFreshlyLive,
   isNodeHoldingLease,
   nodeKey,
 } from '../lib/liveSwarmHelpers';
@@ -124,15 +126,18 @@ export function ContributorProfileView({
   handle,
   profile,
   live,
+  nowMs: nowMsProp,
   onSelectFinding,
 }: {
   handle: string;
   profile: ContributorProfile;
   live: boolean;
+  nowMs?: number;
   onSelectFinding: (id: string | number) => void;
 }) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  const [clockMs, setClockMs] = useState(() => Date.now());
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
@@ -147,21 +152,55 @@ export function ContributorProfileView({
     };
   }, []);
 
+  useEffect(() => {
+    if (nowMsProp !== undefined) return;
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') setClockMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVis);
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') setClockMs(Date.now());
+    }, 5000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearInterval(id);
+    };
+  }, [nowMsProp]);
+
+  const effectiveNowMs = nowMsProp ?? clockMs;
   const a: AgentRecord = profile.agent;
   const activity = profile.activity;
+  const rawInstances = profile.active_instances ?? [];
   const activeInstances = useMemo(
-    () => (profile.active_instances ?? []).filter((inst) => isNodeActivelyWorking(inst)),
-    [profile.active_instances],
+    () =>
+      rawInstances.filter((inst) =>
+        isNodeFreshlyLive(
+          inst,
+          effectiveNowMs,
+          DEFAULT_LIVE_WINDOW_SECONDS,
+          DEFAULT_IDLE_WINDOW_SECONDS,
+        ),
+      ),
+    [rawInstances, effectiveNowMs],
   );
+  const agedOutSomeInstances =
+    rawInstances.length > 0 && activeInstances.length < rawInstances.length;
+  const serverActiveCount =
+    (live || activeInstances.length > 0) && !agedOutSomeInstances
+      ? Math.max(0, Number(a.active_agents_count ?? 0) || 0)
+      : 0;
   const activeCount = Math.max(
     activeInstances.length,
-    Number(a.active_agents_count ?? 0) || 0,
-    live ? 1 : 0,
+    serverActiveCount,
+    live && !agedOutSomeInstances ? 1 : 0,
   );
   const isCurrentlyLive = activeCount > 0;
   const resolvedModels = useMemo(() => {
+    const baseModels = (a.models_used ?? []).map((m) =>
+      isCurrentlyLive ? m : { ...m, active: false },
+    );
     const combined = [
-      ...(a.models_used ?? []),
+      ...baseModels,
       ...activeInstances.map((inst) => ({
         coding_agent: inst.coding_agent ?? null,
         coding_agent_model: inst.coding_agent_model ?? null,
@@ -176,7 +215,7 @@ export function ContributorProfileView({
       provider: a.provider,
       model: a.model,
     });
-  }, [a.models_used, a.coding_agent, a.coding_agent_model, a.provider, a.model, activeInstances]);
+  }, [a.models_used, a.coding_agent, a.coding_agent_model, a.provider, a.model, activeInstances, isCurrentlyLive]);
   const hasRecordedWork =
     (a.tasks_completed ?? 0) > 0 ||
     (a.score ?? 0) > 0 ||

@@ -627,6 +627,14 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     if gov_email_state == "observed" && email_state != "observed" {
         return Err("gov_email_domain cannot be observed when no email was observed".to_string());
     }
+    if gov_email_state == "not_observed" && email_state != "observed" {
+        return Err(
+            "gov_email_domain cannot be not_observed when no email was observed".to_string(),
+        );
+    }
+    if email_state == "unassessable" && gov_email_state != "unassessable" {
+        return Err("gov_email_domain must be unassessable when email is unassessable".to_string());
+    }
 
     let rti_exempt = is_rti_sec24_exempt(&domain);
     let non_union = is_non_union_domain(&domain);
@@ -882,5 +890,56 @@ mod tests {
         let r2 = Value::Object(r2_map);
         let err = validate_website_report(&Value::Array(vec![r1, r2])).unwrap_err();
         assert!(err.contains("Unexpected or repeated host"));
+    }
+
+    #[test]
+    fn finding58_rejects_contradictory_gov_email_domain_states() {
+        // email=not_observed + gov_email_domain=not_observed must be rejected (must be not_applicable)
+        let mut row = valid_observed_row("test.gov.in");
+        let checks = row
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .expect("checks");
+        checks.insert("email".into(), json!("not_observed"));
+        checks.insert("gov_email_domain".into(), json!("not_observed"));
+        let err = validate_website_report(&Value::Object(row.clone())).unwrap_err();
+        assert!(err.contains("gov_email_domain"));
+
+        // email=not_observed + gov_email_domain=not_applicable is valid
+        row.get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("gov_email_domain".into(), json!("not_applicable"));
+        assert!(validate_website_report(&Value::Object(row)).is_ok());
+
+        // email=unassessable + gov_email_domain=not_applicable must be rejected (must be unassessable)
+        let mut row_unass = valid_observed_row("dept.gov.in");
+        row_unass.insert("reason".into(), json!("contact_unavailable"));
+        let checks_u = row_unass
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .expect("checks");
+        checks_u.insert("email".into(), json!("unassessable"));
+        checks_u.insert("postal_address".into(), json!("unassessable"));
+        checks_u.insert("telephone".into(), json!("unassessable"));
+        checks_u.insert("gov_email_domain".into(), json!("not_applicable"));
+        let err_u = validate_website_report(&Value::Object(row_unass.clone())).unwrap_err();
+        assert!(err_u.contains("gov_email_domain"));
+
+        // email=unassessable + gov_email_domain=not_observed must also be rejected
+        row_unass
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("gov_email_domain".into(), json!("not_observed"));
+        assert!(validate_website_report(&Value::Object(row_unass.clone())).is_err());
+
+        // email=unassessable + gov_email_domain=unassessable is valid
+        row_unass
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("gov_email_domain".into(), json!("unassessable"));
+        assert!(validate_website_report(&Value::Object(row_unass)).is_ok());
     }
 }

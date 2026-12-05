@@ -1,15 +1,18 @@
 import { Activity, CheckCircle2, Cpu, Radio, ShieldCheck } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ProviderModelBadge, resolveHarnessModel } from '../components/AgentLogos';
 import { GitHubAvatar } from '../components/GitHubAvatar';
 import { LiveSwarmViewer } from '../components/LiveSwarmViewer';
 import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
   computeContributorsOnline,
   computeEffectiveWorkingNow,
   computeTotalContributors,
-  isTimestampFreshlyLive,
+  isAgentRecordFreshlyLive,
+  isNodeFreshlyLive,
+  isNodeHoldingLease,
   nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { getVerdictTag } from '../lib/tags';
@@ -21,10 +24,13 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
   live: LiveData;
   whispers: WhisperItem[];
   checkNowMs: number;
+  missions?: MissionItem[];
 }): LiveSwarmSnapshot {
-  const { live, whispers, checkNowMs } = params;
+  const { live, whispers, checkNowMs, missions = [] } = params;
   const agents = live.agents ?? [];
   const verifications = live.recent_verifications ?? [];
+  const liveWindowSec = live.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const idleWindowSec = live.idle_window_seconds ?? DEFAULT_IDLE_WINDOW_SECONDS;
   const latestByInstance = new Map<string, WhisperItem>();
   const latestByHandle = new Map<string, WhisperItem>();
   for (const w of whispers) {
@@ -36,18 +42,25 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
     }
   }
   const activeNodes =
-    live.active_instances && live.active_instances.length > 0
+    live.active_instances != null
       ? live.active_instances
       : agents.map((a) => {
           const w =
             (a.instance_id ? latestByInstance.get(a.instance_id.toLowerCase()) : undefined) ??
             latestByHandle.get((a.handle || '').toLowerCase());
-          const isFresh = isTimestampFreshlyLive(
-            a.last_heartbeat,
-            checkNowMs,
-            DEFAULT_LIVE_WINDOW_SECONDS,
-          );
-          const isWorking = a.status !== 'revoked' && isFresh;
+          const isLive = isAgentRecordFreshlyLive(a, checkNowMs, liveWindowSec, idleWindowSec);
+          const stLower = String(a.status || '').trim().toLowerCase();
+          const hasTask = Boolean(a.current_task_id);
+          const nodeStatus: 'working' | 'verifying' | 'recent' | 'idle' = !isLive
+            ? 'idle'
+            : stLower === 'recent'
+              ? 'recent'
+              : a.mode === 'verify' || stLower === 'verifying'
+                ? 'verifying'
+                : hasTask || stLower === 'working' || stLower === 'active' || stLower === ''
+                  ? 'working'
+                  : 'recent';
+          const holdsLease = nodeStatus === 'working' || nodeStatus === 'verifying';
           return {
             instance_id: a.instance_id,
             agent_id: a.agent_id,
@@ -57,19 +70,18 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
             models_used: a.models_used,
             handle: a.handle,
             display_name: a.display_name || a.handle,
-            status: (isWorking ? (a.mode === 'verify' ? 'verifying' : 'working') : 'idle') as
-              | 'working'
-              | 'verifying'
-              | 'idle',
-            role: isWorking ? (a.role ?? (a.mode === 'verify' ? 'peer_verifier' : 'auditor')) : null,
+            status: nodeStatus,
+            role: holdsLease
+              ? (a.role ?? (nodeStatus === 'verifying' ? 'peer_verifier' : 'auditor'))
+              : null,
             coding_agent: a.coding_agent ?? null,
             coding_agent_model: a.coding_agent_model ?? null,
             provider: a.provider,
             model: a.model,
-            current_task_id: isWorking ? (a.current_task_id ?? null) : null,
-            current_task_title: isWorking ? (a.current_task_title ?? null) : null,
-            current_project_slug: isWorking ? (a.current_project_slug ?? w?.mission_slug ?? null) : null,
-            current_task_kind: isWorking ? (a.current_task_kind ?? null) : null,
+            current_task_id: holdsLease ? (a.current_task_id ?? null) : null,
+            current_task_title: holdsLease ? (a.current_task_title ?? null) : null,
+            current_project_slug: holdsLease ? (a.current_project_slug ?? w?.mission_slug ?? null) : null,
+            current_task_kind: holdsLease ? (a.current_task_kind ?? null) : null,
             latest_whisper: w?.message ?? null,
             tasks_completed: a.tasks_completed ?? 0,
             verifications_done: a.verifications_completed ?? 0,
@@ -79,10 +91,13 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
             last_seen_at: a.last_heartbeat ?? undefined,
           };
         });
-  const workingNodes = activeNodes.filter(
-    (n) => n.status === 'working' || n.status === 'verifying',
+  const workingNodes = activeNodes.filter((n) =>
+    isNodeFreshlyLive(n, checkNowMs, liveWindowSec, idleWindowSec),
   );
-  const workingCount = live.working_now ?? workingNodes.length;
+  const leasedNodesCount = workingNodes.filter(isNodeHoldingLease).length;
+  const emptyExplicitInstances =
+    live.active_instances != null && live.active_instances.length === 0;
+  const workingCount = emptyExplicitInstances ? 0 : (live.working_now ?? workingNodes.length);
   const onlineHandles = new Set(
     workingNodes.map((n) => (n.handle || '').trim().toLowerCase()).filter(Boolean),
   ).size;
@@ -117,19 +132,38 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
       github_verified: Boolean(n.github_verified),
       created_at: n.last_seen_at ?? new Date().toISOString(),
       last_seen_at: n.last_seen_at,
-      is_working: n.status === 'working' || n.status === 'verifying',
+      is_working: isNodeFreshlyLive(n, checkNowMs, liveWindowSec, idleWindowSec),
     });
     if (dedupedRecentJoins.length >= 10) break;
   }
 
+  const hasMissionTotals = missions.some((m) => (m.total_tasks ?? 0) > 0);
+  const hasMissionQueued = missions.some((m) => m.queued_tasks != null);
+  const missionsTotal = missions.reduce((sum, m) => sum + Math.max(0, m.total_tasks ?? 0), 0);
+  const missionsCompleted = missions.reduce((sum, m) => sum + Math.max(0, m.completed_tasks ?? 0), 0);
+  const missionsClaimed = missions.reduce((sum, m) => sum + Math.max(0, m.claimed_tasks ?? 0), 0);
+  const missionsQueued = missions.reduce((sum, m) => sum + Math.max(0, m.queued_tasks ?? 0), 0);
+  const missionsPeerVerifyOpen = missions.reduce((sum, m) => sum + Math.max(0, m.peer_checks_open ?? 0), 0);
+  const progressTasksCompleted = hasMissionTotals ? missionsCompleted : dedupedTasksTotal;
+  const progressTasksInProgress = hasMissionTotals
+    ? Math.max(leasedNodesCount, missionsClaimed)
+    : leasedNodesCount;
+  const progressTasksQueued = hasMissionQueued ? missionsQueued : undefined;
+  // Never fabricate 100% completion (`tasks_total === dedupedTasksTotal`) when mission totals are unknown.
+  const progressTasksTotal = hasMissionTotals
+    ? Math.max(missionsTotal, progressTasksCompleted + progressTasksInProgress + (progressTasksQueued ?? 0))
+    : 0;
+
   return {
     generated_at: new Date().toISOString(),
     latest_event_id: live.latest_event_id,
-    live_window_seconds: DEFAULT_LIVE_WINDOW_SECONDS,
+    live_window_seconds: liveWindowSec,
+    idle_window_seconds: idleWindowSec,
     working_now: workingCount,
-    contributors_online: live.contributors_online ?? onlineHandles,
+    contributors_online: emptyExplicitInstances ? 0 : (live.contributors_online ?? onlineHandles),
     total_contributors: totalContributors,
-    active_leases_count: workingCount,
+    agents_with_tasks: leasedNodesCount,
+    active_leases_count: leasedNodesCount,
     total_agents: totalContributors,
     tasks_completed_total: dedupedTasksTotal,
     active_nodes: activeNodes,
@@ -145,9 +179,11 @@ export function buildFallbackSwarmSnapshotFromLive(params: {
       created_at: w.created_at || new Date().toISOString(),
     })),
     progress: {
-      tasks_total: dedupedTasksTotal,
-      tasks_completed: dedupedTasksTotal,
-      tasks_in_progress: workingCount,
+      tasks_total: progressTasksTotal,
+      tasks_completed: progressTasksCompleted,
+      tasks_in_progress: progressTasksInProgress,
+      tasks_queued: progressTasksQueued,
+      peer_verify_open: missionsPeerVerifyOpen > 0 ? missionsPeerVerifyOpen : undefined,
       findings_verified: verifications.filter((v) => v.verdict === 'confirm').length,
       findings_in_review: 0,
     },
@@ -169,6 +205,7 @@ export function LiveSwarmPage({
   swarmLive = null,
   swarmLiveLoading = false,
   liveWhispers,
+  missions = [],
   sseStatus,
   onOpenJoin,
   onSelectFinding,
@@ -182,6 +219,7 @@ export function LiveSwarmPage({
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
   );
+  const liveReqSeqRef = useRef(0);
 
   useEffect(() => {
     const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
@@ -198,25 +236,32 @@ export function LiveSwarmPage({
 
   useEffect(() => {
     let cancelled = false;
+    let activeController: AbortController | null = null;
     const load = (initial: boolean) => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const reqSeq = ++liveReqSeqRef.current;
       if (initial) {
         setLoading(true);
       }
       api
-        .getLive()
+        .getLive({ signal: controller.signal })
         .then((d) => {
-          if (!cancelled) {
+          if (!cancelled && !controller.signal.aborted && reqSeq === liveReqSeqRef.current) {
             setLive(d);
             setError(null);
           }
         })
         .catch((err) => {
-          if (!cancelled && initial) {
+          if (!cancelled && !controller.signal.aborted && reqSeq === liveReqSeqRef.current && initial) {
             setError(err instanceof Error ? err.message : 'Failed to load live fleet');
           }
         })
         .finally(() => {
-          if (!cancelled && initial) setLoading(false);
+          if (!cancelled && !controller.signal.aborted && reqSeq === liveReqSeqRef.current) {
+            setLoading(false);
+          }
         });
     };
 
@@ -228,6 +273,8 @@ export function LiveSwarmPage({
 
     return () => {
       cancelled = true;
+      liveReqSeqRef.current += 1;
+      activeController?.abort();
       window.clearInterval(pollId);
     };
   }, [refreshTick, retryTick]);
@@ -334,27 +381,24 @@ export function LiveSwarmPage({
       live,
       whispers,
       checkNowMs: fallbackNowBucket * 5000,
+      missions,
     });
-  }, [swarmLive, live, whispers, fallbackNowBucket]);
+  }, [swarmLive, live, whispers, fallbackNowBucket, missions]);
 
   const liveWindowSeconds =
-    effectiveSnapshot?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+    effectiveSnapshot?.live_window_seconds ?? live?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const idleWindowSeconds =
+    effectiveSnapshot?.idle_window_seconds ?? live?.idle_window_seconds ?? DEFAULT_IDLE_WINDOW_SECONDS;
   const activeCount = effectiveSnapshot
     ? computeEffectiveWorkingNow(effectiveSnapshot, nowMs)
-    : agents.filter(
-        (a) =>
-          a.status !== 'revoked' &&
-          isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
+    : agents.filter((a) =>
+        isAgentRecordFreshlyLive(a, nowMs, liveWindowSeconds, idleWindowSeconds),
       ).length;
   const contributorsOnline = effectiveSnapshot
     ? computeContributorsOnline(effectiveSnapshot, nowMs)
     : new Set(
         agents
-          .filter(
-            (a) =>
-              a.status !== 'revoked' &&
-              isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
-          )
+          .filter((a) => isAgentRecordFreshlyLive(a, nowMs, liveWindowSeconds, idleWindowSeconds))
           .map((a) => (a.handle || '').trim().toLowerCase())
           .filter(Boolean),
       ).size;
@@ -367,7 +411,9 @@ export function LiveSwarmPage({
     effectiveSnapshot ? computeTotalContributors(effectiveSnapshot, effectiveSnapshot.active_nodes ?? []) : 0,
     live?.total_contributors ?? live?.total_agents ?? live?.total_count ?? 0,
   );
-  const fleetTruncated = Boolean(live?.agents_truncated || totalCount > distinctFleetHandles);
+  const fleetTruncated = Boolean(
+    live && agents.length > 0 && (live.agents_truncated || totalCount > distinctFleetHandles),
+  );
 
   // Per-instance counts for fleet rows so sibling live agents display #1/#2 badges without cluttering single-agent rows.
   const fleetHandleCounts = useMemo(() => {
@@ -609,9 +655,12 @@ export function LiveSwarmPage({
               {agents.map((a, idx) => {
                 const rowKey = `${nodeKey(a)}-${idx}`;
                 const effectiveHb = resolveAgentHeartbeat(a, a.last_heartbeat);
-                const isFreshlyActive =
-                  a.status !== 'revoked' &&
-                  isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
+                const isFreshlyActive = isAgentRecordFreshlyLive(
+                  { ...a, last_heartbeat: effectiveHb },
+                  nowMs,
+                  liveWindowSeconds,
+                  idleWindowSeconds,
+                );
                 const handleLower = (a.handle || '').trim().toLowerCase();
                 const multiForHandle =
                   (fleetHandleCounts.get(handleLower) ?? 0) > 1 ||
@@ -681,9 +730,12 @@ export function LiveSwarmPage({
           {agents.map((a, idx) => {
             const rowKey = `mob-fleet-${nodeKey(a)}-${idx}`;
             const effectiveHb = resolveAgentHeartbeat(a, a.last_heartbeat);
-            const isFreshlyActive =
-              a.status !== 'revoked' &&
-              isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
+            const isFreshlyActive = isAgentRecordFreshlyLive(
+              { ...a, last_heartbeat: effectiveHb },
+              nowMs,
+              liveWindowSeconds,
+              idleWindowSeconds,
+            );
             const handleLower = (a.handle || '').trim().toLowerCase();
             const multiForHandle =
               (fleetHandleCounts.get(handleLower) ?? 0) > 1 ||

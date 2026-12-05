@@ -2,12 +2,14 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
   collapseDuplicateIdleNodes,
   computeEffectiveWorkingNow,
+  isAgentRecordFreshlyLive,
   isNodeActivelyWorking,
   isNodeFreshlyLive,
-  isTimestampFreshlyLive,
+  normalizeNodeLiveState,
   nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { ChangelogCard } from '../components/ChangelogCard';
@@ -97,14 +99,28 @@ export function mergeHomeContributors(
   headContributors: AgentRecord[],
   hourContributors: AgentRecord[],
   activeNodes: LiveSwarmSnapshot['active_nodes'],
+  nowMs: number = Date.now(),
+  liveWindowSeconds: number = DEFAULT_LIVE_WINDOW_SECONDS,
+  idleWindowSeconds: number = DEFAULT_IDLE_WINDOW_SECONDS,
 ): AgentRecord[] {
   const byHandle = new Map<string, AgentRecord>();
   const order: string[] = [];
 
+  const isFreshAgent = (agent: AgentRecord): boolean =>
+    isAgentRecordFreshlyLive(agent, nowMs, liveWindowSeconds, idleWindowSeconds);
+  const freshAgentCount = (agent: AgentRecord): number =>
+    isFreshAgent(agent) ? Math.max(0, Number(agent.active_agents_count ?? 0) || 0) : 0;
+
   for (const agent of Array.isArray(headContributors) ? headContributors : []) {
     const key = (agent.handle || '').trim().toLowerCase();
     if (!key || byHandle.has(key)) continue;
-    byHandle.set(key, agent);
+    const freshLive = isFreshAgent(agent);
+    const freshCount = freshLive ? Math.max(0, Number(agent.active_agents_count ?? 0) || 0) : 0;
+    byHandle.set(key, {
+      ...agent,
+      active_agents_count: agent.active_agents_count != null ? freshCount : undefined,
+      is_active: freshLive,
+    });
     order.push(key);
   }
 
@@ -114,7 +130,10 @@ export function mergeHomeContributors(
     const key = (hr.handle || '').trim().toLowerCase();
     if (!key) continue;
     const existing = byHandle.get(key);
+    const hrFreshLive = isFreshAgent(hr);
+    const hrFreshCount = hrFreshLive ? Math.max(0, Number(hr.active_agents_count ?? 0) || 0) : 0;
     if (existing) {
+      const existingFreshCount = freshAgentCount(existing);
       byHandle.set(key, {
         ...existing,
         display_name: existing.display_name || hr.display_name,
@@ -123,8 +142,9 @@ export function mergeHomeContributors(
         models_used: mergeModelsUsed(existing.models_used, hr.models_used),
         active_agents_count:
           existing.active_agents_count != null || hr.active_agents_count != null
-            ? Math.max(existing.active_agents_count ?? 0, hr.active_agents_count ?? 0)
+            ? Math.max(existingFreshCount, hrFreshCount)
             : undefined,
+        is_active: Boolean(existing.is_active || hrFreshLive),
         github_verified: Boolean(existing.github_verified || hr.github_verified),
         github_verified_at: existing.github_verified_at ?? hr.github_verified_at ?? null,
         score_1h: Math.max(
@@ -155,18 +175,20 @@ export function mergeHomeContributors(
       order.push(key);
       byHandle.set(key, {
         ...hr,
+        active_agents_count: hr.active_agents_count != null ? hrFreshCount : undefined,
+        is_active: hrFreshLive,
         score_1h: hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
         checks_1h: hr.checks_1h ?? 0,
       });
     }
   }
 
-  // Count distinct active instances per handle across activeNodes without double-counting totals.
+  // Count distinct freshly-live instances per handle across activeNodes without double-counting totals.
   const activeInstanceKeysByHandle = new Map<string, Set<string>>();
   for (const node of activeNodes) {
     const key = (node.handle || '').trim().toLowerCase();
     if (!key) continue;
-    if (isNodeActivelyWorking(node)) {
+    if (isNodeFreshlyLive(node, nowMs, liveWindowSeconds, idleWindowSeconds)) {
       let set = activeInstanceKeysByHandle.get(key);
       if (!set) {
         set = new Set<string>();
@@ -182,12 +204,15 @@ export function mergeHomeContributors(
   for (const node of activeNodes) {
     const key = (node.handle || '').trim().toLowerCase();
     if (!key) continue;
-    const nodeIsLive = isNodeActivelyWorking(node);
-    const liveCountForHandle = Math.max(
-      activeInstanceKeysByHandle.get(key)?.size ?? 0,
-      node.active_instances_for_handle ?? 0,
-      node.active_agents_count ?? 0,
-    );
+    const nodeIsLive = isNodeFreshlyLive(node, nowMs, liveWindowSeconds, idleWindowSeconds);
+    const seenLiveCount = activeInstanceKeysByHandle.get(key)?.size ?? 0;
+    const liveCountForHandle = nodeIsLive
+      ? Math.max(
+          seenLiveCount,
+          node.active_instances_for_handle ?? 0,
+          node.active_agents_count ?? 0,
+        )
+      : seenLiveCount;
     const nodeModelEntry: ModelUsageSummary[] =
       node.coding_agent || node.coding_agent_model
         ? [
@@ -251,7 +276,13 @@ export function mergeHomeContributors(
         }
       }
       if (liveCountForHandle > (updated.active_agents_count ?? 0)) {
-        updated = { ...updated, active_agents_count: liveCountForHandle };
+        updated = { ...updated, active_agents_count: liveCountForHandle, is_active: true };
+        changed = true;
+      } else if (
+        liveCountForHandle === 0 &&
+        ((updated.active_agents_count ?? 0) > 0 || updated.is_active)
+      ) {
+        updated = { ...updated, active_agents_count: 0, is_active: false };
         changed = true;
       }
       if (node.score_1h != null && (updated.score_1h == null || node.score_1h > updated.score_1h)) {
@@ -295,8 +326,8 @@ export function mergeHomeContributors(
       active_agents_count: liveCountForHandle > 0 ? liveCountForHandle : undefined,
       github_verified: Boolean(node.github_verified),
       github_verified_at: node.github_verified_at ?? null,
-      status: String(node.status || 'recent'),
-      is_active: node.status === 'working' || node.status === 'verifying',
+      status: nodeIsLive ? String(node.status || 'recent') : 'idle',
+      is_active: nodeIsLive,
       last_heartbeat: node.last_seen_at ?? undefined,
       joined_at: node.created_at ?? undefined,
       tasks_completed: node.tasks_completed ?? 0,
@@ -345,7 +376,10 @@ export function computeActiveAgentCounts(
         rawActiveByHandle.set(h, (rawActiveByHandle.get(h) ?? 0) + 1);
       }
     }
-    const dedupedNodes = collapseDuplicateIdleNodes(rawNodes);
+    const normalizedNodes = rawNodes.map((n) =>
+      normalizeNodeLiveState(n, nowMs, liveWindowSeconds, idleWindowSeconds),
+    );
+    const dedupedNodes = collapseDuplicateIdleNodes(normalizedNodes);
     for (const n of dedupedNodes) {
       if (!isNodeFreshlyLive(n, nowMs, liveWindowSeconds, idleWindowSeconds)) continue;
       const h = (n.handle || '').trim().toLowerCase();
@@ -370,11 +404,7 @@ export function computeActiveAgentCounts(
     return counts;
   } else {
     for (const a of headActiveAgents ?? []) {
-      if (
-        a.status !== 'revoked' &&
-        a.is_active !== false &&
-        isTimestampFreshlyLive(a.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS)
-      ) {
+      if (isAgentRecordFreshlyLive(a, nowMs, liveWindowSeconds, DEFAULT_IDLE_WINDOW_SECONDS)) {
         const h = (a.handle || '').trim().toLowerCase();
         const k = nodeKey(a);
         if (!h || !k || seenKeys.has(k)) continue;
@@ -541,14 +571,18 @@ export function HomePage({
     return { activeAgentCounts: counts, activeHandleSet: new Set(counts.keys()) };
   }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
 
+  const idleWindowSeconds = swarmLive?.idle_window_seconds ?? DEFAULT_IDLE_WINDOW_SECONDS;
   const topContribs = useMemo(
     () =>
       mergeHomeContributors(
         head?.top_contributors ?? [],
         hourContribs,
         swarmLive?.active_nodes ?? [],
+        nowMs,
+        liveWindowSeconds,
+        idleWindowSeconds,
       ),
-    [head?.top_contributors, hourContribs, swarmLive?.active_nodes],
+    [head?.top_contributors, hourContribs, swarmLive?.active_nodes, nowMs, liveWindowSeconds, idleWindowSeconds],
   );
   const canonicalJoinPrompt = buildCanonicalJoinPrompt();
 
@@ -613,17 +647,40 @@ export function HomePage({
     if (swarmLive?.recent_joins && swarmLive.recent_joins.length > 0) {
       return swarmLive.recent_joins;
     }
-    return (head?.just_joined ?? []).map((j) => ({
-      handle: j.handle,
-      display_name: j.display_name || j.handle,
-      coding_agent: j.coding_agent ?? null,
-      coding_agent_model: j.coding_agent_model ?? null,
-      github_verified: Boolean(j.github_verified),
-      created_at: j.joined_at || head?.generated_at || new Date().toISOString(),
-      last_seen_at: j.joined_at || head?.generated_at,
-      is_working: activeHandleSet.has((j.handle || '').trim().toLowerCase()),
-    }));
-  }, [swarmLive?.recent_joins, head?.just_joined, head?.generated_at, activeHandleSet]);
+    const freshestSeenByHandle = new Map<string, string>();
+    const recordSeen = (h: string, ts?: string | null) => {
+      if (!h || !ts) return;
+      const ms = Date.parse(ts);
+      if (Number.isNaN(ms)) return;
+      const prev = freshestSeenByHandle.get(h);
+      const prevMs = prev ? Date.parse(prev) : Number.NaN;
+      if (!prev || Number.isNaN(prevMs) || ms > prevMs) {
+        freshestSeenByHandle.set(h, ts);
+      }
+    };
+    for (const n of swarmLive?.active_nodes ?? []) {
+      const h = (n.handle || '').trim().toLowerCase();
+      if (isNodeActivelyWorking(n)) recordSeen(h, n.last_seen_at);
+    }
+    for (const a of head?.active_agents ?? []) {
+      const h = (a.handle || '').trim().toLowerCase();
+      if (a.is_active !== false) recordSeen(h, a.last_heartbeat);
+    }
+    return (head?.just_joined ?? []).map((j) => {
+      const h = (j.handle || '').trim().toLowerCase();
+      const seen = freshestSeenByHandle.get(h);
+      return {
+        handle: j.handle,
+        display_name: j.display_name || j.handle,
+        coding_agent: j.coding_agent ?? null,
+        coding_agent_model: j.coding_agent_model ?? null,
+        github_verified: Boolean(j.github_verified),
+        created_at: j.joined_at || head?.generated_at || new Date().toISOString(),
+        last_seen_at: seen || j.joined_at || head?.generated_at,
+        is_working: activeHandleSet.has(h),
+      };
+    });
+  }, [swarmLive?.recent_joins, swarmLive?.active_nodes, head?.active_agents, head?.just_joined, head?.generated_at, activeHandleSet]);
 
 
 

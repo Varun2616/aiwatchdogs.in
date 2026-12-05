@@ -11,6 +11,7 @@
   "reports_skipped_no_pdf": 3,
   "reports_excluded_state_mistag": 2,
   "reports_unreadable_or_dup": 3,
+  "reports_skipped_hindi_dup": 1,
   "pages_used": 7085,
   "blocks": 17203,
   "tasks": 10000,

@@ -110,13 +110,17 @@ fn to_float(val: Option<&Value>, default: f64) -> f64 {
     to_float_opt(val).unwrap_or(default)
 }
 
-fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
+fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(v) = to_float_opt(rec.get(*key)) {
-            return v;
+            return Some(v);
         }
     }
-    default
+    None
+}
+
+fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
+    first_num_opt(rec, keys).unwrap_or(default)
 }
 
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
@@ -446,7 +450,7 @@ fn run_electoral_bond_csr_disclosure(
     }
 
     for (idx, rec) in eb_rows.iter().enumerate() {
-        let amt = first_num(rec, &["amount", "Denominations"], 0.0);
+        let amt_opt = first_num_opt(rec, &["amount", "Denominations"]);
         let purchaser = first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
         let party = first_nonempty_str(
             rec,
@@ -460,7 +464,11 @@ fn run_electoral_bond_csr_disclosure(
             unevaluable_records += 1;
             continue;
         }
-        total_audited += amt.max(0.0);
+        let Some(amt) = amt_opt.filter(|&a| a >= 0.0) else {
+            unevaluable_records += 1;
+            continue;
+        };
+        total_audited += amt;
 
         let bond_source_cin = {
             let s = first_nonempty_str(rec, &["bond_source_cin", "cin"], "");
@@ -564,8 +572,8 @@ fn run_electoral_bond_csr_disclosure(
                             .collect();
                         if !join_ambiguous {
                             let m = &cands[0];
-                            matched_csr_cin = Some(m.cin.clone());
-                            csr_name = Some(m.company_name.clone());
+                            matched_csr_cin = (!m.cin.is_empty()).then(|| m.cin.clone());
+                            csr_name = (!m.company_name.is_empty()).then(|| m.company_name.clone());
                             csr_total_inr = m.csr_total_inr;
                             csr_rank = m.csr_rank;
                         }
@@ -577,14 +585,21 @@ fn run_electoral_bond_csr_disclosure(
         let is_csr_linked = matches!(
             join_basis.as_deref(),
             Some("exact_cin") | Some("normalized_name")
-        ) && (matched_csr_cin.is_some() || !candidate_cins.is_empty());
+        ) && (matched_csr_cin.as_deref().is_some_and(|c| !c.is_empty())
+            || csr_name.as_deref().is_some_and(|n| !n.is_empty())
+            || !candidate_cins.is_empty()
+            || !candidate_names.is_empty());
 
-        let group_key = if let Some(ref cin) = matched_csr_cin {
+        let group_key = if let Some(cin) = matched_csr_cin.as_deref().filter(|s| !s.is_empty()) {
             format!("csr:{cin}")
         } else if !candidate_cins.is_empty() {
             let mut sorted_c = candidate_cins.clone();
             sorted_c.sort();
             format!("ambig:{}:{strict_k}", sorted_c.join(","))
+        } else if join_ambiguous && !candidate_names.is_empty() {
+            let mut sorted_n = candidate_names.clone();
+            sorted_n.sort();
+            format!("ambig_name:{}:{strict_k}", sorted_n.join(","))
         } else {
             format!("name:{strict_k}")
         };
@@ -767,6 +782,12 @@ fn run_electoral_bond_csr_disclosure(
             .unwrap_or_else(|| entry.display_name.clone());
         let safe_company = neutralize_text(&display_name);
         let safe_party = neutralize_text(&top_party);
+        let safe_matched_csr_cin = entry.matched_csr_cin.as_deref().map(neutralize_text);
+        let safe_bond_source_cin = entry.bond_source_cin.as_deref().map(neutralize_text);
+        let safe_cand_cins: Vec<String> = cand_cins.iter().map(|c| neutralize_text(c)).collect();
+        let safe_cand_names: Vec<String> = cand_names.iter().map(|n| neutralize_text(n)).collect();
+        let safe_join_basis = neutralize_text(&entry.join_basis);
+        let safe_join_match_tier = neutralize_text(&entry.join_match_tier);
         let eb_to_csr_ratio = if entry.csr_total_inr > 0.0 && !entry.join_ambiguous {
             Some(eb_inr / entry.csr_total_inr)
         } else {
@@ -777,18 +798,26 @@ fn run_electoral_bond_csr_disclosure(
             let match_label = if entry.exact_identifier_verified {
                 format!(
                     "Exact Corroborated CIN Match (CIN={})",
-                    entry.matched_csr_cin.as_deref().unwrap_or("None")
+                    safe_matched_csr_cin.as_deref().unwrap_or("None")
                 )
             } else if entry.join_ambiguous {
-                format!(
-                    "Ambiguous Normalized-Name Match ({} candidate CSR CINs: {}; no CIN in electoral bond source)",
-                    cand_cins.len(),
-                    cand_cins.join(", ")
-                )
+                if !safe_cand_cins.is_empty() {
+                    format!(
+                        "Ambiguous Normalized-Name Match ({} candidate CSR CINs: {}; no CIN in electoral bond source)",
+                        safe_cand_cins.len(),
+                        safe_cand_cins.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Ambiguous Normalized-Name Match ({} candidate CSR records: {}; no CIN recorded)",
+                        safe_cand_names.len(),
+                        safe_cand_names.join(", ")
+                    )
+                }
             } else {
                 format!(
                     "Normalized-Name Linkage to MCA CSR CIN {} (bond file contains purchaser names only, no CIN; corroborating identifier required for exact match)",
-                    entry.matched_csr_cin.as_deref().unwrap_or("None")
+                    safe_matched_csr_cin.as_deref().unwrap_or("None")
                 )
             };
             let title = if !entry.exact_identifier_verified {
@@ -797,10 +826,13 @@ fn run_electoral_bond_csr_disclosure(
                 format!("Disclosure / Proximity Lead: SC Electoral Bond & MCA CSR Registry Overlap — {safe_company}")
             };
             let csr_clause = if entry.join_ambiguous {
+                let (cand_cnt, cand_disp) = if !safe_cand_cins.is_empty() {
+                    (safe_cand_cins.len(), safe_cand_cins.join(", "))
+                } else {
+                    (safe_cand_names.len(), safe_cand_names.join(", "))
+                };
                 format!(
-                    "Normalized purchaser name matches {} distinct MCA CSR records ({}); entity identity is ambiguous without a corroborating identifier. ",
-                    cand_cins.len(),
-                    cand_cins.join(", ")
+                    "Normalized purchaser name matches {cand_cnt} distinct MCA CSR records ({cand_disp}); entity identity is ambiguous without a corroborating identifier. "
                 )
             } else {
                 let rank_str = entry
@@ -817,13 +849,12 @@ fn run_electoral_bond_csr_disclosure(
                 format!(
                     "Separate MCA National CSR Registry record ({}, CSR CIN {}) lists published CSR outlay of INR {:.2} Cr{rank_str}{ratio_str}",
                     safe_csr_company.as_deref().unwrap_or("None"),
-                    entry.matched_csr_cin.as_deref().unwrap_or("None"),
+                    safe_matched_csr_cin.as_deref().unwrap_or("None"),
                     entry.csr_total_inr / INR_CRORE
                 )
             };
             let rt = format!(
-                "SC SBI/ECI Electoral Bond Disclosure x MCA CSR Registry Cross-Match (join_basis={}; {match_label}; disclosed_bond_value=INR {:.2} Cr)",
-                entry.join_basis,
+                "SC SBI/ECI Electoral Bond Disclosure x MCA CSR Registry Cross-Match (join_basis={safe_join_basis}; {match_label}; disclosed_bond_value=INR {:.2} Cr)",
                 eb_inr / INR_CRORE
             );
             (title, csr_clause, rt)
@@ -855,14 +886,13 @@ fn run_electoral_bond_csr_disclosure(
             "False"
         };
         let summary = format!(
-            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
+            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {safe_join_basis} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
             safe_purchasers.join(", "),
-            entry.bond_source_cin.as_deref().unwrap_or("absent in bond file"),
+            safe_bond_source_cin.as_deref().unwrap_or("absent in bond file"),
             entry.bond_count,
             eb_inr / INR_CRORE,
             entry.party_totals.len(),
             top_party_inr / INR_CRORE,
-            entry.join_basis
         );
 
         let severity = if eb_inr >= 100.0 * INR_CRORE {
@@ -882,19 +912,20 @@ fn run_electoral_bond_csr_disclosure(
             .into_iter()
             .take(5)
             .map(|(r_idx, bno, b_amt, b_party, b_dt, b_purchaser, b_url)| {
+                let safe_bno = neutralize_text(&bno);
                 let mut extra = Map::new();
                 extra.insert(
                     "record_id".into(),
                     json!(format!(
-                        "{}:{bno}",
-                        entry.matched_csr_cin.as_deref().unwrap_or(&safe_company)
+                        "{}:{safe_bno}",
+                        safe_matched_csr_cin.as_deref().unwrap_or(&safe_company)
                     )),
                 );
                 extra.insert("row_id".into(), json!(r_idx));
                 Citation {
                     source_url: Some(b_url),
                     excerpt: Some(format!(
-                        "Bond {bno} ({}): disclosed_bond_value=INR {} -> {} ({})",
+                        "Bond {safe_bno} ({}): disclosed_bond_value=INR {} -> {} ({})",
                         neutralize_text(&b_purchaser),
                         format_commas_0(b_amt),
                         neutralize_text(&b_party),
@@ -922,16 +953,15 @@ fn run_electoral_bond_csr_disclosure(
         metrics.insert(
             "cin".into(),
             if entry.exact_identifier_verified {
-                json!(entry.matched_csr_cin)
+                json!(safe_matched_csr_cin)
             } else {
                 Value::Null
             },
         );
-        metrics.insert("bond_source_cin".into(), json!(entry.bond_source_cin));
-        metrics.insert("matched_csr_cin".into(), json!(entry.matched_csr_cin));
+        metrics.insert("bond_source_cin".into(), json!(safe_bond_source_cin));
+        metrics.insert("matched_csr_cin".into(), json!(safe_matched_csr_cin));
         let safe_all_purchasers: Vec<String> =
             raw_purchasers.iter().map(|p| neutralize_text(p)).collect();
-        let safe_cand_names: Vec<String> = cand_names.iter().map(|n| neutralize_text(n)).collect();
         metrics.insert(
             "matched_csr_company_name".into(),
             json!(entry
@@ -943,15 +973,18 @@ fn run_electoral_bond_csr_disclosure(
             "bond_source_purchaser_names".into(),
             json!(safe_all_purchasers),
         );
-        metrics.insert("join_basis".into(), json!(entry.join_basis));
-        metrics.insert("join_match_tier".into(), json!(entry.join_match_tier));
+        metrics.insert("join_basis".into(), json!(safe_join_basis));
+        metrics.insert("join_match_tier".into(), json!(safe_join_match_tier));
         metrics.insert(
             "exact_identifier_verified".into(),
             json!(entry.exact_identifier_verified),
         );
         metrics.insert("join_ambiguous".into(), json!(entry.join_ambiguous));
-        metrics.insert("join_candidate_count".into(), json!(cand_cins.len()));
-        metrics.insert("join_candidate_cins".into(), json!(cand_cins));
+        metrics.insert(
+            "join_candidate_count".into(),
+            json!(safe_cand_cins.len().max(safe_cand_names.len())),
+        );
+        metrics.insert("join_candidate_cins".into(), json!(safe_cand_cins));
         metrics.insert("join_candidate_names".into(), json!(safe_cand_names));
         metrics.insert("company_name".into(), json!(safe_company));
         metrics.insert(
@@ -1105,7 +1138,11 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             let addr = norm_str(rec.get("registered_address"), "");
             if !dins.is_empty() || !addr.is_empty() {
                 tender_bidders.entry(tid).or_default().push(BidderRef {
-                    vendor_name: first_nonempty_str(rec, &["vendor_name", "cin"], "Bidder"),
+                    vendor_name: first_nonempty_str(
+                        rec,
+                        &["vendor_name", "supplier_name", "cin"],
+                        "Bidder",
+                    ),
                     dins,
                     registered_address: addr,
                 });
@@ -1129,7 +1166,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     bidders_list.push(BidderRef {
                         vendor_name: first_nonempty_str(
                             obj,
-                            &["vendor_name", "name", "cin"],
+                            &["vendor_name", "supplier_name", "name", "cin"],
                             "Bidder",
                         ),
                         dins: as_str_list(obj.get("dins").or_else(|| obj.get("director_dins"))),
@@ -1179,12 +1216,15 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     for (idx, rec) in records.iter().enumerate() {
-        let award_val_raw = first_num(rec, &["award_value_inr", "value_inr"], 0.0);
-        let award_val = award_val_raw.max(0.0);
+        let award_val_opt = first_num_opt(rec, &["award_value_inr", "value_inr"]);
+        let award_val_neg = award_val_opt.is_some_and(|v| v < 0.0);
+        let award_val_valid = award_val_opt.filter(|&v| v >= 0.0);
+        let award_val = award_val_valid.unwrap_or(0.0);
         total_audited += award_val;
 
         let fallback_tid = format!("PROX-{}", idx + 1);
         let tender_id = norm_str(rec.get("tender_id"), &fallback_tid);
+        let safe_tender_id = neutralize_text(&tender_id);
         let buyer = neutralize_text(&first_nonempty_str(
             rec,
             &["buyer_name", "entity_name", "department"],
@@ -1195,9 +1235,11 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &["vendor_name", "supplier_name"],
             "Awarded Corporate Entity",
         ));
-        let cin = norm_str(rec.get("cin"), "CIN-UNSPECIFIED");
+        let cin = neutralize_text(&norm_str(rec.get("cin"), "CIN-UNSPECIFIED"));
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
+        let safe_jurisdiction = neutralize_text(&jurisdiction);
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+        let safe_fiscal_year = neutralize_text(&fiscal_year);
 
         let inc_dt = parse_date(rec.get("incorporation_date"));
         let award_dt = parse_date(rec.get("award_date"));
@@ -1230,7 +1272,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let new_entity_flag = company_age_days
             .is_some_and(|age| age >= 0 && age < new_entity_days_cutoff)
-            && award_val >= major_contract_inr;
+            && award_val_valid.is_some_and(|v| v >= major_contract_inr);
 
         let (ref shared_dins, ref shared_addrs) = row_overlaps[idx];
         let has_row_overlap = !shared_dins.is_empty() || !shared_addrs.is_empty();
@@ -1265,14 +1307,19 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let disclosure_proximity_flag = electoral_inr > 0.0
-            && award_val >= electoral_award_cutoff
+            && award_val_valid.is_some_and(|v| v >= electoral_award_cutoff)
             && days_gap.is_some_and(|d| d <= 180);
-        let disclosure_unmeasured =
-            electoral_inr > 0.0 && award_val >= electoral_award_cutoff && days_gap.is_none();
+        let disclosure_unmeasured = electoral_inr > 0.0
+            && award_val_valid.is_some_and(|v| v >= electoral_award_cutoff)
+            && days_gap.is_none();
+        let award_missing_for_risk = award_val_valid.is_none()
+            && (company_age_days.is_some_and(|age| age >= 0 && age < new_entity_days_cutoff)
+                || (electoral_inr > 0.0 && days_gap.is_none_or(|d| d <= 180)));
         let has_any_evaluable_signal = (company_age_days.is_some()
-            && !date_chronology_incompatible)
+            && !date_chronology_incompatible
+            && award_val_valid.is_some())
             || row_has_bidder_data[idx]
-            || (electoral_inr > 0.0 && days_gap.is_some());
+            || (electoral_inr > 0.0 && days_gap.is_some() && award_val_valid.is_some());
 
         if !(new_entity_flag || overlap_flag || disclosure_proximity_flag) {
             if has_row_overlap {
@@ -1280,7 +1327,8 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             } else if date_chronology_incompatible
                 || gap_out_of_range
                 || disclosure_unmeasured
-                || award_val_raw < 0.0
+                || award_val_neg
+                || award_missing_for_risk
                 || !has_any_evaluable_signal
             {
                 unevaluable_count += 1;
@@ -1289,6 +1337,9 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
             continue;
         }
+
+        let safe_shared_dins: Vec<String> =
+            shared_dins.iter().map(|d| neutralize_text(d)).collect();
 
         let mut signals: Vec<String> = Vec::new();
         if new_entity_flag {
@@ -1301,8 +1352,8 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
         if overlap_flag {
             let mut overlap_parts: Vec<String> = Vec::new();
-            if !shared_dins.is_empty() {
-                overlap_parts.push(format!("shared_DINs={}", shared_dins.join(",")));
+            if !safe_shared_dins.is_empty() {
+                overlap_parts.push(format!("shared_DINs={}", safe_shared_dins.join(",")));
             }
             if !shared_addrs.is_empty() {
                 overlap_parts.push(format!(
@@ -1330,7 +1381,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             Severity::Medium
         };
         let summary = format!(
-            "Corporate-Procurement Disclosure / Proximity Lead on tender {tender_id} ({buyer}, {jurisdiction}, {fiscal_year}) involving {vendor} ({cin}, award INR {}). Public registry cross-check notes structural disclosure signal(s): {}. This entry records factual public registry overlap for transparent eligibility verification and makes no allegation of improper conduct or quid pro quo.",
+            "Corporate-Procurement Disclosure / Proximity Lead on tender {safe_tender_id} ({buyer}, {safe_jurisdiction}, {safe_fiscal_year}) involving {vendor} ({cin}, award INR {}). Public registry cross-check notes structural disclosure signal(s): {}. This entry records factual public registry overlap for transparent eligibility verification and makes no allegation of improper conduct or quid pro quo.",
             format_commas_0(award_val),
             signals.join("; ")
         );
@@ -1343,7 +1394,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let mut metrics = Map::new();
-        metrics.insert("tender_id".into(), json!(tender_id));
+        metrics.insert("tender_id".into(), json!(safe_tender_id));
         metrics.insert("vendor_name".into(), json!(vendor));
         metrics.insert("cin".into(), json!(cin));
         metrics.insert("award_value_inr".into(), json!(round_dp(award_val, 2)));
@@ -1355,7 +1406,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         metrics.insert(
             "shared_dins".into(),
             json!(if overlap_flag {
-                shared_dins.clone()
+                safe_shared_dins
             } else {
                 Vec::new()
             }),
@@ -1376,13 +1427,13 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         metrics.insert("disclosure_only".into(), json!(true));
 
         let mut cit_extra = Map::new();
-        cit_extra.insert("record_id".into(), json!(tender_id));
-        cit_extra.insert("tender_id".into(), json!(tender_id));
+        cit_extra.insert("record_id".into(), json!(safe_tender_id));
+        cit_extra.insert("tender_id".into(), json!(safe_tender_id));
         cit_extra.insert("row_id".into(), json!(row_num));
 
         leads.push(AuditLead {
             title: format!(
-                "Disclosure / Proximity Lead: Corporate Registry Signal on {tender_id} — {buyer}"
+                "Disclosure / Proximity Lead: Corporate Registry Signal on {safe_tender_id} — {buyer}"
             ),
             summary,
             methodology_code: "M8".to_string(),
@@ -1403,7 +1454,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             citations: vec![Citation {
                 source_url: Some(norm_str(rec.get("source_url"), "https://mca.gov.in")),
                 excerpt: Some(format!(
-                    "Tender {tender_id} ({vendor}, {cin}): award=INR {}; signals={}",
+                    "Tender {safe_tender_id} ({vendor}, {cin}): award=INR {}; signals={}",
                     format_commas_0(award_val),
                     signals.join("; ")
                 )),
@@ -1749,5 +1800,212 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or("");
         assert!(aiwatchdogs_core::safety::scan_forbidden_terms(csr_name).is_empty());
+    }
+
+    #[test]
+    fn audit_17_cinless_csr_rows_do_not_collide_and_ambiguous_cinless_kept() {
+        // #17: Two distinct companies matching CIN-less CSR rows must NOT collapse into "csr:",
+        // and ambiguous CIN-less CSR matches must remain CSR-linked with join_ambiguous = true.
+        let records = vec![
+            rec(json!({
+                "purchaser_name": "ALPHA INFRASTRUCTURE LIMITED",
+                "political_party_name": "Party A",
+                "amount": 600_000_000.0
+            })),
+            rec(json!({
+                "purchaser_name": "BETA LOGISTICS LIMITED",
+                "political_party_name": "Party B",
+                "amount": 400_000_000.0
+            })),
+            rec(json!({
+                "purchaser_name": "GAMMA HOLDINGS PVT LTD",
+                "political_party_name": "Party C",
+                "amount": 200_000_000.0
+            })),
+            // CIN-less CSR rows for Alpha & Beta
+            rec(json!({
+                "company_name": "ALPHA INFRASTRUCTURE LIMITED",
+                "csr_total": 12.0
+            })),
+            rec(json!({
+                "company_name": "BETA LOGISTICS LIMITED",
+                "csr_total": 8.0
+            })),
+            // Two distinct CIN-less CSR rows colliding on Gamma core name
+            rec(json!({
+                "company_name": "GAMMA HOLDINGS INDIA LIMITED",
+                "csr_total": 5.0
+            })),
+            rec(json!({
+                "company_name": "GAMMA HOLDINGS SERVICES LIMITED",
+                "csr_total": 7.0
+            })),
+        ];
+        // Note: Gamma Holdings Pvt Ltd core_k = "gammaholdings", let's use exact strict match
+        // with two slightly different punctuation variants that share strict_k so cands.len() == 2
+        let mut recs = records;
+        recs.truncate(5);
+        recs.push(rec(json!({
+            "company_name": "GAMMA HOLDINGS (PRIVATE) LIMITED",
+            "csr_total": 5.0
+        })));
+        recs.push(rec(json!({
+            "company_name": "GAMMA HOLDINGS PRIVATE LTD.",
+            "csr_total": 7.0
+        })));
+        let out = crate::run_engine("M8", &recs, &Context::new()).expect("run_engine M8 #17");
+        assert_eq!(
+            out.leads.len(),
+            3,
+            "Alpha, Beta, and ambiguous Gamma must each produce a distinct lead (not collide into 'csr:')"
+        );
+        let alpha = out
+            .leads
+            .iter()
+            .find(|l| l.entity_name.contains("ALPHA"))
+            .expect("Alpha lead");
+        assert!((alpha.monetary_exposure_inr - 600_000_000.0).abs() < 1.0);
+        assert_eq!(
+            alpha.anomaly_metrics.get("matched_csr_cin"),
+            Some(&Value::Null)
+        );
+        let beta = out
+            .leads
+            .iter()
+            .find(|l| l.entity_name.contains("BETA"))
+            .expect("Beta lead");
+        assert!((beta.monetary_exposure_inr - 400_000_000.0).abs() < 1.0);
+        assert_eq!(
+            beta.anomaly_metrics.get("matched_csr_cin"),
+            Some(&Value::Null)
+        );
+        let gamma = out
+            .leads
+            .iter()
+            .find(|l| l.entity_name.contains("GAMMA"))
+            .expect("Gamma lead");
+        assert_eq!(
+            gamma.anomaly_metrics.get("join_ambiguous"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            gamma.anomaly_metrics.get("join_candidate_count"),
+            Some(&json!(2))
+        );
+    }
+
+    #[test]
+    fn audit_18_supplier_name_detected_in_bidder_overlaps() {
+        // #18: Rows using supplier_name (without vendor_name/cin) must not collapse to "Bidder"
+        let records = vec![
+            rec(json!({
+                "tender_id": "T-SUP-1",
+                "buyer_name": "State PWD",
+                "supplier_name": "Alpha Infra Ltd",
+                "director_dins": "00112233",
+                "award_value_inr": 15_000_000.0
+            })),
+            rec(json!({
+                "tender_id": "T-SUP-1",
+                "buyer_name": "State PWD",
+                "supplier_name": "Beta Infra Ltd",
+                "director_dins": "00112233",
+                "award_value_inr": 10_000_000.0
+            })),
+        ];
+        let out = crate::run_engine("M8", &records, &Context::new()).expect("run_engine M8 #18");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("shared_dins"),
+            Some(&json!(["00112233"]))
+        );
+
+        // Also test competing_bidders array using supplier_name
+        let nested = vec![rec(json!({
+            "tender_id": "T-SUP-2",
+            "buyer_name": "State PWD",
+            "supplier_name": "Alpha Infra Ltd",
+            "award_value_inr": 12_000_000.0,
+            "competing_bidders": [
+                {"supplier_name": "Alpha Infra Ltd", "registered_address": "10 MG Road, Delhi"},
+                {"supplier_name": "Beta Infra Ltd", "registered_address": "10 MG Road, Delhi"}
+            ]
+        }))];
+        let out2 =
+            crate::run_engine("M8", &nested, &Context::new()).expect("run_engine M8 #18 nested");
+        assert_eq!(out2.leads.len(), 1);
+        assert_eq!(
+            out2.leads[0].anomaly_metrics.get("shared_address_count"),
+            Some(&json!(1))
+        );
+    }
+
+    #[test]
+    fn audit_28_and_12_missing_amounts_unevaluable_and_neutrality_lint_passes() {
+        // #28: Missing/"NA" award_value_inr with young company or electoral bond must be unevaluable, not cleared
+        let proc_missing = vec![
+            rec(json!({
+                "tender_id": "T-NA-AGE",
+                "buyer_name": "NHAI",
+                "vendor_name": "Young Corp",
+                "company_age_days": 30,
+                "award_value_inr": "NA"
+            })),
+            rec(json!({
+                "tender_id": "T-NA-EB",
+                "buyer_name": "NHAI",
+                "vendor_name": "Donor Corp",
+                "electoral_bond_inr": 10_000_000.0,
+                "days_between_disclosure_and_award": 15
+            })),
+        ];
+        let out_p = run_m8(&proc_missing, &Context::new()).expect("m8 #28 proc");
+        assert!(out_p.leads.is_empty());
+        assert_eq!(out_p.cleared_count, 0);
+        assert_eq!(out_p.unevaluable_count, 2);
+
+        // #28: Electoral bond rows with missing/"NA" amount must be unevaluable, not cleared
+        let eb_missing = vec![
+            rec(json!({
+                "purchaser_name": "ALPHA CORP LTD",
+                "political_party_name": "Party X",
+                "amount": "NA"
+            })),
+            rec(json!({
+                "purchaser_name": "BETA CORP LTD",
+                "political_party_name": "Party Y"
+            })),
+        ];
+        let out_eb = run_m8(&eb_missing, &Context::new()).expect("m8 #28 eb");
+        assert!(out_eb.leads.is_empty());
+        assert_eq!(out_eb.cleared_count, 0);
+        assert_eq!(out_eb.unevaluable_count, 2);
+
+        // #12: External forbidden terms in tender_id, cin, shared_dins, jurisdiction, fiscal_year
+        // must pass full registry::run_engine("M8", ...) neutrality lint without crashing
+        let toxic_proc = vec![
+            rec(json!({
+                "tender_id": "T-FRAUD-CORRUPTION-01",
+                "buyer_name": "Directorate of Anti-Corruption",
+                "vendor_name": "Fraud Detection Systems Pvt Ltd",
+                "cin": "CIN-THEFT-001",
+                "director_dins": "DIN-COLLUSION-99",
+                "award_value_inr": 20_000_000.0,
+                "jurisdiction": "Anti-Corruption Cell",
+                "fiscal_year": "FY-BRIBE-2024"
+            })),
+            rec(json!({
+                "tender_id": "T-FRAUD-CORRUPTION-01",
+                "buyer_name": "Directorate of Anti-Corruption",
+                "vendor_name": "Apex Anti-Theft Systems Pvt Ltd",
+                "cin": "CIN-SCAM-002",
+                "director_dins": "DIN-COLLUSION-99",
+                "award_value_inr": 10_000_000.0
+            })),
+        ];
+        let out_toxic = crate::run_engine("M8", &toxic_proc, &Context::new())
+            .expect("run_engine M8 must pass neutrality lint on external tender_id/cin/dins");
+        assert_eq!(out_toxic.leads.len(), 1);
     }
 }

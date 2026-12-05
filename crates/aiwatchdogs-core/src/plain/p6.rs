@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::plain::common::{char_len, clean_str, clean_val, fmt_date, fmt_days, metrics, num};
+use crate::plain::common::{char_len, clean_str, clean_val, fmt_date, fmt_days_f64, metrics, num};
 use crate::safety::scan_forbidden_terms;
 
 const HEADLINE_AIM: usize = 94;
@@ -194,6 +194,17 @@ fn count_opt(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+fn pos_days(value: Option<&Value>) -> String {
+    let Some(n) = num(value) else {
+        return String::new();
+    };
+    let rounded = n.round();
+    if !rounded.is_finite() || !(1.0..=1_000_000.0).contains(&rounded) {
+        return String::new();
+    }
+    fmt_days_f64(rounded)
+}
+
 fn times(n: u64) -> String {
     match n {
         1 => "once".to_string(),
@@ -303,8 +314,8 @@ fn render_inner(finding: &Value) -> (String, String) {
     let promise_date = fmt_date(m.get("promise_date"));
     let as_of = fmt_date(m.get("as_of_date"));
     let followup_date = fmt_date(m.get("followup_date"));
-    let elapsed = fmt_days(m.get("days_elapsed"));
-    let took = fmt_days(m.get("fulfillment_days"));
+    let elapsed = pos_days(m.get("days_elapsed"));
+    let took = pos_days(m.get("fulfillment_days"));
     let norm = count_opt(m.get("norm_days"));
     let norm_note = norm
         .map(|n| format!("The norm is {n} days."))
@@ -417,6 +428,31 @@ fn render_inner(finding: &Value) -> (String, String) {
         let second =
             format!("Records mark it fully implemented, but the linked {report} is {tail}");
         return (headline.clone(), join_brief(vec![open(&headline), second]));
+    }
+
+    if text_status == "missing_followup_reference" {
+        let tails = vec![
+            "marked fulfilled, but no follow-up text is on record".to_string(),
+            "marked fulfilled, follow-up missing".to_string(),
+        ];
+        let headline = lead(house_s, &subj, &tails, &min_s);
+        let when = if followup_date.is_empty() {
+            String::new()
+        } else {
+            format!(" on {followup_date}")
+        };
+        let after = if !took.is_empty() {
+            format!(", {took} later")
+        } else {
+            String::new()
+        };
+        let second = format!(
+            "Records mark it fully implemented{when}{after}, but no follow-up statement is on record."
+        );
+        return (
+            headline.clone(),
+            join_brief(vec![open(&headline), second, norm_note]),
+        );
     }
 
     if !took.is_empty() {

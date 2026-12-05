@@ -22,7 +22,8 @@ use url::Url;
 
 use crate::schema::{
     former_slugs, project_mission_id, validate_project, CANONICAL_PROJECT_CODES, DEFAULT_PRIORITY,
-    PROJECT_CODE_RE, SHA256_RE, SLUG_RE,
+    KNOWN_METHODOLOGIES, MAX_FORMER_SLUGS, PROJECT_CODE_RE, RESERVED_MISSION_SLUGS, SHA256_RE,
+    SLUG_RE, VALID_PILLARS, VALID_STATUSES,
 };
 
 pub const POLICE_FINANCES_PROJECT_SLUG: &str = "police-finances";
@@ -314,6 +315,9 @@ pub fn default_projects_dir() -> PathBuf {
 }
 
 /// Fallible SHA-256 fingerprint across all non-template project JSON files on disk (D-79).
+///
+/// Isolates per-file oversized/symlink/read failures into deterministic sentinels so one bad
+/// manifest file cannot abort Hub catalog sync for all remaining valid projects.
 pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
     let paths = try_project_paths(projects_dir)?;
     let mut buf = Vec::new();
@@ -323,11 +327,29 @@ pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let bytes = read_regular_manifest_bytes_bounded(&path)?;
-        let file_hash = compute_sha256(&bytes);
-        buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        buf.extend_from_slice(file_hash.as_bytes());
+        match read_regular_manifest_bytes_bounded(&path) {
+            Ok(bytes) => {
+                let file_hash = compute_sha256(&bytes);
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(file_hash.as_bytes());
+            }
+            Err(err) => {
+                let meta_len = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let err_tag = if err.contains("exceeds maximum") || err.contains("exceeded maximum")
+                {
+                    "oversized"
+                } else if err.contains("symlink") || err.contains("non-regular") {
+                    "non-regular"
+                } else {
+                    "read-error"
+                };
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(b":invalid:");
+                buf.extend_from_slice(err_tag.as_bytes());
+                buf.extend_from_slice(&meta_len.to_be_bytes());
+            }
+        }
     }
     Ok(compute_sha256(&buf))
 }
@@ -692,8 +714,11 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
         .slug
         .as_ref()
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= 64 && SLUG_RE.is_match(s))?
+        .filter(|s| {
+            (3..=64).contains(&s.chars().count())
+                && SLUG_RE.is_match(s)
+                && !RESERVED_MISSION_SLUGS.contains(s)
+        })?
         .to_string();
 
     let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -701,36 +726,38 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
         return None;
     }
 
-    let status = raw
-        .status
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("active")
-        .to_ascii_lowercase();
-    if !matches!(
-        status.as_str(),
-        "active" | "paused" | "archived" | "needs_data" | "completed"
-    ) {
+    let status = match raw.status.as_ref() {
+        None => "active".to_string(),
+        Some(Value::String(s)) if VALID_STATUSES.contains(&s.as_str()) || s == "archived" => {
+            s.clone()
+        }
+        Some(_) => return None,
+    };
+
+    let task_count = raw.tasks.map_or(0, |t| t.0);
+    if status == "active" && task_count == 0 {
         return None;
     }
 
-    let project_code = raw
-        .project_code
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let project_code = match raw.project_code.as_ref() {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s))
+            if !s.contains('\n') && !s.contains('\r') && PROJECT_CODE_RE.is_match(s.trim()) =>
+        {
+            Some(s.trim().to_string())
+        }
+        Some(_) => return None,
+    };
 
-    let methodology_code = raw
-        .methodology_code
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let methodology_code = match raw.methodology_code.as_ref() {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) if task_count == 0 || KNOWN_METHODOLOGIES.contains(&s.as_str()) => {
+            Some(s.clone())
+        }
+        Some(_) => return None,
+    };
 
     let title = raw
         .title
@@ -740,35 +767,41 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
         .unwrap_or("")
         .to_string();
 
-    let pillar = raw
-        .pillar
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    let pillar = match raw.pillar.as_ref() {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if VALID_PILLARS.contains(&s.as_str()) => s.clone(),
+        Some(_) => return None,
+    };
 
-    let priority = raw
-        .priority
-        .as_ref()
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(DEFAULT_PRIORITY);
+    let priority = match raw.priority.as_ref() {
+        None => DEFAULT_PRIORITY,
+        Some(v) => {
+            let p = v.as_i64().filter(|p| (1..=10).contains(p))?;
+            u32::try_from(p).ok()?
+        }
+    };
 
-    let formerly = raw
-        .formerly
-        .as_ref()
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| SLUG_RE.is_match(s) && s.chars().count() <= 64)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let task_count = raw.tasks.map_or(0, |t| t.0);
+    let formerly = match raw.formerly.as_ref() {
+        None => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= MAX_FORMER_SLUGS => {
+            let mut out = Vec::with_capacity(arr.len());
+            let mut seen = HashSet::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?;
+                if !(3..=64).contains(&s.chars().count())
+                    || !SLUG_RE.is_match(s)
+                    || s == slug
+                    || RESERVED_MISSION_SLUGS.contains(&s)
+                    || !seen.insert(s)
+                {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => return None,
+    };
 
     Some(ProjectHeader {
         slug,
@@ -809,6 +842,35 @@ pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
         .filter_map(|p| read_header_file(p))
         .filter(|h| h.status != "archived")
         .collect();
+
+    // Cross-file conflict hygiene: strip duplicate project_codes and conflicting/hijacking
+    // `formerly` aliases so fast-path hydration cannot be poisoned by colliding manifests.
+    let current_slugs: HashSet<String> = headers.iter().map(|h| h.slug.clone()).collect();
+    let mut code_counts: HashMap<String, usize> = HashMap::new();
+    let mut former_counts: HashMap<String, usize> = HashMap::new();
+    for h in &headers {
+        if let Some(ref code) = h.project_code {
+            *code_counts.entry(code.clone()).or_insert(0) += 1;
+        }
+        for old in &h.formerly {
+            *former_counts.entry(old.clone()).or_insert(0) += 1;
+        }
+    }
+    for h in &mut headers {
+        if let Some(ref code) = h.project_code {
+            if code_counts.get(code).copied().unwrap_or(0) > 1 {
+                h.project_code = None;
+            }
+        }
+        let own_slug = h.slug.clone();
+        h.formerly.retain(|old| {
+            old != &own_slug
+                && !current_slugs.contains(old)
+                && !RESERVED_MISSION_SLUGS.contains(&old.as_str())
+                && former_counts.get(old).copied().unwrap_or(0) == 1
+        });
+    }
+
     sort_project_headers(&mut headers);
     headers
 }
@@ -956,7 +1018,33 @@ fn is_catalog_prod_env() -> bool {
     is_production_env() || is_strict_production_env()
 }
 
+fn resolve_csc_candidate_url(raw: &str, origin: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject protocol-relative `//host/...` and `/\host/...` URLs (RFC 3986 / WHATWG bypass).
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        Some(format!("{origin}{trimmed}"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn sanitize_csc_payload_urls(payload: &mut Map<String, Value>, origin: &str, allow_local: bool) {
+    sanitize_csc_object(payload, origin, allow_local, 0);
+}
+
+fn sanitize_csc_object(
+    payload: &mut Map<String, Value>,
+    origin: &str,
+    allow_local: bool,
+    depth: usize,
+) {
+    const MAX_SANITIZE_DEPTH: usize = 32;
     const SINGLE_URL_KEYS: &[&str] = &[
         "retrieval_url",
         "dataset_url",
@@ -967,39 +1055,68 @@ fn sanitize_csc_payload_urls(payload: &mut Map<String, Value>, origin: &str, all
         "source_landing_page",
         "mirror_catalog_url",
         "source_url",
+        "portal_url",
+        "record_url",
+        "canonical_url",
+        "landing_url",
+        "pdf_url",
         "url",
     ];
     const LIST_URL_KEYS: &[&str] = &["fallback_urls", "secondary_fallback_urls", "seed_urls"];
 
-    let resolve_and_check = |raw: &str| -> bool {
+    if depth > MAX_SANITIZE_DEPTH {
+        payload.clear();
+        return;
+    }
+
+    let check_url = |raw: &str| -> bool {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return true;
         }
-        let resolved = if trimmed.starts_with('/') {
-            format!("{origin}{trimmed}")
-        } else {
-            trimmed.to_string()
-        };
-        is_safe_csc_input_url(&resolved, allow_local)
+        resolve_csc_candidate_url(trimmed, origin)
+            .is_some_and(|resolved| is_safe_csc_input_url(&resolved, allow_local))
     };
 
-    for &k in SINGLE_URL_KEYS {
-        let unsafe_url = payload
-            .get(k)
-            .and_then(Value::as_str)
-            .is_some_and(|u| !resolve_and_check(u));
-        if unsafe_url {
-            payload.remove(k);
+    let keys: Vec<String> = payload.keys().cloned().collect();
+    for k in keys {
+        let is_single = SINGLE_URL_KEYS.contains(&k.as_str()) || k.ends_with("_url");
+        let is_list = LIST_URL_KEYS.contains(&k.as_str()) || k.ends_with("_urls");
+        if is_single {
+            let unsafe_url = payload
+                .get(&k)
+                .and_then(Value::as_str)
+                .is_some_and(|u| !check_url(u));
+            if unsafe_url {
+                payload.remove(&k);
+                continue;
+            }
+        } else if is_list {
+            if let Some(Value::Array(arr)) = payload.get_mut(&k) {
+                arr.retain(|v| v.as_str().is_some_and(&check_url));
+                continue;
+            }
+        }
+        if let Some(child) = payload.get_mut(&k) {
+            sanitize_csc_value(child, origin, allow_local, depth + 1);
         }
     }
-    for &k in LIST_URL_KEYS {
-        if let Some(Value::Array(arr)) = payload.get_mut(k) {
-            arr.retain(|v| v.as_str().is_some_and(&resolve_and_check));
-        }
+}
+
+fn sanitize_csc_value(val: &mut Value, origin: &str, allow_local: bool, depth: usize) {
+    const MAX_SANITIZE_DEPTH: usize = 32;
+    if depth > MAX_SANITIZE_DEPTH {
+        *val = Value::Null;
+        return;
     }
-    if let Some(Value::Object(ctx)) = payload.get_mut("context") {
-        sanitize_csc_payload_urls(ctx, origin, allow_local);
+    match val {
+        Value::Object(map) => sanitize_csc_object(map, origin, allow_local, depth),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                sanitize_csc_value(item, origin, allow_local, depth + 1);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1008,28 +1125,29 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
     let origin_host = Url::parse(origin)
         .ok()
         .and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+            u.host_str().map(|h| {
+                h.trim_matches(['[', ']'])
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
         })
         .unwrap_or_default();
     let allow_local = !is_catalog_prod_env() && LOCAL_ORIGIN_HOSTS.contains(&origin_host.as_str());
 
     let mut inputs = Vec::new();
-    let mut add_input = |name: &str, raw_url: Option<&Value>, raw_sha: Option<&Value>| {
+    let mut add_input = |name: &str, raw_url: Option<&Value>, raw_sha: Option<&Value>| -> bool {
         let Some(url_str) = raw_url
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return;
+            return false;
         };
-        let resolved = if url_str.starts_with('/') {
-            format!("{origin}{url_str}")
-        } else {
-            url_str.to_string()
+        let Some(resolved) = resolve_csc_candidate_url(url_str, origin) else {
+            return false;
         };
         if !is_safe_csc_input_url(&resolved, allow_local) {
-            return;
+            return false;
         }
         let sha256 = raw_sha
             .and_then(Value::as_str)
@@ -1041,34 +1159,24 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
             sha256,
             inline_text: None,
         });
+        true
     };
 
     let ctx_obj = task_payload.get("context").and_then(Value::as_object);
 
-    let primary_url = task_payload
-        .get("retrieval_url")
-        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        .or_else(|| task_payload.get("dataset_url"));
     let primary_sha = task_payload
         .get("expected_sha256")
         .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
         .or_else(|| task_payload.get("artifact_sha256"));
-    add_input("primary-source", primary_url, primary_sha);
+    for cand in [
+        task_payload.get("retrieval_url"),
+        task_payload.get("dataset_url"),
+    ] {
+        if add_input("primary-source", cand, primary_sha) {
+            break;
+        }
+    }
 
-    let secondary_url = task_payload
-        .get("secondary_dataset_url")
-        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        .or_else(|| {
-            task_payload
-                .get("secondary_url")
-                .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        })
-        .or_else(|| {
-            ctx_obj.and_then(|c| {
-                c.get("secondary_url")
-                    .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-            })
-        });
     let secondary_sha = task_payload
         .get("secondary_expected_sha256")
         .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
@@ -1087,7 +1195,15 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
                     })
             })
         });
-    add_input("secondary-source", secondary_url, secondary_sha);
+    for cand in [
+        task_payload.get("secondary_url"),
+        ctx_obj.and_then(|c| c.get("secondary_url")),
+        task_payload.get("secondary_dataset_url"),
+    ] {
+        if add_input("secondary-source", cand, secondary_sha) {
+            break;
+        }
+    }
 
     inputs
 }

@@ -457,7 +457,7 @@ pub(crate) fn vercel_team_host_re() -> Option<Regex> {
     Regex::new(&format!(r"^aiwatchdogs-[a-z0-9-]+-{escaped}\.vercel\.app$")).ok()
 }
 
-fn is_vercel_runtime() -> bool {
+pub(crate) fn is_vercel_runtime() -> bool {
     env_truthy("VERCEL")
 }
 
@@ -1109,11 +1109,22 @@ pub(crate) fn extract_client_ip_with_flags(
         if let Some(vip) = vercel_ip {
             return vip;
         }
-    } else if trust_cf && is_trusted_cloudflare_peer(peer_ref) {
-        if let Some(cf) = last_header_value(headers, "cf-connecting-ip")
-            .and_then(|v| parse_proxy_client_ip(v, true))
-        {
-            return cf;
+    } else if trust_cf {
+        let cf_verified = if is_cloudflare_peer(peer_ref) {
+            true
+        } else if is_trusted_proxy_peer(peer_ref) {
+            let x_real_ip = last_header_value(headers, "x-real-ip")
+                .and_then(|v| parse_proxy_client_ip(v, true));
+            is_cloudflare_peer(x_real_ip.as_deref())
+        } else {
+            false
+        };
+        if cf_verified {
+            if let Some(cf) = last_header_value(headers, "cf-connecting-ip")
+                .and_then(|v| parse_proxy_client_ip(v, true))
+            {
+                return cf;
+            }
         }
     }
 
@@ -1210,6 +1221,69 @@ mod tests {
         assert!(
             limiter.check("long_key", 2, 3600, 1).is_err(),
             "short-window pressure must never evict active longer-window throttled bucket"
+        );
+    }
+
+    #[test]
+    fn audit_f02_non_vercel_cloudflare_requires_verified_cf_peer_or_x_real_ip() {
+        let local_proxy: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let cf_direct: SocketAddr = "173.245.48.10:44321".parse().unwrap();
+        let random_peer: SocketAddr = "198.51.100.7:51234".parse().unwrap();
+
+        // 1. Local reverse proxy with forged CF-Connecting-IP and NO X-Real-IP must NOT trust CF header
+        let mut forged_no_xrip = HeaderMap::new();
+        forged_no_xrip.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.99"));
+        assert_eq!(
+            extract_client_ip_with_flags(&forged_no_xrip, Some(local_proxy), false, true, true),
+            "127.0.0.1"
+        );
+
+        // 2. Local reverse proxy with non-Cloudflare X-Real-IP must NOT trust forged CF-Connecting-IP
+        let mut forged_direct_origin = HeaderMap::new();
+        forged_direct_origin.insert("x-real-ip", HeaderValue::from_static("198.51.100.42"));
+        forged_direct_origin.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.99"));
+        assert_eq!(
+            extract_client_ip_with_flags(
+                &forged_direct_origin,
+                Some(local_proxy),
+                false,
+                true,
+                true
+            ),
+            "198.51.100.42"
+        );
+        assert_eq!(
+            extract_client_ip_with_flags(
+                &forged_direct_origin,
+                Some(local_proxy),
+                false,
+                true,
+                false
+            ),
+            "127.0.0.1"
+        );
+
+        // 3. Local reverse proxy with Cloudflare CIDR X-Real-IP MUST honor CF-Connecting-IP
+        let mut proxied_cf = HeaderMap::new();
+        proxied_cf.insert("x-real-ip", HeaderValue::from_static("173.245.48.10"));
+        proxied_cf.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.77"));
+        assert_eq!(
+            extract_client_ip_with_flags(&proxied_cf, Some(local_proxy), false, true, false),
+            "203.0.113.77"
+        );
+
+        // 4. Direct Cloudflare peer MUST honor CF-Connecting-IP even without X-Real-IP
+        let mut direct_cf_hdrs = HeaderMap::new();
+        direct_cf_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.88"));
+        assert_eq!(
+            extract_client_ip_with_flags(&direct_cf_hdrs, Some(cf_direct), false, true, false),
+            "203.0.113.88"
+        );
+
+        // 5. Untrusted direct peer spoofing CF-Connecting-IP MUST be ignored
+        assert_eq!(
+            extract_client_ip_with_flags(&direct_cf_hdrs, Some(random_peer), false, true, true),
+            "198.51.100.7"
         );
     }
 }

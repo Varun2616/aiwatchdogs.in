@@ -67,6 +67,7 @@ jobs:
           import re
           import subprocess
           import sys
+          import time
           import urllib.request
 
           UPSTREAM_REPO = "aiwatchdogsindia/crowdsourcecompute"
@@ -208,14 +209,18 @@ jobs:
               if not SHA40_RE.match(main_head):
                   print(f"ERROR: unexpected upstream main SHA '{main_head}'", file=sys.stderr)
                   sys.exit(1)
+              # If repository_dispatch arrives right after an upstream push to main before
+              # GitHub's commits/main API reflects it, re-poll commits/main briefly. Never
+              # adopt arbitrary non-main branch/PR commits via compare(...).status == "ahead".
+              if event_name == "repository_dispatch" and SHA40_RE.match(payload_sha) and payload_sha != main_head:
+                  for _ in range(3):
+                      time.sleep(5)
+                      refreshed = gh_api(f"repos/{UPSTREAM_REPO}/commits/main")["sha"]
+                      if SHA40_RE.match(refreshed):
+                          main_head = refreshed
+                          if main_head == payload_sha:
+                              break
               target_rev = main_head
-              if SHA40_RE.match(payload_sha) and payload_sha != main_head:
-                  try:
-                      cmp_payload = gh_api(f"repos/{UPSTREAM_REPO}/compare/{main_head}...{payload_sha}")
-                      if cmp_payload.get("status") == "ahead":
-                          target_rev = payload_sha
-                  except subprocess.CalledProcessError:
-                      pass
 
           if not explicit_pin and cargo_rev != target_rev:
               try:
@@ -486,6 +491,10 @@ jobs:
             for attempt in 1 2 3; do
               if GH_TOKEN="${SYNC_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:main; then
                 pushed="true"
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Push attempt ${attempt} failed; skipping redundant rebase/check on final attempt." >&2
                 break
               fi
               echo "Push attempt ${attempt} failed (likely non-fast-forward); rebasing onto origin/main..."

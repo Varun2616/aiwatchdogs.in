@@ -337,45 +337,40 @@ impl RobotsRules {
                         current.agents.push(val.to_ascii_lowercase());
                     }
                 }
-                "disallow" => {
+                "disallow" if !current.agents.is_empty() => {
                     seen_non_agent = true;
-                    if !current.agents.is_empty() && !val.is_empty() {
+                    if !val.is_empty() {
                         current.directives.push(RobotsDirective {
                             allow: false,
                             pattern: val.to_string(),
                         });
                     }
                 }
-                "allow" => {
+                "allow" if !current.agents.is_empty() => {
                     seen_non_agent = true;
-                    if !current.agents.is_empty() && !val.is_empty() {
+                    if !val.is_empty() {
                         current.directives.push(RobotsDirective {
                             allow: true,
                             pattern: val.to_string(),
                         });
                     }
                 }
-                "crawl-delay" => {
+                "crawl-delay" if !current.agents.is_empty() => {
                     seen_non_agent = true;
-                    if !current.agents.is_empty() {
-                        if let Ok(d) = val.parse::<f64>() {
-                            if d.is_finite() && d >= 0.0 {
-                                current.crawl_delay = Some(d.min(MAX_CRAWL_DELAY_SECONDS));
-                            }
+                    if let Ok(d) = val.parse::<f64>() {
+                        if d.is_finite() && d >= 0.0 {
+                            current.crawl_delay = Some(d.min(MAX_CRAWL_DELAY_SECONDS));
                         }
                     }
                 }
-                "request-rate" => {
+                "request-rate" if !current.agents.is_empty() => {
                     seen_non_agent = true;
-                    if !current.agents.is_empty() {
-                        if let Some((req_s, sec_s)) = val.split_once('/') {
-                            let req_tok = req_s.trim();
-                            let sec_tok = sec_s.split_whitespace().next().unwrap_or("").trim();
-                            if let (Ok(r), Ok(s)) = (req_tok.parse::<u32>(), sec_tok.parse::<u32>())
-                            {
-                                if r > 0 && s > 0 {
-                                    current.request_rate = Some((r, s));
-                                }
+                    if let Some((req_s, sec_s)) = val.split_once('/') {
+                        let req_tok = req_s.trim();
+                        let sec_tok = sec_s.split_whitespace().next().unwrap_or("").trim();
+                        if let (Ok(r), Ok(s)) = (req_tok.parse::<u32>(), sec_tok.parse::<u32>()) {
+                            if r > 0 && s > 0 {
+                                current.request_rate = Some((r, s));
                             }
                         }
                     }
@@ -822,7 +817,9 @@ where
                 )));
             };
             let decoded = String::from_utf8_lossy(&effective_robots).into_owned();
-            if ct.contains("html") || decoded.trim_start().starts_with('<') {
+            let decoded_trimmed =
+                decoded.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
+            if ct.contains("html") || decoded_trimmed.starts_with('<') {
                 return Err(ConnectorError::AccessDenied(format!(
                     "robots.txt for '{host_key}' returned HTML instead of robots directives; failing closed."
                 )));
@@ -1131,30 +1128,38 @@ where
                         resp_encodings.join(", ")
                     )));
                 }
+                let raw_bytes = if is_gzip_encoded {
+                    decompress_gzip_bounded(
+                        &raw_bytes,
+                        &current_url,
+                        opts.max_download_bytes,
+                        DEFAULT_MAX_COMPRESSION_RATIO,
+                        None,
+                    )?
+                } else {
+                    raw_bytes
+                };
 
                 if opts.check_captcha_and_waf {
-                    let inspect_owned: Option<Vec<u8>> = if is_gzip_encoded
-                        || (ct_is_html && raw_bytes.starts_with(&[0x1f, 0x8b]))
-                    {
-                        match decompress_gzip_prefix(&raw_bytes, 65_536) {
-                            Ok(prefix) => Some(prefix),
-                            Err(reason) => {
-                                if ct_is_html || is_gzip_encoded {
+                    let inspect_owned: Option<Vec<u8>> =
+                        if ct_is_html && raw_bytes.starts_with(&[0x1f, 0x8b]) {
+                            match decompress_gzip_prefix(&raw_bytes, 65_536) {
+                                Ok(prefix) => Some(prefix),
+                                Err(reason) => {
                                     return Err(ConnectorError::AccessDenied(format!(
-                                        "Remote source {current_url} returned unreadable gzip Content-Encoding ({reason}); failing closed."
+                                        "Remote source {current_url} returned unreadable gzip HTML payload ({reason}); failing closed."
                                     )));
                                 }
-                                None
                             }
-                        }
-                    } else {
-                        None
-                    };
+                        } else {
+                            None
+                        };
                     let inspect_slice: &[u8] = inspect_owned.as_deref().unwrap_or(&raw_bytes);
-                    let head_low =
-                        String::from_utf8_lossy(&inspect_slice[..inspect_slice.len().min(512)])
-                            .trim_start()
-                            .to_ascii_lowercase();
+                    let head_str =
+                        String::from_utf8_lossy(&inspect_slice[..inspect_slice.len().min(512)]);
+                    let head_low = head_str
+                        .trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+                        .to_ascii_lowercase();
                     if ct_is_html
                         || head_low.starts_with("<!doctype html")
                         || head_low.starts_with("<html")
@@ -1914,5 +1919,178 @@ mod tests {
             err_503,
             ConnectorError::HttpStatus { status: 503, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn content_encoding_gzip_returns_decompressed_bytes_and_enforces_limits_audit_f2() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let gz = |data: &[u8]| -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let plain_html =
+            b"<!doctype html><html><body><a href=\"/doc/1.pdf\">Report 2024-25</a></body></html>";
+        let gz_html = gz(plain_html);
+        let plain_csv = b"dept,amount\nHealth,1000\n";
+        let inner_gz_csv = gz(plain_csv);
+        let double_wire_gz = gz(&inner_gz_csv);
+        let big_plain = vec![b'A'; 4096];
+        let gz_big = gz(&big_plain);
+
+        let (addr, _h) = spawn_one_shot_http(move |req| {
+            let h = gz_html.clone();
+            let d = double_wire_gz.clone();
+            let b = gz_big.clone();
+            async move {
+                if req.starts_with("GET /index.html ") {
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        h.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&h);
+                    resp
+                } else if req.starts_with("GET /data.csv.gz ") {
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Encoding: x-gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&d);
+                    resp
+                } else {
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&b);
+                    resp
+                }
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        // 1. Content-Encoding: gzip returns decompressed HTML bytes & matching sha256
+        let fetched_html = fetch_url(&format!("http://{addr}/index.html"), &opts)
+            .await
+            .expect("gzip Content-Encoding must decompress body");
+        assert_eq!(fetched_html.bytes, plain_html);
+        assert_eq!(fetched_html.sha256, compute_sha256(plain_html));
+
+        // 2. .gz artifact served with Content-Encoding: x-gzip strips only the HTTP wire layer
+        let fetched_gz = fetch_url(&format!("http://{addr}/data.csv.gz"), &opts)
+            .await
+            .expect("x-gzip Content-Encoding on .gz file must strip wire layer");
+        assert_eq!(fetched_gz.bytes, inner_gz_csv);
+
+        // 3. Decompressed payload exceeding max_download_bytes fails with SizeLimitExceeded
+        let small_opts = FetchOptions {
+            max_download_bytes: 1024,
+            ..opts
+        };
+        let err_big = fetch_url(&format!("http://{addr}/big.txt"), &small_opts)
+            .await
+            .expect_err("gzipped body expanding past max_download_bytes must fail closed");
+        assert!(matches!(err_big, ConnectorError::SizeLimitExceeded(_)));
+    }
+
+    #[tokio::test]
+    async fn robots_orphan_directives_and_bom_html_waf_guards_audit_f9() {
+        // 1. Orphan directives before first User-agent must NOT drop subsequent User-agent rules
+        let rules_multi = RobotsRules::parse(
+            "Disallow: /orphan\n\
+             Crawl-delay: 9\n\
+             User-agent: *\n\
+             User-agent: OtherBot\n\
+             Disallow: /secret/\n",
+        );
+        assert!(
+            !rules_multi.can_fetch("https://example.gov.in/secret/a.pdf", USER_AGENT),
+            "leading orphan directives must not detach User-agent: * from Disallow: /secret/"
+        );
+        assert!(
+            !rules_multi.can_fetch("https://example.gov.in/secret/a.pdf", "OtherBot/1.0"),
+            "sibling User-agent must keep Disallow: /secret/"
+        );
+
+        let rules_blank = RobotsRules::parse(
+            "Disallow: /orphan\n\
+             User-agent: *\n\
+             \n\
+             Disallow: /restricted/\n",
+        );
+        assert!(
+            !rules_blank.can_fetch("https://example.gov.in/restricted/a.pdf", USER_AGENT),
+            "orphan directive + blank line after User-agent must not drop Disallow"
+        );
+
+        // 2. UTF-8 BOM-prefixed HTML in /robots.txt (with text/plain Content-Type) must fail closed
+        let bom_robots_html = b"\xef\xbb\xbf<!DOCTYPE html><html><body>Not found</body></html>";
+        let bom_waf_html =
+            b"\xef\xbb\xbf<!DOCTYPE html><html><body>Please solve recaptcha challenge</body></html>";
+
+        let (addr_robots, _h1) = spawn_one_shot_http(move |req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bom_robots_html.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(bom_robots_html);
+                resp
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+
+        let opts_robots = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err_bom_robots = fetch_url(&format!("http://{addr_robots}/ok"), &opts_robots)
+            .await
+            .expect_err("BOM-prefixed HTML robots.txt must fail closed");
+        assert!(matches!(err_bom_robots, ConnectorError::AccessDenied(_)));
+
+        // 3. UTF-8 BOM-prefixed HTML CAPTCHA without text/html Content-Type must be blocked by WAF check
+        let (addr_waf, _h2) = spawn_one_shot_http(move |_| async move {
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bom_waf_html.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(bom_waf_html);
+            resp
+        })
+        .await;
+
+        let opts_waf = FetchOptions {
+            respect_robots: false,
+            ..opts_robots
+        };
+        let err_bom_waf = fetch_url(&format!("http://{addr_waf}/doc.csv"), &opts_waf)
+            .await
+            .expect_err("BOM-prefixed HTML CAPTCHA must be blocked");
+        assert!(matches!(err_bom_waf, ConnectorError::AccessDenied(_)));
     }
 }

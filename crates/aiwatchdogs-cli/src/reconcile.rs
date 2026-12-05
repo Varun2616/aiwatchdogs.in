@@ -10,26 +10,36 @@
 //! `peer_verify` task slots where needed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use aiwatchdogs_core::safety::{contains_pii_in_value, lint_lead_neutrality, scan_forbidden_terms};
+use aiwatchdogs_core::rti::generate_rti_draft;
+use aiwatchdogs_core::safety::{
+    contains_pii_in_value, is_production_env, lint_lead_neutrality, scan_forbidden_terms,
+};
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, ENGINE_VERSION};
 use aiwatchdogs_hub::db::{
-    dumps_json, loads_json, utc_now_iso, validate_postgres_url, Database, DbRow, DbValue,
+    dumps_json, is_postgres_required, loads_json, utc_now_iso, validate_postgres_url, Database,
+    DbRow, DbValue,
 };
 use aiwatchdogs_hub::quorum::{
     evaluate_pairwise_quorum, is_unsupported_engine_note, meets_consensus_threshold,
     ParticipantIdentity, PeerVoteInput, DEFAULT_REQUIRED_QUORUM,
 };
-use url::Url;
 
 pub const AUTHOR_VERIFIED_BONUS_POINTS: i64 = 20;
 
-const VERIFIED_FINDING_STATUSES: &[&str] = &["verified", "rti_filed"];
+const VERIFIED_FINDING_STATUSES: &[&str] = &[
+    "verified",
+    "rti_filed",
+    "corrected",
+    "official_response_logged",
+];
 const SETTLED_FINDING_STATUSES: &[&str] = &[
     "retracted",
     "retracted_false_positive",
@@ -65,14 +75,46 @@ pub struct ReconcileOptions {
     pub requeue_legacy_versions: bool,
 }
 
-fn require_github_verified_quorum_env() -> bool {
+fn require_github_verified_quorum_with_flags(
+    explicit: Option<&str>,
+    is_prod_env: bool,
+    require_pg_raw: &str,
+    env_name: &str,
+    non_loopback_pg: bool,
+) -> bool {
+    if let Some(raw) = explicit {
+        let low = raw.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    if non_loopback_pg {
+        return true;
+    }
+    if is_prod_env {
+        return true;
+    }
+    let env_low = env_name.trim().to_ascii_lowercase();
     matches!(
-        std::env::var("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
+        require_pg_raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ) && !matches!(env_low.as_str(), "dev" | "development" | "test" | "local")
+}
+
+fn require_github_verified_quorum_for_target(pg_url: Option<&str>) -> bool {
+    let explicit = std::env::var("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM").ok();
+    let require_pg = std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES").unwrap_or_default();
+    let env_name = std::env::var("AIWATCHDOGS_ENV").unwrap_or_default();
+    let non_loopback_pg = pg_url.is_some_and(is_non_loopback_postgres_url);
+    require_github_verified_quorum_with_flags(
+        explicit.as_deref(),
+        is_production_env(),
+        &require_pg,
+        &env_name,
+        non_loopback_pg,
     )
 }
 
@@ -105,18 +147,273 @@ fn normalize_path_for_compare(path: &Path) -> PathBuf {
     }
 }
 
-/// Return `true` if `pg_url` targets a non-loopback PostgreSQL host (e.g. production Neon/RDS).
-pub fn is_non_loopback_postgres_url(pg_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(pg_url.trim()) else {
-        return true;
-    };
-    let Some(host) = parsed.host_str() else {
-        return true;
-    };
-    let low = host
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    let unbracketed = trimmed
         .trim_matches(|c| c == '[' || c == ']')
         .to_ascii_lowercase();
-    !matches!(low.as_str(), "localhost" | "127.0.0.1" | "::1")
+    if unbracketed == "localhost" {
+        return true;
+    }
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn push_comma_hosts(raw: &str, out: &mut Vec<String>) -> bool {
+    let mut saw_any = false;
+    for piece in raw.split(',') {
+        let cleaned = piece.trim();
+        if cleaned.is_empty() {
+            return false;
+        }
+        saw_any = true;
+        out.push(cleaned.to_string());
+    }
+    saw_any
+}
+
+fn parse_libpq_conninfo(conninfo: &str) -> Option<Vec<(String, String)>> {
+    let chars: Vec<char> = conninfo.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut pairs = Vec::new();
+    while i < n {
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let key_start = i;
+        while i < n && !chars[i].is_whitespace() && chars[i] != '=' {
+            i += 1;
+        }
+        let key: String = chars[key_start..i].iter().collect();
+        if key.is_empty() {
+            return None;
+        }
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n || chars[i] != '=' {
+            return None;
+        }
+        i += 1; // skip '='
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        let val = if chars[i] == '\'' {
+            i += 1;
+            let mut buf = String::new();
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '\\' {
+                    i += 1;
+                    if i >= n {
+                        return None;
+                    }
+                    buf.push(chars[i]);
+                    i += 1;
+                } else if chars[i] == '\'' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            buf
+        } else {
+            let mut buf = String::new();
+            while i < n && !chars[i].is_whitespace() {
+                if chars[i] == '\\' {
+                    i += 1;
+                    if i >= n {
+                        return None;
+                    }
+                    buf.push(chars[i]);
+                    i += 1;
+                } else if chars[i] == '\'' {
+                    return None;
+                } else {
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+            }
+            buf
+        };
+        pairs.push((key, val));
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs)
+    }
+}
+
+fn is_non_loopback_postgres_url_with_env(
+    pg_url: &str,
+    env_pghost: Option<&str>,
+    env_pghostaddr: Option<&str>,
+) -> bool {
+    let trimmed = pg_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return true;
+    }
+
+    let mut explicit_hosts: Vec<String> = Vec::new();
+    let mut explicit_hostaddrs: Vec<String> = Vec::new();
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        if trimmed.chars().any(char::is_whitespace) {
+            return true;
+        }
+        let after_scheme = if lower.starts_with("postgres://") {
+            &trimmed["postgres://".len()..]
+        } else {
+            &trimmed["postgresql://".len()..]
+        };
+        let before_frag = after_scheme.split('#').next().unwrap_or("");
+        let (auth_and_path, raw_query) = match before_frag.split_once('?') {
+            Some((a, q)) => (a, q),
+            None => (before_frag, ""),
+        };
+        let authority = match auth_and_path.split_once('/') {
+            Some((a, _)) => a,
+            None => auth_and_path,
+        };
+        let hostport_list = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+
+        if !hostport_list.is_empty() {
+            for entry in hostport_list.split(',') {
+                let raw = entry.trim();
+                if raw.is_empty() {
+                    return true;
+                }
+                let host_raw = if raw.starts_with('[') {
+                    let Some(end) = raw.find(']') else {
+                        return true;
+                    };
+                    let rest = &raw[end + 1..];
+                    if let Some(port_s) = rest.strip_prefix(':') {
+                        if !port_s.is_empty() && port_s.parse::<u16>().is_err() {
+                            return true;
+                        }
+                    } else if !rest.is_empty() {
+                        return true;
+                    }
+                    &raw[1..end]
+                } else if let Some((left, port_s)) = raw.rsplit_once(':') {
+                    // Reject bare unbracketed IPv6 or malformed ports
+                    if left.contains(':') {
+                        return true;
+                    }
+                    if !port_s.is_empty() && port_s.parse::<u16>().is_err() {
+                        return true;
+                    }
+                    left
+                } else {
+                    raw
+                };
+                let decoded = percent_decode_str(host_raw)
+                    .decode_utf8_lossy()
+                    .trim()
+                    .to_string();
+                if decoded.is_empty() {
+                    return true;
+                }
+                explicit_hosts.push(decoded);
+            }
+        }
+
+        if !raw_query.is_empty() {
+            for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+                let kl = k.to_ascii_lowercase();
+                if kl == "service" {
+                    // pg_service.conf can resolve to any arbitrary remote host
+                    return true;
+                } else if kl == "host" {
+                    if !push_comma_hosts(&v, &mut explicit_hosts) {
+                        return true;
+                    }
+                } else if kl == "hostaddr" && !push_comma_hosts(&v, &mut explicit_hostaddrs) {
+                    return true;
+                }
+            }
+        }
+    } else if trimmed.contains("://") {
+        // Non-PostgreSQL URI scheme: fail closed.
+        return true;
+    } else {
+        // libpq key=value conninfo string
+        let Some(pairs) = parse_libpq_conninfo(trimmed) else {
+            return true;
+        };
+        for (k, v) in pairs {
+            let kl = k.to_ascii_lowercase();
+            if kl == "service" {
+                return true;
+            } else if kl == "host" {
+                if !push_comma_hosts(&v, &mut explicit_hosts) {
+                    return true;
+                }
+            } else if kl == "hostaddr" && !push_comma_hosts(&v, &mut explicit_hostaddrs) {
+                return true;
+            }
+        }
+    }
+
+    let mut effective_hosts = Vec::new();
+    effective_hosts.extend(explicit_hosts.iter().cloned());
+    effective_hosts.extend(explicit_hostaddrs.iter().cloned());
+
+    // Ambient PGHOST applies whenever authority/query/conninfo omitted host.
+    if explicit_hosts.is_empty() {
+        if let Some(raw_env) = env_pghost.map(str::trim).filter(|s| !s.is_empty()) {
+            if !push_comma_hosts(raw_env, &mut effective_hosts) {
+                return true;
+            }
+        }
+    }
+    // Ambient PGHOSTADDR can override `host` in libpq whenever `hostaddr` was not explicitly set.
+    if explicit_hostaddrs.is_empty() {
+        if let Some(raw_env) = env_pghostaddr.map(str::trim).filter(|s| !s.is_empty()) {
+            if !push_comma_hosts(raw_env, &mut effective_hosts) {
+                return true;
+            }
+        }
+    }
+
+    if effective_hosts.is_empty() {
+        return true;
+    }
+
+    effective_hosts.iter().any(|h| !is_loopback_host(h))
+}
+
+/// Return `true` if `pg_url` targets a non-loopback PostgreSQL host (e.g. production Neon/RDS),
+/// accounting for multi-host authorities, `?host=` / `?hostaddr=` query parameters, libpq
+/// `key=value` conninfo strings, and ambient `PGHOST`/`PGHOSTADDR` environment variables.
+/// Fails closed (`true`) when unparseable, missing any host, or referencing a libpq `service`.
+pub fn is_non_loopback_postgres_url(pg_url: &str) -> bool {
+    let env_pghost = std::env::var("PGHOST").ok();
+    let env_pghostaddr = std::env::var("PGHOSTADDR").ok();
+    is_non_loopback_postgres_url_with_env(pg_url, env_pghost.as_deref(), env_pghostaddr.as_deref())
 }
 
 /// Return `true` if `db_path` resolves to a known production or default live SQLite DB path.
@@ -188,6 +485,12 @@ fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reas
         }
         Value::Object(map) => {
             for (k, v) in map {
+                for term in scan_forbidden_terms(k) {
+                    if out.len() >= max_reasons {
+                        break;
+                    }
+                    out.push(format!("Forbidden term '{term}' in {prefix}.{k} key"));
+                }
                 // Skip verbatim quoted source excerpts from BNS prose scan
                 if matches!(
                     k.as_str(),
@@ -202,11 +505,14 @@ fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reas
     }
 }
 
-/// Server-confirmed PII/legal quarantine gate matching `DeskService._server_confirms_pii_or_legal_violation`.
+/// Server-confirmed PII/legal quarantine gate matching `DeskService._server_confirms_pii_or_legal_violation`
+/// and Hub `finding_row_has_pii_or_forbidden_terms` (HD-10).
 pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String>) {
     let mut reasons = Vec::new();
     let title = frow.get_str("title");
     let summary = frow.get_str("summary");
+    let plain_brief = frow.get_str("plain_brief");
+    let plain_detail = frow.get_str("plain_detail");
     let editorial_interp = frow.get_str("editorial_interpretation");
     let entity_name = frow.get_str("entity_name");
     let jurisdiction = frow.get_str("jurisdiction");
@@ -233,11 +539,14 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         frow.get_opt_str("source_locator_json").as_deref(),
         json!({}),
     );
+    let provenance = loads_json(frow.get_opt_str("provenance_json").as_deref(), json!({}));
     let agent_trace = loads_json(frow.get_opt_str("agent_trace_json").as_deref(), json!({}));
 
     let pii_probe = json!({
         "title": title,
         "summary": summary,
+        "plain_brief": plain_brief,
+        "plain_detail": plain_detail,
         "editorial_interpretation": editorial_interp,
         "entity_name": entity_name,
         "jurisdiction": jurisdiction,
@@ -247,6 +556,7 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         "anomaly_metrics": anomaly_metrics,
         "citations": citations,
         "source_locator": source_locator,
+        "provenance": provenance,
         "agent_trace": agent_trace,
     });
     if contains_pii_in_value(&pii_probe) {
@@ -260,6 +570,8 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         }
     } else {
         for (label, text) in [
+            ("plain_brief", &plain_brief),
+            ("plain_detail", &plain_detail),
             ("editorial_interpretation", &editorial_interp),
             ("entity_name", &entity_name),
             ("jurisdiction", &jurisdiction),
@@ -275,6 +587,7 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         scan_non_quote_bns(&citations, "citations", &mut reasons, 4);
         scan_non_quote_bns(&anomaly_metrics, "anomaly_metrics", &mut reasons, 4);
         scan_non_quote_bns(&source_locator, "source_locator", &mut reasons, 4);
+        scan_non_quote_bns(&provenance, "provenance", &mut reasons, 4);
     }
 
     (!reasons.is_empty(), reasons)
@@ -311,7 +624,7 @@ fn build_reconcile_votes_query(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let mut clauses = vec!["1=1".to_string()];
+    let mut clauses = vec!["COALESCE(pv.stale, 0) = 0".to_string()];
     let mut params: Vec<DbValue> = Vec::new();
     if let Some(ref hdl) = clean_handle {
         clauses.push(
@@ -345,7 +658,8 @@ pub async fn reconcile_unsupported_votes(
     finding_id_filter: Option<&str>,
     require_github_verified: Option<bool>,
 ) -> Result<Value, ReconcileError> {
-    let req_gh = require_github_verified.unwrap_or_else(require_github_verified_quorum_env);
+    let req_gh = require_github_verified
+        .unwrap_or_else(|| require_github_verified_quorum_for_target(db.redacted_url()));
     let (select_pv_sql, params) = build_reconcile_votes_query(handle_filter, finding_id_filter);
 
     if apply {
@@ -359,6 +673,7 @@ pub async fn reconcile_unsupported_votes(
             &select_pv_sql,
             &params,
             req_gh,
+            None,
         )
         .await?;
         tx.commit()
@@ -373,6 +688,7 @@ pub async fn reconcile_unsupported_votes(
             &select_pv_sql,
             &params,
             req_gh,
+            None,
         )
         .await
     }
@@ -431,12 +747,412 @@ impl<'a, 'b> ReconcileConn<'a, 'b> {
     }
 }
 
+fn is_legacy_version_finding(
+    method: &str,
+    found_rs: &str,
+    found_ev: &str,
+    current_rulesets: &HashMap<String, String>,
+) -> bool {
+    let method_upper = method.trim().to_ascii_uppercase();
+    let Some(current_rs) = current_rulesets.get(&method_upper) else {
+        return false;
+    };
+    let rs = found_rs.trim();
+    let ev = found_ev.trim();
+    let rs_mismatch = !rs.is_empty() && !rs.eq_ignore_ascii_case(current_rs);
+    let ev_mismatch = !ev.is_empty() && !ev.eq_ignore_ascii_case(ENGINE_VERSION);
+    rs_mismatch || ev_mismatch
+}
+
+/// Mirror Hub `DeskService::cancel_remaining_peer_verify_tasks`, `repoint_agent_instance_on_tx`,
+/// and `repoint_agent_current_task`: retire open `peer_verify` tasks, clear all claim/lease/instance
+/// fields, delete `lease_attributions`, and repoint `agent_instances` and `agents.current_task_id`.
+async fn retire_open_peer_verify_tasks(
+    conn: &mut ReconcileConn<'_, '_>,
+    finding_id: &str,
+    now: &str,
+) -> Result<usize, ReconcileError> {
+    let open_rows = conn
+        .query_all(
+            "SELECT id, lease_id, claimed_by_agent_id, instance_id FROM tasks \
+             WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+               AND status IN ('queued', 'claimed')",
+            &[DbValue::from(finding_id)],
+        )
+        .await?;
+    let mut retired = 0usize;
+    for r in open_rows {
+        let tid = r.get_str("id");
+        let lid = r
+            .get_opt_str("lease_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let aid = r
+            .get_opt_str("claimed_by_agent_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let iid = r
+            .get_opt_str("instance_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let updated = conn
+            .execute(
+                "UPDATE tasks \
+                 SET status = 'retired', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+                     lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, \
+                     instance_id = NULL, updated_at = ? \
+                 WHERE id = ?",
+                &[DbValue::from(now), DbValue::from(tid.as_str())],
+            )
+            .await?;
+        retired += updated as usize;
+
+        if let Some(ref l) = lid {
+            conn.execute(
+                "DELETE FROM lease_attributions WHERE lease_id = ?",
+                &[DbValue::from(l.as_str())],
+            )
+            .await?;
+        }
+
+        // Repoint matching `agent_instances` slots (mirroring Hub `repoint_agent_instance_on_tx`).
+        let mut target_instances: Vec<(String, String)> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref l) = lid {
+            let inst_rows = if let Some(ref a) = aid {
+                conn.query_all(
+                    "SELECT instance_id, agent_id FROM agent_instances WHERE agent_id = ? AND current_lease_id = ?",
+                    &[DbValue::from(a.as_str()), DbValue::from(l.as_str())],
+                )
+                .await?
+            } else {
+                conn.query_all(
+                    "SELECT instance_id, agent_id FROM agent_instances WHERE current_lease_id = ?",
+                    &[DbValue::from(l.as_str())],
+                )
+                .await?
+            };
+            for ir in inst_rows {
+                let inst_id = ir.get_str("instance_id");
+                let inst_aid = ir.get_str("agent_id");
+                if !inst_id.is_empty() && seen.insert(inst_id.clone()) {
+                    target_instances.push((inst_id, inst_aid));
+                }
+            }
+        }
+        if let (Some(ref inst_id), Some(ref a)) = (&iid, &aid) {
+            if seen.insert(inst_id.clone()) {
+                target_instances.push((inst_id.clone(), a.clone()));
+            }
+        }
+        for (inst_id, inst_aid) in target_instances {
+            let next_row = conn
+                .query_opt(
+                    "SELECT id, lease_id FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
+                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                     ORDER BY lease_started_at DESC, id DESC LIMIT 1",
+                    &[
+                        DbValue::from(inst_aid.as_str()),
+                        DbValue::from(inst_id.as_str()),
+                        DbValue::from(tid.as_str()),
+                        DbValue::from(now),
+                    ],
+                )
+                .await?;
+            let next_tid = next_row.as_ref().map(|nr| nr.get_str("id"));
+            let next_lid = next_row.as_ref().and_then(|nr| nr.get_opt_str("lease_id"));
+            conn.execute(
+                "UPDATE agent_instances \
+                 SET current_task_id = ?, current_lease_id = ? \
+                 WHERE instance_id = ? AND agent_id = ? AND (current_lease_id = ? OR current_task_id = ?)",
+                &[
+                    DbValue::from(next_tid.as_deref()),
+                    DbValue::from(next_lid.as_deref()),
+                    DbValue::from(inst_id.as_str()),
+                    DbValue::from(inst_aid.as_str()),
+                    DbValue::from(lid.as_deref().unwrap_or("")),
+                    DbValue::from(tid.as_str()),
+                ],
+            )
+            .await?;
+        }
+
+        // Repoint `agents.current_task_id` (mirroring Hub `repoint_agent_current_task`).
+        if let Some(ref a) = aid {
+            let next_row = conn
+                .query_opt(
+                    "SELECT id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed' AND id != ? \
+                     ORDER BY lease_started_at DESC LIMIT 1",
+                    &[DbValue::from(a.as_str()), DbValue::from(tid.as_str())],
+                )
+                .await?;
+            let next_tid = next_row.map(|nr| nr.get_str("id"));
+            conn.execute(
+                "UPDATE agents SET current_task_id = ? WHERE id = ?",
+                &[
+                    DbValue::from(next_tid.as_deref()),
+                    DbValue::from(a.as_str()),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(retired)
+}
+
+/// Mirror Hub `DeskService::clawback_retracted_finding_points` (`submit.rs:112-249`):
+/// idempotently claw back author bonus (+20 if still present), author submission credit (+10 when
+/// no other live findings remain on `task_id`), and confirming `peer_verification` (+15) points
+/// via compensating negative `score_events` (floored at 0).
+async fn clawback_retracted_finding_points_on_conn(
+    conn: &mut ReconcileConn<'_, '_>,
+    finding_id: &str,
+    frow: &DbRow,
+    now: &str,
+) -> Result<i64, ReconcileError> {
+    let task_id = frow.get_str("task_id");
+    let mut candidates: Vec<(Option<String>, String, &'static str, i64, String)> = Vec::new();
+
+    // 1. Author verification bonus (+20) if still present in score_events
+    for sr in conn
+        .query_all(
+            "SELECT agent_id, agent_handle, points, ref_id FROM score_events \
+             WHERE event_type = 'finding_verified_author_bonus' AND ref_id = ? AND points > 0",
+            &[DbValue::from(finding_id)],
+        )
+        .await?
+    {
+        candidates.push((
+            sr.get_opt_str("agent_id"),
+            sr.get_str("agent_handle"),
+            "finding_verified_author_bonus_clawback",
+            sr.get_i64("points").abs(),
+            sr.get_str("ref_id"),
+        ));
+    }
+
+    // 2. Author submission credit (+10) only if zero other live findings remain on `task_id`
+    let mut remaining_live = 0i64;
+    if !task_id.trim().is_empty() {
+        remaining_live = conn
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM findings WHERE task_id = ? AND id != ? \
+                 AND COALESCE(quarantined, 0) = 0 \
+                 AND status NOT IN ('retracted', 'retracted_false_positive', 'quarantined', 'withdrawn')",
+                &[DbValue::from(task_id.as_str()), DbValue::from(finding_id)],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+    }
+    if remaining_live == 0 {
+        let mut task_fids = vec![finding_id.to_string()];
+        if !task_id.trim().is_empty() {
+            if !task_fids.contains(&task_id) {
+                task_fids.push(task_id.clone());
+            }
+            for fr in conn
+                .query_all(
+                    "SELECT id FROM findings WHERE task_id = ?",
+                    &[DbValue::from(task_id.as_str())],
+                )
+                .await?
+            {
+                let fid_s = fr.get_str("id");
+                if !task_fids.contains(&fid_s) {
+                    task_fids.push(fid_s);
+                }
+            }
+        }
+        for tfid in &task_fids {
+            for sr in conn
+                .query_all(
+                    "SELECT agent_id, agent_handle, points, ref_id FROM score_events \
+                     WHERE event_type = 'finding_submitted' AND ref_id = ? AND points > 0",
+                    &[DbValue::from(tfid.as_str())],
+                )
+                .await?
+            {
+                candidates.push((
+                    sr.get_opt_str("agent_id"),
+                    sr.get_str("agent_handle"),
+                    "finding_submitted_clawback",
+                    sr.get_i64("points").abs(),
+                    sr.get_str("ref_id"),
+                ));
+            }
+        }
+    }
+
+    // 3. Peer verification points (+15) earned ONLY by 'confirm' reviewers
+    for sr in conn
+        .query_all(
+            "SELECT se.agent_id, se.agent_handle, se.points, se.ref_id \
+             FROM score_events se JOIN peer_verifications pv ON pv.id = se.ref_id \
+             WHERE se.event_type = 'peer_verification' AND pv.finding_id = ? \
+               AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm' AND se.points > 0",
+            &[DbValue::from(finding_id)],
+        )
+        .await?
+    {
+        candidates.push((
+            sr.get_opt_str("agent_id"),
+            sr.get_str("agent_handle"),
+            "peer_verification_clawback",
+            sr.get_i64("points").abs(),
+            sr.get_str("ref_id"),
+        ));
+    }
+
+    let mut total_clawed = 0i64;
+    for (aid, ahandle, cb_type, pts, ref_id) in candidates {
+        if pts <= 0 {
+            continue;
+        }
+        let mut se_bytes = [0u8; 6];
+        rand::thread_rng().fill(&mut se_bytes);
+        let se_id = format!("se-{}", hex::encode(se_bytes));
+        let affected = conn
+            .execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING",
+                &[
+                    DbValue::from(se_id.as_str()),
+                    DbValue::from(aid.as_deref()),
+                    DbValue::from(ahandle.as_str()),
+                    DbValue::from(cb_type),
+                    DbValue::Int(-pts),
+                    DbValue::from(ref_id.as_str()),
+                    DbValue::from(now),
+                ],
+            )
+            .await?;
+        if affected == 1 {
+            total_clawed += pts;
+            if let Some(a) = aid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                conn.execute(
+                    "UPDATE agents SET compute_score = CASE WHEN compute_score > ? THEN compute_score - ? ELSE 0 END WHERE id = ?",
+                    &[DbValue::Int(pts), DbValue::Int(pts), DbValue::from(a)],
+                )
+                .await?;
+            } else if !ahandle.trim().is_empty() {
+                conn.execute(
+                    "UPDATE agents SET compute_score = CASE WHEN compute_score > ? THEN compute_score - ? ELSE 0 END WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
+                    &[DbValue::Int(pts), DbValue::Int(pts), DbValue::from(ahandle.as_str())],
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(total_clawed)
+}
+
+/// Mirror Hub `DeskService::auto_generate_rti_on_tx` (`submit.rs:361-460`) when reconciliation
+/// newly promotes a finding to `verified`.
+async fn auto_generate_rti_on_conn(
+    conn: &mut ReconcileConn<'_, '_>,
+    frow: &DbRow,
+    new_editorial: &str,
+    new_quarantined: bool,
+    now: &str,
+) -> Result<Option<String>, ReconcileError> {
+    let fid = frow.get_str("id");
+    let ed_low = new_editorial.to_ascii_lowercase();
+    if matches!(
+        ed_low.as_str(),
+        "under_review" | "retracted" | "quarantined"
+    ) || new_quarantined
+    {
+        return Ok(None);
+    }
+    if let Some(existing) = conn
+        .query_opt(
+            "SELECT id FROM rti_drafts WHERE finding_id = ? LIMIT 1",
+            &[DbValue::from(fid.as_str())],
+        )
+        .await?
+    {
+        return Ok(Some(existing.get_str("id")));
+    }
+
+    let authority = frow.get_str("suggested_authority");
+    let metrics = loads_json(
+        frow.get_opt_str("anomaly_metrics_json").as_deref(),
+        json!({}),
+    );
+    let citations = loads_json(frow.get_opt_str("citations_json").as_deref(), json!([]));
+    let finding_val = json!({
+        "id": fid,
+        "title": frow.get_str("title"),
+        "summary": frow.get_str("summary"),
+        "entity_name": frow.get_str("entity_name"),
+        "jurisdiction": frow.get_str("jurisdiction"),
+        "fiscal_year": frow.get_str("fiscal_year"),
+        "methodology_code": frow.get_str("methodology_code"),
+        "monetary_exposure_inr": frow.get_f64("monetary_exposure_inr"),
+        "suggested_authority": authority,
+        "source_url": frow.get_str("source_url"),
+        "rule_triggered": frow.get_str("rule_triggered"),
+        "anomaly_metrics": metrics,
+        "citations": citations,
+    });
+
+    let draft = match generate_rti_draft(
+        &finding_val,
+        if authority.trim().is_empty() {
+            None
+        } else {
+            Some(authority.as_str())
+        },
+    ) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+
+    let mut rti_bytes = [0u8; 6];
+    rand::thread_rng().fill(&mut rti_bytes);
+    let rti_id = format!("rti-{}", hex::encode(rti_bytes));
+    conn.execute(
+        "INSERT INTO rti_drafts (\
+            id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
+            jurisdiction_level, state_name, filing_channel, fee_note, central_portal_warning, \
+            statutory_sections_json, subject, body_text, word_count, requested_records_json, \
+            status, created_at, updated_at\
+         ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)",
+        &[
+            DbValue::from(rti_id.as_str()),
+            DbValue::from(fid.as_str()),
+            DbValue::from(draft.public_authority.as_str()),
+            DbValue::from(draft.cpio_designation.as_str()),
+            DbValue::from(draft.rti_portal_url.as_str()),
+            DbValue::from(draft.jurisdiction_level.as_str()),
+            DbValue::from(draft.state_name.as_deref()),
+            DbValue::from(draft.filing_channel.as_str()),
+            DbValue::from(draft.fee_rules.as_str()),
+            DbValue::from(draft.central_portal_warning.as_deref().unwrap_or("")),
+            DbValue::from(dumps_json(&json!(draft.statutory_sections))),
+            DbValue::from(draft.subject.as_str()),
+            DbValue::from(draft.body_text.as_str()),
+            DbValue::Int(draft.word_count as i64),
+            DbValue::from(dumps_json(&json!(draft.requested_records))),
+            DbValue::from(now),
+            DbValue::from(now),
+        ],
+    )
+    .await?;
+    Ok(Some(rti_id))
+}
+
 async fn run_reconcile_body(
     mut conn: ReconcileConn<'_, '_>,
     apply: bool,
     select_pv_sql: &str,
     select_pv_params: &[DbValue],
     req_gh: bool,
+    skip_requeue_for_legacy: Option<&HashMap<String, String>>,
 ) -> Result<Value, ReconcileError> {
     let rows = conn.query_all(select_pv_sql, select_pv_params).await?;
 
@@ -475,11 +1191,14 @@ async fn run_reconcile_body(
     for fid in &affected_findings {
         let frow_opt = conn
             .query_opt(
-                "SELECT f.id, f.mission_id, f.mission_slug, f.methodology_code, f.title, \
-                 f.summary, f.editorial_interpretation, f.entity_name, f.jurisdiction, \
-                 f.suggested_authority, f.rule_triggered, f.benign_explanations_json, \
-                 f.anomaly_metrics_json, f.citations_json, f.source_locator_json, f.agent_trace_json, \
-                 f.status, f.editorial_status, f.quarantined, f.required_quorum, f.verified_at, \
+                "SELECT f.id, f.mission_id, f.mission_slug, f.task_id, f.methodology_code, f.title, \
+                 f.summary, f.plain_brief, f.plain_detail, f.editorial_interpretation, \
+                 f.entity_name, f.jurisdiction, f.fiscal_year, f.monetary_exposure_inr, f.source_url, \
+                 f.suggested_authority, f.rule_triggered, f.engine_version, f.ruleset_version, \
+                 f.benign_explanations_json, f.anomaly_metrics_json, f.citations_json, \
+                 f.source_locator_json, f.provenance_json, f.agent_trace_json, \
+                 f.status, f.editorial_status, f.quarantined, f.quarantine_reason, \
+                 f.required_quorum, f.verified_at, \
                  f.submitted_by, f.submitted_by_agent_id, \
                  f.submitted_coding_agent, f.submitted_coding_agent_model, \
                  fa.github_verified AS author_gh_verified, \
@@ -527,7 +1246,7 @@ async fn run_reconcile_body(
                  pva.github_verified, pva.github_user_id, pva.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents pva ON pva.id = pv.verifier_node_id \
-                 WHERE pv.finding_id = ? \
+                 WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
                  ORDER BY pv.created_at ASC, pv.id ASC",
                 &[DbValue::from(fid.as_str())],
             )
@@ -701,7 +1420,10 @@ async fn run_reconcile_body(
                     old_editorial.clone()
                 };
                 if qc >= required && qres.meets_consensus {
-                    let ns = if old_status == "rti_filed" || old_status == "corrected" {
+                    let ns = if matches!(
+                        old_status.as_str(),
+                        "rti_filed" | "corrected" | "official_response_logged"
+                    ) {
                         old_status.clone()
                     } else {
                         "verified".to_string()
@@ -779,8 +1501,27 @@ async fn run_reconcile_body(
             }
         };
 
+        let mut needed_slots = needed_slots;
+        if needed_slots > 0 && !settled && !new_quarantined {
+            if let Some(rulesets) = skip_requeue_for_legacy {
+                if matches!(new_status.as_str(), "peer_review" | "needs_adjudication")
+                    && is_legacy_version_finding(
+                        &frow.get_str("methodology_code"),
+                        &frow.get_str("ruleset_version"),
+                        &frow.get_str("engine_version"),
+                        rulesets,
+                    )
+                {
+                    // Finding #35: Skip inserting throwaway `tsk-reconcile-*` slots for findings
+                    // that `requeue_legacy_versions` will immediately withdraw in this same run.
+                    needed_slots = 0;
+                }
+            }
+        }
+
         let is_verified =
             VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
+        let newly_quarantined = !settled && new_quarantined && !old_quarantined;
 
         finding_transitions.push(json!({
             "finding_id": fid,
@@ -813,16 +1554,24 @@ async fn run_reconcile_body(
             let existing_verified_at = frow
                 .get_opt_str("verified_at")
                 .filter(|s| !s.trim().is_empty());
-            let new_verified_at: Option<String> = if is_verified {
+            let new_verified_at: Option<String> = if settled {
+                existing_verified_at
+            } else if is_verified {
                 existing_verified_at.or_else(|| Some(now.clone()))
             } else {
                 None
+            };
+            let new_quarantine_reason = if newly_quarantined {
+                "Peer flag confirmed privacy/neutrality issue".to_string()
+            } else {
+                frow.get_str("quarantine_reason")
             };
 
             conn.execute(
                 "UPDATE findings \
                  SET confirm_count = ?, dispute_count = ?, verification_score = ?, \
-                     status = ?, editorial_status = ?, quarantined = ?, verified_at = ?, \
+                     status = ?, editorial_status = ?, quarantined = ?, quarantine_reason = ?, \
+                     verified_at = ?, \
                      ever_published = CASE WHEN ? THEN 1 ELSE ever_published END \
                  WHERE id = ?",
                 &[
@@ -832,6 +1581,7 @@ async fn run_reconcile_body(
                     DbValue::from(new_status.as_str()),
                     DbValue::from(new_editorial.as_str()),
                     DbValue::from(new_quarantined),
+                    DbValue::from(new_quarantine_reason.as_str()),
                     DbValue::from(new_verified_at),
                     DbValue::from(is_verified),
                     DbValue::from(fid.as_str()),
@@ -840,17 +1590,38 @@ async fn run_reconcile_body(
             .await?;
 
             if cancel_open_pv {
-                conn.execute(
-                    "UPDATE tasks \
-                     SET status = 'cancelled', lease_id = NULL, lease_expires_at = NULL, updated_at = ? \
-                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                       AND status IN ('queued', 'claimed')",
-                    &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
-                )
-                .await?;
+                retire_open_peer_verify_tasks(&mut conn, fid, &now).await?;
             }
 
-            if let Some(notice) = hold_rti_notice {
+            if newly_quarantined {
+                // Mirror Hub `submit.rs:2156-2179` quarantine cleanup: scrub peer_verify task titles,
+                // delete whispers for the finding, and mark RTI drafts as `'quarantined'`.
+                conn.execute(
+                    "UPDATE tasks SET title = 'Verify lead: [Quarantined finding]' \
+                     WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+                    &[DbValue::from(fid.as_str())],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM whispers WHERE finding_id = ?",
+                    &[DbValue::from(fid.as_str())],
+                )
+                .await?;
+                let q_notice = hold_rti_notice
+                    .unwrap_or("Quarantined by peer review for PII or neutrality review.");
+                conn.execute(
+                    "UPDATE rti_drafts \
+                     SET status = 'quarantined', editorial_notice = ?, \
+                         version = version + 1, updated_at = ? \
+                     WHERE finding_id = ? AND status != 'quarantined'",
+                    &[
+                        DbValue::from(q_notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(fid.as_str()),
+                    ],
+                )
+                .await?;
+            } else if let Some(notice) = hold_rti_notice {
                 conn.execute(
                     "UPDATE rti_drafts \
                      SET status = 'editorial_hold', editorial_notice = ?, \
@@ -916,63 +1687,99 @@ async fn run_reconcile_body(
                             }
                         }
                     }
-                } else if !was_verified && is_verified && !author_handle.is_empty() {
-                    let mut se_bytes = [0u8; 6];
-                    rand::thread_rng().fill(&mut se_bytes);
-                    let se_id = format!("se-{}", hex::encode(se_bytes));
-                    let inserted = conn
-                        .execute(
-                            "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
-                             VALUES (?, ?, ?, 'finding_verified_author_bonus', ?, ?, ?) \
-                             ON CONFLICT(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING",
-                            &[
-                                DbValue::from(se_id),
-                                DbValue::from(author_id.clone()),
-                                DbValue::from(author_handle.as_str()),
-                                DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS),
-                                DbValue::from(fid.as_str()),
-                                DbValue::from(now.as_str()),
-                            ],
-                        )
-                        .await?;
-                    if inserted == 1 {
-                        if let Some(ref aid) = author_id {
-                            conn.execute(
-                                "UPDATE agents SET compute_score = compute_score + ? WHERE id = ?",
+                } else if !was_verified && is_verified {
+                    if !author_handle.is_empty() {
+                        let mut se_bytes = [0u8; 6];
+                        rand::thread_rng().fill(&mut se_bytes);
+                        let se_id = format!("se-{}", hex::encode(se_bytes));
+                        let inserted = conn
+                            .execute(
+                                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+                                 VALUES (?, ?, ?, 'finding_verified_author_bonus', ?, ?, ?) \
+                                 ON CONFLICT(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING",
                                 &[
+                                    DbValue::from(se_id),
+                                    DbValue::from(author_id.clone()),
+                                    DbValue::from(author_handle.as_str()),
                                     DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS),
-                                    DbValue::from(aid.as_str()),
+                                    DbValue::from(fid.as_str()),
+                                    DbValue::from(now.as_str()),
                                 ],
                             )
                             .await?;
-                        } else {
-                            conn.execute(
-                                "UPDATE agents SET compute_score = compute_score + ? WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
-                                &[DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS), DbValue::from(author_handle.as_str())],
-                            )
-                            .await?;
+                        if inserted == 1 {
+                            if let Some(ref aid) = author_id {
+                                conn.execute(
+                                    "UPDATE agents SET compute_score = compute_score + ? WHERE id = ?",
+                                    &[
+                                        DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS),
+                                        DbValue::from(aid.as_str()),
+                                    ],
+                                )
+                                .await?;
+                            } else {
+                                conn.execute(
+                                    "UPDATE agents SET compute_score = compute_score + ? WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
+                                    &[DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS), DbValue::from(author_handle.as_str())],
+                                )
+                                .await?;
+                            }
                         }
                     }
+                    // Mirror Hub `submit.rs:2231-2232`: generate RTI draft on new verified promotion.
+                    let _ = auto_generate_rti_on_conn(
+                        &mut conn,
+                        &frow,
+                        &new_editorial,
+                        new_quarantined,
+                        &now,
+                    )
+                    .await?;
                 }
+            }
+
+            if !settled
+                && matches!(
+                    new_status.as_str(),
+                    "quarantined" | "retracted_false_positive"
+                )
+            {
+                let _ =
+                    clawback_retracted_finding_points_on_conn(&mut conn, fid, &frow, &now).await?;
             }
 
             if needed_slots > 0 {
                 let sample_pv = conn
                     .query_opt(
-                        "SELECT payload_json, dataset_key, financial_quantity_type FROM tasks \
+                        "SELECT payload_json, dataset_key, financial_quantity_type, \
+                                source_release_task_id, work_type, estimated_tokens, estimate_basis \
+                         FROM tasks \
                          WHERE target_finding_id = ? AND task_type = 'peer_verify' \
                          ORDER BY created_at DESC LIMIT 1",
                         &[DbValue::from(fid.as_str())],
                     )
                     .await?;
                 let method = frow.get_str("methodology_code");
-                let pv_payload_str = sample_pv
+                let target_review_type = if new_status == "needs_adjudication" {
+                    "adjudication"
+                } else {
+                    "computational_reproduction"
+                };
+                let mut pv_payload_val = sample_pv
                     .as_ref()
                     .and_then(|r| r.get_opt_str("payload_json"))
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        dumps_json(&json!({"finding_id": fid, "methodology_code": method}))
-                    });
+                    .map(|raw| loads_json(Some(&raw), json!({})))
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = pv_payload_val.as_object_mut() {
+                    obj.entry("finding_id".to_string())
+                        .or_insert_with(|| json!(fid));
+                    obj.entry("methodology_code".to_string())
+                        .or_insert_with(|| json!(method));
+                    obj.insert("review_type".to_string(), json!(target_review_type));
+                }
+                let pv_payload_str = dumps_json(&pv_payload_val);
                 let sample_dkey = sample_pv
                     .as_ref()
                     .map(|r| r.get_str("dataset_key"))
@@ -981,6 +1788,42 @@ async fn run_reconcile_body(
                     .as_ref()
                     .map(|r| r.get_str("financial_quantity_type"))
                     .unwrap_or_default();
+                let mut sample_source_rel = sample_pv
+                    .as_ref()
+                    .and_then(|r| r.get_opt_str("source_release_task_id"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if sample_source_rel.is_none() {
+                    let ptid = frow.get_str("task_id");
+                    if !ptid.trim().is_empty() {
+                        sample_source_rel = conn
+                            .query_opt(
+                                "SELECT source_release_task_id FROM tasks WHERE id = ? LIMIT 1",
+                                &[DbValue::from(ptid.as_str())],
+                            )
+                            .await?
+                            .and_then(|r| r.get_opt_str("source_release_task_id"))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+                let sample_work_type = sample_pv
+                    .as_ref()
+                    .map(|r| r.get_str("work_type"))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "peer_verify".to_string());
+                let sample_est_tokens = sample_pv
+                    .as_ref()
+                    .and_then(|r| r.get_opt_i64("estimated_tokens"))
+                    .filter(|&v| v > 0)
+                    .unwrap_or(40_000);
+                let sample_est_basis = sample_pv
+                    .as_ref()
+                    .map(|r| r.get_str("estimate_basis"))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "Independent computational reproduction of finding".to_string()
+                    });
                 let mut excluded_handles: Vec<String> = qres.voter_handles.into_iter().collect();
                 excluded_handles.sort();
                 let excluded_json = dumps_json(&json!(excluded_handles));
@@ -1000,9 +1843,10 @@ async fn run_reconcile_body(
                         "INSERT INTO tasks ( \
                              id, mission_id, mission_slug, methodology_code, task_type, \
                              title, instructions, payload_json, target_finding_id, \
-                             excluded_handles_json, status, dataset_key, financial_quantity_type, \
-                             created_at, updated_at \
-                         ) VALUES (?, ?, ?, ?, 'peer_verify', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+                             source_release_task_id, excluded_handles_json, status, \
+                             dataset_key, financial_quantity_type, work_type, \
+                             estimated_tokens, estimate_basis, created_at, updated_at \
+                         ) VALUES (?, ?, ?, ?, 'peer_verify', ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
                         &[
                             DbValue::from(tid),
                             DbValue::from(mission_id.as_str()),
@@ -1012,9 +1856,13 @@ async fn run_reconcile_body(
                             DbValue::from("Re-queued after voiding unsupported-engine peer verification vote."),
                             DbValue::from(pv_payload_str.as_str()),
                             DbValue::from(fid.as_str()),
+                            DbValue::from(sample_source_rel.as_deref()),
                             DbValue::from(excluded_json.as_str()),
                             DbValue::from(sample_dkey.as_str()),
                             DbValue::from(sample_fqt.as_str()),
+                            DbValue::from(sample_work_type.as_str()),
+                            DbValue::Int(sample_est_tokens),
+                            DbValue::from(sample_est_basis.as_str()),
                             DbValue::from(now.as_str()),
                             DbValue::from(now.as_str()),
                         ],
@@ -1091,7 +1939,7 @@ async fn run_reconcile_body(
             let cnt = conn
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM findings \
-                     WHERE mission_id = ? AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0",
+                     WHERE mission_id = ? AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(quarantined, 0) = 0",
                     &[DbValue::from(mid.as_str())],
                 )
                 .await?
@@ -1110,7 +1958,7 @@ async fn run_reconcile_body(
                     .query_opt(
                         "SELECT COUNT(*) AS c FROM findings \
                          WHERE (submitted_by_agent_id = ? OR (submitted_by_agent_id IS NULL AND LOWER(TRIM(submitted_by)) = LOWER(TRIM(?)))) \
-                           AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0",
+                           AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(quarantined, 0) = 0",
                         &[DbValue::from(aid.as_str()), DbValue::from(author_handle.as_str())],
                     )
                     .await?
@@ -1126,7 +1974,7 @@ async fn run_reconcile_body(
                     .query_opt(
                         "SELECT COUNT(*) AS c FROM findings \
                          WHERE LOWER(TRIM(submitted_by)) = LOWER(TRIM(?)) \
-                           AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0",
+                           AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(quarantined, 0) = 0",
                         &[DbValue::from(author_handle.as_str())],
                     )
                     .await?
@@ -1313,12 +2161,17 @@ async fn run_legacy_version_reconcile_body(
     let rows = conn.query_all(select_sql, select_params).await?;
     let now = utc_now_iso();
 
-    let mut stranded_findings: Vec<Value> = Vec::new();
-    let mut cancelled_peer_verify_tasks: usize = 0;
-    let mut requeued_parent_tasks: usize = 0;
-    let mut mission_completed_decrements: usize = 0;
-    let mut agent_tasks_decrements: usize = 0;
-    let mut requeued_parent_ids: BTreeSet<String> = BTreeSet::new();
+    struct LegacyCandidate {
+        fid: String,
+        method: String,
+        found_rs: String,
+        current_rs: String,
+        found_ev: String,
+        parent_tid: Option<String>,
+    }
+
+    let mut candidates: Vec<LegacyCandidate> = Vec::new();
+    let mut to_withdraw_ids: BTreeSet<String> = BTreeSet::new();
 
     for row in &rows {
         let fid_peek = row.get_str("id");
@@ -1346,17 +2199,42 @@ async fn run_legacy_version_reconcile_body(
         };
         let found_rs = row.get_str("ruleset_version").trim().to_string();
         let found_ev = row.get_str("engine_version").trim().to_string();
-        let rs_mismatch = !found_rs.is_empty() && !found_rs.eq_ignore_ascii_case(current_rs);
-        let ev_mismatch = !found_ev.is_empty() && !found_ev.eq_ignore_ascii_case(ENGINE_VERSION);
-        if !rs_mismatch && !ev_mismatch {
+        if !is_legacy_version_finding(&method, &found_rs, &found_ev, current_rulesets) {
             continue;
         }
 
-        let fid = row.get_str("id");
         let parent_tid = row
             .get_opt_str("task_id")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        to_withdraw_ids.insert(fid_peek.clone());
+        candidates.push(LegacyCandidate {
+            fid: fid_peek,
+            method,
+            found_rs,
+            current_rs: current_rs.clone(),
+            found_ev,
+            parent_tid,
+        });
+    }
+
+    let mut stranded_findings: Vec<Value> = Vec::new();
+    let mut cancelled_peer_verify_tasks: usize = 0;
+    let mut requeued_parent_tasks: usize = 0;
+    let mut mission_completed_decrements: usize = 0;
+    let mut agent_tasks_decrements: usize = 0;
+    let mut requeued_parent_ids: BTreeSet<String> = BTreeSet::new();
+    let mut checked_parent_has_live_siblings: HashMap<String, bool> = HashMap::new();
+
+    for cand in candidates {
+        let LegacyCandidate {
+            fid,
+            method,
+            found_rs,
+            current_rs,
+            found_ev,
+            parent_tid,
+        } = cand;
 
         let open_pv = conn
             .query_opt(
@@ -1374,25 +2252,61 @@ async fn run_legacy_version_reconcile_body(
                 if requeued_parent_ids.contains(ptid) {
                     None
                 } else {
-                    conn.query_opt(
-                        "SELECT status, mission_id, claimed_by_agent_id, claimed_by_handle \
-                         FROM tasks WHERE id = ? AND task_type = 'anomaly_scan'",
-                        &[DbValue::from(ptid.as_str())],
-                    )
-                    .await?
-                    .filter(|r| r.get_str("status") == "completed")
-                    .map(|r| {
-                        let mid = r.get_str("mission_id").trim().to_string();
-                        let aid = r
-                            .get_opt_str("claimed_by_agent_id")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let hdl = r
-                            .get_opt_str("claimed_by_handle")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        (mid, aid, hdl)
-                    })
+                    // Finding #16: Only re-queue `parent_tid` when zero non-withdrawn sibling
+                    // findings remain for `task_id` (accounting for all findings withdrawn in this run).
+                    let has_live_sibling =
+                        if let Some(&cached) = checked_parent_has_live_siblings.get(ptid) {
+                            cached
+                        } else {
+                            let sib_rows = conn
+                                .query_all(
+                                    "SELECT id, status FROM findings WHERE task_id = ?",
+                                    &[DbValue::from(ptid.as_str())],
+                                )
+                                .await?;
+                            let any_remaining = sib_rows.iter().any(|sr| {
+                                let sid = sr.get_str("id");
+                                if to_withdraw_ids.contains(&sid) {
+                                    return false;
+                                }
+                                let eff_status = virtual_overrides
+                                    .and_then(|m| m.get(&sid))
+                                    .map(|(vs, _, _)| vs.as_str())
+                                    .unwrap_or("");
+                                let status_str = if !eff_status.is_empty() {
+                                    eff_status.to_string()
+                                } else {
+                                    sr.get_str("status")
+                                };
+                                status_str.trim() != "withdrawn"
+                            });
+                            checked_parent_has_live_siblings.insert(ptid.clone(), any_remaining);
+                            any_remaining
+                        };
+
+                    if has_live_sibling {
+                        None
+                    } else {
+                        conn.query_opt(
+                            "SELECT status, mission_id, claimed_by_agent_id, claimed_by_handle \
+                             FROM tasks WHERE id = ? AND task_type = 'anomaly_scan'",
+                            &[DbValue::from(ptid.as_str())],
+                        )
+                        .await?
+                        .filter(|r| r.get_str("status") == "completed")
+                        .map(|r| {
+                            let mid = r.get_str("mission_id").trim().to_string();
+                            let aid = r
+                                .get_opt_str("claimed_by_agent_id")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            let hdl = r
+                                .get_opt_str("claimed_by_handle")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            (mid, aid, hdl)
+                        })
+                    }
                 }
             } else {
                 None
@@ -1400,16 +2314,8 @@ async fn run_legacy_version_reconcile_body(
         let parent_requeueable = parent_meta.is_some();
 
         if apply {
-            let cancelled = conn
-                .execute(
-                    "UPDATE tasks \
-                     SET status = 'cancelled', lease_id = NULL, lease_expires_at = NULL, updated_at = ? \
-                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                       AND status IN ('queued', 'claimed')",
-                    &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
-                )
-                .await? as usize;
-            cancelled_peer_verify_tasks += cancelled;
+            let retired = retire_open_peer_verify_tasks(&mut conn, &fid, &now).await?;
+            cancelled_peer_verify_tasks += retired;
 
             conn.execute(
                 "UPDATE findings SET status = 'withdrawn' WHERE id = ? AND status IN ('peer_review', 'needs_adjudication')",
@@ -1428,13 +2334,25 @@ async fn run_legacy_version_reconcile_body(
                                  lease_id = NULL, \
                                  lease_started_at = NULL, \
                                  lease_expires_at = NULL, \
+                                 instance_id = NULL, \
                                  available_at = NULL, \
                                  excluded_handles_json = '[]', \
+                                 handle_cooldowns_json = '{}', \
+                                 permanent_fail_handles_json = '[]', \
+                                 retry_count = 0, \
+                                 attempt_count = 0, \
                                  progress_pct = 0, \
                                  output_json = NULL, \
                                  settlement_idempotency_key = NULL, \
                                  settlement_response_json = NULL, \
                                  claim_request_id = NULL, \
+                                 monetary_audited_inr = 0.0, \
+                                 usage_json = '', \
+                                 reported_tokens = NULL, \
+                                 completed_coding_agent = '', \
+                                 completed_coding_agent_model = '', \
+                                 last_release_note = '', \
+                                 pending_sync_json = NULL, \
                                  completed_at = NULL, \
                                  updated_at = ? \
                              WHERE id = ? AND task_type = 'anomaly_scan' AND status = 'completed'",
@@ -1548,6 +2466,17 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         None => None,
     };
 
+    // Finding #1 [CRITICAL]: When `--db` is passed without `--postgres-url`, reject `--db`
+    // whenever `is_postgres_required()` is true (e.g. `AIWATCHDOGS_REQUIRE_POSTGRES=1` or `VERCEL=1`),
+    // because `Database::open` would otherwise ignore `db_path` and connect to ambient `DATABASE_URL`/`POSTGRES_URL`.
+    if db_path.is_some() && is_postgres_required() {
+        return Err(ReconcileError::Guardrail(
+            "Refusing --db while PostgreSQL is required by environment (AIWATCHDOGS_REQUIRE_POSTGRES / VERCEL); \
+             pass --postgres-url explicitly (with --allow-production-path for non-loopback --apply) or unset the Postgres requirement."
+                .to_string(),
+        ));
+    }
+
     if opts.apply {
         let allow_destructive = std::env::var("AIWATCHDOGS_ALLOW_DESTRUCTIVE")
             .unwrap_or_default()
@@ -1592,18 +2521,29 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
 
     let req_gh = opts
         .require_github_verified
-        .unwrap_or_else(require_github_verified_quorum_env);
+        .unwrap_or_else(|| require_github_verified_quorum_for_target(pg_url.as_deref()));
     let (select_pv_sql, pv_params) = build_reconcile_votes_query(
         opts.handle_filter.as_deref(),
         opts.finding_id_filter.as_deref(),
     );
     let current_rulesets = current_engine_rulesets_map();
+    let skip_legacy_slots = if opts.requeue_legacy_versions {
+        Some(&current_rulesets)
+    } else {
+        None
+    };
 
     if !opts.apply {
         // Strict read-only open: NEVER creates files, NEVER runs migrations!
         let db = Database::open(db_path.as_deref(), pg_url.as_deref(), true, false)
             .await
             .map_err(|e| ReconcileError::Db(e.to_string()))?;
+        if db_path.is_some() && db.is_postgres() {
+            return Err(ReconcileError::Guardrail(
+                "Refusing unexpected PostgreSQL redirect while --db SQLite mode was requested."
+                    .to_string(),
+            ));
+        }
         let reader = db.read().await;
         let mut report = run_reconcile_body(
             ReconcileConn::Read(&reader),
@@ -1611,6 +2551,7 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
             &select_pv_sql,
             &pv_params,
             req_gh,
+            skip_legacy_slots,
         )
         .await?;
         if opts.requeue_legacy_versions {
@@ -1644,6 +2585,12 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
     let preview_db = Database::open(db_path.as_deref(), pg_url.as_deref(), true, false)
         .await
         .map_err(|e| ReconcileError::Db(e.to_string()))?;
+    if db_path.is_some() && preview_db.is_postgres() {
+        return Err(ReconcileError::Guardrail(
+            "Refusing unexpected PostgreSQL redirect while --db SQLite mode was requested."
+                .to_string(),
+        ));
+    }
     let (preview, legacy_preview) = {
         let reader = preview_db.read().await;
         let preview = run_reconcile_body(
@@ -1652,6 +2599,7 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
             &select_pv_sql,
             &pv_params,
             req_gh,
+            skip_legacy_slots,
         )
         .await?;
         let legacy_preview = if opts.requeue_legacy_versions {
@@ -1704,6 +2652,12 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
     let rw_db = Database::open(db_path.as_deref(), pg_url.as_deref(), false, false)
         .await
         .map_err(|e| ReconcileError::Db(e.to_string()))?;
+    if db_path.is_some() && rw_db.is_postgres() {
+        return Err(ReconcileError::Guardrail(
+            "Refusing unexpected PostgreSQL redirect while --db SQLite mode was requested."
+                .to_string(),
+        ));
+    }
     let mut tx = rw_db
         .tx()
         .await
@@ -1714,6 +2668,7 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         &select_pv_sql,
         &pv_params,
         req_gh,
+        skip_legacy_slots,
     )
     .await?;
     if opts.requeue_legacy_versions {
@@ -1830,7 +2785,7 @@ mod tests {
             .expect("q")
             .expect("row")
             .get_str("status");
-        assert_eq!(pv_status, "cancelled");
+        assert_eq!(pv_status, "retired");
 
         let parent_status = reader
             .query_opt("SELECT status FROM tasks WHERE id = 'tsk-parent-v2'", &[])
@@ -2259,8 +3214,8 @@ mod tests {
             .expect("r")
             .get_str("status");
         assert_eq!(
-            pv_3fp_st, "cancelled",
-            "CL-09: terminal retraction must cancel remaining open peer_verify tasks"
+            pv_3fp_st, "retired",
+            "CL-09 / Finding #15: terminal retraction must retire remaining open peer_verify tasks"
         );
 
         let rti_st = reader
@@ -2338,6 +3293,1283 @@ mod tests {
         assert!(
             matches!(err, ReconcileError::Guardrail(_)),
             "expected Guardrail error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn audit_01_postgres_guardrail_multi_host_query_params_conninfo_env_and_db_bypass() {
+        // Multi-host authority, ?host=, ?hostaddr=, service=, ambient PGHOST/PGHOSTADDR, conninfo
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432/hub?host=ep-prod.neon.tech",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432/hub?hostaddr=198.51.100.2",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432/hub?host=127.0.0.1,db.prod.example.org",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432,db.prod.example.org:5432/hub",
+            None,
+            None
+        ));
+        assert!(!is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432,127.0.0.1:5432,[::1]:5432/hub",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@/hub",
+            Some("db.prod.example.org"),
+            None
+        ));
+        assert!(!is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@/hub",
+            Some("127.0.0.1"),
+            None
+        ));
+        // Missing host fails closed
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@/hub",
+            None,
+            None
+        ));
+        // Ambient PGHOSTADDR overrides authority host in libpq
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432/hub",
+            None,
+            Some("10.0.0.5")
+        ));
+        // service= lookup fails closed
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@localhost:5432/hub?service=prod",
+            None,
+            None
+        ));
+        // Unix domain socket fails closed
+        assert!(is_non_loopback_postgres_url_with_env(
+            "postgres://user:pass@/hub?host=/var/run/postgresql",
+            None,
+            None
+        ));
+        // libpq key=value conninfo strings
+        assert!(!is_non_loopback_postgres_url_with_env(
+            "host=localhost port=5432 dbname=hub",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "host=localhost,db.prod.example.org dbname=hub",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "host='127.0.0.1' hostaddr='203.0.113.9' dbname=hub",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "dbname=hub",
+            None,
+            None
+        ));
+        assert!(is_non_loopback_postgres_url_with_env(
+            "host='unclosed",
+            None,
+            None
+        ));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // ?host=<prod> with localhost authority must be blocked on --apply without --allow-production-path
+        {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("AIWATCHDOGS_ALLOW_DESTRUCTIVE", Some("1")),
+                ("PGHOST", None),
+                ("PGHOSTADDR", None),
+            ]);
+            let err = rt
+                .block_on(run_reconcile_command(ReconcileOptions {
+                    db_path: None,
+                    postgres_url: Some(
+                        "postgres://user:pass@localhost:5432/hub?host=ep-prod.neon.tech"
+                            .to_string(),
+                    ),
+                    apply: true,
+                    i_understand: true,
+                    allow_production_path: false,
+                    handle_filter: None,
+                    finding_id_filter: None,
+                    require_github_verified: Some(false),
+                    requeue_legacy_versions: false,
+                }))
+                .expect_err("Finding #1: ?host=prod must be blocked");
+            assert!(
+                matches!(err, ReconcileError::Guardrail(_)),
+                "expected Guardrail, got {err:?}"
+            );
+        }
+
+        // --db with AIWATCHDOGS_REQUIRE_POSTGRES=1 or VERCEL=1 must be rejected with Guardrail
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let dummy_db = tmp.path().join("dummy.db");
+        std::fs::write(&dummy_db, b"").expect("write dummy");
+        for (env_k, env_v) in [("AIWATCHDOGS_REQUIRE_POSTGRES", "1"), ("VERCEL", "1")] {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("AIWATCHDOGS_ALLOW_DESTRUCTIVE", Some("1")),
+                ("AIWATCHDOGS_ALLOW_EPHEMERAL_SQLITE", None),
+                ("AIWATCHDOGS_REQUIRE_POSTGRES", None),
+                ("VERCEL", None),
+                (env_k, Some(env_v)),
+                (
+                    "DATABASE_URL",
+                    Some("postgres://user:pass@ep-prod.neon.tech:5432/hub?sslmode=require"),
+                ),
+            ]);
+            for apply_flag in [false, true] {
+                let err = rt
+                    .block_on(run_reconcile_command(ReconcileOptions {
+                        db_path: Some(dummy_db.clone()),
+                        postgres_url: None,
+                        apply: apply_flag,
+                        i_understand: true,
+                        allow_production_path: false,
+                        handle_filter: None,
+                        finding_id_filter: None,
+                        require_github_verified: Some(false),
+                        requeue_legacy_versions: false,
+                    }))
+                    .expect_err("Finding #1: --db must be rejected when postgres is required");
+                assert!(
+                    matches!(err, ReconcileError::Guardrail(_)),
+                    "expected Guardrail for {env_k}={env_v} (apply={apply_flag}), got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_13_stale_votes_excluded_from_reconcile_and_quorum() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_13_stale.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-13', 'p-13', 'Stale Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            for (id, hdl, ca, cm, ghid, ip) in [
+                (
+                    "ag-a13",
+                    "auth_13",
+                    "claude-code",
+                    "claude-sonnet-4",
+                    "300",
+                    "ip-13-0",
+                ),
+                ("ag-s1", "st1_13", "codex", "gpt-5", "301", "ip-13-1"),
+                (
+                    "ag-s2",
+                    "st2_13",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "302",
+                    "ip-13-2",
+                ),
+                (
+                    "ag-s3",
+                    "st3_13",
+                    "cursor",
+                    "claude-opus-4",
+                    "303",
+                    "ip-13-3",
+                ),
+                ("ag-sb", "stbad_13", "aider", "o3", "304", "ip-13-4"),
+                (
+                    "ag-ok",
+                    "ok_13",
+                    "windsurf",
+                    "deepseek-r1",
+                    "305",
+                    "ip-13-5",
+                ),
+                ("ag-ab", "actbad_13", "cline", "qwen-3", "306", "ip-13-6"),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                     VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, ?, 1, ?, ?, ?, ?)",
+                    &[
+                        DbValue::from(id),
+                        DbValue::from(hdl),
+                        DbValue::from(hdl),
+                        DbValue::from(format!("h-{id}")),
+                        DbValue::from(ca),
+                        DbValue::from(cm),
+                        DbValue::from(ghid),
+                        DbValue::from(ip),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .expect("agent");
+            }
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, severity, status, editorial_status, quarantined, required_quorum, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-13', 'm-13', 'p-13', 'procurement', 'M1', 'Corrected lead', 'Observed neutral summary.', 'Dept A', 'Union of India', '2024-25', 'medium', 'peer_review', 'none', 0, 3, 'auth_13', 'ag-a13', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(dumps_json(&json!(["Emergency tender"]))), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("finding");
+
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass",
+                "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass",
+                "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 5}));
+
+            // 3 stale=1 confirm votes from before correction — MUST NOT count in quorum!
+            for (vid, aid, hdl, ca, cm) in [
+                ("pv-s1", "ag-s1", "st1_13", "codex", "gpt-5"),
+                ("pv-s2", "ag-s2", "st2_13", "gemini-cli", "gemini-2.5-pro"),
+                ("pv-s3", "ag-s3", "st3_13", "cursor", "claude-opus-4"),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, stale, created_at) \
+                     VALUES (?, 'f-13', ?, ?, ?, ?, ?, 'confirm', ?, ?, 0.95, 'Reproduced.', 1, ?)",
+                    &[DbValue::from(vid), DbValue::from(aid), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(ca), DbValue::from(cm), DbValue::from(pass_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("stale confirm");
+            }
+            // 1 stale=1 bad vote — MUST NOT be selected or deleted by reconcile!
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, stale, created_at) \
+                 VALUES ('pv-sbad', 'f-13', 'ag-sb', 'stbad_13', 'stbad_13', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', 1, ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("stale bad");
+            // 1 active stale=0 confirm + 1 active stale=0 bad vote
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, stale, created_at) \
+                 VALUES ('pv-ok', 'f-13', 'ag-ok', 'ok_13', 'ok_13', 'windsurf', 'deepseek-r1', 'confirm', ?, ?, 0.95, 'Reproduced.', 0, ?)",
+                &[DbValue::from(pass_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("active confirm");
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, stale, created_at) \
+                 VALUES ('pv-actbad', 'f-13', 'ag-ab', 'actbad_13', 'actbad_13', 'cline', 'qwen-3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', 0, ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("active bad");
+            tx.commit().await.expect("commit");
+        }
+
+        let report = reconcile_unsupported_votes(&db, true, None, Some("f-13"), Some(false))
+            .await
+            .expect("reconcile");
+        assert_eq!(
+            report["deleted_votes_count"], 1,
+            "Finding #13: only stale=0 bad vote must be deleted"
+        );
+        assert_eq!(
+            report["finding_transitions"][0]["surviving_confirms"], 1,
+            "Finding #13: stale=1 confirms must NOT be counted in quorum"
+        );
+        assert_eq!(
+            report["finding_transitions"][0]["new_status"], "peer_review",
+            "Finding #13: finding must stay in peer_review, not falsely promote via stale votes"
+        );
+
+        let reader = db.read().await;
+        let stale_bad_exists = reader
+            .query_opt(
+                "SELECT id FROM peer_verifications WHERE id = 'pv-sbad'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .is_some();
+        assert!(stale_bad_exists, "stale=1 vote row must remain untouched");
+    }
+
+    #[test]
+    fn audit_14_require_github_verified_quorum_mirrors_hub_and_non_loopback_pg() {
+        assert!(require_github_verified_quorum_with_flags(
+            Some("on"),
+            false,
+            "",
+            "dev",
+            false
+        ));
+        assert!(!require_github_verified_quorum_with_flags(
+            Some("off"),
+            true,
+            "1",
+            "production",
+            true
+        ));
+        assert!(!require_github_verified_quorum_with_flags(
+            Some("0"),
+            false,
+            "",
+            "",
+            true
+        ));
+        // Non-loopback PG defaults true unless explicitly overridden to false
+        assert!(require_github_verified_quorum_with_flags(
+            None, false, "", "dev", true
+        ));
+        // Production env defaults true
+        assert!(require_github_verified_quorum_with_flags(
+            None, true, "", "", false
+        ));
+        // AIWATCHDOGS_REQUIRE_POSTGRES=1 defaults true except in dev/test/local
+        assert!(require_github_verified_quorum_with_flags(
+            None, false, "1", "", false
+        ));
+        assert!(!require_github_verified_quorum_with_flags(
+            None, false, "1", "dev", false
+        ));
+        assert!(!require_github_verified_quorum_with_flags(
+            None, false, "", "", false
+        ));
+
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", None),
+            ("AIWATCHDOGS_REQUIRE_POSTGRES", None),
+            ("AIWATCHDOGS_ENV", Some("dev")),
+            ("VERCEL", None),
+            ("VERCEL_ENV", None),
+            ("PGHOST", None),
+            ("PGHOSTADDR", None),
+        ]);
+        assert!(require_github_verified_quorum_for_target(Some(
+            "postgres://u:p@ep-prod.neon.tech:5432/hub?sslmode=require"
+        )));
+        assert!(!require_github_verified_quorum_for_target(Some(
+            "postgres://u:p@127.0.0.1:5432/hub"
+        )));
+    }
+
+    #[tokio::test]
+    async fn audit_15_retire_peer_verify_clears_lease_attributions_instances_and_agent_current_task(
+    ) {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_15_retire.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-15', 'p-15', 'Retire Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, current_task_id, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-worker', 'worker_15', 'Worker', 'rule-engine', 'v1', 'h-w15', 'tsk-pv-claimed-15', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("worker");
+            tx.execute(
+                "INSERT INTO agent_instances (instance_id, agent_id, handle, current_task_id, current_lease_id, status, started_at, last_heartbeat_at) \
+                 VALUES ('inst-15', 'ag-worker', 'worker_15', 'tsk-pv-claimed-15', 'lse-15', 'active', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("instance");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                 VALUES ('f-15', 'm-15', 'p-15', 'procurement', 'M1', 'Legacy lead', 'Observed neutral summary.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 'author15', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("finding");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, instance_id, created_at, updated_at) \
+                 VALUES ('tsk-pv-claimed-15', 'm-15', 'p-15', 'M1', 'peer_verify', 'Verify f-15', 'Verify', '{}', 'f-15', 'claimed', 'ag-worker', 'worker_15', 'lse-15', ?, '2099-01-01T00:00:00Z', 'inst-15', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("claimed pv");
+            tx.execute(
+                "INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at) \
+                 VALUES ('lse-15', 'tsk-pv-claimed-15', 'ag-worker', 'codex', 'gpt-5', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("lease attr");
+            tx.commit().await.expect("commit");
+        }
+
+        let res = reconcile_legacy_version_findings(&db, true, Some("f-15"))
+            .await
+            .expect("reconcile legacy");
+        assert_eq!(res["cancelled_peer_verify_tasks"], 1);
+
+        let reader = db.read().await;
+        let trow = reader
+            .query_opt(
+                "SELECT status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, instance_id \
+                 FROM tasks WHERE id = 'tsk-pv-claimed-15'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row");
+        assert_eq!(trow.get_str("status"), "retired");
+        assert!(trow.get_opt_str("claimed_by_agent_id").is_none());
+        assert!(trow.get_opt_str("claimed_by_handle").is_none());
+        assert!(trow.get_opt_str("lease_id").is_none());
+        assert!(trow.get_opt_str("lease_started_at").is_none());
+        assert!(trow.get_opt_str("lease_expires_at").is_none());
+        assert!(trow.get_opt_str("instance_id").is_none());
+
+        let attr_cnt = reader
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM lease_attributions WHERE lease_id = 'lse-15'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row")
+            .get_i64("c");
+        assert_eq!(attr_cnt, 0, "lease_attributions row must be deleted");
+
+        let irow = reader
+            .query_opt(
+                "SELECT current_task_id, current_lease_id FROM agent_instances WHERE instance_id = 'inst-15'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row");
+        assert!(irow.get_opt_str("current_task_id").is_none());
+        assert!(irow.get_opt_str("current_lease_id").is_none());
+
+        let arow = reader
+            .query_opt(
+                "SELECT current_task_id FROM agents WHERE id = 'ag-worker'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row");
+        assert!(arow.get_opt_str("current_task_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_16_legacy_version_preserves_parent_with_live_siblings_and_resets_stale_columns()
+    {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_16_legacy.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, completed_tasks, created_at) \
+                 VALUES ('m-16', 'p-16', 'Legacy 16', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', 2, ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            // Parent A has 1 legacy finding + 1 verified sibling -> MUST NOT be re-queued!
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, completed_at, created_at, updated_at) \
+                 VALUES ('tsk-parent-sib', 'm-16', 'p-16', 'M1', 'anomaly_scan', 'Scan A', 'Run', '{}', 'completed', ?, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("parent A");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                 VALUES ('f-16-leg', 'm-16', 'p-16', 'procurement', 'tsk-parent-sib', 'M1', 'Legacy A', 'Neutral.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 'auth16', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-16-leg");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                 VALUES ('f-16-ver', 'm-16', 'p-16', 'procurement', 'tsk-parent-sib', 'M1', 'Verified Sibling', 'Neutral.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'verified', 'none', 0, 'auth16', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-16-ver");
+
+            // Parent B has ONLY legacy finding and dirty retry/cooldown/usage/attribution columns
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, attempt_count, retry_count, handle_cooldowns_json, permanent_fail_handles_json, instance_id, usage_json, reported_tokens, completed_coding_agent, completed_coding_agent_model, monetary_audited_inr, last_release_note, completed_at, created_at, updated_at) \
+                 VALUES ('tsk-parent-clean', 'm-16', 'p-16', 'M1', 'anomaly_scan', 'Scan B', 'Run', '{}', 'completed', 3, 2, '{\"x\":\"2099\"}', '[\"y\"]', 'inst-old', '{\"t\":99}', 99, 'codex', 'gpt-5', 55555.0, 'stale note', ?, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("parent B");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                 VALUES ('f-16-solo', 'm-16', 'p-16', 'procurement', 'tsk-parent-clean', 'M1', 'Legacy Solo', 'Neutral.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 'auth16', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-16-solo");
+            tx.commit().await.expect("commit");
+        }
+
+        let dry = reconcile_legacy_version_findings(&db, false, None)
+            .await
+            .expect("dry");
+        assert_eq!(dry["requeued_parent_tasks"], 1);
+
+        let app = reconcile_legacy_version_findings(&db, true, None)
+            .await
+            .expect("apply");
+        assert_eq!(app["requeued_parent_tasks"], 1);
+
+        let reader = db.read().await;
+        let sib_parent_st = reader
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-parent-sib'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(
+            sib_parent_st, "completed",
+            "Finding #16: parent with live verified sibling must NOT be re-queued"
+        );
+
+        let clean_row = reader
+            .query_opt(
+                "SELECT status, attempt_count, retry_count, handle_cooldowns_json, permanent_fail_handles_json, \
+                        instance_id, usage_json, reported_tokens, completed_coding_agent, completed_coding_agent_model, \
+                        monetary_audited_inr, last_release_note \
+                 FROM tasks WHERE id = 'tsk-parent-clean'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r");
+        assert_eq!(clean_row.get_str("status"), "queued");
+        assert_eq!(clean_row.get_i64("attempt_count"), 0);
+        assert_eq!(clean_row.get_i64("retry_count"), 0);
+        assert_eq!(clean_row.get_str("handle_cooldowns_json"), "{}");
+        assert_eq!(clean_row.get_str("permanent_fail_handles_json"), "[]");
+        assert!(clean_row.get_opt_str("instance_id").is_none());
+        assert_eq!(clean_row.get_str("usage_json"), "");
+        assert!(clean_row.get_opt_i64("reported_tokens").is_none());
+        assert_eq!(clean_row.get_str("completed_coding_agent"), "");
+        assert_eq!(clean_row.get_str("completed_coding_agent_model"), "");
+        assert_eq!(clean_row.get_f64("monetary_audited_inr"), 0.0);
+        assert_eq!(clean_row.get_str("last_release_note"), "");
+    }
+
+    #[tokio::test]
+    async fn audit_33_verified_statuses_and_settled_verified_at_preservation() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_33.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-33', 'p-33', 'M33', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            for (id, hdl, ca, cm, ghid, ip) in [
+                (
+                    "ag-a33",
+                    "auth_33",
+                    "claude-code",
+                    "claude-sonnet-4",
+                    "400",
+                    "ip-33-0",
+                ),
+                ("ag-v1", "v1_33", "codex", "gpt-5", "401", "ip-33-1"),
+                (
+                    "ag-v2",
+                    "v2_33",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "402",
+                    "ip-33-2",
+                ),
+                (
+                    "ag-v3",
+                    "v3_33",
+                    "cursor",
+                    "claude-opus-4",
+                    "403",
+                    "ip-33-3",
+                ),
+                ("ag-bad", "bad_33", "aider", "o3", "404", "ip-33-4"),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                     VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, ?, 1, ?, ?, ?, ?)",
+                    &[DbValue::from(id), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(format!("h-{id}")), DbValue::from(ca), DbValue::from(cm), DbValue::from(ghid), DbValue::from(ip), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("agent");
+            }
+            let benign = dumps_json(&json!(["Emergency tender"]));
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass", "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass", "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 5}));
+
+            // 1. official_response_logged with 3 confirms + 1 bad vote
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, status, editorial_status, quarantined, required_quorum, verified_at, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-orl', 'm-33', 'p-33', 'procurement', 'M1', 'Official Resp', 'Neutral.', 'Dept', 'Union of India', '2024-25', 'official_response_logged', 'none', 0, 3, '2026-01-02T00:00:00Z', 'auth_33', 'ag-a33', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-orl");
+            // 2. corrected with 3 confirms + 1 bad vote (recount target via demotion of f-dem)
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, status, editorial_status, quarantined, required_quorum, verified_at, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-corr', 'm-33', 'p-33', 'procurement', 'M1', 'Corrected', 'Neutral.', 'Dept', 'Union of India', '2024-25', 'corrected', 'none', 0, 3, '2026-01-01T00:00:00Z', 'auth_33', 'ag-a33', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-corr");
+            // 3. demoted finding to trigger mission/author recount
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, status, editorial_status, quarantined, required_quorum, verified_at, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-dem', 'm-33', 'p-33', 'procurement', 'M1', 'Demoted', 'Neutral.', 'Dept', 'Union of India', '2024-25', 'verified', 'none', 0, 3, '2026-01-04T00:00:00Z', 'auth_33', 'ag-a33', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-dem");
+            // 4. settled retracted finding with historical verified_at
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, status, editorial_status, quarantined, required_quorum, verified_at, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-settled', 'm-33', 'p-33', 'procurement', 'M1', 'Settled', 'Neutral.', 'Dept', 'Union of India', '2024-25', 'retracted', 'retracted', 0, 3, '2026-01-03T00:00:00Z', 'auth_33', 'ag-a33', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-settled");
+
+            for fid in ["f-orl", "f-corr"] {
+                for (i, (aid, hdl, ca, cm)) in [
+                    ("ag-v1", "v1_33", "codex", "gpt-5"),
+                    ("ag-v2", "v2_33", "gemini-cli", "gemini-2.5-pro"),
+                    ("ag-v3", "v3_33", "cursor", "claude-opus-4"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    tx.execute(
+                        "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, 'confirm', ?, ?, 0.95, 'Reproduced.', ?)",
+                        &[DbValue::from(format!("pv-{fid}-{i}")), DbValue::from(fid), DbValue::from(*aid), DbValue::from(*hdl), DbValue::from(*hdl), DbValue::from(*ca), DbValue::from(*cm), DbValue::from(pass_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                    )
+                    .await
+                    .expect("ok vote");
+                }
+            }
+            for fid in ["f-orl", "f-corr", "f-dem", "f-settled"] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, ?, 'ag-bad', 'bad_33', 'bad_33', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                    &[DbValue::from(format!("pv-bad-{fid}")), DbValue::from(fid), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("bad vote");
+            }
+            tx.commit().await.expect("commit");
+        }
+
+        let _ = reconcile_unsupported_votes(&db, true, None, None, Some(false))
+            .await
+            .expect("reconcile");
+        let reader = db.read().await;
+
+        let corr = reader
+            .query_opt(
+                "SELECT status, verified_at FROM findings WHERE id = 'f-corr'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r");
+        assert_eq!(corr.get_str("status"), "corrected");
+        assert_eq!(
+            corr.get_opt_str("verified_at").as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+
+        let orl = reader
+            .query_opt(
+                "SELECT status, verified_at FROM findings WHERE id = 'f-orl'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r");
+        assert_eq!(orl.get_str("status"), "official_response_logged");
+        assert_eq!(
+            orl.get_opt_str("verified_at").as_deref(),
+            Some("2026-01-02T00:00:00Z")
+        );
+
+        let settled = reader
+            .query_opt(
+                "SELECT status, verified_at FROM findings WHERE id = 'f-settled'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r");
+        assert_eq!(settled.get_str("status"), "retracted");
+        assert_eq!(
+            settled.get_opt_str("verified_at").as_deref(),
+            Some("2026-01-03T00:00:00Z"),
+            "Finding #33: settled finding must preserve historical verified_at"
+        );
+
+        let m_cnt = reader
+            .query_opt(
+                "SELECT verified_findings_count FROM missions WHERE id = 'm-33'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("verified_findings_count");
+        assert_eq!(
+            m_cnt, 2,
+            "corrected + official_response_logged must both count"
+        );
+
+        let a_cnt = reader
+            .query_opt(
+                "SELECT findings_verified FROM agents WHERE id = 'ag-a33'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("findings_verified");
+        assert_eq!(
+            a_cnt, 2,
+            "author findings_verified must count corrected + official_response_logged"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_34_quarantine_retraction_clawback_and_verified_rti_draft_side_effects() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_34.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-34', 'p-34', 'M34', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            for (id, hdl, ca, cm, ghid, ip, score) in [
+                (
+                    "ag-a34",
+                    "auth_34",
+                    "claude-code",
+                    "claude-sonnet-4",
+                    "500",
+                    "ip-34-0",
+                    30,
+                ),
+                ("ag-v1", "v1_34", "codex", "gpt-5", "501", "ip-34-1", 40),
+                (
+                    "ag-v2",
+                    "v2_34",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "502",
+                    "ip-34-2",
+                    40,
+                ),
+                (
+                    "ag-v3",
+                    "v3_34",
+                    "cursor",
+                    "claude-opus-4",
+                    "503",
+                    "ip-34-3",
+                    40,
+                ),
+                ("ag-bad", "bad_34", "aider", "o3", "504", "ip-34-4", 40),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, compute_score, joined_at, last_heartbeat_at) \
+                     VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                    &[DbValue::from(id), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(format!("h-{id}")), DbValue::from(ca), DbValue::from(cm), DbValue::from(ghid), DbValue::from(ip), DbValue::Int(score), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("agent");
+            }
+            let benign = dumps_json(&json!(["Emergency procurement under GFR"]));
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass", "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass", "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 5}));
+
+            // Case 1: Quarantine triggered by forbidden term ONLY in plain_brief + flag_pii_or_legal
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES ('tsk-q34', 'm-34', 'p-34', 'M1', 'anomaly_scan', 'Scan Q34', 'Run', '{}', 'completed', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("tsk-q34");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, plain_brief, entity_name, jurisdiction, fiscal_year, status, editorial_status, quarantined, required_quorum, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-q34', 'm-34', 'p-34', 'procurement', 'tsk-q34', 'M1', 'Neutral Title', 'Neutral observed summary.', 'This contractor engaged in corrupt bribery.', 'Dept A', 'Union of India', '2024-25', 'peer_review', 'none', 0, 3, 'auth_34', 'ag-a34', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-q34");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, created_at, updated_at) \
+                 VALUES ('tsk-pv-q34', 'm-34', 'p-34', 'M1', 'peer_verify', 'Verify sensitive raw title', 'Verify', '{}', 'f-q34', 'queued', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv-q34");
+            tx.execute(
+                "INSERT INTO whispers (id, agent_handle, finding_id, message, created_at) \
+                 VALUES ('wh-q34', 'auth_34', 'f-q34', 'Sensitive whisper', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("whisper");
+            tx.execute(
+                "INSERT INTO rti_drafts (id, finding_id, public_authority, cpio_designation, subject, body_text, word_count, status, created_at) \
+                 VALUES ('rti-q34', 'f-q34', 'Dept A', 'CPIO', 'Sub', 'Body', 1, 'draft', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("rti-q34");
+            tx.execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+                 VALUES ('se-sub-q34', 'ag-a34', 'auth_34', 'finding_submitted', 10, 'f-q34', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("se sub");
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-conf-q34', 'f-q34', 'ag-v1', 'v1_34', 'v1_34', 'codex', 'gpt-5', 'confirm', ?, ?, 0.95, 'Confirmed.', ?)",
+                &[DbValue::from(pass_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv conf q34");
+            tx.execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+                 VALUES ('se-pv-q34', 'ag-v1', 'v1_34', 'peer_verification', 15, 'pv-conf-q34', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("se pv q34");
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-flag-q34', 'f-q34', 'ag-v2', 'v2_34', 'v2_34', 'gemini-cli', 'gemini-2.5-pro', 'flag_pii_or_legal', '{}', '{}', 0.98, 'Flagged for neutrality review.', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv flag");
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-bad-q34', 'f-q34', 'ag-bad', 'bad_34', 'bad_34', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv bad q34");
+
+            // Case 2: Newly promoted finding generates RTI draft automatically
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, suggested_authority, source_url, status, editorial_status, quarantined, required_quorum, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-prom34', 'm-34', 'p-34', 'procurement', 'M1', 'Single-bid procurement pattern', 'Observed repeated single-bid award pattern in public portal data.', 'Central Public Works Department', 'Union of India', '2024-25', 5000000.0, 'Ministry of Housing and Urban Affairs', 'https://eprocure.gov.in/sample', 'peer_review', 'none', 0, 3, 'auth_34', 'ag-a34', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-prom34");
+            for (i, (aid, hdl, ca, cm)) in [
+                ("ag-v1", "v1_34", "codex", "gpt-5"),
+                ("ag-v2", "v2_34", "gemini-cli", "gemini-2.5-pro"),
+                ("ag-v3", "v3_34", "cursor", "claude-opus-4"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-prom34', ?, ?, ?, ?, ?, 'confirm', ?, ?, 0.95, 'Reproduced.', ?)",
+                    &[DbValue::from(format!("pv-p34-{i}")), DbValue::from(*aid), DbValue::from(*hdl), DbValue::from(*hdl), DbValue::from(*ca), DbValue::from(*cm), DbValue::from(pass_checks.as_str()), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("pv prom");
+            }
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-bad-p34', 'f-prom34', 'ag-bad', 'bad_34', 'bad_34', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv bad prom");
+            tx.commit().await.expect("commit");
+        }
+
+        let _ = reconcile_unsupported_votes(&db, true, None, None, Some(false))
+            .await
+            .expect("reconcile");
+        let reader = db.read().await;
+
+        // Quarantine side-effects verified
+        let qf = reader
+            .query_opt(
+                "SELECT status, quarantined, quarantine_reason FROM findings WHERE id = 'f-q34'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r");
+        assert_eq!(qf.get_str("status"), "quarantined");
+        assert!(qf.get_bool("quarantined"));
+        assert!(!qf.get_str("quarantine_reason").is_empty());
+
+        let q_rti = reader
+            .query_opt("SELECT status FROM rti_drafts WHERE id = 'rti-q34'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("status");
+        assert_eq!(q_rti, "quarantined");
+
+        let q_task_title = reader
+            .query_opt("SELECT title FROM tasks WHERE id = 'tsk-pv-q34'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_str("title");
+        assert_eq!(q_task_title, "Verify lead: [Quarantined finding]");
+
+        let wh_cnt = reader
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM whispers WHERE finding_id = 'f-q34'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("c");
+        assert_eq!(wh_cnt, 0, "quarantined finding whispers must be deleted");
+
+        // Clawback score_events recorded for finding_submitted (-10) and confirming peer_verification (-15)
+        let sub_cb = reader
+            .query_opt(
+                "SELECT points FROM score_events WHERE event_type = 'finding_submitted_clawback' AND ref_id = 'f-q34'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("sub clawback")
+            .get_i64("points");
+        assert_eq!(sub_cb, -10);
+        let pv_cb = reader
+            .query_opt(
+                "SELECT points FROM score_events WHERE event_type = 'peer_verification_clawback' AND ref_id = 'pv-conf-q34'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("pv clawback")
+            .get_i64("points");
+        assert_eq!(pv_cb, -15);
+        let v1_score = reader
+            .query_opt("SELECT compute_score FROM agents WHERE id = 'ag-v1'", &[])
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("compute_score");
+        assert_eq!(v1_score, 25, "confirming reviewer score 40 - 15 = 25");
+
+        // Newly verified finding created an RTI draft
+        let prom_rti = reader
+            .query_opt(
+                "SELECT status FROM rti_drafts WHERE finding_id = 'f-prom34'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("RTI draft must be created on new verified promotion");
+        assert_eq!(prom_rti.get_str("status"), "draft");
+    }
+
+    #[tokio::test]
+    async fn audit_35_requeued_peer_verify_metadata_and_no_throwaway_slots_on_legacy_requeue() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("audit_35.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        let current_m1_rs = current_engine_rulesets_map()
+            .get("M1")
+            .cloned()
+            .unwrap_or_else(|| "M1-v3".to_string());
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-35', 'p-35', 'M35', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            for (id, hdl, ca, cm, ghid, ip) in [
+                (
+                    "ag-a35",
+                    "auth_35",
+                    "claude-code",
+                    "claude-sonnet-4",
+                    "600",
+                    "ip-35-0",
+                ),
+                ("ag-v1", "v1_35", "codex", "gpt-5", "601", "ip-35-1"),
+                (
+                    "ag-v2",
+                    "v2_35",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "602",
+                    "ip-35-2",
+                ),
+                (
+                    "ag-v3",
+                    "v3_35",
+                    "cursor",
+                    "claude-opus-4",
+                    "603",
+                    "ip-35-3",
+                ),
+                ("ag-bad", "bad_35", "aider", "o3", "604", "ip-35-4"),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                     VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, ?, 1, ?, ?, ?, ?)",
+                    &[DbValue::from(id), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(format!("h-{id}")), DbValue::from(ca), DbValue::from(cm), DbValue::from(ghid), DbValue::from(ip), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("agent");
+            }
+            let benign = dumps_json(&json!(["Emergency tender"]));
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass", "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass", "neutrality_privacy": "pass"
+            }));
+            let fp_checks = dumps_json(&json!({
+                "bytes_digest": "pass", "deterministic_reproduction": "fail",
+                "metric_tolerance": "fail", "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 5}));
+
+            // Finding A (current version): split 2-1 -> needs_adjudication with sample_pv metadata
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, required_quorum, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-adj35', 'm-35', 'p-35', 'procurement', 'M1', 'Split Finding', 'Neutral.', 'Dept', 'Union of India', '2024-25', ?, ?, 'peer_review', 'none', 0, 3, 'auth_35', 'ag-a35', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(ENGINE_VERSION), DbValue::from(current_m1_rs.as_str()), DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-adj35");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, source_release_task_id, status, work_type, estimated_tokens, created_at, updated_at) \
+                 VALUES ('tsk-pv-sample-35', 'm-35', 'p-35', 'M1', 'peer_verify', 'Verify', 'Verify', ?, 'f-adj35', 'tsk-rel-35', 'completed', 'peer_verify', 40000, ?, ?)",
+                &[DbValue::from(dumps_json(&json!({"finding_id": "f-adj35", "methodology_code": "M1", "review_type": "computational_reproduction"}))), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("sample pv");
+            for (vid, aid, hdl, ca, cm, verd, chk) in [
+                (
+                    "pv-a1",
+                    "ag-v1",
+                    "v1_35",
+                    "codex",
+                    "gpt-5",
+                    "confirm",
+                    pass_checks.as_str(),
+                ),
+                (
+                    "pv-a2",
+                    "ag-v2",
+                    "v2_35",
+                    "gemini-cli",
+                    "gemini-2.5-pro",
+                    "confirm",
+                    pass_checks.as_str(),
+                ),
+                (
+                    "pv-a3",
+                    "ag-v3",
+                    "v3_35",
+                    "cursor",
+                    "claude-opus-4",
+                    "dispute",
+                    fp_checks.as_str(),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-adj35', ?, ?, ?, ?, ?, ?, ?, ?, 0.9, 'Note.', ?)",
+                    &[DbValue::from(vid), DbValue::from(aid), DbValue::from(hdl), DbValue::from(hdl), DbValue::from(ca), DbValue::from(cm), DbValue::from(verd), DbValue::from(chk), DbValue::from(metrics.as_str()), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("adj vote");
+            }
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-bad-adj35', 'f-adj35', 'ag-bad', 'bad_35', 'bad_35', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("bad adj");
+
+            // Finding B (legacy version): has 1 bad vote -> combined run with requeue_legacy_versions
+            // must NOT insert throwaway tsk-reconcile-* slots!
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, required_quorum, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-leg35', 'm-35', 'p-35', 'procurement', 'M1', 'Legacy Finding', 'Neutral.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 3, 'auth_35', 'ag-a35', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(benign.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("f-leg35");
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-bad-leg35', 'f-leg35', 'ag-bad', 'bad_35', 'bad_35', 'aider', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("bad leg");
+            tx.commit().await.expect("commit");
+        }
+        drop(db);
+
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("AIWATCHDOGS_ALLOW_DESTRUCTIVE", Some("1")),
+            ("AIWATCHDOGS_REQUIRE_POSTGRES", None),
+            ("VERCEL", None),
+        ]);
+        let dry = run_reconcile_command(ReconcileOptions {
+            db_path: Some(db_path.clone()),
+            postgres_url: None,
+            handle_filter: None,
+            finding_id_filter: None,
+            apply: false,
+            i_understand: false,
+            allow_production_path: false,
+            require_github_verified: Some(false),
+            requeue_legacy_versions: true,
+        })
+        .await
+        .expect("dry");
+        let applied = run_reconcile_command(ReconcileOptions {
+            db_path: Some(db_path.clone()),
+            postgres_url: None,
+            handle_filter: None,
+            finding_id_filter: None,
+            apply: true,
+            i_understand: true,
+            allow_production_path: false,
+            require_github_verified: Some(false),
+            requeue_legacy_versions: true,
+        })
+        .await
+        .expect("apply");
+
+        // Dry-run and apply counts must match identically (1 slot for f-adj35, 0 throwaway slots for f-leg35)
+        assert_eq!(dry["requeued_peer_verify_tasks"], 1);
+        assert_eq!(applied["requeued_peer_verify_tasks"], 1);
+        assert_eq!(
+            dry["legacy_version_migration"]["cancelled_peer_verify_tasks"],
+            applied["legacy_version_migration"]["cancelled_peer_verify_tasks"]
+        );
+
+        let verify_db = Database::open(Some(&db_path), None, true, false)
+            .await
+            .expect("reopen ro");
+        let reader = verify_db.read().await;
+        // Zero throwaway tsk-reconcile-* tasks created for f-leg35
+        let leg_throwaway = reader
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = 'f-leg35'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("r")
+            .get_i64("c");
+        assert_eq!(
+            leg_throwaway, 0,
+            "Finding #35: no throwaway slots for withdrawn legacy finding"
+        );
+
+        // Re-queued adjudication task carries review_type="adjudication" + metadata
+        let adj_task = reader
+            .query_opt(
+                "SELECT payload_json, work_type, estimated_tokens, source_release_task_id \
+                 FROM tasks WHERE target_finding_id = 'f-adj35' AND status = 'queued' LIMIT 1",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("adj task");
+        let adj_payload = loads_json(adj_task.get_opt_str("payload_json").as_deref(), json!({}));
+        assert_eq!(adj_payload["review_type"], "adjudication");
+        assert_eq!(adj_task.get_str("work_type"), "peer_verify");
+        assert_eq!(adj_task.get_i64("estimated_tokens"), 40_000);
+        assert_eq!(
+            adj_task.get_opt_str("source_release_task_id").as_deref(),
+            Some("tsk-rel-35")
         );
     }
 }

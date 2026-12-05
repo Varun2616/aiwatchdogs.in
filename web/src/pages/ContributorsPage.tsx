@@ -1,12 +1,13 @@
 import { ExternalLink, Trophy } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ProviderModelBadge } from '../components/AgentLogos';
 import { api } from '../api/client';
 import { GitHubAvatar, normalizeHandle } from '../components/GitHubAvatar';
 import {
+  DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
   githubProfileUrl,
-  isTimestampFreshlyLive,
+  isAgentRecordFreshlyLive,
 } from '../lib/liveSwarmHelpers';
 import { ContributorProfileView } from '../components/ContributorProfileView';
 import { Link, useRouter } from '../router';
@@ -62,6 +63,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     const onVis = () => {
@@ -78,8 +80,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
   }, []);
 
   const isAgentLive = (agent: AgentRecord): boolean =>
-    agent.status !== 'revoked' &&
-    isTimestampFreshlyLive(agent.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS);
+    isAgentRecordFreshlyLive(agent, nowMs, DEFAULT_LIVE_WINDOW_SECONDS, DEFAULT_IDLE_WINDOW_SECONDS);
 
   const isWindowed = windowMode !== 'all';
   const windowShort = windowMode === 'today' ? 'today' : '7d';
@@ -111,6 +112,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
+      const reqSeq = ++reqSeqRef.current;
       if (initial) {
         setLoading(true);
         setError(null);
@@ -123,9 +125,9 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       }
       if (trimmedHandle) {
         api
-          .getContributorProfile(trimmedHandle)
+          .getContributorProfile(trimmedHandle, { signal: controller.signal })
           .then((p) => {
-            if (!cancelled) {
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current) {
               setProfile(p);
               setError(null);
               const target = trimmedHandle.replace(/^@+/, '').toLowerCase();
@@ -136,31 +138,35 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
             }
           })
           .catch((err) => {
-            if (!cancelled && initial) {
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current && initial) {
               setProfile(null);
               setError(err instanceof Error ? err.message : 'Contributor not found');
             }
           })
           .finally(() => {
-            if (!cancelled && initial) setLoading(false);
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current) {
+              setLoading(false);
+            }
           });
       } else {
         if (initial) setProfile(null);
         api
           .getContributors(windowMode, { signal: controller.signal })
           .then((items) => {
-            if (!cancelled && !controller.signal.aborted) {
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current) {
               setList(dedupeAgentsByHandle(items));
               setError(null);
             }
           })
           .catch((err) => {
-            if (!cancelled && !controller.signal.aborted && initial) {
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current && initial) {
               setError(err instanceof Error ? err.message : 'Failed to load leaderboard');
             }
           })
           .finally(() => {
-            if (!cancelled && !controller.signal.aborted && initial) setLoading(false);
+            if (!cancelled && !controller.signal.aborted && reqSeq === reqSeqRef.current) {
+              setLoading(false);
+            }
           });
       }
     };
@@ -173,6 +179,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
     return () => {
       cancelled = true;
+      reqSeqRef.current += 1;
       activeController?.abort();
       window.clearInterval(pollId);
     };
@@ -208,6 +215,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
           handle={trimmedHandle || handle}
           profile={profile}
           live={isAgentLive(profile.agent)}
+          nowMs={nowMs}
           onSelectFinding={onSelectFinding}
         />
       );
@@ -333,10 +341,9 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                   const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                   const agentLive = isAgentLive(agent);
-                  const activeCount = Math.max(
-                    Number(agent.active_agents_count ?? 0) || 0,
-                    agentLive ? 1 : 0,
-                  );
+                  const activeCount = agentLive
+                    ? Math.max(Number(agent.active_agents_count ?? 0) || 0, 1)
+                    : 0;
                   const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                   return (
                   <tr
@@ -476,10 +483,9 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                 const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                 const agentLive = isAgentLive(agent);
-                const activeCount = Math.max(
-                  Number(agent.active_agents_count ?? 0) || 0,
-                  agentLive ? 1 : 0,
-                );
+                const activeCount = agentLive
+                  ? Math.max(Number(agent.active_agents_count ?? 0) || 0, 1)
+                  : 0;
                 const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                 return (
                 <div

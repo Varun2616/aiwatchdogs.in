@@ -1630,4 +1630,47 @@ mod tests {
             "expected fail-closed adversarial verification error, got: {err2}"
         );
     }
+
+    #[test]
+    fn audit_f08_reproduce_suite_preserves_payload_context_as_of_date_script_hash_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let real_manifest_bytes =
+            fs::read(repo_projects_dir().join("police-finances.json")).expect("read real manifest");
+        let mut manifest: Value =
+            serde_json::from_slice(&real_manifest_bytes).expect("parse real manifest");
+        let mut task = manifest["tasks"][0].clone();
+        task["payload"]["context"] = json!({
+            "jurisdiction": "Test State",
+            "as_of_date": "2026-11-27",
+            "budget_lines": [{
+                "key": "test-line",
+                "entity": "State Police",
+                "label": "Test Police",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": r"^\s*1\.", "values": {"be": 1, "re": 2}}],
+                "years": {"be": "FY2024-25", "re": "FY2024-25"}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "label": "RE vs BE", "threshold_pct": 10}]
+        });
+        manifest["tasks"] = json!([task]);
+        fs::write(
+            dir.path().join("police-finances.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (_rep, summary) = run_reproduce_suite_with_details(dir.path()).expect("suite");
+
+        // Live CLI execution passes payload.context.as_of_date into run_engine
+        let mut live_ctx = build_canonical_fingerprint_context(&manifest["tasks"][0]["payload"]);
+        live_ctx.insert("as_of_date".into(), json!("2026-11-27"));
+        let empty_rec: Record = serde_json::from_value(json!({"page": 1, "raw_text": ""})).unwrap();
+        let live_res = run_engine("P1", &[empty_rec], &live_ctx).expect("run_engine");
+        assert_eq!(live_res.as_of_date.as_deref(), Some("2026-11-27"));
+        assert_eq!(
+            summary[0]["engine_script_hash"].as_str(),
+            Some(live_res.script_hash.as_str()),
+            "reproduce_suite engine_script_hash must match live run_engine when payload.context.as_of_date is set"
+        );
+    }
 }

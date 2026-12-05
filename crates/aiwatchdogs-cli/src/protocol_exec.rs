@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder as TempfileBuilder;
 use thiserror::Error;
 
-use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
+use aiwatchdogs_connectors::loader::{load_dataset, load_dataset_from_bytes, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
@@ -34,12 +34,14 @@ use aiwatchdogs_core::coding_agents::{
 };
 
 use crate::config::{
-    is_eloop_error, open_file_read_nofollow, validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL,
+    is_eloop_error, open_file_read_nofollow_nonblock, strip_trailing_path_separators,
+    validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL,
 };
 use crate::providers::{rule_engine_provider, RULE_ENGINE_MODEL, RULE_ENGINE_PROVIDER};
 use crate::runner::{
-    build_task_context, extract_secondary_url, extract_target_ref, is_http_url, sanitize_whisper,
-    AgentRunner, AgentRunnerOptions, CustomDatasetLoader, ProtocolCapture, MAX_WHISPER_CHARS,
+    build_task_context_for_methodology, enforce_secondary_document_gating, extract_secondary_url,
+    extract_target_ref, is_http_url, sanitize_whisper, AgentRunner, AgentRunnerOptions,
+    CustomDatasetLoader, ProtocolCapture, MAX_WHISPER_CHARS,
 };
 
 pub const MAX_PROTOCOL_UNIT_BYTES: usize = 8 * 1024 * 1024;
@@ -84,7 +86,7 @@ pub fn read_bounded_json_object(
         ));
     }
 
-    let file = open_file_read_nofollow(path).map_err(|e| {
+    let file = open_file_read_nofollow_nonblock(path).map_err(|e| {
         if is_eloop_error(&e) {
             format!("Refusing symlink {label}: {}", path.display())
         } else {
@@ -204,25 +206,47 @@ pub fn atomic_write_json_no_follow(
     Ok(target_path.to_path_buf())
 }
 
-/// Resolve and SHA-256-verify a staged file strictly contained inside `base_inputs` (zero symlinks/LFI).
-pub fn resolve_verified_staged_file(
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> Result<(), ConnectorError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(ConnectorError::Io)?;
+    file.write_all(bytes).map_err(ConnectorError::Io)?;
+    file.flush().map_err(ConnectorError::Io)?;
+    Ok(())
+}
+
+/// Resolve, open (`O_NOFOLLOW | O_NONBLOCK`), regular-file-check, and SHA-256-verify a staged file
+/// strictly contained inside `base_inputs`, returning both its canonical path and verified bytes so
+/// callers never re-open untrusted paths inside `$CSC_INPUTS_DIR`.
+pub(crate) fn read_verified_staged_file(
     base_inputs: &Path,
     filename: &str,
     expected_sha: &str,
-) -> Result<Option<PathBuf>, ConnectorError> {
+) -> Result<Option<(PathBuf, Vec<u8>)>, ConnectorError> {
     let expected_norm = expected_sha.trim().to_ascii_lowercase();
     if !sha256_hex64_re().is_match(&expected_norm) {
         return Ok(None);
     }
 
-    // Disallow path separators or traversal components in filename
-    if filename.contains('/') || filename.contains('\\') || filename == ".." || filename == "." {
+    // Disallow empty, path separators, or traversal components in filename
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename == ".."
+        || filename == "."
+    {
         return Err(ConnectorError::AccessDenied(format!(
             "Unsafe staged filename rejected: {filename}"
         )));
     }
 
-    let candidate = base_inputs.join(filename);
+    let clean_base = strip_trailing_path_separators(base_inputs);
+    let candidate = clean_base.join(filename);
     let sym_meta = match fs::symlink_metadata(&candidate) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -241,7 +265,7 @@ pub fn resolve_verified_staged_file(
         )));
     }
 
-    let canonical_base = fs::canonicalize(base_inputs).map_err(ConnectorError::Io)?;
+    let canonical_base = fs::canonicalize(&clean_base).map_err(ConnectorError::Io)?;
     let resolved = fs::canonicalize(&candidate).map_err(ConnectorError::Io)?;
     if !resolved.starts_with(&canonical_base) {
         return Err(ConnectorError::AccessDenied(format!(
@@ -250,7 +274,7 @@ pub fn resolve_verified_staged_file(
         )));
     }
 
-    let mut file = open_file_read_nofollow(&resolved).map_err(|e| {
+    let mut file = open_file_read_nofollow_nonblock(&resolved).map_err(|e| {
         if is_eloop_error(&e) {
             ConnectorError::AccessDenied(format!(
                 "Refusing symlink staged input file: {}",
@@ -274,13 +298,16 @@ pub fn resolve_verified_staged_file(
     }
 
     let mut hasher = Sha256::new();
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
     let mut total: u64 = 0;
     let mut buf = [0u8; 65_536];
     loop {
-        let n = file.read(&mut buf).map_err(ConnectorError::Io)?;
-        if n == 0 {
-            break;
-        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ConnectorError::Io(e)),
+        };
         total = total.saturating_add(n as u64);
         if total > MAX_PROTOCOL_STAGED_SOURCE_BYTES {
             return Err(ConnectorError::SizeLimitExceeded(format!(
@@ -288,13 +315,41 @@ pub fn resolve_verified_staged_file(
             )));
         }
         hasher.update(&buf[..n]);
+        bytes.extend_from_slice(&buf[..n]);
     }
     let observed = hex::encode(hasher.finalize());
     if observed == expected_norm {
-        Ok(Some(resolved))
+        Ok(Some((resolved, bytes)))
     } else {
         Ok(None)
     }
+}
+
+/// Resolve and SHA-256-verify a staged file strictly contained inside `base_inputs` (zero symlinks/LFI).
+pub fn resolve_verified_staged_file(
+    base_inputs: &Path,
+    filename: &str,
+    expected_sha: &str,
+) -> Result<Option<PathBuf>, ConnectorError> {
+    read_verified_staged_file(base_inputs, filename, expected_sha)
+        .map(|opt| opt.map(|(resolved, _bytes)| resolved))
+}
+
+fn build_protocol_loader_context(
+    payload: &Map<String, Value>,
+    methodology_code: &str,
+    as_of_date: Option<&str>,
+    allow_finding_fallback: bool,
+) -> Map<String, Value> {
+    let mut ctx = build_task_context_for_methodology(
+        payload,
+        Some(methodology_code),
+        false,
+        as_of_date,
+        allow_finding_fallback,
+    );
+    enforce_secondary_document_gating(&mut ctx, methodology_code, true);
+    ctx
 }
 
 /// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts,
@@ -412,6 +467,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             let task_type = u_payload
                 .get("task_type")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
                     if matches!(unit_kind, "verify" | "adjudicate") {
@@ -423,13 +480,29 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             let method = u_payload
                 .get("methodology_code")
                 .and_then(Value::as_str)
-                .or_else(|| unit_obj.get("stage").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    unit_obj
+                        .get("stage")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("")
                 .to_string();
             let id = unit_obj
                 .get("id")
                 .and_then(Value::as_str)
-                .or_else(|| lease_obj.get("unit_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    lease_obj
+                        .get("unit_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("unit")
                 .to_string();
             let mut t = Map::new();
@@ -500,8 +573,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let eff_handle = agent_meta
         .get("handle")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| std::env::var("CSC_HANDLE").ok())
+        .or_else(|| {
+            std::env::var("CSC_HANDLE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "protocol-exec".to_string())
         .trim()
         .trim_start_matches('@')
@@ -515,8 +595,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let raw_ca = agent_meta
         .get("coding_agent")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| std::env::var("CSC_CODING_AGENT").ok())
+        .or_else(|| {
+            std::env::var("CSC_CODING_AGENT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default();
     let eff_coding_agent = {
         let n = normalize_coding_agent(&raw_ca);
@@ -530,8 +617,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let raw_cm = agent_meta
         .get("coding_agent_model")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| std::env::var("CSC_CODING_AGENT_MODEL").ok())
+        .or_else(|| {
+            std::env::var("CSC_CODING_AGENT_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default();
     let eff_coding_model = {
         let n = normalize_coding_agent_model(&raw_cm);
@@ -560,16 +654,19 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
 
     let inputs_dir_opt = args.inputs_dir.clone();
     let staged_replacements_for_loader = Arc::clone(&staged_replacements_slot);
+    let method_code_for_loader = method_code.clone();
 
     let custom_loader: CustomDatasetLoader = Arc::new(
         move |payload, expected_sha, sec_expected_sha, as_of_date, allow_finding_fallback| {
             let inputs_dir = inputs_dir_opt.clone();
             let staged_replacements = Arc::clone(&staged_replacements_for_loader);
+            let eff_method = method_code_for_loader.clone();
 
             Box::pin(async move {
                 // Always try verified staged files inside $CSC_INPUTS_DIR first (strictly sandboxed!)
                 if let Some(ref in_dir) = inputs_dir {
-                    let dir_sym = fs::symlink_metadata(in_dir);
+                    let clean_in_dir = strip_trailing_path_separators(in_dir);
+                    let dir_sym = fs::symlink_metadata(&clean_in_dir);
                     if let Ok(ref m) = dir_sym {
                         if m.file_type().is_symlink() {
                             return Err(ConnectorError::AccessDenied(format!(
@@ -579,17 +676,36 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                         }
                     }
                     if dir_sym.map(|m| m.is_dir()).unwrap_or(false) {
+                        #[cfg(unix)]
+                        {
+                            let dir_fd = crate::config::open_dir_read_nofollow(&clean_in_dir)
+                                .map_err(|e| {
+                                    if is_eloop_error(&e) {
+                                        ConnectorError::AccessDenied(format!(
+                                            "Refusing symlink inputs directory: {}",
+                                            in_dir.display()
+                                        ))
+                                    } else {
+                                        ConnectorError::Io(e)
+                                    }
+                                })?;
+                            let fd_meta = dir_fd.metadata().map_err(ConnectorError::Io)?;
+                            if !fd_meta.is_dir() {
+                                return Err(ConnectorError::AccessDenied(format!(
+                                    "Inputs path must be a directory: {}",
+                                    in_dir.display()
+                                )));
+                            }
+                        }
                         if let Some(ref exp_sha) = expected_sha {
                             let base_inputs =
-                                fs::canonicalize(in_dir).map_err(ConnectorError::Io)?;
-                            if let Some(resolved_primary) = resolve_verified_staged_file(
-                                &base_inputs,
-                                "primary-source",
-                                exp_sha,
-                            )? {
-                                let mut local_ctx = build_task_context(
+                                fs::canonicalize(&clean_in_dir).map_err(ConnectorError::Io)?;
+                            if let Some((resolved_primary, primary_bytes)) =
+                                read_verified_staged_file(&base_inputs, "primary-source", exp_sha)?
+                            {
+                                let mut local_ctx = build_protocol_loader_context(
                                     &payload,
-                                    false,
+                                    &eff_method,
                                     as_of_date.as_deref(),
                                     allow_finding_fallback,
                                 );
@@ -653,22 +769,35 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         primary_repl.clone(),
                                     ),
                                     (
+                                        clean_in_dir
+                                            .join("primary-source")
+                                            .to_string_lossy()
+                                            .to_string(),
+                                        primary_repl.clone(),
+                                    ),
+                                    (
                                         in_dir.join("primary-source").to_string_lossy().to_string(),
-                                        primary_repl,
+                                        primary_repl.clone(),
                                     ),
                                 ];
                                 let mut used_staged_secondary = false;
+                                let mut staged_secondary_data: Option<(PathBuf, Vec<u8>)> = None;
                                 let mut opts_sec_url = local_ctx
                                     .get("secondary_url")
+                                    .or_else(|| local_ctx.get("secondary_dataset_url"))
                                     .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .map(ToString::to_string);
 
                                 if let Some(ref sec_sha) = sec_expected_sha {
-                                    if let Some(resolved_sec) = resolve_verified_staged_file(
-                                        &base_inputs,
-                                        "secondary-source",
-                                        sec_sha,
-                                    )? {
+                                    if let Some((resolved_sec, sec_bytes)) =
+                                        read_verified_staged_file(
+                                            &base_inputs,
+                                            "secondary-source",
+                                            sec_sha,
+                                        )?
+                                    {
                                         local_ctx.remove("secondary_url");
                                         local_ctx.remove("secondary_dataset_url");
                                         let sec_norm = sec_sha.trim().to_ascii_lowercase();
@@ -680,11 +809,16 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                             "secondary_sha256".to_string(),
                                             Value::String(sec_norm),
                                         );
-                                        opts_sec_url =
-                                            Some(resolved_sec.to_string_lossy().to_string());
                                         used_staged_secondary = true;
                                         staged_pairs.push((
                                             resolved_sec.to_string_lossy().to_string(),
+                                            secondary_repl.clone(),
+                                        ));
+                                        staged_pairs.push((
+                                            clean_in_dir
+                                                .join("secondary-source")
+                                                .to_string_lossy()
+                                                .to_string(),
                                             secondary_repl.clone(),
                                         ));
                                         staged_pairs.push((
@@ -692,8 +826,9 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                                 .join("secondary-source")
                                                 .to_string_lossy()
                                                 .to_string(),
-                                            secondary_repl,
+                                            secondary_repl.clone(),
                                         ));
+                                        staged_secondary_data = Some((resolved_sec, sec_bytes));
                                     }
                                 }
 
@@ -702,9 +837,98 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                     "[staged-inputs]".to_string(),
                                 ));
                                 staged_pairs.push((
+                                    clean_in_dir.to_string_lossy().to_string(),
+                                    "[staged-inputs]".to_string(),
+                                ));
+                                staged_pairs.push((
                                     in_dir.to_string_lossy().to_string(),
                                     "[staged-inputs]".to_string(),
                                 ));
+
+                                let fmt = payload
+                                    .get("format")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        payload
+                                            .get("file_format")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .map(ToString::to_string);
+
+                                let needs_secondary =
+                                    opts_sec_url.is_some() || staged_secondary_data.is_some();
+
+                                // Finding #44: Never re-open anything inside $CSC_INPUTS_DIR!
+                                // When no secondary dataset is involved, load directly from verified bytes.
+                                // When a secondary dataset is involved, materialize verified bytes into a
+                                // fresh process-private 0700 TempDir and include it in `staged_pairs`.
+                                let (_private_stage_guard, mat_primary_opt, allowed_dir_opt) =
+                                    if needs_secondary {
+                                        let stage_dir = TempfileBuilder::new()
+                                            .prefix("aiw-staged-")
+                                            .tempdir()
+                                            .map_err(ConnectorError::Io)?;
+                                        #[cfg(unix)]
+                                        {
+                                            crate::config::ensure_private_dir(
+                                                stage_dir.path(),
+                                                true,
+                                            )
+                                            .map_err(
+                                                |e| ConnectorError::AccessDenied(e.to_string()),
+                                            )?;
+                                        }
+                                        let stage_root = fs::canonicalize(stage_dir.path())
+                                            .map_err(ConnectorError::Io)?;
+                                        let mat_primary = stage_root.join("primary-source");
+                                        write_private_new_file(&mat_primary, &primary_bytes)?;
+                                        staged_pairs.push((
+                                            mat_primary.to_string_lossy().to_string(),
+                                            primary_repl.clone(),
+                                        ));
+                                        staged_pairs.push((
+                                            stage_dir
+                                                .path()
+                                                .join("primary-source")
+                                                .to_string_lossy()
+                                                .to_string(),
+                                            primary_repl,
+                                        ));
+                                        if let Some((_rsec, sec_bytes)) = staged_secondary_data {
+                                            let mat_sec = stage_root.join("secondary-source");
+                                            write_private_new_file(&mat_sec, &sec_bytes)?;
+                                            opts_sec_url =
+                                                Some(mat_sec.to_string_lossy().to_string());
+                                            staged_pairs.push((
+                                                mat_sec.to_string_lossy().to_string(),
+                                                secondary_repl.clone(),
+                                            ));
+                                            staged_pairs.push((
+                                                stage_dir
+                                                    .path()
+                                                    .join("secondary-source")
+                                                    .to_string_lossy()
+                                                    .to_string(),
+                                                secondary_repl,
+                                            ));
+                                        }
+                                        staged_pairs.push((
+                                            stage_root.to_string_lossy().to_string(),
+                                            "[staged-inputs]".to_string(),
+                                        ));
+                                        staged_pairs.push((
+                                            stage_dir.path().to_string_lossy().to_string(),
+                                            "[staged-inputs]".to_string(),
+                                        ));
+                                        (Some(stage_dir), Some(mat_primary), Some(stage_root))
+                                    } else {
+                                        (None, None, None)
+                                    };
+
                                 // Sort longest prefixes first so full primary/secondary file paths are
                                 // rewritten to their respective canonical URLs before directory prefixes.
                                 let mut dedup: Vec<(String, String)> = Vec::new();
@@ -716,14 +940,6 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                 dedup.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
                                 *staged_replacements.lock() = dedup.clone();
 
-                                let fmt = payload
-                                    .get("format")
-                                    .or_else(|| payload.get("file_format"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-
                                 let load_opts = LoadDatasetOptions {
                                     expected_sha256: Some(exp_norm),
                                     secondary_url: opts_sec_url,
@@ -731,8 +947,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         .as_deref()
                                         .map(|s| s.trim().to_ascii_lowercase())
                                         .filter(|s| !s.is_empty()),
-                                    allow_local_files: true,
-                                    allowed_local_dir: Some(base_inputs.clone()),
+                                    allow_local_files: mat_primary_opt.is_some(),
+                                    allowed_local_dir: allowed_dir_opt,
                                     use_cache: false,
                                     source_url_hint: canonical_ref
                                         .as_ref()
@@ -745,9 +961,16 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                     ..LoadDatasetOptions::default()
                                 };
 
-                                let mut ds =
-                                    load_dataset(&resolved_primary.to_string_lossy(), &load_opts)
-                                        .await?;
+                                let mut ds = if let Some(ref mat_primary) = mat_primary_opt {
+                                    load_dataset(&mat_primary.to_string_lossy(), &load_opts).await?
+                                } else {
+                                    load_dataset_from_bytes(
+                                        &primary_bytes,
+                                        &resolved_primary.to_string_lossy(),
+                                        "",
+                                        &load_opts,
+                                    )?
+                                };
 
                                 // Rewrite local staged paths back to canonical public URLs immediately.
                                 if let Some(ref cref) = canonical_ref {
@@ -844,18 +1067,24 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                         )));
                     }
                 }
-                let load_ctx = build_task_context(
+                let load_ctx = build_protocol_loader_context(
                     &payload,
-                    false,
+                    &eff_method,
                     as_of_date.as_deref(),
                     allow_finding_fallback,
                 );
                 let fmt = payload
                     .get("format")
-                    .or_else(|| payload.get("file_format"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        payload
+                            .get("file_format")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .map(ToString::to_string);
                 let opts = LoadDatasetOptions {
                     expected_sha256: expected_sha
@@ -898,9 +1127,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let lease_id = lease_obj
         .get("lease_id")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| std::env::var("CSC_LEASE_ID").ok())
-        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CSC_LEASE_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "lse-exec".to_string());
 
     let lease_envelope = json!({
@@ -1147,6 +1382,309 @@ mod tests {
             llm_hits.load(Ordering::SeqCst),
             0,
             "CL-05: protocol-exec must NEVER contact an LLM provider requested by untrusted unit.json or CSC_PROVIDER; out={out}"
+        );
+    }
+
+    #[test]
+    fn audit_05_protocol_loader_context_enforces_cp11_and_ub1_gating() {
+        // 1. Foreign methodology blocks injected into an M1 payload MUST be stripped even when
+        //    payload omits `methodology_code` (methodology comes from task/unit.stage = "M1").
+        let m1_payload = json!({
+            "retrieval_url": "https://data.gov.in/tenders.csv",
+            "context": {
+                "secondary_document": "pages",
+                "allow_secondary_pages": true,
+                "union_budget": {"ministry": "Finance"},
+                "sovereign_lies": {"scheme": "PM-KISAN"},
+                "auditing_government_exams": {"exam": "UGC-NET"},
+                "innocent_but_locked_up": {"record_selector": "member-a"}
+            }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+        let m1_ctx = build_protocol_loader_context(&m1_payload, "M1", None, false);
+        assert!(!m1_ctx.contains_key("union_budget"));
+        assert!(!m1_ctx.contains_key("sovereign_lies"));
+        assert!(!m1_ctx.contains_key("auditing_government_exams"));
+        assert!(!m1_ctx.contains_key("innocent_but_locked_up"));
+        assert!(!m1_ctx.contains_key("secondary_document"));
+        assert!(!m1_ctx.contains_key("allow_secondary_pages"));
+
+        // 2. Valid UB1 payload without explicit `union_budget` object preserves `secondary_document`
+        //    and gets `methodology = "UB1"` set for loader gating!
+        let ub1_payload = json!({
+            "retrieval_url": "https://indiabudget.gov.in/doc.pdf",
+            "context": {
+                "secondary_document": "pages"
+            }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+        let ub1_ctx = build_protocol_loader_context(&ub1_payload, "UB1", None, false);
+        assert_eq!(
+            ub1_ctx.get("secondary_document").and_then(Value::as_str),
+            Some("pages")
+        );
+        assert_eq!(
+            ub1_ctx.get("methodology").and_then(Value::as_str),
+            Some("UB1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_23_protocol_exec_rejects_trailing_slash_symlink_inputs_dir() {
+        let tmp = TempDir::new().expect("tmp");
+        let real_inputs = tmp.path().join("real_inputs");
+        fs::create_dir_all(&real_inputs).expect("mkdir");
+        let csv_bytes = b"tender_id,authority,winner,bidders_count,value_inr,fiscal_year\nT1,Dept X,Vendor A,1,15000000,2024-25\nT2,Dept X,Vendor A,1,12000000,2024-25\nT3,Dept X,Vendor A,1,11000000,2024-25\nT4,Dept X,Vendor A,1,14000000,2024-25\nT5,Dept X,Vendor A,1,13000000,2024-25\n";
+        let sha = aiwatchdogs_core::safety::compute_sha256(csv_bytes);
+        fs::write(real_inputs.join("primary-source"), csv_bytes).expect("write");
+
+        let sym_inputs = tmp.path().join("sym_inputs");
+        std::os::unix::fs::symlink(&real_inputs, &sym_inputs).expect("symlink");
+        let sym_inputs_trailing_slash = PathBuf::from(format!("{}/", sym_inputs.display()));
+
+        let unit_path = tmp.path().join("unit.json");
+        let out_path = tmp.path().join("out.json");
+        let unit_doc = json!({
+            "lease": {"lease_id": "lse-sym23"},
+            "task": {
+                "id": "tsk-sym23",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "retrieval_url": "https://data.gov.in/tenders.csv",
+                    "expected_sha256": sha,
+                    "format": "csv"
+                }
+            }
+        });
+        fs::write(&unit_path, serde_json::to_string(&unit_doc).unwrap()).unwrap();
+
+        let out = run_protocol_exec(ProtocolExecArgs {
+            unit_path,
+            output_path: out_path,
+            inputs_dir: Some(sym_inputs_trailing_slash),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("run_protocol_exec writes release JSON");
+
+        // Must refuse the trailing-slash symlink inputs dir rather than succeeding!
+        assert!(
+            out.get("outcome").is_none(),
+            "trailing-slash symlink inputs_dir must be rejected, not executed: {out}"
+        );
+        assert!(
+            out.get("release_reason").is_some(),
+            "expected release_reason when symlink inputs_dir is refused: {out}"
+        );
+    }
+
+    #[test]
+    fn audit_43_blank_json_fields_do_not_shadow_unit_stage_or_csc_env_vars() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let tmp = TempDir::new().expect("tmp");
+
+        // 1. Blank `unit.payload.methodology_code: ""` must NOT shadow `unit.stage: "R1"`!
+        let unit_r1 = tmp.path().join("unit_r1.json");
+        let out_r1 = tmp.path().join("out_r1.json");
+        fs::write(
+            &unit_r1,
+            serde_json::to_string(&json!({
+                "lease": {"lease_id": "   "},
+                "agent": {"handle": "   ", "coding_agent": "", "coding_agent_model": "  "},
+                "unit": {
+                    "id": "   ",
+                    "kind": "scan",
+                    "stage": "R1",
+                    "payload": {
+                        "methodology_code": "   ",
+                        "task_type": ""
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res_r1 = {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("CSC_HANDLE", Some("env-auditor")),
+                ("CSC_CODING_AGENT", Some("Claude Code")),
+                ("CSC_CODING_AGENT_MODEL", Some("claude-sonnet-4")),
+                ("CSC_LEASE_ID", Some("lse-from-env")),
+            ]);
+            rt.block_on(run_protocol_exec(ProtocolExecArgs {
+                unit_path: unit_r1,
+                output_path: out_r1,
+                inputs_dir: None,
+                hub_url: Some("https://aiwatchdogs.in".to_string()),
+                allow_insecure_http: false,
+            }))
+            .expect("R1 ruleset_mismatch")
+        };
+        assert_eq!(
+            res_r1.get("release_reason").and_then(Value::as_str),
+            Some("ruleset_mismatch"),
+            "blank payload.methodology_code must fall back to unit.stage='R1': {res_r1}"
+        );
+
+        // 2. Blank `format: ""` falls back to `file_format: "csv"`, and blank `agent.*`/`lease_id`
+        //    fall back to `CSC_*` env vars cleanly!
+        let inputs = tmp.path().join("inputs");
+        fs::create_dir_all(&inputs).unwrap();
+        let csv_bytes = b"tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr,fiscal_year,jurisdiction,bid_window_days\n\
+TND-2025-001,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-002,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-003,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-004,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-005,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n";
+        let sha = aiwatchdogs_core::safety::compute_sha256(csv_bytes);
+        fs::write(inputs.join("primary-source"), csv_bytes).unwrap();
+
+        let unit_m1 = tmp.path().join("unit_m1.json");
+        let out_m1 = tmp.path().join("out_m1.json");
+        fs::write(
+            &unit_m1,
+            serde_json::to_string(&json!({
+                "lease": {"lease_id": "   ", "unit_id": "u-43"},
+                "agent": {"handle": "", "coding_agent": "  ", "coding_agent_model": ""},
+                "unit": {
+                    "id": "",
+                    "kind": "scan",
+                    "stage": "M1",
+                    "payload": {
+                        "methodology_code": "",
+                        "task_type": "   ",
+                        "retrieval_url": "https://data.gov.in/tenders-no-ext",
+                        "expected_sha256": sha,
+                        "format": "   ",
+                        "file_format": "csv"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res_m1 = {
+            let _guard = crate::test_env::EnvGuard::set(&[
+                ("CSC_HANDLE", Some("env-auditor")),
+                ("CSC_CODING_AGENT", Some("Codex")),
+                ("CSC_CODING_AGENT_MODEL", Some("gpt-5")),
+                ("CSC_LEASE_ID", Some("lse-env-43")),
+            ]);
+            rt.block_on(run_protocol_exec(ProtocolExecArgs {
+                unit_path: unit_m1,
+                output_path: out_m1,
+                inputs_dir: Some(inputs),
+                hub_url: Some("https://aiwatchdogs.in".to_string()),
+                allow_insecure_http: false,
+            }))
+            .expect("M1 run")
+        };
+        assert_eq!(
+            res_m1.get("outcome").and_then(Value::as_str),
+            Some("result"),
+            "blank methodology_code/task_type/format must fall back cleanly and produce result: {res_m1}"
+        );
+        assert_eq!(res_m1["artifact"]["metrics"]["leads_found"], json!(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_44_staged_fifo_rejected_without_blocking_and_private_stage_scrubbed() {
+        let tmp = TempDir::new().expect("tmp");
+        let inputs = tmp.path().join("inputs");
+        fs::create_dir_all(&inputs).unwrap();
+
+        // 1. Named FIFO in inputs dir MUST be rejected immediately (O_NOFOLLOW | O_NONBLOCK), never hanging!
+        let fifo_path = inputs.join("primary-source");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo must succeed on Unix");
+
+        let dummy_sha = "a".repeat(64);
+        let err = read_verified_staged_file(&inputs, "primary-source", &dummy_sha)
+            .expect_err("FIFO staged file must be rejected non-blockingly");
+        assert!(
+            matches!(err, ConnectorError::AccessDenied(_)),
+            "expected AccessDenied for FIFO, got {err:?}"
+        );
+        let _ = fs::remove_file(&fifo_path);
+
+        // 2. Staged primary + staged secondary materializes into process-private 0700 TempDir and
+        //    scrubs BOTH $CSC_INPUTS_DIR and the private staging dir from the emitted artifact!
+        let csv_primary = b"tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr,fiscal_year,jurisdiction,bid_window_days\n\
+TND-2025-001,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-002,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-003,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-004,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-005,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
+TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n";
+        let csv_secondary = b"tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr,fiscal_year,jurisdiction,bid_window_days\n\
+TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,2024-25,Union of India,5\n";
+        let sha_p = aiwatchdogs_core::safety::compute_sha256(csv_primary);
+        let sha_s = aiwatchdogs_core::safety::compute_sha256(csv_secondary);
+        fs::write(inputs.join("primary-source"), csv_primary).unwrap();
+        fs::write(inputs.join("secondary-source"), csv_secondary).unwrap();
+
+        let unit_path = tmp.path().join("unit_sec.json");
+        let out_path = tmp.path().join("out_sec.json");
+        fs::write(
+            &unit_path,
+            serde_json::to_string(&json!({
+                "lease": {"lease_id": "lse-44-sec"},
+                "task": {
+                    "id": "tsk-44-sec",
+                    "task_type": "anomaly_scan",
+                    "methodology_code": "M1",
+                    "payload": {
+                        "retrieval_url": "https://data.gov.in/primary.csv",
+                        "expected_sha256": sha_p,
+                        "secondary_url": "https://data.gov.in/secondary.csv",
+                        "secondary_expected_sha256": sha_s,
+                        "format": "csv"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = run_protocol_exec(ProtocolExecArgs {
+            unit_path,
+            output_path: out_path,
+            inputs_dir: Some(inputs.clone()),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("run_protocol_exec with secondary");
+
+        assert_eq!(out.get("outcome").and_then(Value::as_str), Some("result"));
+        assert_eq!(out["artifact"]["metrics"]["leads_found"], json!(1));
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(
+            !serialized.contains("aiw-staged-"),
+            "private TempDir staging path must be scrubbed from output: {serialized}"
+        );
+        assert!(
+            !serialized.contains(&inputs.to_string_lossy().to_string()),
+            "CSC_INPUTS_DIR path must be scrubbed from output: {serialized}"
         );
     }
 }

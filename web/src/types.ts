@@ -1891,6 +1891,8 @@ export interface LiveData {
   total_agents?: number;
   agents_listed?: number;
   agents_truncated?: boolean;
+  live_window_seconds?: number;
+  idle_window_seconds?: number;
   whispers: WhisperItem[];
   recent_verifications: PeerVerification[];
   model_breakdown: Array<{

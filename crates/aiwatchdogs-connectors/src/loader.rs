@@ -32,12 +32,14 @@ use crate::decompress::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_ZIP_MEMBERS,
 };
 use crate::formats::{
-    check_xml_safe, decode_utf8_sig_lossy, extract_html_visible_text, extract_pdf_metadata_strings,
-    extract_pdf_pages_with_extractor, infer_format_with_override, parse_csv_bytes_with_opts,
-    parse_html_bytes, parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
+    check_xml_safe, decode_text_bytes, decode_utf16_be, decode_utf16_le, decode_utf8_sig_lossy,
+    extract_html_visible_text, extract_pdf_metadata_strings, extract_pdf_pages_with_extractor,
+    infer_format_with_override, parse_csv_bytes_with_opts, parse_html_bytes,
+    parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
     parse_xlsx_bytes_with_opts, parse_xlsx_rels, parse_xlsx_shared_strings,
     parse_xlsx_workbook_sheets, read_xlsx_sheet, truncate_chars, PdfPage, DEFAULT_MAX_PARSE_ROWS,
     DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_XLSX_MATERIALIZED_BYTES,
+    MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
 };
 use crate::http::{
     fetch_url_with_validator, FetchOptions, DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -214,7 +216,83 @@ fn unlink_quiet(path: &Path) {
 #[cfg(unix)]
 fn current_process_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    use std::sync::OnceLock;
+    static CACHED_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED_UID.get_or_init(|| {
+        if let Ok(m) = fs::metadata("/proc/self") {
+            return Some(m.uid());
+        }
+        if let Ok(tmp) = tempfile::NamedTempFile::new() {
+            if let Ok(m) = tmp.as_file().metadata() {
+                return Some(m.uid());
+            }
+        }
+        std::process::Command::new("id")
+            .arg("-u")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                std::str::from_utf8(&o.stdout)
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+    })
+}
+
+#[cfg(unix)]
+fn o_nofollow_flag() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0o100000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0o400000)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
 }
 
 fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
@@ -230,10 +308,11 @@ fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Some(my_uid) = current_process_uid() {
-            if meta.uid() != my_uid {
-                return false;
-            }
+        let Some(my_uid) = current_process_uid() else {
+            return false;
+        };
+        if meta.uid() != my_uid {
+            return false;
         }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
@@ -262,6 +341,9 @@ fn lock_cache_dir_file(cdir: &Path) -> Option<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        if let Some(flag) = o_nofollow_flag() {
+            opts.custom_flags(flag);
+        }
     }
     let file = opts.open(&lock_path).ok()?;
     file.lock_exclusive().ok()?;
@@ -277,20 +359,36 @@ fn stat_regular_file_size(path: &Path) -> Option<u64> {
 }
 
 fn read_regular_file_bounded(path: &Path, max_bytes: usize, allow_empty: bool) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
         return None;
     }
-    if meta.len() > max_bytes as u64 {
+    if lmeta.len() > max_bytes as u64 {
         return None;
     }
-    if !allow_empty && meta.len() == 0 {
+    if !allow_empty && lmeta.len() == 0 {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = o_nofollow_flag() {
+            open_opts.custom_flags(flag);
+        }
+    }
+    let file = open_opts.open(path).ok()?;
     let opened_meta = file.metadata().ok()?;
     if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes as u64 {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != lmeta.dev() || opened_meta.ino() != lmeta.ino() {
+            return None;
+        }
     }
     let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes as u64) as usize);
     file.take((max_bytes as u64).saturating_add(1))
@@ -569,9 +667,6 @@ pub(crate) fn persist_raw_cache_if_clean(
             let _file_lock = lock_cache_dir_file(cdir);
             unlink_quiet(&data_cache);
             unlink_quiet(&meta_cache);
-        } else {
-            unlink_quiet(&data_cache);
-            unlink_quiet(&meta_cache);
         }
         return;
     }
@@ -682,28 +777,105 @@ fn unescape_html_entities(input: &str) -> String {
     out
 }
 
+fn decoded_text_has_pii(text: &str, is_html_or_xml: bool) -> bool {
+    if text_has_pii(text) {
+        return true;
+    }
+    if is_html_or_xml {
+        let unescaped = unescape_html_entities(text);
+        if unescaped != text && text_has_pii(&unescaped) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_utf32_le(bytes: &[u8]) -> String {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|&b| char::from_u32(u32::from_le_bytes(b)).unwrap_or('\u{fffd}'))
+        .collect()
+}
+
+fn decode_utf32_be(bytes: &[u8]) -> String {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|&b| char::from_u32(u32::from_be_bytes(b)).unwrap_or('\u{fffd}'))
+        .collect()
+}
+
 fn scan_text_bytes_for_pii(payload_bytes: &[u8], is_html_or_xml: bool) -> (bool, bool) {
     if payload_bytes.len() > RAW_PII_SCAN_MAX_BYTES {
         return (false, false);
     }
-    let text = decode_utf8_sig_lossy(payload_bytes);
-    if text_has_pii(&text) {
-        return (true, true);
-    }
-    if is_html_or_xml {
-        let unescaped = unescape_html_entities(&text);
-        if unescaped != text && text_has_pii(&unescaped) {
+    // Check UTF-32 BOMs before UTF-16LE BOM (both start with 0xFF 0xFE).
+    if let Some(rest) = payload_bytes.strip_prefix(&[0xff, 0xfe, 0x00, 0x00]) {
+        let text = decode_utf32_le(rest);
+        if decoded_text_has_pii(&text, is_html_or_xml) {
             return (true, true);
         }
+        return (false, false);
+    }
+    if let Some(rest) = payload_bytes.strip_prefix(&[0x00, 0x00, 0xfe, 0xff]) {
+        let text = decode_utf32_be(rest);
+        if decoded_text_has_pii(&text, is_html_or_xml) {
+            return (true, true);
+        }
+        return (false, false);
+    }
+    if payload_bytes.starts_with(&[0xff, 0xfe]) || payload_bytes.starts_with(&[0xfe, 0xff]) {
+        let text = decode_text_bytes(payload_bytes);
+        if decoded_text_has_pii(&text, is_html_or_xml) {
+            return (true, true);
+        }
+        if text.contains('\0') {
+            return (false, false);
+        }
+        return (false, true);
+    }
+    if payload_bytes.contains(&0u8) {
+        // Potential BOM-less UTF-16LE/BE or NUL-interleaved obfuscation:
+        // check decoded candidates for PII, then fail closed on unexplained NUL bytes.
+        let le = decode_utf16_le(payload_bytes);
+        if decoded_text_has_pii(&le, is_html_or_xml) {
+            return (true, true);
+        }
+        let be = decode_utf16_be(payload_bytes);
+        if decoded_text_has_pii(&be, is_html_or_xml) {
+            return (true, true);
+        }
+        let stripped: Vec<u8> = payload_bytes.iter().copied().filter(|&b| b != 0).collect();
+        let stripped_text = decode_text_bytes(&stripped);
+        if decoded_text_has_pii(&stripped_text, is_html_or_xml) {
+            return (true, true);
+        }
+        return (false, false);
+    }
+    let text = decode_text_bytes(payload_bytes);
+    if decoded_text_has_pii(&text, is_html_or_xml) {
+        return (true, true);
     }
     (false, true)
 }
 
 fn pdf_contains_image_or_blank_page(raw_bytes: &[u8], pages: &[PdfPage]) -> bool {
+    pdf_contains_image_or_blank_page_with_cap(raw_bytes, pages, MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES)
+}
+
+fn pdf_contains_image_or_blank_page_with_cap(
+    raw_bytes: &[u8],
+    pages: &[PdfPage],
+    max_decompress_bytes: usize,
+) -> bool {
     if pages.is_empty() || pages.iter().any(|p| p.raw_text.trim().is_empty()) {
         return true;
     }
-    let Ok(doc) = lopdf::Document::load_mem(raw_bytes) else {
+    let Ok(doc) = lopdf::Document::load_mem_with_options(
+        raw_bytes,
+        lopdf::LoadOptions::with_max_decompressed_size(max_decompress_bytes),
+    ) else {
         return true;
     };
     for obj in doc.objects.values() {
@@ -745,8 +917,11 @@ fn inspect_archive_member_for_pii(
         return (false, false);
     }
     if low.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
-        for m in extract_pdf_metadata_strings(inner) {
-            if text_has_pii(&m) {
+        let Some(meta_strings) = extract_pdf_metadata_strings(inner) else {
+            return (false, false);
+        };
+        for m in meta_strings {
+            if decoded_text_has_pii(&m, true) {
                 return (true, true);
             }
         }
@@ -768,9 +943,6 @@ fn inspect_archive_member_for_pii(
             return (false, false);
         }
         return (false, true);
-    }
-    if inner[..inner.len().min(4096)].contains(&0u8) {
-        return (false, false);
     }
     let is_markup = low.ends_with(".html") || low.ends_with(".htm") || low.ends_with(".xml");
     let (has_pii, ok) = scan_text_bytes_for_pii(inner, is_markup);
@@ -811,54 +983,100 @@ fn inspect_archive_member_for_pii(
     (false, true)
 }
 
-/// Inspect RFC 1952 GZIP optional header strings (`FNAME` / `FCOMMENT`) for PII before caching
-/// raw compressed `.gz` bytes verbatim to disk/memory. Returns `(has_pii, scan_complete)`.
+/// Inspect all RFC 1952 GZIP member optional headers (`FEXTRA` / `FNAME` / `FCOMMENT`) and
+/// verify no unscanned trailing bytes follow before caching raw compressed `.gz` bytes verbatim
+/// to disk/memory. Returns `(has_pii, scan_complete)`.
+#[cfg(test)]
 fn inspect_gzip_header_for_pii(raw_bytes: &[u8]) -> (bool, bool) {
+    inspect_gzip_headers_with_limits(
+        raw_bytes,
+        RAW_PII_SCAN_MAX_BYTES,
+        DEFAULT_MAX_COMPRESSION_RATIO,
+    )
+}
+
+fn inspect_gzip_headers_with_limits(
+    raw_bytes: &[u8],
+    max_decompressed_bytes: usize,
+    max_compression_ratio: f64,
+) -> (bool, bool) {
+    const MAX_GZIP_MEMBERS: usize = 1024;
     if !raw_bytes.starts_with(&[0x1f, 0x8b]) {
         return (false, true);
     }
-    if raw_bytes.len() < 10 {
-        return (false, false);
-    }
-    let flg = raw_bytes[3];
-    let mut pos = 10usize;
-    // FEXTRA (bit 2)
-    if (flg & 0x04) != 0 {
-        if pos + 2 > raw_bytes.len() {
+    let compressed_denom = raw_bytes.len().max(1) as f64;
+    let mut pos = 0usize;
+    let mut members = 0usize;
+    let mut total_decompressed = 0usize;
+    let mut scratch = [0u8; 8192];
+
+    while pos < raw_bytes.len() {
+        members += 1;
+        if members > MAX_GZIP_MEMBERS {
             return (false, false);
         }
-        let xlen = u16::from_le_bytes([raw_bytes[pos], raw_bytes[pos + 1]]) as usize;
-        pos += 2;
-        if pos + xlen > raw_bytes.len() {
-            return (false, false);
+        let slice = &raw_bytes[pos..];
+        if !slice.starts_with(&[0x1f, 0x8b]) {
+            // Unparsed trailing bytes after a gzip member: check for PII, then fail closed.
+            let (t_pii, _) = scan_text_bytes_for_pii(slice, false);
+            return (t_pii, t_pii);
         }
-        let extra = &raw_bytes[pos..pos + xlen];
-        if !extra.is_empty() && text_has_pii(&String::from_utf8_lossy(extra)) {
-            return (true, true);
-        }
-        pos += xlen;
-    }
-    // FNAME (bit 3) — NUL-terminated string
-    if (flg & 0x08) != 0 {
-        let Some(rel) = raw_bytes[pos..].iter().position(|&b| b == 0) else {
+        let mut decoder = flate2::bufread::GzDecoder::new(Cursor::new(slice));
+        let Some(hdr) = decoder.header() else {
             return (false, false);
         };
-        let fname = String::from_utf8_lossy(&raw_bytes[pos..pos + rel]);
-        if text_has_pii(&fname) {
-            return (true, true);
+        if let Some(extra) = hdr.extra() {
+            if !extra.is_empty() {
+                if text_has_pii(&decode_text_bytes(extra)) {
+                    return (true, true);
+                }
+                if extra.contains(&0u8) {
+                    if text_has_pii(&decode_utf16_le(extra))
+                        || text_has_pii(&decode_utf16_be(extra))
+                    {
+                        return (true, true);
+                    }
+                    let stripped: Vec<u8> = extra.iter().copied().filter(|&b| b != 0).collect();
+                    if text_has_pii(&decode_text_bytes(&stripped)) {
+                        return (true, true);
+                    }
+                }
+            }
         }
-        pos += rel + 1;
-    }
-    // FCOMMENT (bit 4) — NUL-terminated string
-    if (flg & 0x10) != 0 {
-        let Some(rel) = raw_bytes[pos..].iter().position(|&b| b == 0) else {
+        if let Some(fname) = hdr.filename() {
+            if !fname.is_empty() && text_has_pii(&decode_text_bytes(fname)) {
+                return (true, true);
+            }
+        }
+        if let Some(comment) = hdr.comment() {
+            if !comment.is_empty() && text_has_pii(&decode_text_bytes(comment)) {
+                return (true, true);
+            }
+        }
+        loop {
+            match decoder.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_decompressed = total_decompressed.saturating_add(n);
+                    if total_decompressed > max_decompressed_bytes {
+                        return (false, false);
+                    }
+                    if total_decompressed >= 65_536
+                        && (total_decompressed as f64) / compressed_denom > max_compression_ratio
+                    {
+                        return (false, false);
+                    }
+                }
+                Err(_) => return (false, false),
+            }
+        }
+        let consumed = decoder.into_inner().position() as usize;
+        if consumed == 0 {
             return (false, false);
-        };
-        let comment = String::from_utf8_lossy(&raw_bytes[pos..pos + rel]);
-        if text_has_pii(&comment) {
-            return (true, true);
         }
+        pos = pos.saturating_add(consumed);
     }
+
     (false, true)
 }
 
@@ -894,8 +1112,11 @@ fn inspect_raw_payload_for_pii(
 
     match initial_fmt {
         "pdf" => {
-            for m in extract_pdf_metadata_strings(payload_bytes) {
-                if text_has_pii(&m) {
+            let Some(meta_strings) = extract_pdf_metadata_strings(payload_bytes) else {
+                return (false, false);
+            };
+            for m in meta_strings {
+                if decoded_text_has_pii(&m, true) {
                     return (true, true);
                 }
             }
@@ -939,7 +1160,7 @@ fn inspect_raw_payload_for_pii(
             let Ok(mut archive) = ZipArchive::new(Cursor::new(payload_bytes)) else {
                 return (false, false);
             };
-            if archive.len() > max_zip_members {
+            if archive.has_duplicate_names() || archive.len() > max_zip_members {
                 return (false, false);
             }
             if !archive.comment().is_empty() {
@@ -953,6 +1174,7 @@ fn inspect_raw_payload_for_pii(
             }
             let mut names: Vec<String> = Vec::with_capacity(archive.len());
             let mut name_set: HashSet<String> = HashSet::with_capacity(archive.len());
+            let mut norm_name_set: HashSet<String> = HashSet::with_capacity(archive.len());
             let mut is_xlsx = initial_fmt == "xlsx";
             for i in 0..archive.len() {
                 let Some(Ok(n)) = archive.name_for_index(i) else {
@@ -966,7 +1188,14 @@ fn inspect_raw_payload_for_pii(
                     is_xlsx = true;
                 }
                 let owned = n.into_owned();
-                name_set.insert(owned.clone());
+                let norm = owned
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                if !name_set.insert(owned.clone()) || !norm_name_set.insert(norm) {
+                    // Fail closed on duplicate/shadowing ZIP member names.
+                    return (false, false);
+                }
                 names.push(owned);
             }
 
@@ -1011,6 +1240,11 @@ fn inspect_raw_payload_for_pii(
                             let Ok(ss) = parse_xlsx_shared_strings(&data) else {
                                 return (false, false);
                             };
+                            for entry in &ss {
+                                if decoded_text_has_pii(entry, true) {
+                                    return (true, true);
+                                }
+                            }
                             shared_strings = ss;
                         } else if member_name == "xl/workbook.xml" {
                             wb_bytes = Some(data);
@@ -1297,6 +1531,7 @@ fn parse_archive_member_bytes(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn parse_tar_bytes(
     raw_bytes: &[u8],
@@ -1313,8 +1548,44 @@ fn parse_tar_bytes(
     allow_pdftotext_fallback: Option<bool>,
     budget: &mut DecompressionBudget,
 ) -> Result<DispatchResult, ConnectorError> {
+    parse_tar_bytes_with_budget_mode(
+        raw_bytes,
+        source_ref,
+        archive_member,
+        extract_html_text,
+        assume_currency_inr,
+        max_decompressed_bytes,
+        max_compression_ratio,
+        max_zip_members,
+        max_parse_rows,
+        max_pdf_pages,
+        max_pdf_chars,
+        allow_pdftotext_fallback,
+        budget,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tar_bytes_with_budget_mode(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    archive_member: Option<&str>,
+    extract_html_text: bool,
+    assume_currency_inr: bool,
+    max_decompressed_bytes: usize,
+    max_compression_ratio: f64,
+    max_zip_members: usize,
+    max_parse_rows: usize,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    allow_pdftotext_fallback: Option<bool>,
+    budget: &mut DecompressionBudget,
+    tar_already_budgeted: bool,
+) -> Result<DispatchResult, ConnectorError> {
+    let is_gzipped = raw_bytes.starts_with(&[0x1f, 0x8b]);
     let owned_tar: Vec<u8>;
-    let tar_slice: &[u8] = if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+    let tar_slice: &[u8] = if is_gzipped {
         owned_tar = decompress_gzip_bounded(
             raw_bytes,
             source_ref,
@@ -1385,9 +1656,16 @@ fn parse_tar_bytes(
         });
     };
 
-    let member_limit = max_decompressed_bytes.min(budget.remaining_bytes());
+    let already_charged = is_gzipped || tar_already_budgeted;
+    let member_limit = if already_charged {
+        max_decompressed_bytes
+    } else {
+        max_decompressed_bytes.min(budget.remaining_bytes())
+    };
     let (_, inner) = read_tar_member_bounded(tar_slice, meta.entry_index, member_limit)?;
-    budget.consume(inner.len(), &chosen)?;
+    if !already_charged {
+        budget.consume(inner.len(), &chosen)?;
+    }
     let parsed = parse_archive_member_bytes(
         &inner,
         &chosen,
@@ -1567,9 +1845,10 @@ fn dispatch_parsed_bytes(
     max_pdf_chars: usize,
     allow_pdftotext_fallback: Option<bool>,
     budget: &mut DecompressionBudget,
+    tar_already_budgeted: bool,
 ) -> Result<DispatchResult, ConnectorError> {
     match fmt_name {
-        "tar" => parse_tar_bytes(
+        "tar" => parse_tar_bytes_with_budget_mode(
             payload_bytes,
             reference,
             requested_archive_member,
@@ -1583,6 +1862,7 @@ fn dispatch_parsed_bytes(
             max_pdf_chars,
             allow_pdftotext_fallback,
             budget,
+            tar_already_budgeted,
         ),
         "csv" => {
             let (records, raw_text) = parse_csv_bytes_with_opts(
@@ -2846,6 +3126,7 @@ fn process_primary_bytes(
             max_pdf_chars,
             opts.allow_pdftotext_fallback,
             &mut shared_budget,
+            true,
         )?;
         let retained = if retain_payload_for_cache {
             Some(decompressed)
@@ -2869,6 +3150,7 @@ fn process_primary_bytes(
             max_pdf_chars,
             opts.allow_pdftotext_fallback,
             &mut shared_budget,
+            false,
         )?;
         (d, None, initial_fmt)
     };
@@ -3194,7 +3476,7 @@ async fn load_dataset_with_validator_inner(
                 "Dataset path does not exist: {source_ref}"
             )));
         }
-        if let Some(ref allowed_dir) = opts.allowed_local_dir {
+        let target_path = if let Some(ref allowed_dir) = opts.allowed_local_dir {
             let canon_dir = fs::canonicalize(allowed_dir).map_err(|e| {
                 ConnectorError::AccessDenied(format!(
                     "Allowed local directory {:?} could not be resolved: {e}",
@@ -3212,8 +3494,15 @@ async fn load_dataset_with_validator_inner(
                     allowed_dir
                 )));
             }
-        }
-        let meta = fs::metadata(path)?;
+            canon_target
+        } else {
+            fs::canonicalize(path).map_err(|e| {
+                ConnectorError::AccessDenied(format!(
+                    "Local dataset path {source_ref:?} could not be resolved: {e}"
+                ))
+            })?
+        };
+        let meta = fs::symlink_metadata(&target_path)?;
         if !meta.file_type().is_file() {
             return Err(ConnectorError::Parse(format!(
                 "Local dataset path is not a regular file: {source_ref}"
@@ -3225,7 +3514,7 @@ async fn load_dataset_with_validator_inner(
                 meta.len()
             )));
         }
-        let Some(bytes) = read_regular_file_bounded(path, max_download_bytes, true) else {
+        let Some(bytes) = read_regular_file_bounded(&target_path, max_download_bytes, true) else {
             return Err(ConnectorError::SizeLimitExceeded(format!(
                 "Local file {source_ref} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
             )));
@@ -3261,7 +3550,11 @@ async fn load_dataset_with_validator_inner(
                     if !processed.primary_redactions.is_empty() {
                         Some((true, true))
                     } else {
-                        let (gz_pii, gz_ok) = inspect_gzip_header_for_pii(&raw_bytes);
+                        let (gz_pii, gz_ok) = inspect_gzip_headers_with_limits(
+                            &raw_bytes,
+                            max_decompressed_bytes.min(RAW_PII_SCAN_MAX_BYTES),
+                            max_compression_ratio,
+                        );
                         if gz_pii {
                             Some((true, true))
                         } else if !gz_ok {
@@ -4807,6 +5100,478 @@ mod tests {
         assert!(
             matches!(tar_res, Err(ConnectorError::SizeLimitExceeded(_))),
             "TAR exceeding remaining budget must fail closed"
+        );
+    }
+
+    #[test]
+    fn pdf_xmp_pii_and_bounded_pdf_pii_gate_audit_f1() {
+        use lopdf::{dictionary, Object, Stream};
+
+        // 1. PII present ONLY in /Root -> /Metadata XMP stream (including entity-escaped email) is caught
+        let mut doc =
+            lopdf::Document::load_mem(&crate::formats::build_minimal_test_pdf("Clean CAG page 1"))
+                .unwrap();
+        let xmp = br#"<?xpacket begin=""?><x:xmpmeta><dc:creator>hidden&#64;example.com</dc:creator></x:xmpmeta>"#;
+        let meta_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+            xmp.to_vec(),
+        ));
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_dictionary_mut(catalog_id)
+            .unwrap()
+            .set("Metadata", Object::Reference(meta_id));
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let pre_pages = vec![PdfPage {
+            page: 1,
+            raw_text: "Clean CAG page 1".to_string(),
+        }];
+        let (has_pii, scan_ok) = inspect_raw_payload_for_pii(
+            &pdf_bytes,
+            pdf_bytes.len(),
+            "pdf",
+            None,
+            Some(&pre_pages),
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert!(has_pii, "XMP /Metadata PII must be detected");
+        assert!(scan_ok);
+
+        // 2. Bounded pdf_contains_image_or_blank_page_with_cap & extract_pdf_metadata_strings_with_cap
+        //    fail closed when a real FlateDecode /ObjStm bomb exceeds max_decompress_bytes
+        let objstm_body = format!("10 0 ({})", "A".repeat(64 * 1024));
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(objstm_body.as_bytes()).unwrap();
+        let compressed_objstm = enc.finish().unwrap();
+        let mut bomb_pdf = Vec::new();
+        bomb_pdf.extend_from_slice(b"%PDF-1.5\n");
+        let off1 = bomb_pdf.len();
+        bomb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = bomb_pdf.len();
+        bomb_pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = bomb_pdf.len();
+        bomb_pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        let off4 = bomb_pdf.len();
+        bomb_pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed_objstm.len()
+            )
+            .as_bytes(),
+        );
+        bomb_pdf.extend_from_slice(&compressed_objstm);
+        bomb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = bomb_pdf.len();
+        bomb_pdf.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        assert!(
+            !pdf_contains_image_or_blank_page_with_cap(&bomb_pdf, &pre_pages, 256 * 1024),
+            "control: same ObjStm PDF loads cleanly when cap is above decompressed size"
+        );
+        assert!(
+            pdf_contains_image_or_blank_page_with_cap(&bomb_pdf, &pre_pages, 4096),
+            "ObjStm decompression bomb exceeding cap must fail closed (true)"
+        );
+        assert!(
+            crate::formats::extract_pdf_metadata_strings_with_cap(&bomb_pdf, 4096).is_none(),
+            "extract_pdf_metadata_strings_with_cap must fail closed (None) on ObjStm bomb"
+        );
+    }
+
+    #[test]
+    fn precache_pii_gate_utf16_xlsx_rich_text_dup_zip_and_multimember_gzip_audit_f5() {
+        use flate2::Compression;
+        use zip::write::SimpleFileOptions;
+
+        let encode_utf16_le = |s: &str, with_bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if with_bom {
+                out.extend_from_slice(&[0xff, 0xfe]);
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+        let encode_utf16_be = |s: &str, with_bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if with_bom {
+                out.extend_from_slice(&[0xfe, 0xff]);
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        };
+
+        // 1. UTF-16LE (BOM + BOM-less) and UTF-16BE PII payloads caught by scan_text_bytes_for_pii
+        let xml_pii = "<core><creator>secret.user@example.com</creator></core>";
+        assert_eq!(
+            scan_text_bytes_for_pii(&encode_utf16_le(xml_pii, true), true),
+            (true, true)
+        );
+        assert_eq!(
+            scan_text_bytes_for_pii(&encode_utf16_be(xml_pii, true), true),
+            (true, true)
+        );
+        assert_eq!(
+            scan_text_bytes_for_pii(&encode_utf16_le(xml_pii, false), true),
+            (true, true)
+        );
+        // Clean BOM-less NUL-bearing payload fails closed (false, false)
+        assert_eq!(
+            scan_text_bytes_for_pii(&encode_utf16_le("Clean budget note", false), false),
+            (false, false)
+        );
+
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let wb = format!(
+            r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        );
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+        );
+        let clean_sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>Dept</t></is></c><c r="B1" t="inlineStr"><is><t>Amt</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>Health</t></is></c><c r="B2"><v>100</v></c></row>
+            </sheetData></worksheet>"#
+        );
+
+        // 2. Unreferenced rich-text <si> split across <r><t> tags in xl/sharedStrings.xml is caught
+        let orphan_sst = format!(
+            r#"<?xml version="1.0"?><sst xmlns="{ns}" count="1" uniqueCount="1"><si><r><t>alice</t></r><r><t>@example.com</t></r></si></sst>"#
+        );
+        let mut cur_rt = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_rt);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(clean_sheet.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(orphan_sst.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let rt_bytes = cur_rt.into_inner();
+        let (rt_pii, rt_ok) = inspect_raw_payload_for_pii(
+            &rt_bytes,
+            rt_bytes.len(),
+            "xlsx",
+            None,
+            None,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert!(
+            rt_pii && rt_ok,
+            "orphaned rich-text shared string PII must be caught"
+        );
+
+        // 3. Duplicate ZIP entry names (both exact duplicate via raw patch & ./-prefixed alias)
+        //    fail closed (false, false)
+        let mut cur_dup = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dup);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(clean_sheet.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            // Same-length placeholder name patched in-place to create an exact duplicate ZIP entry
+            zw.start_file("xl/sharedStrinXX.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut dup_bytes = cur_dup.into_inner();
+        let needle = b"xl/sharedStrinXX.xml";
+        let repl = b"xl/sharedStrings.xml";
+        let mut patched = 0usize;
+        for i in 0..=dup_bytes.len().saturating_sub(needle.len()) {
+            if &dup_bytes[i..i + needle.len()] == needle {
+                dup_bytes[i..i + needle.len()].copy_from_slice(repl);
+                patched += 1;
+            }
+        }
+        assert_eq!(
+            patched, 2,
+            "expected local header + central directory filename patch"
+        );
+        let (dup_pii, dup_ok) = inspect_raw_payload_for_pii(
+            &dup_bytes,
+            dup_bytes.len(),
+            "xlsx",
+            None,
+            None,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert!(
+            !dup_pii && !dup_ok,
+            "exact duplicate ZIP member names must fail closed"
+        );
+
+        let mut cur_alias = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_alias);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(clean_sheet.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.start_file("./xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let alias_bytes = cur_alias.into_inner();
+        let (alias_pii, alias_ok) = inspect_raw_payload_for_pii(
+            &alias_bytes,
+            alias_bytes.len(),
+            "xlsx",
+            None,
+            None,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert!(
+            !alias_pii && !alias_ok,
+            "normalized-duplicate ./-prefixed ZIP member names must fail closed"
+        );
+
+        // 4. Multi-member GZIP: PII in 2nd member's FNAME/FCOMMENT is caught
+        let mut multi_gz = Vec::new();
+        {
+            let mut enc1 = flate2::GzBuilder::new()
+                .filename("clean_part1.csv")
+                .write(&mut multi_gz, Compression::default());
+            enc1.write_all(b"Dept,Amount\nHealth,100\n").unwrap();
+            enc1.finish().unwrap();
+        }
+        {
+            let mut enc2 = flate2::GzBuilder::new()
+                .comment("second member uploaded by leak@example.org")
+                .write(&mut multi_gz, Compression::default());
+            enc2.write_all(b"PWD,200\n").unwrap();
+            enc2.finish().unwrap();
+        }
+        assert_eq!(
+            inspect_gzip_header_for_pii(&multi_gz),
+            (true, true),
+            "2nd gzip member FCOMMENT PII must be caught"
+        );
+
+        // 5. Trailing non-gzip bytes after valid gzip fail closed
+        let mut trailing_gz = Vec::new();
+        {
+            let mut enc = flate2::GzBuilder::new().write(&mut trailing_gz, Compression::default());
+            enc.write_all(b"Dept,Amount\nHealth,100\n").unwrap();
+            enc.finish().unwrap();
+        }
+        trailing_gz.extend_from_slice(b"unparsed trailing data");
+        assert_eq!(
+            inspect_gzip_header_for_pii(&trailing_gz),
+            (false, false),
+            "unparsed trailing bytes after gzip must fail closed"
+        );
+    }
+
+    #[test]
+    fn tar_gz_does_not_double_charge_decompression_budget_audit_f6() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut tar_raw = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_raw);
+            let mut csv_payload = String::from("Dept,Amount\n");
+            for i in 0..200 {
+                csv_payload.push_str(&format!("Department_{i:04},{}\n", 10_000 + i));
+            }
+            let data = csv_payload.into_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "data.csv", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut tgz_bytes = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut tgz_bytes, Compression::default());
+            enc.write_all(&tar_raw).unwrap();
+            enc.finish().unwrap();
+        }
+
+        // Budget is 1.2x the decompressed TAR size (>100%, <200%): double-charging would fail!
+        let max_bytes = tar_raw.len() + 1024;
+        let mut budget = DecompressionBudget::new(tgz_bytes.len(), max_bytes, 100.0);
+        let parsed = parse_tar_bytes(
+            &tgz_bytes,
+            "archive.tar.gz",
+            None,
+            false,
+            false,
+            max_bytes,
+            100.0,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+            &mut budget,
+        )
+        .expect(".tar.gz within 100% of budget must not fail due to double-charging");
+        assert_eq!(parsed.records.len(), 200);
+
+        // Truly oversized .tar.gz (>100% of budget) still fails closed
+        let mut tiny_budget =
+            DecompressionBudget::new(tgz_bytes.len(), tar_raw.len().saturating_sub(512), 100.0);
+        let err = parse_tar_bytes(
+            &tgz_bytes,
+            "oversize.tar.gz",
+            None,
+            false,
+            false,
+            tar_raw.len().saturating_sub(512),
+            100.0,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+            &mut tiny_budget,
+        );
+        assert!(
+            matches!(err, Err(ConnectorError::SizeLimitExceeded(_))),
+            "oversized .tar.gz must still fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_symlink_canonical_loading_uid_and_symlinked_cdir_audit_f8() {
+        use std::os::unix::fs::symlink;
+
+        assert!(
+            current_process_uid().is_some(),
+            "portable current_process_uid must resolve on Unix"
+        );
+
+        let allowed = tempfile::tempdir().expect("allowed dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        let real_inside = allowed.path().join("real.csv");
+        let real_outside = outside.path().join("secret.csv");
+        fs::write(&real_inside, b"Dept,Amount\nHealth,500\n").unwrap();
+        fs::write(&real_outside, b"Dept,Amount\nSecret,999\n").unwrap();
+
+        let link_inside = allowed.path().join("link_inside.csv");
+        let link_outside = allowed.path().join("link_outside.csv");
+        symlink(&real_inside, &link_inside).unwrap();
+        symlink(&real_outside, &link_outside).unwrap();
+
+        // 1. Direct read_regular_file_bounded rejects symlinks atomically (O_NOFOLLOW + lstat)
+        assert!(
+            read_regular_file_bounded(&link_inside, 1024, true).is_none(),
+            "read_regular_file_bounded must refuse symlinks"
+        );
+
+        // 2. load_dataset accepts valid symlink whose canonical target stays inside allowed_local_dir
+        let ds_ok = load_dataset(
+            link_inside.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                allowed_local_dir: Some(allowed.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("valid symlink staying inside allowed_local_dir must load cleanly");
+        assert_eq!(ds_ok.records.len(), 1);
+        assert_eq!(ds_ok.records[0].get("Dept"), Some(&json!("Health")));
+
+        // 3. load_dataset rejects symlink escaping allowed_local_dir
+        let err_esc = load_dataset(
+            link_outside.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                allowed_local_dir: Some(allowed.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("symlink escaping allowed_local_dir must be denied");
+        assert!(matches!(err_esc, ConnectorError::AccessDenied(_)));
+
+        // 4. persist_raw_cache_if_clean with has_pii=true must NEVER unlink through a symlinked cdir
+        let victim_dir = tempfile::tempdir().expect("victim dir");
+        let url = "https://example.gov.in/report.csv";
+        let url_hash = compute_sha256(url.as_bytes());
+        let victim_bin = victim_dir.path().join(format!("{url_hash}.bin"));
+        let victim_meta = victim_dir.path().join(format!("{url_hash}.meta.json"));
+        fs::write(&victim_bin, b"precious").unwrap();
+        fs::write(&victim_meta, b"{}").unwrap();
+
+        let symlink_holder = tempfile::tempdir().expect("holder");
+        let symlinked_cdir = symlink_holder.path().join("cdir_link");
+        symlink(victim_dir.path(), &symlinked_cdir).unwrap();
+
+        persist_raw_cache_if_clean(
+            url,
+            b"",
+            "text/csv",
+            "00",
+            "2026-01-01T00:00:00Z",
+            true,
+            url,
+            &symlinked_cdir,
+        );
+        assert!(
+            victim_bin.exists() && victim_meta.exists(),
+            "PII purge must NEVER traverse a symlinked cache directory to unlink target files"
         );
     }
 }

@@ -154,7 +154,8 @@ export function OnlyOneBidVisualiser({
         ? anchor.winner_cohort_total_inr_cr * 1e7
         : null
     : null;
-  const anchorPrimaryUrl = safeExternalUrl(anchor?.record_url || anchor?.source_url);
+  const anchorPrimaryUrl =
+    safeExternalUrl(anchor?.record_url) || safeExternalUrl(anchor?.source_url);
   const anchorSecondaryUrl = safeExternalUrl(anchor?.secondary_url);
 
   const cohortCards: Array<{

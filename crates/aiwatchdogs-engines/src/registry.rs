@@ -458,9 +458,11 @@ pub fn get_engine_fingerprint(
 /// Mirrors `aiwatchdogs_cli::runner::build_task_context` for rule-affecting keys so
 /// `reproduce_suite`, `get_engine_script_hash`, and live CLI `run_engine` compute identical
 /// `script_hash` values across every manifest task:
-/// 1. Starts from `payload.context` (excluding runner-stripped non-rule transport/limit keys).
-/// 2. Promotes non-null top-level `AUDIT_CONTEXT_FIELDS` from `payload.audit_context_fields`
-///    (or `payload` directly) when absent from `payload.context`.
+/// 1. Starts from `payload.context` (excluding runner-stripped non-rule transport/limit keys,
+///    while preserving normalized `as_of_date` so `resolve_as_of_date` hashes it into
+///    `combined_hash` while `canonical_rule_config` still excludes it from `config_hash`).
+/// 2. Promotes non-null top-level `AUDIT_CONTEXT_FIELDS` (and `as_of_date`) from
+///    `payload.audit_context_fields` (or `payload` directly) when absent from `payload.context`.
 /// 3. Clamps `max_rows` (`1..=50_000`) and `max_leads` (`1..=50`) identically to `runner`.
 pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value> {
     let mut ctx = Map::new();
@@ -470,6 +472,12 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
 
     if let Some(nested) = payload_obj.get("context").and_then(Value::as_object) {
         for (k, v) in nested {
+            if k == "as_of_date" {
+                if let Some(norm) = normalize_as_of_date_val(Some(v)) {
+                    ctx.insert("as_of_date".to_string(), Value::String(norm));
+                }
+                continue;
+            }
             if !STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
                 && !NON_RULE_CONTEXT_KEYS.contains(&k.as_str())
             {
@@ -482,6 +490,15 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
         .get("audit_context_fields")
         .and_then(Value::as_object)
         .unwrap_or(payload_obj);
+    if !ctx.contains_key("as_of_date") {
+        if let Some(norm) = normalize_as_of_date_val(
+            inputs
+                .get("as_of_date")
+                .or_else(|| payload_obj.get("as_of_date")),
+        ) {
+            ctx.insert("as_of_date".to_string(), Value::String(norm));
+        }
+    }
     for &key in AUDIT_CONTEXT_FIELDS {
         if STRIPPED_ENGINE_CTX_KEYS.contains(&key) || NON_RULE_CONTEXT_KEYS.contains(&key) {
             continue;
@@ -521,8 +538,13 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
     ctx
 }
 
+const MAX_FORBIDDEN_TERM_SCAN_DEPTH: usize = 32;
+
 fn scan_value_forbidden_terms(val: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
-    if depth > 16 {
+    if depth > MAX_FORBIDDEN_TERM_SCAN_DEPTH {
+        out.push(format!(
+            "{path}: nesting depth exceeds maximum ({MAX_FORBIDDEN_TERM_SCAN_DEPTH})"
+        ));
         return;
     }
     match val {
@@ -947,11 +969,15 @@ mod tests {
         assert_eq!(ctx.get("threshold_pct"), Some(&json!(15.0)));
         assert_eq!(ctx.get("max_rows"), Some(&json!(50_000)));
         assert_eq!(ctx.get("max_leads"), Some(&json!(1)));
+        assert_eq!(
+            ctx.get("as_of_date"),
+            Some(&json!("2026-12-01")),
+            "as_of_date must be preserved for script_hash parity while excluded from config_hash"
+        );
         for stripped in [
             "expected_sha256",
             "dataset_url",
             "mirror_catalog_url",
-            "as_of_date",
             "secondary_path",
         ] {
             assert!(
@@ -1022,5 +1048,93 @@ mod tests {
             "P1 citations must preserve secondary_url through registry provenance enforcement: {:?}",
             res.leads[0].citations
         );
+    }
+
+    #[test]
+    fn audit_f06_scan_value_forbidden_terms_fails_closed_above_depth_32() {
+        let base = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            ..Default::default()
+        };
+
+        // Depth 17..31 (previously silently skipped at depth > 16) MUST now catch forbidden terms!
+        let mut nested_17 = json!("Corrupt minister stole crores");
+        for _ in 0..17 {
+            nested_17 = json!([nested_17]);
+        }
+        let mut lead_17 = base.clone();
+        lead_17.anomaly_metrics.insert("deep".into(), nested_17);
+        assert!(
+            sanitize_and_lint_lead(lead_17, "M3-2026.12-v4").is_err(),
+            "depth-17 forbidden term in anomaly_metrics must fail lint"
+        );
+
+        // Depth > 32 MUST fail closed even if leaf text is benign!
+        let mut nested_35 = json!("benign leaf text");
+        for _ in 0..35 {
+            nested_35 = json!([nested_35]);
+        }
+        let mut lead_35 = base;
+        lead_35.anomaly_metrics.insert("too_deep".into(), nested_35);
+        assert!(
+            sanitize_and_lint_lead(lead_35, "M3-2026.12-v4").is_err(),
+            "depth > 32 in anomaly_metrics must fail closed"
+        );
+    }
+
+    #[test]
+    fn audit_f08_build_canonical_fingerprint_context_preserves_as_of_date_parity() {
+        let payload = json!({
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "context": {
+                "as_of_date": "28-11-2026",
+                "expected_sha256": "a".repeat(64),
+                "min_tenders": 4
+            }
+        });
+        let canon_ctx = build_canonical_fingerprint_context(&payload);
+        assert_eq!(canon_ctx.get("as_of_date"), Some(&json!("2026-11-28")));
+
+        // Simulated live CLI context (includes payload.context.as_of_date and non-rule transport keys)
+        let mut live_ctx = canon_ctx.clone();
+        live_ctx.insert("expected_sha256".into(), json!("a".repeat(64)));
+        live_ctx.insert("dataset_url".into(), json!("https://data.gov.in/x.csv"));
+        live_ctx.insert("as_of_date".into(), json!("28-11-2026"));
+
+        let canon_hash = get_engine_script_hash("M1", &canon_ctx).expect("canon hash");
+        let live_hash = get_engine_script_hash("M1", &live_ctx).expect("live hash");
+        assert_eq!(
+            canon_hash, live_hash,
+            "canonical fingerprint context and live CLI context with as_of_date must produce identical script_hash"
+        );
+
+        // Confirm as_of_date is hashed into combined_hash (changing it changes script_hash)
+        // while staying excluded from effective_config / config_hash
+        let fp = get_engine_fingerprint("M1", &canon_ctx, None).expect("fp");
+        assert_eq!(fp["as_of_date"], json!("2026-11-28"));
+        assert!(
+            fp["effective_config"].get("as_of_date").is_none(),
+            "as_of_date must remain excluded from effective_config"
+        );
+        let run_res = run_engine("M1", &[], &live_ctx).expect("run_engine");
+        assert_eq!(
+            run_res.script_hash, canon_hash,
+            "run_engine script_hash must match get_engine_script_hash(build_canonical_fingerprint_context)"
+        );
+
+        // Top-level payload.as_of_date fallback also preserved
+        let top_payload = json!({
+            "as_of_date": "2026-11-27",
+            "jurisdiction": "Union of India"
+        });
+        let top_ctx = build_canonical_fingerprint_context(&top_payload);
+        assert_eq!(top_ctx.get("as_of_date"), Some(&json!("2026-11-27")));
     }
 }
