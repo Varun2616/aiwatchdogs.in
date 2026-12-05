@@ -403,9 +403,10 @@ export function LiveSwarmPage({
     fallbackHb?: string,
   ): string | undefined => {
     const key = nodeKey(agent);
-    const snapHb =
-      (agent.instance_id ? fresherLastSeenByKey.byKey.get(key) : undefined) ??
-      fresherLastSeenByKey.byHandle.get((agent.handle || '').trim().toLowerCase());
+    // Never borrow a sibling instance's fresher heartbeat for a distinct `instance_id` row.
+    const snapHb = agent.instance_id
+      ? fresherLastSeenByKey.byKey.get(key)
+      : fresherLastSeenByKey.byHandle.get((agent.handle || '').trim().toLowerCase());
     if (!snapHb) return fallbackHb;
     if (!fallbackHb) return snapHb;
     const snapMs = Date.parse(snapHb);

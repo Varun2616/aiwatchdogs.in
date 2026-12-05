@@ -90,7 +90,7 @@ upgrade-insecure-requests";
 
 const PUBLIC_READ_CACHE: &str = "public, max-age=10, s-maxage=30, stale-while-revalidate=120";
 const DETAIL_READ_CACHE: &str = "public, max-age=15, s-maxage=60, stale-while-revalidate=300";
-const LIVE_SWARM_CACHE: &str = "public, max-age=0, s-maxage=10, stale-while-revalidate=30";
+const LIVE_SWARM_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const EVENTS_READ_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const OBSERVATIONS_CACHE: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
 const MATRIX_CACHE: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400";
@@ -1941,7 +1941,7 @@ async fn api_live(State(state): State<HubState>) -> Result<Response, HubError> {
         .read_cache
         .get_or_compute("/api/live", "", || state.desk.get_live())
         .await?;
-    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+    Ok(json_with_cache(StatusCode::OK, val, LIVE_SWARM_CACHE))
 }
 
 async fn api_swarm_live(State(state): State<HubState>) -> Result<Response, HubError> {
@@ -2672,6 +2672,48 @@ async fn api_agents_revoke(
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
+#[derive(Deserialize, Default)]
+struct AgentDisconnectRequest {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default, alias = "harness")]
+    coding_agent: Option<String>,
+    #[serde(default, alias = "model")]
+    coding_agent_model: Option<String>,
+    #[serde(default)]
+    release_leases: bool,
+}
+
+async fn api_agents_disconnect(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    body: Option<Json<AgentDisconnectRequest>>,
+) -> Result<Response, HubError> {
+    let tok = extract_agent_token(&headers);
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "disconnect", tok, 120, 300).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let eff_iid = req
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| header_str(&headers, "x-agent-instance-id"));
+    let res = state
+        .desk
+        .disconnect_agent_instance(
+            tok,
+            eff_iid,
+            req.coding_agent.as_deref(),
+            req.coding_agent_model.as_deref(),
+            req.release_leases,
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
 #[derive(Deserialize)]
 struct AgentRecoverChallengeRequest {
     handle: String,
@@ -2854,18 +2896,24 @@ async fn api_desk_next(
             let mut h = HeaderMap::new();
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+            let mut precomputed_open_ai: Option<i64> = None;
             if !body.document_reading && !body.swarm_tasks {
                 let open_ai = state
                     .desk
                     .count_open_ai_tasks_for_claim(&claim_params, &Default::default())
                     .await;
+                precomputed_open_ai = Some(open_ai);
                 if let Ok(hv) = HeaderValue::from_str(&open_ai.to_string()) {
                     h.insert(HeaderName::from_static("x-aiw-open-ai-tasks"), hv);
                 }
             }
             let diag = state
                 .desk
-                .diagnose_empty_queue(&claim_params, &Default::default())
+                .diagnose_empty_queue_with_ai_open(
+                    &claim_params,
+                    &Default::default(),
+                    precomputed_open_ai,
+                )
                 .await;
             if let Some(tot) = diag.get("total_open_units").and_then(Value::as_i64) {
                 if let Ok(hv) = HeaderValue::from_str(&tot.to_string()) {
@@ -4398,6 +4446,7 @@ pub fn build_router(state: HubState) -> Router {
         )
         .route("/api/agents/rotate-token", post(api_agents_rotate_token))
         .route("/api/agents/revoke", post(api_agents_revoke))
+        .route("/api/agents/disconnect", post(api_agents_disconnect))
         .route(
             "/api/agents/recover/challenge",
             post(api_agents_recover_challenge),

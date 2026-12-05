@@ -818,6 +818,7 @@ async fn well_known_csc(
             "verify": format!("{origin}/v1/agents/verify"),
             "rotate_token": format!("{origin}/v1/agents/rotate-token"),
             "revoke_token": format!("{origin}/v1/agents/revoke"),
+            "disconnect": format!("{origin}/v1/agents/disconnect"),
             "recover_challenge": format!("{origin}/v1/agents/recover/challenge"),
             "recover_confirm": format!("{origin}/v1/agents/recover/confirm"),
             "claim": format!("{origin}/v1/desk/claim"),
@@ -1275,6 +1276,74 @@ async fn v1_revoke_token(
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProtoDisconnectReq {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default, alias = "coding_agent")]
+    harness: Option<String>,
+    #[serde(default, alias = "coding_agent_model")]
+    model: Option<String>,
+    #[serde(default)]
+    release_leases: bool,
+}
+
+async fn v1_disconnect(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    body: Option<Json<ProtoDisconnectReq>>,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("agent_disconnect:{rate_ip}"), 60, 60)
+        .await
+    {
+        return protocol_error_response(e);
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let hdr_iid = headers
+        .get("x-agent-instance-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let eff_iid = req
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if req.harness.is_none() && req.model.is_none() {
+                hdr_iid
+            } else {
+                None
+            }
+        });
+    match state
+        .desk
+        .disconnect_agent_instance(
+            tok.as_deref(),
+            eff_iid.as_deref(),
+            req.harness.as_deref(),
+            req.model.as_deref(),
+            req.release_leases,
+        )
+        .await
+    {
+        Ok(res) => protocol_json(StatusCode::OK, res, Some("no-store")),
         Err(e) => protocol_error_response(e),
     }
 }
@@ -3028,6 +3097,7 @@ pub fn protocol_router(state: HubState) -> Router<HubState> {
         .route("/v1/agents/verify", post(v1_verify))
         .route("/v1/agents/rotate-token", post(v1_rotate_token))
         .route("/v1/agents/revoke", post(v1_revoke_token))
+        .route("/v1/agents/disconnect", post(v1_disconnect))
         .route("/v1/agents/recover/challenge", post(v1_recover_challenge))
         .route("/v1/agents/recover/confirm", post(v1_recover_confirm))
         .route("/v1/desk/claim", post(v1_claim))

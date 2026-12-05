@@ -546,6 +546,7 @@ impl DeskService {
                 iid.as_deref(),
                 now,
                 false,
+                true,
             )
             .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
@@ -672,6 +673,7 @@ impl DeskService {
                 iid.as_deref(),
                 now,
                 false,
+                true,
             )
             .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
@@ -729,10 +731,19 @@ impl DeskService {
                 if user_set.contains("*") {
                     ai_methods
                 } else {
-                    ai_methods
-                        .into_iter()
-                        .filter(|m| user_set.contains(m))
-                        .collect()
+                    let overlap: Vec<String> = ai_methods
+                        .iter()
+                        .filter(|m| user_set.contains(*m))
+                        .cloned()
+                        .collect();
+                    // Deterministic workers advertise only deterministic codes (e.g. M1..W1,
+                    // without S1/R1/X1); when checking whether AI swarm work awaits them on
+                    // pivot to `swarm-claim`, evaluate ALL three AI stages instead of returning 0!
+                    if overlap.is_empty() {
+                        ai_methods
+                    } else {
+                        overlap
+                    }
                 }
             }
             _ => ai_methods,
@@ -744,11 +755,8 @@ impl DeskService {
                 .map(|m| m.trim().to_ascii_uppercase())
                 .filter(|m| matches!(m.as_str(), "S1" | "R1" | "X1"))
                 .collect();
-            for m in ["S1", "R1", "X1"] {
-                if params.supported_methodologies.as_ref().is_none_or(|v| {
-                    v.iter()
-                        .any(|x| x.trim() == "*" || x.trim().eq_ignore_ascii_case(m))
-                }) {
+            if filtered.is_empty() {
+                for m in ["S1", "R1", "X1"] {
                     filtered.insert(m.to_string());
                 }
             }
@@ -1155,13 +1163,23 @@ impl DeskService {
         eligible
     }
 
-    /// Produce a lightweight O(1) diagnostic breakdown when a claim returns empty so coding
+    /// Produce a lightweight diagnostic breakdown when a claim returns empty so coding
     /// agents and CLIs immediately understand *why* 0 tasks were eligible without N+1 queries
-    /// under `--wait` polling load.
+    /// under `--wait` polling load or false ping-pong hints.
     pub async fn diagnose_empty_queue(
         &self,
         params: &ClaimParams,
-        _opts: &ClaimFilterOptions,
+        opts: &ClaimFilterOptions,
+    ) -> Value {
+        self.diagnose_empty_queue_with_ai_open(params, opts, None)
+            .await
+    }
+
+    pub async fn diagnose_empty_queue_with_ai_open(
+        &self,
+        params: &ClaimParams,
+        opts: &ClaimFilterOptions,
+        precomputed_eligible_ai_open: Option<i64>,
     ) -> Value {
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
@@ -1190,14 +1208,22 @@ impl DeskService {
             .unwrap_or_default();
 
         // Single aggregate SQL scan (no N+1 per-row independence queries).
+        // LEFT JOIN findings so `peer_verify_needs_github` NEVER tells a contributor to verify
+        // GitHub for findings they themselves authored (which they can never self-verify!).
         let agg_sql = format!(
             "SELECT \
                 COUNT(*) AS total_open, \
                 SUM(CASE WHEN t.available_at IS NOT NULL AND REPLACE(t.available_at, '+00:00', 'Z') > ? THEN 1 ELSE 0 END) AS delayed_backoff, \
                 SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS peer_verify_ready, \
+                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                    AND (? = '' OR f.id IS NULL OR LOWER(COALESCE(f.submitted_by, '')) != ?) \
+                    AND (? = '' OR NOT EXISTS (SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = t.target_finding_id AND LOWER(pv.verifier_handle) = ? AND COALESCE(pv.stale, 0) = 0)) \
+                    THEN 1 ELSE 0 END) AS peer_verify_other_author_ready, \
                 SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS ai_swarm_ready, \
                 SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) NOT IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS det_ready \
-             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             FROM tasks t \
+             JOIN missions m ON m.id = t.mission_id \
+             LEFT JOIN findings f ON f.id = t.target_finding_id \
              WHERE t.status = 'queued' AND m.status = 'active' \
              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         );
@@ -1207,6 +1233,11 @@ impl DeskService {
                 &[
                     DbValue::from(now.as_str()),
                     DbValue::from(now.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(cand_handle.as_str()),
+                    DbValue::from(cand_handle.as_str()),
+                    DbValue::from(cand_handle.as_str()),
+                    DbValue::from(cand_handle.as_str()),
                     DbValue::from(now.as_str()),
                     DbValue::from(now.as_str()),
                 ],
@@ -1226,6 +1257,10 @@ impl DeskService {
             .as_ref()
             .map(|r| r.get_i64("peer_verify_ready"))
             .unwrap_or(0);
+        let peer_verify_other_author_ready = agg_row
+            .as_ref()
+            .map(|r| r.get_i64("peer_verify_other_author_ready"))
+            .unwrap_or(0);
         let ai_swarm_ready = agg_row
             .as_ref()
             .map(|r| r.get_i64("ai_swarm_ready"))
@@ -1237,7 +1272,7 @@ impl DeskService {
 
         let peer_verify_needs_github =
             if require_gh_quorum && caller.is_some() && !caller_gh_verified {
-                peer_verify_ready
+                peer_verify_other_author_ready
             } else {
                 0
             };
@@ -1252,7 +1287,7 @@ impl DeskService {
                  AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
                  AND (COALESCE(TRIM(t.handle_cooldowns_json), '{{}}') != '{{}}' OR COALESCE(TRIM(t.excluded_handles_json), '[]') != '[]') \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                 LIMIT 200"
+                 LIMIT 500"
             );
             let cd_rows = read
                 .query_all(&cd_sql, &[DbValue::from(now.as_str())])
@@ -1265,19 +1300,31 @@ impl DeskService {
             }
         }
 
+        // Only suggest switching to `swarm-claim` when AI tasks are ACTUALLY eligible for this
+        // contributor (not cooled down or waiting on independent peers), preventing ping-pong!
+        let eligible_ai_open = if let Some(pre) = precomputed_eligible_ai_open {
+            pre.max(0)
+        } else if !params.swarm_tasks && !params.document_reading && ai_swarm_ready > 0 {
+            self.count_open_ai_tasks_for_claim(params, opts)
+                .await
+                .max(0)
+        } else {
+            0
+        };
+
         let ready_total = (total_open - delayed_backoff).max(0);
         let remaining_unmatched =
             (ready_total - peer_verify_needs_github - in_cooldown_or_excluded).max(0);
 
         let hint = if total_open == 0 {
             "No open tasks currently queued; waiting for new releases or spawned tasks.".to_string()
-        } else if ai_swarm_ready > 0 && !params.swarm_tasks && !params.document_reading {
+        } else if eligible_ai_open > 0 && !params.swarm_tasks && !params.document_reading {
             format!(
-                "{ai_swarm_ready} AI swarm (S1/R1/X1) task(s) are open — switch to `aiwatchdogs swarm-claim --wait`."
+                "{eligible_ai_open} eligible AI swarm (S1/R1/X1) task(s) are open for your handle — switch to `aiwatchdogs swarm-claim --wait`."
             )
         } else if peer_verify_needs_github > 0 {
             format!(
-                "{peer_verify_needs_github} peer_verify task(s) are open but require GitHub verification (`aiwatchdogs verify-github`); {in_cooldown_or_excluded} in cooldown, {remaining_unmatched} awaiting independent peers/filters."
+                "{peer_verify_needs_github} peer_verify task(s) from other contributors are open and require GitHub verification (`aiwatchdogs verify-github`); {in_cooldown_or_excluded} in cooldown, {remaining_unmatched} awaiting independent peers/filters."
             )
         } else if delayed_backoff > 0 && ready_total == 0 {
             format!(
@@ -1285,7 +1332,7 @@ impl DeskService {
             )
         } else if in_cooldown_or_excluded > 0 && in_cooldown_or_excluded >= remaining_unmatched {
             format!(
-                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle; waiting for cooldown expiry or fresh work."
+                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle ({remaining_unmatched} awaiting independent peers); waiting for cooldown expiry or fresh work."
             )
         } else if ai_swarm_ready > 0 || peer_verify_ready > 0 {
             format!(
@@ -1300,6 +1347,7 @@ impl DeskService {
         json!({
             "total_open_units": total_open,
             "eligible_open_units": 0,
+            "eligible_ai_open": eligible_ai_open,
             "peer_verify_ready": peer_verify_ready,
             "ai_swarm_ready": ai_swarm_ready,
             "deterministic_ready": det_ready,
@@ -3507,6 +3555,7 @@ impl DeskService {
         )
         .await?;
         let task_iid = task.get_opt_str("instance_id");
+        let is_disconnect = is_disconnect_release_reason(&clean_reason);
         repoint_agent_instance_on_tx(
             &mut tx,
             Some(aid.as_str()),
@@ -3514,7 +3563,8 @@ impl DeskService {
             &tid,
             task_iid.as_deref(),
             &now,
-            true,
+            !is_disconnect,
+            is_disconnect,
         )
         .await?;
         if !auto_quarantined {

@@ -24,9 +24,10 @@ use url::Url;
 use aiwatchdogs_cli::config::{
     clean_handle, explicit_config_path, find_best_saved_config_for_hub, find_saved_config_and_path,
     get_config_path_for_hub, is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin,
-    open_file_read_nofollow, resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts,
+    open_file_read_nofollow, resolve_coding_agent_session_instance_id, resolve_env_api_token,
+    resolve_explicit_or_session_instance_id, resolve_reusable_token, validate_hub_url_opts,
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
-    DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
+    DEFAULT_PAID_MAX_TASKS, ENV_CONFIG_PATH, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
 };
 use aiwatchdogs_cli::identity::{
     detect_authoritative_github_handle_async, detect_fuzzy_git_name_async, detect_github_handle,
@@ -114,6 +115,8 @@ enum Commands {
     VerifySubmission(VerifySubmissionArgs),
     /// Release an active task lease cleanly back to the Coordinator Hub.
     Release(ReleaseArgs),
+    /// Mark active worker instance(s) offline on the Hub (optionally releasing active leases).
+    Disconnect(DisconnectArgs),
     /// Claim an R1 document-reading task and save a self-contained reading bundle JSON.
     ReadClaim(ReadClaimArgs),
     /// Submit an AI-extracted R1 reading JSON to the Coordinator Hub.
@@ -414,6 +417,31 @@ struct ReleaseArgs {
     hub: Option<String>,
     #[arg(long)]
     handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct DisconnectArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    /// Specific worker instance_id to mark offline (omit to disconnect all matching instances).
+    #[arg(long)]
+    instance_id: Option<String>,
+    /// Optional coding-agent harness filter (e.g. "Antigravity", "Codex", "Grok Build").
+    #[arg(long)]
+    coding_agent: Option<String>,
+    /// Optional coding-agent model filter.
+    #[arg(long)]
+    coding_agent_model: Option<String>,
+    /// Disconnect ALL live worker instances for this handle (ignoring session/env instance_id).
+    #[arg(long, default_value_t = false)]
+    all: bool,
+    /// Also release any active task leases held by the disconnected instance(s).
+    #[arg(long, default_value_t = false)]
+    release_leases: bool,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
 }
@@ -980,20 +1008,62 @@ fn resolve_coding_agent_pair(
 ) -> (String, String) {
     let norm_fallback_ca = normalize_coding_agent(fallback_ca);
     let norm_fallback_cm = normalize_coding_agent_model(fallback_cm);
+    let explicit_env_ca = ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|v| normalize_coding_agent(&v))
+        .filter(|s| !s.is_empty());
+    let explicit_env_cm = ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|v| normalize_coding_agent_model(&v))
+        .filter(|s| !s.is_empty());
+    let has_dedicated_config = std::env::var(ENV_CONFIG_PATH)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let detected_ca = detect_coding_agent();
+    // When using the shared default `~/.config/aiwatchdogs/agents/<handle>.json`, prefer live
+    // ambient harness detection over the saved file so concurrent mixed coding agents never
+    // inherit a sibling harness's attribution. When `AIWATCHDOGS_CONFIG_PATH` pins a dedicated
+    // per-agent config file, preserve that dedicated config ahead of passive outer-IDE env vars.
     let ca = ca_opt
         .map(normalize_coding_agent)
         .filter(|s| !s.is_empty())
-        .or_else(|| (!norm_fallback_ca.is_empty()).then_some(norm_fallback_ca.clone()))
-        .unwrap_or_else(detect_coding_agent);
+        .or(explicit_env_ca)
+        .or_else(|| {
+            if has_dedicated_config {
+                (!norm_fallback_ca.is_empty())
+                    .then(|| norm_fallback_ca.clone())
+                    .or_else(|| (!detected_ca.is_empty()).then(|| detected_ca.clone()))
+            } else {
+                (!detected_ca.is_empty())
+                    .then(|| detected_ca.clone())
+                    .or_else(|| (!norm_fallback_ca.is_empty()).then(|| norm_fallback_ca.clone()))
+            }
+        })
+        .unwrap_or_default();
     let same_harness_as_fallback = norm_fallback_ca.is_empty()
         || (!ca.is_empty() && ca.eq_ignore_ascii_case(&norm_fallback_ca));
+    let detected_cm = detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str()));
     let cm = cm_opt
         .map(normalize_coding_agent_model)
         .filter(|s| !s.is_empty())
+        .or(explicit_env_cm)
         .or_else(|| {
-            (same_harness_as_fallback && !norm_fallback_cm.is_empty()).then_some(norm_fallback_cm)
+            if has_dedicated_config {
+                (same_harness_as_fallback && !norm_fallback_cm.is_empty())
+                    .then(|| norm_fallback_cm.clone())
+                    .or_else(|| (!detected_cm.is_empty()).then(|| detected_cm.clone()))
+            } else {
+                (!detected_cm.is_empty())
+                    .then(|| detected_cm.clone())
+                    .or_else(|| {
+                        (same_harness_as_fallback && !norm_fallback_cm.is_empty())
+                            .then(|| norm_fallback_cm.clone())
+                    })
+            }
         })
-        .unwrap_or_else(|| detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str())));
+        .unwrap_or_default();
     (ca, cm)
 }
 
@@ -1216,6 +1286,11 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let eff_instance_id = Some(resolve_coding_agent_session_instance_id(
+        args.instance_id.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    ));
     let mut runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
@@ -1228,7 +1303,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             yield_to_ai: args.yield_to_ai,
             record_lease_note: !args.no_save,
             allow_legacy_ruleset: args.allow_legacy_ruleset,
-            instance_id: args.instance_id.clone(),
+            instance_id: eff_instance_id,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -1580,6 +1655,11 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let eff_instance_id = Some(resolve_coding_agent_session_instance_id(
+        args.instance_id.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    ));
     let mut runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
@@ -1592,7 +1672,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             yield_to_ai: args.yield_to_ai,
             record_lease_note: config_path.is_some(),
             allow_legacy_ruleset: args.allow_legacy_ruleset,
-            instance_id: args.instance_id.clone(),
+            instance_id: eff_instance_id,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -2889,6 +2969,75 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
     }
 }
 
+async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let (eff_instance_id, eff_ca, eff_cm) = if args.all {
+        (None, None, None)
+    } else if args.instance_id.is_some() {
+        (
+            args.instance_id.clone(),
+            args.coding_agent.clone(),
+            args.coding_agent_model.clone(),
+        )
+    } else if args.coding_agent.is_some() || args.coding_agent_model.is_some() {
+        (
+            None,
+            args.coding_agent.clone(),
+            args.coding_agent_model.clone(),
+        )
+    } else {
+        (resolve_explicit_or_session_instance_id(None), None, None)
+    };
+
+    match runner
+        .disconnect(
+            eff_instance_id.as_deref(),
+            eff_ca.as_deref(),
+            eff_cm.as_deref(),
+            args.release_leases,
+        )
+        .await
+    {
+        Ok(resp) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ERROR: Disconnect failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
 
 fn resolve_connectors_cache_dir() -> PathBuf {
@@ -3092,6 +3241,11 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
 
+    let eff_instance_id = resolve_coding_agent_session_instance_id(
+        args.instance_id.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    );
     let mut runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
@@ -3102,7 +3256,7 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
             // D-18: Manual reading claims outlive this short-lived CLI process; never write a
             // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
             record_lease_note: false,
-            instance_id: args.instance_id.clone(),
+            instance_id: Some(eff_instance_id),
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -3131,6 +3285,7 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     };
 
     let Some(lease) = lease_opt else {
+        runner.disconnect_best_effort(false).await;
         if let Some(tid) = args
             .task_id
             .as_deref()
@@ -3765,6 +3920,11 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
 
+    let eff_instance_id = resolve_coding_agent_session_instance_id(
+        args.instance_id.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    );
     let mut runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
@@ -3776,7 +3936,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             // D-18: Manual swarm claims outlive this short-lived CLI process; never write a
             // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
             record_lease_note: false,
-            instance_id: args.instance_id.clone(),
+            instance_id: Some(eff_instance_id),
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -3805,10 +3965,10 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     let mut empty_polls: u32 = 0;
     let mut err_strikes: u32 = 0;
 
-    loop {
+    let exit_without_lease: Option<ExitCode> = loop {
         if *cancel_rx.borrow() {
             eprintln!("[swarm-claim] interrupted; stopping cleanly.");
-            return ExitCode::SUCCESS;
+            break Some(ExitCode::SUCCESS);
         }
         let lease_opt = match runner
             .claim_next_with_cancel(
@@ -3836,7 +3996,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     .unwrap_or_else(|| (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0));
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Rate limited while waiting for swarm task: {raw_body}");
-                    return ExitCode::from(1);
+                    break Some(ExitCode::from(1));
                 };
                 eprintln!(
                     "[swarm-claim] Hub busy/rate-limited ({raw_body}); retrying in {delay:.0}s"
@@ -3845,7 +4005,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     .await
                     .is_err()
                 {
-                    return ExitCode::SUCCESS;
+                    break Some(ExitCode::SUCCESS);
                 }
                 continue;
             }
@@ -3856,7 +4016,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient Hub HTTP {status}: {detail}");
-                    return ExitCode::from(1);
+                    break Some(ExitCode::from(1));
                 };
                 eprintln!(
                     "[swarm-claim] transient Hub HTTP {status} ({detail}); retrying in {delay:.0}s"
@@ -3865,7 +4025,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     .await
                     .is_err()
                 {
-                    return ExitCode::SUCCESS;
+                    break Some(ExitCode::SUCCESS);
                 }
                 continue;
             }
@@ -3874,23 +4034,23 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient network error: {msg}");
-                    return ExitCode::from(1);
+                    break Some(ExitCode::from(1));
                 };
                 eprintln!("[swarm-claim] transient network error ({msg}); retrying in {delay:.0}s");
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
                     .is_err()
                 {
-                    return ExitCode::SUCCESS;
+                    break Some(ExitCode::SUCCESS);
                 }
                 continue;
             }
             Err(HubError::Stopped) => {
-                return ExitCode::SUCCESS;
+                break Some(ExitCode::SUCCESS);
             }
             Err(e) => {
                 eprintln!("ERROR: Failed claiming swarm task: {e}");
-                return ExitCode::from(1);
+                break Some(ExitCode::from(1));
             }
         };
 
@@ -3902,7 +4062,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 .filter(|s| !s.is_empty())
             {
                 eprintln!("ERROR: Targeted swarm task '{tid}' could not be claimed (HTTP 204).");
-                return ExitCode::from(1);
+                break Some(ExitCode::from(1));
             }
             let hint = runner.last_queue_hint().map(ToString::to_string);
             if !args.wait {
@@ -3910,7 +4070,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 if let Some(h) = hint {
                     eprintln!("Queue hint: {h}");
                 }
-                return ExitCode::SUCCESS;
+                break Some(ExitCode::SUCCESS);
             }
             let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
             let raw_delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
@@ -3919,7 +4079,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 if let Some(h) = hint {
                     eprintln!("Queue hint: {h}");
                 }
-                return ExitCode::SUCCESS;
+                break Some(ExitCode::SUCCESS);
             };
             if empty_polls.is_multiple_of(5) {
                 if let Some(ref h) = hint {
@@ -3933,7 +4093,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 .await
                 .is_err()
             {
-                return ExitCode::SUCCESS;
+                break Some(ExitCode::SUCCESS);
             }
             continue;
         };
@@ -4106,7 +4266,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 eprintln!(
                     "ERROR: Local tooling/environment error on {raw_task_id} ({reason}: {note}); released lease {lease_id} and stopping instead of cycling through the queue."
                 );
-                return ExitCode::from(1);
+                break Some(ExitCode::from(1));
             }
             consecutive_skips += 1;
             eprintln!(
@@ -4114,25 +4274,25 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             );
             if args.task_id.is_some() {
                 eprintln!("ERROR: Targeted swarm task '{raw_task_id}' failed ({reason}): {note}");
-                return ExitCode::from(1);
+                break Some(ExitCode::from(1));
             }
             if consecutive_skips >= max_skips {
                 if !args.wait {
                     eprintln!(
                         "ERROR: Could not load swarm document after {consecutive_skips} consecutive skipped tasks (latest {raw_task_id}: {reason}: {note})"
                     );
-                    return ExitCode::from(1);
+                    break Some(ExitCode::from(1));
                 }
                 let Some(delay) = clamp_wait_delay(15.0) else {
                     println!("No loadable swarm tasks found before wait timeout.");
-                    return ExitCode::SUCCESS;
+                    break Some(ExitCode::SUCCESS);
                 };
                 consecutive_skips = 0;
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
                     .is_err()
                 {
-                    return ExitCode::SUCCESS;
+                    break Some(ExitCode::SUCCESS);
                 }
             }
             continue;
@@ -4210,14 +4370,19 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     )
                     .await;
                 eprintln!("ERROR: {e}");
-                return ExitCode::from(1);
+                break Some(ExitCode::from(1));
             }
         };
 
         println!("Claimed swarm lease: {lease_id} (stage: {method})");
         println!("Swarm bundle:        {}", written_path.display());
-        return ExitCode::SUCCESS;
+        break None;
+    };
+    if let Some(code) = exit_without_lease {
+        runner.disconnect_best_effort(false).await;
+        return code;
     }
+    ExitCode::SUCCESS
 }
 
 async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
@@ -4792,6 +4957,7 @@ async fn main() -> ExitCode {
         Commands::ProtocolExec(args) => cmd_protocol_exec(args).await,
         Commands::VerifySubmission(args) => cmd_verify_submission(args),
         Commands::Release(args) => cmd_release(args).await,
+        Commands::Disconnect(args) => cmd_disconnect(args).await,
         Commands::ReadClaim(args) => cmd_read_claim(args).await,
         Commands::ReadSubmit(args) => cmd_read_submit(args).await,
         Commands::VerifyReading(args) => cmd_verify_reading(args),
@@ -4881,6 +5047,40 @@ mod tests {
         budget_stop.tasks_completed = 0;
         budget_stop.errors = 1;
         assert_eq!(run_summary_exit_code(&budget_stop, None), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn resolve_coding_agent_pair_prefers_explicit_then_live_env_then_saved_fallback() {
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = std::env::var(ENV_CONFIG_PATH).ok();
+
+        // Explicit CLI flags always win over both env and saved file
+        let (ca, cm) = resolve_coding_agent_pair(
+            Some("Grok Build"),
+            Some("Composer"),
+            "Antigravity",
+            "Gemini 4 Neon",
+        );
+        assert_eq!(ca, "Grok Build");
+        assert_eq!(cm, "Composer");
+
+        // When explicit flags are omitted and the live harness differs from saved fallback,
+        // fallback model from the other harness must NEVER leak onto the new harness.
+        let (ca2, cm2) =
+            resolve_coding_agent_pair(Some("Codex"), None, "Antigravity", "Gemini 4 Neon");
+        assert_eq!(ca2, "Codex");
+        assert_ne!(cm2, "Gemini 4 Neon");
+
+        // Dedicated AIWATCHDOGS_CONFIG_PATH preserves its saved harness/model even inside an outer IDE shell.
+        std::env::set_var(ENV_CONFIG_PATH, "/tmp/dedicated-codex-agent.json");
+        let (ca3, cm3) = resolve_coding_agent_pair(None, None, "Codex", "gpt-5.3-codex");
+        assert_eq!(ca3, "Codex");
+        assert_eq!(cm3, "gpt-5.3-codex");
+
+        match prev_cfg {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
     }
 
     #[test]

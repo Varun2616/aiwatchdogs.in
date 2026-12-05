@@ -572,6 +572,106 @@ pub(crate) fn sanitize_instance_id(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Normalized `(coding_agent, coding_agent_model)` (or `(provider, model)` fallback) identity key
+/// used to prevent short-lived CLI invocations from multiplying into duplicate idle ghost slots
+/// while still allowing unlimited concurrent active-lease workers under the same contributor.
+pub(super) fn instance_identity_key(
+    coding_agent: &str,
+    coding_agent_model: &str,
+    provider: &str,
+    model: &str,
+) -> String {
+    let h = norm_harness(coding_agent);
+    let m = norm_model(coding_agent_model);
+    if !h.is_empty() || !m.is_empty() {
+        return format!("ca|{h}|{m}");
+    }
+    let p = provider.trim().to_ascii_lowercase();
+    let pm = model.trim().to_ascii_lowercase();
+    format!("prov|{p}|{pm}")
+}
+
+/// Return `true` when a lease release reason indicates the worker is stopping or disconnecting
+/// rather than skipping a single task and continuing its loop.
+pub(super) fn is_disconnect_release_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "interrupted"
+            | "shutdown"
+            | "stopped"
+            | "user_stopped"
+            | "disconnected"
+            | "disconnect"
+            | "cancelled"
+            | "canceled"
+            | "sigint"
+            | "sigterm"
+            | "exiting"
+            | "exit"
+    )
+}
+
+/// Mark superseded idle `agent_instances` rows for the same `(agent_id, harness, model)` offline
+/// when a newer invocation claims a task, reconnects, or heartbeats. Never touches sibling rows
+/// that currently hold a live unexpired claimed task or belong to a different harness/model.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn retire_superseded_idle_instances_on_tx(
+    tx: &mut DbTx<'_>,
+    agent_id: &str,
+    active_instance_id: &str,
+    coding_agent: &str,
+    coding_agent_model: &str,
+    provider: &str,
+    model: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    let target_key = instance_identity_key(coding_agent, coding_agent_model, provider, model);
+    if target_key == "prov||" {
+        return Ok(());
+    }
+    let siblings = tx
+        .query_all(
+            "SELECT ai.instance_id, ai.coding_agent, ai.coding_agent_model, ai.provider, ai.model, \
+             t.id AS live_task_id \
+             FROM agent_instances ai \
+             LEFT JOIN tasks t ON t.id = ai.current_task_id AND t.status = 'claimed' \
+               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+             WHERE ai.agent_id = ? AND ai.status = 'active' AND ai.instance_id != ?",
+            &[
+                DbValue::from(now),
+                DbValue::from(agent_id),
+                DbValue::from(active_instance_id),
+            ],
+        )
+        .await?;
+    for row in siblings {
+        if row.get_opt_str("live_task_id").is_some() {
+            continue;
+        }
+        let sib_key = instance_identity_key(
+            &row.get_str("coding_agent"),
+            &row.get_str("coding_agent_model"),
+            &row.get_str("provider"),
+            &row.get_str("model"),
+        );
+        if sib_key != target_key {
+            continue;
+        }
+        let sib_iid = row.get_str("instance_id");
+        if sib_iid.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "UPDATE agent_instances \
+             SET status = 'offline', current_task_id = NULL, current_lease_id = NULL \
+             WHERE instance_id = ? AND agent_id = ? AND status = 'active'",
+            &[DbValue::from(sib_iid.as_str()), DbValue::from(agent_id)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Deterministically synthesize a fallback worker `instance_id` for legacy clients that omit
 /// `instance_id`, partitioned by `(agent_id, coding_agent, coding_agent_model)` so mixed-model
 /// legacy clients under one contributor handle get distinct instance slots.
@@ -699,11 +799,23 @@ pub(super) async fn upsert_agent_instance_on_tx(
         )
         .await?;
     }
+    retire_superseded_idle_instances_on_tx(
+        tx,
+        agent_id,
+        &safe_id,
+        coding_agent,
+        coding_agent_model,
+        provider,
+        model,
+        now,
+    )
+    .await?;
     Ok(safe_id)
 }
 
 /// Clear or repoint an `agent_instances` slot after a lease completes, is released, expires,
 /// or is retired — never touching sibling worker instances belonging to the same contributor.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn repoint_agent_instance_on_tx(
     tx: &mut DbTx<'_>,
     agent_id: Option<&str>,
@@ -712,6 +824,7 @@ pub(super) async fn repoint_agent_instance_on_tx(
     task_instance_id: Option<&str>,
     now: &str,
     touch_heartbeat: bool,
+    mark_offline_if_idle: bool,
 ) -> Result<(), DbError> {
     let mut target_instances: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -770,7 +883,8 @@ pub(super) async fn repoint_agent_instance_on_tx(
                 "UPDATE agent_instances \
                  SET current_task_id = CASE WHEN current_lease_id = ? OR current_task_id = ? OR current_lease_id IS NULL THEN ? ELSE current_task_id END, \
                      current_lease_id = CASE WHEN current_lease_id = ? OR current_task_id = ? OR current_lease_id IS NULL THEN ? ELSE current_lease_id END, \
-                     status = 'active', last_heartbeat_at = ? \
+                     status = CASE WHEN status != 'revoked' THEN 'active' ELSE status END, \
+                     last_heartbeat_at = ? \
                  WHERE instance_id = ? AND agent_id = ?",
                 &[
                     DbValue::from(released_lease_id.unwrap_or("")),
@@ -782,6 +896,21 @@ pub(super) async fn repoint_agent_instance_on_tx(
                     DbValue::from(now),
                     DbValue::from(iid.as_str()),
                     DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        } else if mark_offline_if_idle && next_tid.is_none() {
+            tx.execute(
+                "UPDATE agent_instances \
+                 SET current_task_id = NULL, current_lease_id = NULL, \
+                     status = CASE WHEN status != 'revoked' THEN 'offline' ELSE status END \
+                 WHERE instance_id = ? AND agent_id = ? \
+                   AND (current_lease_id = ? OR current_task_id = ? OR current_lease_id IS NULL)",
+                &[
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(released_lease_id.unwrap_or("")),
+                    DbValue::from(released_task_id),
                 ],
             )
             .await?;

@@ -302,6 +302,14 @@ impl DeskService {
         let norm_filter = filter_handle
             .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
             .filter(|h| !h.is_empty());
+        let now_dt = parse_iso_utc(now_iso).unwrap_or_else(Utc::now);
+        let computed_idle_cutoff =
+            iso_utc(now_dt - ChronoDuration::seconds(IDLE_AGENT_WINDOW_SECONDS));
+        let idle_cutoff = if computed_idle_cutoff.as_str() > active_cutoff {
+            computed_idle_cutoff
+        } else {
+            active_cutoff.to_string()
+        };
 
         let mut slots: Vec<LiveWorkerSlot> = Vec::new();
         let mut covered_lease_ids: HashSet<String> = HashSet::new();
@@ -335,19 +343,23 @@ impl DeskService {
              LEFT JOIN tasks t ON t.id = ai.current_task_id AND t.status = 'claimed' \
                AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-             WHERE a.status != 'revoked' AND ai.status != 'revoked' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
+             WHERE a.status != 'revoked' AND ai.status = 'active' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
              ORDER BY ai.last_heartbeat_at DESC, ai.instance_id ASC"
         );
         let inst_rows = read.query_all(&inst_sql, &inst_params).await?;
         for r in inst_rows {
             let iid = r.get_str("instance_id");
+            let inst_hb = r.get_str("inst_hb");
+            let live_tid = r.get_opt_str("live_task_id");
+            if live_tid.is_none() && inst_hb < idle_cutoff {
+                continue;
+            }
             if iid.trim().is_empty() || !seen_instance_ids.insert(iid.clone()) {
                 continue;
             }
             let handle = r.get_str("handle");
             let h_low = handle.trim().to_ascii_lowercase();
             covered_handles.insert(h_low);
-            let live_tid = r.get_opt_str("live_task_id");
             if let Some(lid) = r
                 .get_opt_str("live_lease_id")
                 .filter(|s| !s.trim().is_empty())
@@ -442,8 +454,10 @@ impl DeskService {
             });
         }
 
-        // 2. Unexpired active claimed leases not already bound to a live `agent_instances` row
-        //    (e.g. legacy clients holding multiple concurrent leases without sending `instance_id`)
+        // 2. Freshly heartbeating active claimed leases not already bound to a live `agent_instances` row
+        //    (e.g. legacy clients holding multiple concurrent leases without sending `instance_id`, or
+        //    one active instance holding a second concurrent lease). Never resurrect stale/disconnected
+        //    leases or borrow `agents.last_heartbeat_at` from an unrelated sibling worker!
         let mut lease_params = vec![DbValue::from(now_iso)];
         let lease_handle_filter = if let Some(ref fh) = norm_filter {
             lease_params.push(DbValue::from(fh.as_str()));
@@ -457,13 +471,15 @@ impl DeskService {
              t.task_type AS task_type, t.methodology_code AS task_method, t.payload_json AS task_payload, \
              t.lease_started_at, t.updated_at AS task_updated_at, \
              la.coding_agent AS la_ca, la.coding_agent_model AS la_cam, \
+             ai.status AS ai_status, ai.last_heartbeat_at AS ai_hb, \
              a.id AS agent_id, a.handle, a.display_name, a.coding_agent AS ag_ca, a.coding_agent_model AS ag_cam, \
              a.provider, a.model, a.mode, a.region, \
              a.tasks_completed, a.findings_submitted, a.findings_verified, \
              a.verifications_done, a.cleared_submitted, a.compute_score, a.hourly_score, \
-             a.github_verified, a.github_verified_at, a.joined_at, a.last_heartbeat_at \
+             a.github_verified, a.github_verified_at, a.joined_at \
              FROM tasks t \
              JOIN agents a ON a.id = t.claimed_by_agent_id \
+             LEFT JOIN agent_instances ai ON ai.instance_id = t.instance_id AND ai.agent_id = t.claimed_by_agent_id \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
              WHERE t.status = 'claimed' AND a.status != 'revoked' \
                AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?){lease_handle_filter} \
@@ -475,6 +491,33 @@ impl DeskService {
             if !lid.trim().is_empty() && covered_lease_ids.contains(&lid) {
                 continue;
             }
+            let t_upd = r.get_str("task_updated_at");
+            let started = r
+                .get_opt_str("lease_started_at")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| t_upd.clone());
+            let lease_hb = if t_upd >= started {
+                t_upd
+            } else {
+                started.clone()
+            };
+            let ai_status = r.get_opt_str("ai_status");
+            let ai_hb = r.get_opt_str("ai_hb").unwrap_or_default();
+            let eff_hb = if let Some(ref st) = ai_status {
+                if st != "active" {
+                    continue;
+                }
+                let best = if lease_hb >= ai_hb { lease_hb } else { ai_hb };
+                if best.as_str() < active_cutoff {
+                    continue;
+                }
+                best
+            } else {
+                if lease_hb.as_str() < active_cutoff {
+                    continue;
+                }
+                lease_hb
+            };
             let tid = r.get_str("task_id");
             let candidate_iid = r
                 .get_opt_str("task_inst_id")
@@ -510,13 +553,6 @@ impl DeskService {
                     l
                 }
             };
-            let t_upd = r.get_str("task_updated_at");
-            let a_hb = r.get_str("last_heartbeat_at");
-            let eff_hb = if t_upd > a_hb { t_upd } else { a_hb };
-            let started = r
-                .get_opt_str("lease_started_at")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| eff_hb.clone());
             slots.push(LiveWorkerSlot {
                 instance_id: candidate_iid,
                 agent_id: r.get_str("agent_id"),
@@ -552,7 +588,8 @@ impl DeskService {
             });
         }
 
-        // 3. Pre-v33 legacy fallback: agents active within window with no `agent_instances` row or active lease
+        // 3. Pre-v33 legacy fallback: agents active within window with ZERO `agent_instances` rows
+        //    (never resurrect v33+ agents whose `agent_instances` explicitly went offline/aged out).
         let mut leg_params = vec![DbValue::from(now_iso), DbValue::from(active_cutoff)];
         let leg_handle_filter = if let Some(ref fh) = norm_filter {
             leg_params.push(DbValue::from(fh.as_str()));
@@ -567,7 +604,8 @@ impl DeskService {
              FROM agents a \
              LEFT JOIN tasks t ON t.id = a.current_task_id AND t.status = 'claimed' \
                AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
-             WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ?{leg_handle_filter} \
+             WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ? \
+               AND NOT EXISTS (SELECT 1 FROM agent_instances ai WHERE ai.agent_id = a.id){leg_handle_filter} \
              ORDER BY a.last_heartbeat_at DESC"
         );
         let leg_rows = read.query_all(&leg_sql, &leg_params).await?;
@@ -575,6 +613,11 @@ impl DeskService {
             let handle = r.get_str("handle");
             let h_low = handle.trim().to_ascii_lowercase();
             if covered_handles.contains(&h_low) {
+                continue;
+            }
+            let live_tid = r.get_opt_str("live_task_id");
+            let leg_hb = r.get_str("last_heartbeat_at");
+            if live_tid.is_none() && leg_hb < idle_cutoff {
                 continue;
             }
             let aid = r.get_str("id");
@@ -585,7 +628,6 @@ impl DeskService {
                 continue;
             }
             covered_handles.insert(h_low);
-            let live_tid = r.get_opt_str("live_task_id");
             slots.push(LiveWorkerSlot {
                 instance_id: iid,
                 agent_id: aid,
@@ -644,6 +686,67 @@ impl DeskService {
                 active_instances_for_handle: 1,
             });
         }
+
+        // Deduplicate idle (no-lease) ghost slots per `(agent_id, harness, model)`:
+        // - Preserve EVERY slot actively holding an unexpired task lease (`current_task_id.is_some()`).
+        // - If `(agent_id, harness, model)` already has >= 1 active-lease slot, drop all idle slots
+        //   for that same `(agent_id, harness, model)` (stale ghosts from prior short-lived CLI calls).
+        // - Otherwise keep at most 1 freshest idle slot per `(agent_id, harness, model)`.
+        let mut active_keys_with_lease: HashSet<(String, String)> = HashSet::new();
+        for s in &slots {
+            if s.current_task_id.is_some() {
+                active_keys_with_lease.insert((
+                    s.agent_id.to_ascii_lowercase(),
+                    instance_identity_key(
+                        &s.coding_agent,
+                        &s.coding_agent_model,
+                        &s.provider,
+                        &s.model,
+                    ),
+                ));
+            }
+        }
+        let mut best_idle_idx_by_key: HashMap<(String, String), usize> = HashMap::new();
+        for (idx, s) in slots.iter().enumerate() {
+            if s.current_task_id.is_some() {
+                continue;
+            }
+            let key = (
+                s.agent_id.to_ascii_lowercase(),
+                instance_identity_key(
+                    &s.coding_agent,
+                    &s.coding_agent_model,
+                    &s.provider,
+                    &s.model,
+                ),
+            );
+            if active_keys_with_lease.contains(&key) {
+                continue;
+            }
+            match best_idle_idx_by_key.get(&key).copied() {
+                None => {
+                    best_idle_idx_by_key.insert(key, idx);
+                }
+                Some(prev_idx) => {
+                    let prev = &slots[prev_idx];
+                    let is_fresher = s.last_heartbeat_at > prev.last_heartbeat_at
+                        || (s.last_heartbeat_at == prev.last_heartbeat_at
+                            && (s.started_at > prev.started_at
+                                || (s.started_at == prev.started_at
+                                    && s.instance_id < prev.instance_id)));
+                    if is_fresher {
+                        best_idle_idx_by_key.insert(key, idx);
+                    }
+                }
+            }
+        }
+        let kept_idle_indices: HashSet<usize> = best_idle_idx_by_key.into_values().collect();
+        let mut dedup_pos = 0usize;
+        slots.retain(|s| {
+            let keep = s.current_task_id.is_some() || kept_idle_indices.contains(&dedup_pos);
+            dedup_pos += 1;
+            keep
+        });
 
         // Cap live slots per handle (prioritizing active tasks, then freshest heartbeat) so a
         // single token spamming register with fake instance IDs cannot crowd out other contributors
@@ -2836,7 +2939,7 @@ impl DeskService {
             .map(|r| {
                 let h_key = r.get_str("handle").trim().to_ascii_lowercase();
                 let act_cnt = active_count_by_handle.get(&h_key).copied().unwrap_or(0);
-                let is_act = act_cnt > 0 || r.get_str("last_heartbeat_at") >= active_cutoff;
+                let is_act = act_cnt > 0;
                 let mut obj = Self::serialize_agent_row(r, is_act);
                 let (h_pts, h_chk) = top_hourly
                     .get(&h_key)
@@ -3734,7 +3837,7 @@ impl DeskService {
         for r in rows {
             let h_key = r.get_str("handle").trim().to_ascii_lowercase();
             let act_cnt = active_count_by_handle.get(&h_key).copied().unwrap_or(0);
-            let is_act = act_cnt > 0 || r.get_str("last_heartbeat_at") >= active_cutoff;
+            let is_act = act_cnt > 0;
             let mut obj = Self::serialize_agent_row(&r, is_act);
             let s10 = r.get_i64("score_10m").max(0);
             let s1h = r.get_i64("score_1h").max(0);
@@ -3995,7 +4098,7 @@ impl DeskService {
         let handle_slots =
             Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, Some(&norm)).await?;
         let active_agents_count = handle_slots.len() as u32;
-        let is_act = active_agents_count > 0 || row.get_str("last_heartbeat_at") >= active_cutoff;
+        let is_act = active_agents_count > 0;
         let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
         fallback_attrs.insert(
             norm.clone(),
@@ -4621,6 +4724,7 @@ impl DeskService {
             "agents_listed": agents_listed,
             "agents_truncated": agents_truncated,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            "idle_window_seconds": IDLE_AGENT_WINDOW_SECONDS,
             "agents": agents,
             "active_instances": active_instances,
             "whispers": whispers,
@@ -4843,8 +4947,7 @@ impl DeskService {
                 let h = r.get_str("handle");
                 let h_low = h.trim().to_ascii_lowercase();
                 let hb = r.get_str("last_heartbeat_at");
-                let is_working = live_working_handles.contains(&h_low)
-                    || (hb >= active_cutoff && r.get_opt_str("current_task_id").is_some());
+                let is_working = live_working_handles.contains(&h_low);
                 json!({
                     "handle": h,
                     "display_name": r.get_str("display_name"),
@@ -4901,6 +5004,7 @@ impl DeskService {
             "generated_at": now,
             "latest_event_id": latest_event_id,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            "idle_window_seconds": IDLE_AGENT_WINDOW_SECONDS,
             "working_now": working_now,
             "contributors_online": contributors_online,
             "total_contributors": total_contributors,

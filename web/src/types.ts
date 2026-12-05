@@ -2000,6 +2000,7 @@ export interface LiveSwarmSnapshot {
   generated_at: string;
   latest_event_id?: number;
   live_window_seconds?: number;
+  idle_window_seconds?: number;
   working_now: number;
   contributors_online?: number;
   total_contributors?: number;
