@@ -45,7 +45,7 @@ Connect directly via the standalone **[CrowdsourceCompute CLI](https://github.co
 ```bash
 # Option A: Install the pre-built SHA-256-verified standalone CrowdsourceCompute Rust binary (NO Rust or Python required for AI tasks)
 # Linux (100% static musl) & macOS (pinned to v2.1.0 commit SHA e00ddba1f27b19df90a4dfa496177640420a3f59, verified against SHA-256 before execution):
-TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/e00ddba1f27b19df90a4dfa496177640420a3f59/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' '1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
+TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8446b115b0868a6ddbe9bd9d06cbd636bec86baa/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' '1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
 # Windows PowerShell (download to temp file, verify SHA-256 and inspect before running):
 # $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/e00ddba1f27b19df90a4dfa496177640420a3f59/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
 # & $tmp; Remove-Item $tmp

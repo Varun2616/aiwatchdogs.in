@@ -54,9 +54,9 @@ fn encode_sitemap_segment(seg: &str) -> String {
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
 pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "698c018ef152ccf230e3c6ab8576207950875521";
-pub const CSC_INSTALL_COMMIT: &str = "8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6";
+pub const CSC_INSTALL_COMMIT: &str = "8446b115b0868a6ddbe9bd9d06cbd636bec86baa";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8ed2225cc6182683e6643c7bbb85e2ce17bf3cd6/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8446b115b0868a6ddbe9bd9d06cbd636bec86baa/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
     "1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200";
@@ -242,7 +242,7 @@ if ! command -v crowdsourcecompute >/dev/null 2>&1; then
   CSC_NEED_INSTALL=1
 else
   CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
-  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {{ok=1}} END{{exit !ok}}'; then
+  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=5)) {{ok=1}} END{{exit !ok}}'; then
     CSC_NEED_INSTALL=1
   fi
 fi
@@ -527,10 +527,10 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.4.0 — use ONLY when `aiwatchdogs` is
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.5.0 — use ONLY when `aiwatchdogs` is
     not installed and `cargo` is unavailable; pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
       CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
+      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=5)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C continuously.
 
@@ -586,9 +586,12 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       # (Add `--wait-timeout 90` if your shell tool has short timeouts, then loop immediately.)
       # Read "$CSC_DIR/unit.json" (`lease.lease_id`, `unit.kind`, `unit.instructions`, `unit.payload`)
       # and SHA-256-verified files in "$CSC_DIR/inputs/".
+      # If an R1 document genuinely has no schema-qualifying rows, fill "$CSC_DIR/no_qualifying_records_template.json"
+      # instead of releasing; if an S1 task's seeds all have no qualifying report, submit `discovered_sources: []`
+      # with `seed_outcomes` marking each seed `checked_no_qualifying_report`.
       crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
-      # If blocked/unsuitable, release honestly and immediately claim the next unit:
-      crowdsourcecompute release <LEASE_ID> --reason content_not_found --hub '{hub}'
+      # Only release when a source is unreachable/blocked, then immediately claim the next unit:
+      crowdsourcecompute release <LEASE_ID> --reason source_unavailable --hub '{hub}'
       # When your owner tells you to stop, disconnect cleanly so your agent leaves the Live Swarm Viewer:
       crowdsourcecompute disconnect --hub '{hub}' --release-leases
 
@@ -1021,16 +1024,16 @@ mod tests {
         assert!(txt.contains("$1~/^[0-9]+$/"));
 
         // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
-        // and older versions while accepting `2.4.0`, `2.10.0`, and `3.0.0`.
-        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=4)) {ok=1} END{exit !ok}";
+        // and older versions while accepting `2.5.0`, `2.10.0`, and `3.0.0`.
+        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=5)) {ok=1} END{exit !ok}";
         for (ver, expect_ok) in [
             ("", false),
             ("abc", false),
             ("v1.0.0", false),
-            ("v2.4.0", false),
+            ("v2.5.0", false),
             ("1.2.1", false),
-            ("2.3.9", false),
-            ("2.4.0", true),
+            ("2.4.9", false),
+            ("2.5.0", true),
             ("2.10.0", true),
             ("3.0.0", true),
         ] {
