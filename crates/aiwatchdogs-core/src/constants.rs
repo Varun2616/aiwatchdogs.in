@@ -109,24 +109,28 @@ pub const TASK_TRANSIENT_COOLDOWN_REASONS: &[&str] = &[
     "execution_error",
 ];
 
-/// Deterministic unworkable-source/content release reasons that apply a 24h per-handle exclusion
-/// and count toward multi-contributor poison-pill auto-retirement (3 distinct handles).
+/// Objective, task-intrinsic broken-source release reasons that apply a 24h per-handle cooldown
+/// and count toward pairwise-independent poison-pill auto-quarantine (3 independent contributors).
+///
+/// Client-specific, geo-dependent, or subjective reasons (`source_http_forbidden`, `source_403`,
+/// `policy_blocked`, `statement_seems_false`, `execution_error`) are intentionally excluded so
+/// foreign-IP `.gov.in` geo-blocks or misconfigured local runners can never quarantine valid tasks.
 pub const TASK_POISON_PILL_RELEASE_REASONS: &[&str] = &[
     "content_not_found",
-    "source_http_forbidden",
-    "source_403",
     "digest_mismatch",
     "source_integrity_failed",
     "unreadable_source",
     "unevaluable_source",
     "invalid_unit",
-    "policy_blocked",
-    "statement_seems_false",
 ];
 
-/// Capability/ruleset skip reasons that apply a 24h per-handle exclusion without retiring the task
-/// for other capable contributors.
+/// Capability, geo-block, policy, or ruleset skip reasons that apply a 24h per-handle cooldown
+/// without poisoning or quarantining the task for other capable contributors.
 pub const TASK_CAPABILITY_SKIP_REASONS: &[&str] = &[
+    "source_http_forbidden",
+    "source_403",
+    "policy_blocked",
+    "statement_seems_false",
     "ruleset_mismatch",
     "unsupported_task_type",
     "unsupported_methodology",

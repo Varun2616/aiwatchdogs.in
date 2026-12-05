@@ -3185,10 +3185,12 @@ impl DeskService {
                 )
                 .await?
             {
-                // Stage 1 (S1) only discovers a SHA-256-pinned official URL; do not block Stage 2
-                // Pass 1 (R1) on S1 attribution (Pass 2 R1-b / R1-r2, X1, and 3-of-3 peer_verify
-                // remain strictly pairwise-independent).
+                // Stage 1 (S1) only discovers a SHA-256-pinned official URL; allow Stage 2 Pass 1
+                // (`R1-a` / `slot == 1`) without S1 conflict, while keeping Pass 2 (`R1-b` / `slot == 2`
+                // / `-r2`), tie-breakers (`-r3`), Stage 3 (`X1`), and 3-of-3 `peer_verify` strictly
+                // pairwise-independent against S1 and all upstream passes.
                 if method == "R1"
+                    && super::leases::is_r1_pass1_task(&tid, &payload)
                     && up_row
                         .get_str("up_method")
                         .trim()

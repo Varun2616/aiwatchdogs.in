@@ -242,7 +242,7 @@ if ! command -v crowdsourcecompute >/dev/null 2>&1; then
   CSC_NEED_INSTALL=1
 else
   CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
-  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1>2 || ($1==2 && $2>=2) {{ok=1}} END{{exit !ok}}'; then
+  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {{ok=1}} END{{exit !ok}}'; then
     CSC_NEED_INSTALL=1
   fi
 fi
@@ -504,13 +504,13 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
       CUR_VER="$(aiwatchdogs --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1>r[1] || ($1==r[1] && $2>=r[2]) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
+      [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>r[1]+0 || ($1+0==r[1]+0 && $2+0>=r[2]+0)) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
   - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.2.0 — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
       CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. '$1>2 || ($1==2 && $2>=2) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
+      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C continuously.
 
@@ -983,5 +983,35 @@ mod tests {
         let sh = render_join_sh("https://aiwatchdogs.in");
         assert!(sh.contains("--concurrent"));
         assert!(sh.contains("CSC_BUNDLE_DIR=\"./csc-task-$$\""));
+        assert!(sh.contains("$1~/^[0-9]+$/"));
+        assert!(txt.contains("$1~/^[0-9]+$/"));
+
+        // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
+        // and older versions while accepting `2.2.0`, `2.10.0`, and `3.0.0`.
+        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=2)) {ok=1} END{exit !ok}";
+        for (ver, expect_ok) in [
+            ("", false),
+            ("abc", false),
+            ("v1.0.0", false),
+            ("v2.2.0", false),
+            ("1.2.1", false),
+            ("2.1.9", false),
+            ("2.2.0", true),
+            ("2.10.0", true),
+            ("3.0.0", true),
+        ] {
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("printf '%s\\n' '{ver}' | awk -F. '{awk_prog}'"),
+                ])
+                .status()
+                .expect("run awk semver gate");
+            assert_eq!(
+                status.success(),
+                expect_ok,
+                "awk semver check for '{ver}' must return {expect_ok}"
+            );
+        }
     }
 }

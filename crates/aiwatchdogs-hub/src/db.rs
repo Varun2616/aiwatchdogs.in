@@ -592,6 +592,7 @@ CREATE INDEX IF NOT EXISTS idx_rate_limit_updated ON rate_limit_buckets(updated_
 CREATE INDEX IF NOT EXISTS idx_rate_limit_window_start ON rate_limit_buckets(window_start);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type ON tasks(mission_id, status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_claim_queue ON tasks(status, task_type, available_at, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_claim_queue_v34 ON tasks(status, mission_id, attempt_count, available_at, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_status ON tasks(mission_slug, status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_agent_id, status);
@@ -839,38 +840,26 @@ impl Database {
         }
         // 3b. Backfill structured source_release_task_id for just-released child tasks
         backfill_source_release_task_ids(&mut tx).await?;
-        // 3c. One-time v34 queue-hygiene migration: retire zombie poison-pill tasks (>= 25 failed attempts)
-        // and clear stale permanent legacy excluded_handles_json on still-queued tasks so contributors
-        // locked out by prior transient errors are immediately unblocked.
+        // 3c. One-time v34 queue-hygiene migration: clear stale legacy excluded_handles_json ONLY on
+        // non-peer_verify queued tasks so contributors locked out by prior transient errors are unblocked
+        // while preserving permanent voided-voter exclusions on reconciled `peer_verify` tasks.
+        // Never irreversibly retires tasks during migration.
         let already_v34 = tx
             .query_opt(
                 "SELECT 1 AS ok FROM schema_migrations WHERE version >= 34 LIMIT 1",
                 &[],
             )
-            .await
-            .ok()
-            .flatten()
+            .await?
             .is_some();
         if !already_v34 {
             let now_v34 = utc_now_iso();
-            let _ = tx
-                .execute(
-                    "UPDATE tasks SET status = 'retired', \
-                     last_release_note = CASE WHEN COALESCE(TRIM(last_release_note), '') = '' \
-                       THEN '[auto-retired: poison-pill cleanup (v34)]' \
-                       ELSE '[auto-retired: poison-pill cleanup (v34)] ' || last_release_note END, \
-                     updated_at = ? \
-                     WHERE status = 'queued' AND attempt_count >= 25",
-                    &[DbValue::from(now_v34.as_str())],
-                )
-                .await;
-            let _ = tx
-                .execute(
-                    "UPDATE tasks SET excluded_handles_json = '[]', updated_at = ? \
-                     WHERE status = 'queued' AND COALESCE(TRIM(excluded_handles_json), '[]') != '[]'",
-                    &[DbValue::from(now_v34.as_str())],
-                )
-                .await;
+            tx.execute(
+                "UPDATE tasks SET excluded_handles_json = '[]', updated_at = ? \
+                 WHERE status = 'queued' AND task_type != 'peer_verify' \
+                 AND COALESCE(TRIM(excluded_handles_json), '[]') != '[]'",
+                &[DbValue::from(now_v34.as_str())],
+            )
+            .await?;
         }
         // 4. Record schema version idempotently
         tx.execute(
@@ -1522,5 +1511,72 @@ mod tests {
             .expect("agent_instances row");
         assert_eq!(inst_row.get_str("agent_id"), "agt-legacy");
         assert_eq!(inst_row.get_str("coding_agent"), "Codex");
+    }
+
+    #[tokio::test]
+    async fn v33_to_v34_migration_preserves_peer_verify_exclusions_and_never_retires_tasks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v33.db");
+        {
+            // Seed a v33 database with:
+            // 1. A queued primary task with legacy transient exclusion + high attempt_count (30)
+            // 2. A queued reconciled peer_verify task with permanent voided-voter exclusion
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 34;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v34', 'mig-test', 'Migration Test', 'desc', 'budget', 'M1', 'Union of India', 'Ministry', '2026-12-01T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, excluded_handles_json, status, attempt_count, created_at, updated_at)
+                   VALUES
+                     ('tsk-primary-high', 'mis-v34', 'mig-test', 'R1', 'ingest_parse', 'High attempts primary', 'inst', '[\"locked_user\"]', 'queued', 35, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('tsk-pv-reconciled', 'mis-v34', 'mig-test', 'M1', 'peer_verify', 'Reconciled peer verify', 'inst', '[\"voided_voter\"]', 'queued', 3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            )
+            .expect("seed v33 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v33 -> v34");
+        assert_eq!(db.schema_version().await, 34);
+
+        let read = db.read().await;
+        let prim = read
+            .query_opt(
+                "SELECT status, excluded_handles_json FROM tasks WHERE id = 'tsk-primary-high'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prim.get_str("status"),
+            "queued",
+            "v34 migration must NEVER irreversibly retire queued tasks"
+        );
+        assert_eq!(
+            prim.get_str("excluded_handles_json"),
+            "[]",
+            "v34 migration clears stale legacy excluded_handles_json on non-peer_verify tasks"
+        );
+
+        let pv = read
+            .query_opt(
+                "SELECT status, excluded_handles_json FROM tasks WHERE id = 'tsk-pv-reconciled'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pv.get_str("status"), "queued");
+        assert_eq!(
+            pv.get_str("excluded_handles_json"),
+            "[\"voided_voter\"]",
+            "v34 migration MUST preserve permanent voided-voter exclusions on peer_verify tasks"
+        );
     }
 }

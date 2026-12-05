@@ -437,15 +437,6 @@ struct ReadClaimArgs {
     out: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     render_scans: bool,
-    /// Keep polling with bounded backoff when no swarm task is immediately eligible until one arrives (Ctrl+C to stop).
-    #[arg(long, default_value_t = false)]
-    wait: bool,
-    /// Optional timeout in seconds for --wait (0 = wait indefinitely).
-    #[arg(long, default_value_t = 0)]
-    wait_timeout: u64,
-    /// Automatically release & skip R1 tasks whose remote source fails download/SHA-256 up to N times.
-    #[arg(long, default_value_t = 5)]
-    max_skip_retries: usize,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
     #[arg(long, default_value_t = false)]
@@ -3694,6 +3685,17 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
 
     let cancel_rx = spawn_signal_cancel();
     let started = std::time::Instant::now();
+    let clamp_wait_delay = |raw_delay: f64| -> Option<f64> {
+        if args.wait_timeout == 0 {
+            return Some(raw_delay);
+        }
+        let rem = (args.wait_timeout as f64) - started.elapsed().as_secs_f64();
+        if rem <= 0.05 {
+            None
+        } else {
+            Some(raw_delay.min(rem))
+        }
+    };
     let max_skips = args.max_skip_retries.max(1);
     let mut consecutive_skips: usize = 0;
     let mut empty_polls: u32 = 0;
@@ -3726,12 +3728,12 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 ..
             }) if args.wait && args.task_id.is_none() => {
                 err_strikes = err_strikes.saturating_add(1);
-                let delay = retry_after
+                let raw_delay = retry_after
                     .unwrap_or_else(|| (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0));
-                if args.wait_timeout > 0 && started.elapsed().as_secs() >= args.wait_timeout {
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Rate limited while waiting for swarm task: {raw_body}");
                     return ExitCode::from(1);
-                }
+                };
                 eprintln!(
                     "[swarm-claim] Hub busy/rate-limited ({raw_body}); retrying in {delay:.0}s"
                 );
@@ -3747,11 +3749,11 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 if args.wait && args.task_id.is_none() && status >= 500 =>
             {
                 err_strikes = err_strikes.saturating_add(1);
-                let delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
-                if args.wait_timeout > 0 && started.elapsed().as_secs() >= args.wait_timeout {
+                let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient Hub HTTP {status}: {detail}");
                     return ExitCode::from(1);
-                }
+                };
                 eprintln!(
                     "[swarm-claim] transient Hub HTTP {status} ({detail}); retrying in {delay:.0}s"
                 );
@@ -3765,11 +3767,11 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             }
             Err(HubError::Transport(msg)) if args.wait && args.task_id.is_none() => {
                 err_strikes = err_strikes.saturating_add(1);
-                let delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
-                if args.wait_timeout > 0 && started.elapsed().as_secs() >= args.wait_timeout {
+                let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
+                let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient network error: {msg}");
                     return ExitCode::from(1);
-                }
+                };
                 eprintln!("[swarm-claim] transient network error ({msg}); retrying in {delay:.0}s");
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
@@ -3806,25 +3808,15 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            if args.wait_timeout > 0 && started.elapsed().as_secs() >= args.wait_timeout {
+            let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
+            let raw_delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
+            let Some(delay) = clamp_wait_delay(raw_delay) else {
                 println!("No S1/R1/X1 swarm tasks currently queued (wait timeout reached).");
                 if let Some(h) = hint {
                     eprintln!("Queue hint: {h}");
                 }
                 return ExitCode::SUCCESS;
-            }
-            let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
-            let mut delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
-            if args.wait_timeout > 0 {
-                let rem = args
-                    .wait_timeout
-                    .saturating_sub(started.elapsed().as_secs());
-                if rem == 0 {
-                    println!("No S1/R1/X1 swarm tasks currently queued (wait timeout reached).");
-                    return ExitCode::SUCCESS;
-                }
-                delay = delay.min(rem as f64);
-            }
+            };
             if empty_polls.is_multiple_of(5) {
                 if let Some(ref h) = hint {
                     eprintln!("[swarm-claim] waiting ({delay:.0}s): {h}");
@@ -3871,7 +3863,8 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         let mut pages_meta: Option<ReadingPagesOutput> = None;
         let mut doc_sha: Option<String> = None;
         let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
-        let mut skip_err: Option<(String, String)> = None;
+        // (release_reason, safe_note, is_local_client_error)
+        let mut skip_err: Option<(String, String, bool)> = None;
 
         if method == "R1" {
             if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
@@ -3941,6 +3934,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                                 "execution_error".to_string(),
                                                                 "Scan rendering produced 0 page images."
                                                                     .to_string(),
+                                                                true,
                                                             ));
                                                         }
                                                         Err(e) => {
@@ -3949,6 +3943,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                                 format!(
                                                                     "Scan rendering failed: {e}"
                                                                 ),
+                                                                true,
                                                             ));
                                                         }
                                                     }
@@ -3959,6 +3954,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                                         format!(
                                                             "--render-scans rejected unsafe scan directory: {e}"
                                                         ),
+                                                        true,
                                                     ));
                                                 }
                                             }
@@ -3967,6 +3963,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                             skip_err = Some((
                                                 "execution_error".to_string(),
                                                 format!("Scan rendering failed: {e}"),
+                                                true,
                                             ));
                                         }
                                     }
@@ -3977,13 +3974,14 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                                 }
                             }
                             Err(msg) => {
-                                skip_err = Some(("reading_verification_failed".to_string(), msg));
+                                skip_err =
+                                    Some(("reading_verification_failed".to_string(), msg, false));
                             }
                         }
                     }
                     Err(err) => {
                         let (reason, safe_note) = AgentRunner::release_reason_for_task_error(&err);
-                        skip_err = Some((reason.to_string(), safe_note));
+                        skip_err = Some((reason.to_string(), safe_note, false));
                     }
                 }
             } else {
@@ -3991,14 +3989,21 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 skip_err = Some((
                     "unevaluable_source".to_string(),
                     "Missing R1 document URL".to_string(),
+                    false,
                 ));
             }
         }
 
-        if let Some((reason, note)) = skip_err {
+        if let Some((reason, note, is_local_error)) = skip_err {
             let _ = runner
                 .release(&lease_id, &reason, Some(&note), None, 1, 1)
                 .await;
+            if is_local_error {
+                eprintln!(
+                    "ERROR: Local tooling/environment error on {raw_task_id} ({reason}: {note}); released lease {lease_id} and stopping instead of cycling through the queue."
+                );
+                return ExitCode::from(1);
+            }
             consecutive_skips += 1;
             eprintln!(
                 "[swarm-claim] skipped {raw_task_id} ({reason}: {note}); released lease {lease_id} ({consecutive_skips}/{max_skips})"
@@ -4014,12 +4019,12 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                     );
                     return ExitCode::from(1);
                 }
-                if args.wait_timeout > 0 && started.elapsed().as_secs() >= args.wait_timeout {
+                let Some(delay) = clamp_wait_delay(15.0) else {
                     println!("No loadable swarm tasks found before wait timeout.");
                     return ExitCode::SUCCESS;
-                }
+                };
                 consecutive_skips = 0;
-                if HubClient::sleep_or_stop(15.0, Some(&cancel_rx))
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
                     .is_err()
                 {

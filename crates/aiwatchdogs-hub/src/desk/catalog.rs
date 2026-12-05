@@ -911,7 +911,7 @@ impl DeskService {
                     "SELECT \
                         COUNT(*) AS total_c, \
                         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done_c \
-                     FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status != 'retired'",
+                     FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status NOT IN ('retired', 'quarantined')",
                     &[DbValue::from(actual_mid.as_str())],
                 )
                 .await?;
