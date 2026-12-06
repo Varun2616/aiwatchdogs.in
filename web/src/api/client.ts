@@ -287,9 +287,16 @@ function asRecord(val: unknown): Record<string, unknown> {
 }
 
 function optNum(val: unknown): number | null {
-  if (val === null || val === undefined || val === '') return null;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed === '') return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 function optStr(val: unknown): string | null {
@@ -1720,27 +1727,27 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       idle_window_seconds: optNum(raw.idle_window_seconds) ?? undefined,
-      working_now: Number(raw.working_now ?? 0),
+      working_now: optNum(raw.working_now) ?? 0,
       contributors_online: optNum(raw.contributors_online) ?? undefined,
       total_contributors: optNum(raw.total_contributors) ?? undefined,
       agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
-      active_leases_count: Number(raw.active_leases_count ?? 0),
-      total_agents: Number(raw.total_agents ?? Math.max(distinctNodeHandles, activeNodes.length)),
-      total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
-      tasks_completed_total: Number(raw.tasks_completed_total ?? p.tasks_completed ?? 0),
-      tasks_last_hour: Number(raw.tasks_last_hour ?? 0),
+      active_leases_count: optNum(raw.active_leases_count) ?? 0,
+      total_agents: optNum(raw.total_agents) ?? Math.max(distinctNodeHandles, activeNodes.length),
+      total_sessions: optNum(raw.total_sessions) ?? optNum(raw.tasks_completed_total) ?? 0,
+      tasks_completed_total: optNum(raw.tasks_completed_total) ?? optNum(p.tasks_completed) ?? 0,
+      tasks_last_hour: optNum(raw.tasks_last_hour) ?? 0,
       last_activity_at: optStr(raw.last_activity_at),
       active_nodes: activeNodes,
       recent_joins: recentJoins,
       live_whispers: liveWhispers,
       progress: {
-        tasks_total: Number(p.tasks_total ?? 0),
-        tasks_completed: Number(p.tasks_completed ?? 0),
-        tasks_in_progress: Number(p.tasks_in_progress ?? 0),
+        tasks_total: optNum(p.tasks_total) ?? 0,
+        tasks_completed: optNum(p.tasks_completed) ?? 0,
+        tasks_in_progress: optNum(p.tasks_in_progress) ?? 0,
         tasks_queued: optNum(p.tasks_queued) ?? undefined,
         peer_verify_open: optNum(p.peer_verify_open) ?? undefined,
-        findings_verified: Number(p.findings_verified ?? 0),
-        findings_in_review: Number(p.findings_in_review ?? 0),
+        findings_verified: optNum(p.findings_verified) ?? 0,
+        findings_in_review: optNum(p.findings_in_review) ?? 0,
         findings_cleared: optNum(p.findings_cleared) ?? undefined,
       },
     };
@@ -2298,7 +2305,7 @@ export function mergeSseWhispersIntoSnapshot(
       instance_id: w.instance_id ?? null,
       project_slug: w.mission_slug ?? null,
       finding_id: w.finding_id != null ? String(w.finding_id) : null,
-      whisper: w.message,
+      whisper: message,
       created_at: createdAt || snapshot.generated_at,
     });
   }

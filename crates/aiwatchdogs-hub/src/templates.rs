@@ -7,6 +7,8 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::net::IpAddr;
+use std::str::FromStr;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -103,6 +105,18 @@ fn safe_path_re() -> &'static Regex {
     SAFE_PATH_RE.get_or_init(|| Regex::new(r"^(?:/[A-Za-z0-9._-]*)*$").expect("regex"))
 }
 
+/// Validate a bracketed IPv6 host literal (`[addr]`) via `IpAddr::from_str`,
+/// rejecting zone IDs (`%`) and IPv4-in-brackets.
+fn is_valid_bracketed_ipv6_host(host: &str) -> bool {
+    let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    if inner.is_empty() || inner.contains('%') {
+        return false;
+    }
+    matches!(IpAddr::from_str(inner), Ok(IpAddr::V6(_)))
+}
+
 /// Strictly validate and normalize a Hub origin URL before shell/template interpolation.
 /// Rejects shell metacharacters, credentials, whitespace, control characters, and malformed hosts.
 pub fn normalize_base_url(base_url: &str) -> String {
@@ -158,7 +172,12 @@ pub fn normalize_base_url(base_url: &str) -> String {
         return DEFAULT_PUBLIC_HUB_URL.to_string();
     };
     let host = host_raw.to_ascii_lowercase();
-    if !safe_host_re().is_match(&host) {
+    let valid_host = if host.starts_with('[') {
+        is_valid_bracketed_ipv6_host(&host)
+    } else {
+        safe_host_re().is_match(&host)
+    };
+    if !valid_host {
         return DEFAULT_PUBLIC_HUB_URL.to_string();
     }
     let path = parsed.path().trim_end_matches('/');
@@ -214,7 +233,7 @@ case "$HUB_URL" in
       *) HUB_URL_OK=1 ;;
     esac
     ;;
-  http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*)
+  http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|http://\[::1\]|http://\[::1\]:*)
     HUB_REST="${{HUB_URL#http://}}"
     HUB_AUTH="${{HUB_REST%%[/?#]*}}"
     case "$HUB_AUTH" in
@@ -888,6 +907,79 @@ mod tests {
             normalize_base_url("javascript:alert(1)"),
             DEFAULT_PUBLIC_HUB_URL
         );
+    }
+
+    #[test]
+    fn aw002_normalizes_ipv6_urls_and_join_sh_allows_ipv6_loopback() {
+        assert_eq!(
+            normalize_base_url("http://[::1]:8000/"),
+            "http://[::1]:8000"
+        );
+        assert_eq!(normalize_base_url("http://[::1]:80/"), "http://[::1]");
+        assert_eq!(
+            normalize_base_url("https://[2001:DB8::1]:443/hub/"),
+            "https://[2001:db8::1]/hub"
+        );
+        assert_eq!(
+            normalize_base_url("https://[2001:db8::1]"),
+            "https://[2001:db8::1]"
+        );
+
+        // Zone IDs, malformed brackets, IPv4-in-brackets, and shell injection must fall back.
+        assert_eq!(
+            normalize_base_url("http://[::1%eth0]:8000"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+        assert_eq!(
+            normalize_base_url("http://[::1%25eth0]:8000"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+        assert_eq!(
+            normalize_base_url("http://[::1];whoami"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+        assert_eq!(
+            normalize_base_url("http://[::1]$(whoami)"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+        assert_eq!(
+            normalize_base_url("https://[2001:db8::1]/$(id)"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+
+        let sh = render_join_sh("http://[::1]:8000/");
+        assert!(sh.contains("DEFAULT_HUB_URL='http://[::1]:8000'"));
+        assert!(sh.contains(r"http://\[::1\]|http://\[::1\]:*"));
+
+        // Verify the generated join.sh HUB_URL guard accepts IPv6 loopback and rejects unsafe inputs.
+        let guard_end = sh
+            .find("if [ \"$HUB_URL_OK\" != \"1\" ]; then")
+            .expect("HUB_URL_OK guard in join.sh");
+        let guard_snippet = format!(
+            "{}\nprintf '%s' \"$HUB_URL_OK\"\n",
+            &sh[sh.find("HUB_URL_OK=0").expect("HUB_URL_OK=0")..guard_end]
+        );
+        for (hub_env, expect_ok) in [
+            ("http://[::1]", "1"),
+            ("http://[::1]:8000", "1"),
+            ("http://[::1]:8000@evil.com", "0"),
+            ("http://[::1]evil", "0"),
+            ("http://1", "0"),
+            ("http://[2001:db8::1]", "0"),
+            ("https://[2001:db8::1]", "1"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &guard_snippet])
+                .env("HUB_URL", hub_env)
+                .output()
+                .expect("run join.sh HUB_URL guard");
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expect_ok,
+                "HUB_URL guard for '{hub_env}' must yield HUB_URL_OK={expect_ok}"
+            );
+        }
     }
 
     #[test]

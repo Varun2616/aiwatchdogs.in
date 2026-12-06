@@ -34,7 +34,7 @@ use crate::decompress::{
 use crate::formats::{
     check_xml_safe, decode_text_bytes, decode_utf16_be, decode_utf16_le, decode_utf8_sig_lossy,
     extract_html_visible_text, extract_pdf_metadata_strings, extract_pdf_pages_with_extractor,
-    infer_format_with_override, parse_csv_bytes_with_opts, parse_html_bytes,
+    has_pdf_magic, infer_format_with_override, parse_csv_bytes_with_opts, parse_html_bytes,
     parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
     parse_xlsx_bytes_with_opts, parse_xlsx_rels, parse_xlsx_shared_strings,
     parse_xlsx_workbook_sheets, read_xlsx_sheet, truncate_chars, PdfPage, DEFAULT_MAX_PARSE_ROWS,
@@ -183,26 +183,51 @@ fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
+fn fallback_private_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let scope = match current_process_uid() {
+            Some(uid) => uid.to_string(),
+            None => format!("pid-{}", std::process::id()),
+        };
+        std::env::temp_dir().join(format!("aiwatchdogs-cache-{scope}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("aiwatchdogs-cache-pid-{}", std::process::id()))
+    }
+}
+
+fn resolve_cache_dir_with_lookup(
+    explicit: Option<&Path>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
     }
-    if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
+    if let Some(env_dir) = get_env("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+    if let Some(xdg) = get_env("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("aiwatchdogs");
         }
     }
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    home.join(".cache").join("aiwatchdogs")
+    if let Some(home) = get_env("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
+        }
+    }
+    fallback_private_cache_dir()
+}
+
+fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
+    resolve_cache_dir_with_lookup(explicit, |k| std::env::var(k).ok())
 }
 
 fn cache_disabled_by_env() -> bool {
@@ -335,6 +360,16 @@ fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
 
 fn lock_cache_dir_file(cdir: &Path) -> Option<File> {
     let lock_path = cdir.join(".cache.lock");
+    let pre_meta = match fs::symlink_metadata(&lock_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return None;
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -346,6 +381,23 @@ fn lock_cache_dir_file(cdir: &Path) -> Option<File> {
         }
     }
     let file = opts.open(&lock_path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = current_process_uid()?;
+        if opened_meta.uid() != my_uid {
+            return None;
+        }
+        if let Some(ref pre) = pre_meta {
+            if opened_meta.dev() != pre.dev() || opened_meta.ino() != pre.ino() {
+                return None;
+            }
+        }
+    }
     file.lock_exclusive().ok()?;
     Some(file)
 }
@@ -542,7 +594,9 @@ pub(crate) fn read_validated_disk_cache(
     if !ensure_private_cache_dir(cdir, false) {
         return Ok(None);
     }
-    let _file_lock = lock_cache_dir_file(cdir);
+    let Some(_file_lock) = lock_cache_dir_file(cdir) else {
+        return Ok(None);
+    };
     let data_cache = cdir.join(format!("{url_hash}.bin"));
     let meta_cache = cdir.join(format!("{url_hash}.meta.json"));
     if !data_cache.exists() || !meta_cache.exists() {
@@ -664,16 +718,19 @@ pub(crate) fn persist_raw_cache_if_clean(
 
     if has_pii {
         if ensure_private_cache_dir(cdir, false) {
-            let _file_lock = lock_cache_dir_file(cdir);
-            unlink_quiet(&data_cache);
-            unlink_quiet(&meta_cache);
+            if let Some(_file_lock) = lock_cache_dir_file(cdir) {
+                unlink_quiet(&data_cache);
+                unlink_quiet(&meta_cache);
+            }
         }
         return;
     }
     if raw_bytes.is_empty() || !ensure_private_cache_dir(cdir, true) {
         return;
     }
-    let _file_lock = lock_cache_dir_file(cdir);
+    let Some(_file_lock) = lock_cache_dir_file(cdir) else {
+        return;
+    };
     if atomic_write_private(&data_cache, raw_bytes, &format!("{url_hash}_"), cdir).is_err() {
         return;
     }
@@ -916,7 +973,7 @@ fn inspect_archive_member_for_pii(
         // Nested archives are treated as unscanned -> refuse raw caching.
         return (false, false);
     }
-    if low.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
+    if low.ends_with(".pdf") || has_pdf_magic(inner) {
         let Some(meta_strings) = extract_pdf_metadata_strings(inner) else {
             return (false, false);
         };
@@ -1459,9 +1516,7 @@ fn parse_archive_member_bytes(
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<ParsedArchiveMember, ConnectorError> {
     let lower_m = member_name.to_ascii_lowercase();
-    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf")
-        || inner.starts_with(b"%PDF-")
-    {
+    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf") || has_pdf_magic(inner) {
         let (r, p, _) = parse_pdf_bytes(
             inner,
             source_ref,
@@ -3473,13 +3528,26 @@ async fn load_dataset_with_validator_inner(
                 max_download_bytes,
             )? {
                 cached_hit = Some(hit);
-            } else if let Some(hit) = read_validated_disk_cache(
-                source_ref,
-                resolved_expected_sha.as_deref(),
-                max_download_bytes,
-                &cdir,
-            )? {
-                cached_hit = Some(hit);
+            } else {
+                let source_owned = source_ref.to_string();
+                let exp_sha_owned = resolved_expected_sha.clone();
+                let cdir_owned = cdir.clone();
+                if let Some(hit) = tokio::task::spawn_blocking(move || {
+                    read_validated_disk_cache(
+                        &source_owned,
+                        exp_sha_owned.as_deref(),
+                        max_download_bytes,
+                        &cdir_owned,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    ConnectorError::Parse(format!(
+                        "Disk cache read task panicked or cancelled: {e}"
+                    ))
+                })?? {
+                    cached_hit = Some(hit);
+                }
             }
         }
 
@@ -3531,55 +3599,63 @@ async fn load_dataset_with_validator_inner(
                 "Local file loading is disabled in unattended mode (allow_local_files=false): {source_ref:?}."
             )));
         }
-        let path = Path::new(source_ref);
-        if !path.exists() {
-            return Err(ConnectorError::NotFound(format!(
-                "Dataset path does not exist: {source_ref}"
-            )));
-        }
-        let target_path = if let Some(ref allowed_dir) = opts.allowed_local_dir {
-            let canon_dir = fs::canonicalize(allowed_dir).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Allowed local directory {:?} could not be resolved: {e}",
-                    allowed_dir
-                ))
-            })?;
-            let canon_target = fs::canonicalize(path).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} could not be resolved: {e}"
-                ))
-            })?;
-            if !canon_target.starts_with(&canon_dir) {
-                return Err(ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} escapes allowed directory {:?}.",
-                    allowed_dir
+        let source_owned = source_ref.to_string();
+        let allowed_dir_owned = opts.allowed_local_dir.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ConnectorError> {
+            let path = Path::new(&source_owned);
+            if !path.exists() {
+                return Err(ConnectorError::NotFound(format!(
+                    "Dataset path does not exist: {source_owned}"
                 )));
             }
-            canon_target
-        } else {
-            fs::canonicalize(path).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} could not be resolved: {e}"
+            let target_path = if let Some(ref allowed_dir) = allowed_dir_owned {
+                let canon_dir = fs::canonicalize(allowed_dir).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Allowed local directory {:?} could not be resolved: {e}",
+                        allowed_dir
+                    ))
+                })?;
+                let canon_target = fs::canonicalize(path).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} could not be resolved: {e}"
+                    ))
+                })?;
+                if !canon_target.starts_with(&canon_dir) {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} escapes allowed directory {:?}.",
+                        allowed_dir
+                    )));
+                }
+                canon_target
+            } else {
+                fs::canonicalize(path).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} could not be resolved: {e}"
+                    ))
+                })?
+            };
+            let meta = fs::symlink_metadata(&target_path)?;
+            if !meta.file_type().is_file() {
+                return Err(ConnectorError::Parse(format!(
+                    "Local dataset path is not a regular file: {source_owned}"
+                )));
+            }
+            if meta.len() > max_download_bytes as u64 {
+                return Err(ConnectorError::SizeLimitExceeded(format!(
+                    "Local file {source_owned} size {} bytes exceeds limit of {max_download_bytes} bytes.",
+                    meta.len()
+                )));
+            }
+            read_regular_file_bounded(&target_path, max_download_bytes, true).ok_or_else(|| {
+                ConnectorError::SizeLimitExceeded(format!(
+                    "Local file {source_owned} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
                 ))
-            })?
-        };
-        let meta = fs::symlink_metadata(&target_path)?;
-        if !meta.file_type().is_file() {
-            return Err(ConnectorError::Parse(format!(
-                "Local dataset path is not a regular file: {source_ref}"
-            )));
-        }
-        if meta.len() > max_download_bytes as u64 {
-            return Err(ConnectorError::SizeLimitExceeded(format!(
-                "Local file {source_ref} size {} bytes exceeds limit of {max_download_bytes} bytes.",
-                meta.len()
-            )));
-        }
-        let Some(bytes) = read_regular_file_bounded(&target_path, max_download_bytes, true) else {
-            return Err(ConnectorError::SizeLimitExceeded(format!(
-                "Local file {source_ref} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
-            )));
-        };
+            })
+        })
+        .await
+        .map_err(|e| {
+            ConnectorError::Parse(format!("Local dataset read task panicked or cancelled: {e}"))
+        })??;
         raw_bytes = bytes;
         content_type = String::new();
         fetched_at = utc_now_iso();
@@ -3657,36 +3733,61 @@ async fn load_dataset_with_validator_inner(
     if let Some((raw_has_pii, scan_complete)) = cache_pii_gate {
         if raw_has_pii || !scan_complete {
             evict_pinned_mem_cache(source_ref, None);
-            persist_raw_cache_if_clean(
-                source_ref,
-                &raw_bytes,
-                &content_type,
-                &processed.sha256,
-                &fetched_at,
-                true,
-                &final_url,
-                &cdir,
-            );
+            let source_owned = source_ref.to_string();
+            let content_type_owned = content_type.clone();
+            let sha_owned = processed.sha256.clone();
+            let fetched_at_owned = fetched_at.clone();
+            let final_url_owned = final_url.clone();
+            let cdir_owned = cdir.clone();
+            tokio::task::spawn_blocking(move || {
+                persist_raw_cache_if_clean(
+                    &source_owned,
+                    &[],
+                    &content_type_owned,
+                    &sha_owned,
+                    &fetched_at_owned,
+                    true,
+                    &final_url_owned,
+                    &cdir_owned,
+                );
+            })
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Disk cache purge task panicked or cancelled: {e}"))
+            })?;
         } else if !from_cache {
-            store_pinned_mem_cache(
-                source_ref,
-                processed.resolved_expected_sha.as_deref(),
-                &raw_bytes,
-                &content_type,
-                &fetched_at,
-                false,
-                &final_url,
-            );
-            persist_raw_cache_if_clean(
-                source_ref,
-                &raw_bytes,
-                &content_type,
-                &processed.sha256,
-                &fetched_at,
-                false,
-                &final_url,
-                &cdir,
-            );
+            let source_owned = source_ref.to_string();
+            let expected_sha_owned = processed.resolved_expected_sha.clone();
+            let content_type_owned = content_type.clone();
+            let sha_owned = processed.sha256.clone();
+            let fetched_at_owned = fetched_at.clone();
+            let final_url_owned = final_url.clone();
+            let cdir_owned = cdir.clone();
+            tokio::task::spawn_blocking(move || {
+                store_pinned_mem_cache(
+                    &source_owned,
+                    expected_sha_owned.as_deref(),
+                    &raw_bytes,
+                    &content_type_owned,
+                    &fetched_at_owned,
+                    false,
+                    &final_url_owned,
+                );
+                persist_raw_cache_if_clean(
+                    &source_owned,
+                    &raw_bytes,
+                    &content_type_owned,
+                    &sha_owned,
+                    &fetched_at_owned,
+                    false,
+                    &final_url_owned,
+                    &cdir_owned,
+                );
+            })
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Disk cache write task panicked or cancelled: {e}"))
+            })?;
         }
     }
 
@@ -5694,5 +5795,96 @@ mod tests {
             cci.official_publisher.as_deref(),
             Some("Competition Commission of India (CCI)")
         );
+    }
+
+    #[test]
+    fn resolve_cache_dir_and_lock_file_fail_closed_aw010() {
+        // 1. Empty or unset HOME must fall back to UID-scoped temp directory (never relative `.cache` or `/tmp/.cache`)
+        let expected_fallback = fallback_private_cache_dir();
+        #[cfg(unix)]
+        if let Some(uid) = current_process_uid() {
+            assert_eq!(
+                expected_fallback,
+                std::env::temp_dir().join(format!("aiwatchdogs-cache-{uid}"))
+            );
+        }
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some(String::new()),
+                _ => None,
+            }),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some("   ".to_string()),
+                _ => None,
+            }),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |_| None),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some("/home/tester".to_string()),
+                _ => None,
+            }),
+            PathBuf::from("/home/tester")
+                .join(".cache")
+                .join("aiwatchdogs")
+        );
+
+        // 2. Non-regular .cache.lock (directory or symlink) must fail closed on read & write
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cdir_dirlock = tmp.path().join("dir_lock_cache");
+        fs::create_dir_all(cdir_dirlock.join(".cache.lock")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cdir_dirlock, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(lock_cache_dir_file(&cdir_dirlock).is_none());
+
+        let body = b"k,v\n1,2\n";
+        let sha = compute_sha256(body);
+        let url = "https://portal.gov.in/lock-fail-closed.csv";
+        let now = utc_now_iso();
+        persist_raw_cache_if_clean(url, body, "text/csv", &sha, &now, false, url, &cdir_dirlock);
+        let url_hash = compute_sha256(url.as_bytes());
+        assert!(
+            !cdir_dirlock.join(format!("{url_hash}.bin")).exists(),
+            "persist must fail closed when .cache.lock is not a regular file"
+        );
+        assert!(
+            read_validated_disk_cache(url, Some(&sha), 10_000, &cdir_dirlock)
+                .unwrap()
+                .is_none(),
+            "read must fail closed when .cache.lock cannot be locked"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let cdir_symlock = tmp.path().join("sym_lock_cache");
+            fs::create_dir_all(&cdir_symlock).unwrap();
+            fs::set_permissions(&cdir_symlock, fs::Permissions::from_mode(0o700)).unwrap();
+            let decoy = tmp.path().join("decoy.txt");
+            fs::write(&decoy, b"decoy").unwrap();
+            symlink(&decoy, cdir_symlock.join(".cache.lock")).unwrap();
+            assert!(lock_cache_dir_file(&cdir_symlock).is_none());
+            persist_raw_cache_if_clean(
+                url,
+                body,
+                "text/csv",
+                &sha,
+                &now,
+                false,
+                url,
+                &cdir_symlock,
+            );
+            assert!(!cdir_symlock.join(format!("{url_hash}.bin")).exists());
+        }
     }
 }

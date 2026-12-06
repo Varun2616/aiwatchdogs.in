@@ -782,7 +782,7 @@ fn detect_unix_effective_uid_from_id_cmd() -> Option<u32> {
 /// Determine the current process's effective Unix UID portably across Linux, macOS, BSD,
 /// and containers without `/proc` mounted (without `unsafe` code).
 #[cfg(unix)]
-pub(crate) fn current_process_uid() -> Option<u32> {
+pub fn current_process_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_UID.get() {
@@ -809,8 +809,14 @@ pub(crate) fn require_current_process_uid() -> Result<u32, ConfigError> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn current_process_uid() -> Option<u32> {
+pub fn current_process_uid() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TEMP_ROOT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Private per-user temp credential directory used when `~/.config` is read-only (e.g. sandboxes).
@@ -819,7 +825,13 @@ pub fn fallback_temp_agents_dir() -> PathBuf {
         Some(uid) => uid.to_string(),
         None => format!("pid-{}", std::process::id()),
     };
-    env::temp_dir()
+    #[cfg(test)]
+    let base_tmp = TEST_TEMP_ROOT_OVERRIDE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(env::temp_dir);
+    #[cfg(not(test))]
+    let base_tmp = env::temp_dir();
+    base_tmp
         .join(format!("aiwatchdogs-{suffix}"))
         .join(AGENTS_DIRNAME)
 }
@@ -3635,6 +3647,26 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    struct TestTempRootGuard {
+        prev: Option<PathBuf>,
+    }
+
+    impl TestTempRootGuard {
+        fn set(path: &Path) -> Self {
+            let prev =
+                TEST_TEMP_ROOT_OVERRIDE.with(|cell| cell.borrow_mut().replace(path.to_path_buf()));
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestTempRootGuard {
+        fn drop(&mut self) {
+            TEST_TEMP_ROOT_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
     #[test]
     fn debug_redacts_api_token_and_mask_token_short_values() {
         assert_eq!(mask_token(""), "(not registered)");
@@ -4074,6 +4106,9 @@ mod tests {
             return; // root bypasses 0500 mode bits
         }
         let tmp = TempDir::new().expect("tmp");
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let ro_dir = tmp.path().join("ro_agents");
         fs::create_dir_all(&ro_dir).expect("mkdir");
         let cfg_file = ro_dir.join("alice.json");
@@ -4229,6 +4264,9 @@ mod tests {
         let xdg = tmp.path().join("xdg");
         let xdg_str = xdg.to_string_lossy().to_string();
         let home_str = tmp.path().to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let hub = "https://aiwatchdogs.in";
 
         let _guard = crate::test_env::EnvGuard::set(&[
@@ -4454,6 +4492,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("HOME", Some(&home_str)),
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
@@ -4525,6 +4566,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
 
         // Save alice with stale disk token
         {
@@ -4670,6 +4714,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("HOME", Some(&home_str)),
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
@@ -4713,6 +4760,9 @@ mod tests {
         let xdg = tmp.path().join("xdg");
         let xdg_str = xdg.to_string_lossy().to_string();
         let home_str = tmp.path().to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
             ("HOME", Some(&home_str)),

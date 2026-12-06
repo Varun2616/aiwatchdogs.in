@@ -505,7 +505,10 @@ fn is_allowed_cors_origin_with_hosts(
     let Some(host_raw) = parsed.host_str() else {
         return false;
     };
-    let host = host_raw.to_ascii_lowercase();
+    let host = host_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if !matches!(scheme, "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -538,8 +541,10 @@ fn is_allowed_cors_origin_with_hosts(
             cleaned,
             "http://localhost:5173"
                 | "http://127.0.0.1:5173"
+                | "http://[::1]:5173"
                 | "http://localhost:8000"
                 | "http://127.0.0.1:8000"
+                | "http://[::1]:8000"
         )
     {
         return true;
@@ -1344,7 +1349,11 @@ async fn build_sse_response(
             err
         })?;
 
-    let eff_keepalive = q.keepalive.map(|v| v.clamp(5.0, 60.0)).unwrap_or(15.0);
+    let eff_keepalive = q
+        .keepalive
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(5.0, 60.0))
+        .unwrap_or(15.0);
     let max_allowed_dur = if is_vercel {
         45.0
     } else if authenticated {
@@ -1361,6 +1370,7 @@ async fn build_sse_response(
     };
     let eff_max_dur = q
         .max_duration
+        .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.5, max_allowed_dur))
         .unwrap_or(default_dur);
     let eff_max_events = q.max_events.map(|n| n.clamp(1, 500));
@@ -5688,5 +5698,63 @@ mod tests {
             sentinel_hit.get("sentinel_miss").is_none(),
             "/api/missions/{{slug}}/matrix must be cached in ReadCache"
         );
+
+        // AW-003: non-finite keepalive / max_duration query params must not panic SSE handler
+        let (st_nan, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/v1/events/stream?keepalive=NaN&max_duration=NaN&max_events=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_nan, StatusCode::OK);
+
+        let (st_inf, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/api/stream?keepalive=inf&max_duration=inf&max_events=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_inf, StatusCode::OK);
+    }
+
+    #[test]
+    fn aw_002_cors_allows_ipv6_loopback_in_non_prod_only() {
+        let empty = std::collections::HashSet::new();
+        assert!(is_allowed_cors_origin_with_hosts(
+            "http://[::1]:5173",
+            false,
+            &empty,
+            &empty,
+            None,
+            "",
+        ));
+        assert!(is_allowed_cors_origin_with_hosts(
+            "http://[::1]:8000",
+            false,
+            &empty,
+            &empty,
+            None,
+            "",
+        ));
+        assert!(is_allowed_cors_origin_with_hosts(
+            "http://[::1]:3000",
+            false,
+            &empty,
+            &empty,
+            None,
+            "http://[::1]:3000",
+        ));
+        assert!(!is_allowed_cors_origin_with_hosts(
+            "http://[::1]:5173",
+            true,
+            &empty,
+            &empty,
+            None,
+            "http://[::1]:5173",
+        ));
     }
 }

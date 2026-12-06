@@ -22,9 +22,10 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, explicit_config_path, find_best_saved_config_for_hub, find_saved_config_and_path,
-    get_config_path_for_hub, is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin,
-    open_file_read_nofollow, resolve_coding_agent_session_instance_id, resolve_env_api_token,
+    clean_handle, current_process_uid, ensure_private_dir, explicit_config_path,
+    find_best_saved_config_for_hub, find_saved_config_and_path, get_config_path_for_hub,
+    is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    resolve_coding_agent_session_instance_id, resolve_env_api_token,
     resolve_explicit_or_session_instance_id, resolve_reusable_token, validate_hub_url_opts,
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
     DEFAULT_PAID_MAX_TASKS, ENV_CONFIG_PATH, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
@@ -2650,11 +2651,15 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
 }
 
 fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
-    for (line_idx, line) in text.lines().enumerate() {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut saw_first_non_empty = false;
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let is_first_non_empty = !saw_first_non_empty;
+        saw_first_non_empty = true;
         let first_col = trimmed
             .split(',')
             .next()
@@ -2662,7 +2667,7 @@ fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
             .trim()
             .trim_matches('"')
             .to_ascii_lowercase();
-        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
+        if is_first_non_empty && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
             continue;
         }
         if !first_col.is_empty() {
@@ -2788,13 +2793,11 @@ fn resolve_w1_expected_domains(
         if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || meta.len() > MAX_PROTOCOL_UNIT_BYTES as u64 {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&file_canon) {
+        if let Ok(bytes) = read_bounded_regular_file_nofollow(
+            &candidate,
+            MAX_PROTOCOL_UNIT_BYTES,
+            "W1 domain batch CSV",
+        ) {
             raw_bytes = Some(bytes);
             break;
         }
@@ -3228,6 +3231,10 @@ async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
 const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
 
 fn resolve_connectors_cache_dir() -> PathBuf {
+    resolve_connectors_cache_dir_in(&std::env::temp_dir())
+}
+
+fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
@@ -3240,10 +3247,69 @@ fn resolve_connectors_cache_dir() -> PathBuf {
             return PathBuf::from(trimmed).join("aiwatchdogs");
         }
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".cache")
-        .join("aiwatchdogs")
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(home) = dirs::home_dir().filter(|p| !p.as_os_str().is_empty()) {
+        return home.join(".cache").join("aiwatchdogs");
+    }
+    let suffix = match current_process_uid() {
+        Some(uid) => uid.to_string(),
+        None => format!("pid-{}", std::process::id()),
+    };
+    let candidate = temp_base.join(format!("aiwatchdogs-cache-{suffix}"));
+    if ensure_private_dir(&candidate, true).is_ok() {
+        return candidate;
+    }
+    let pid_fallback = temp_base.join(format!("aiwatchdogs-cache-pid-{}", std::process::id()));
+    let _ = ensure_private_dir(&pid_fallback, true);
+    pid_fallback
+}
+
+fn is_owned_non_symlink_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = current_process_uid() else {
+            return false;
+        };
+        if meta.uid() != uid {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_pdf_bytes(bytes: &[u8]) -> bool {
+    let without_bom = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    without_bom.trim_ascii_start().starts_with(b"%PDF-")
+}
+
+fn maybe_decompress_pdf_gzip(bytes: Vec<u8>, source_ref: &str) -> Vec<u8> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(decompressed) = aiwatchdogs_connectors::decompress_gzip_bounded(
+            &bytes,
+            source_ref,
+            MAX_SCAN_PDF_BYTES,
+            aiwatchdogs_connectors::DEFAULT_MAX_COMPRESSION_RATIO,
+            None,
+        ) {
+            if looks_like_pdf_bytes(&decompressed) {
+                return decompressed;
+            }
+        }
+    }
+    bytes
 }
 
 fn read_bounded_regular_file_nofollow(
@@ -3303,57 +3369,89 @@ async fn load_pdf_bytes_for_scan_render(
     let eff_url = retrieval_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(target_ref);
+        .unwrap_or(target_ref)
+        .to_string();
+    let target_ref_owned = target_ref.to_string();
 
     // CL-20: Reuse the SHA-256-verified cached PDF written by `load_dataset` when available
     // instead of issuing a second redundant HTTP GET.
-    if is_http_url(eff_url) && exp.len() == 64 {
-        let cdir = resolve_connectors_cache_dir();
-        for cand_url in [Some(eff_url), Some(target_ref)].into_iter().flatten() {
-            if !is_http_url(cand_url) {
-                continue;
-            }
-            let url_hash = compute_sha256(cand_url.as_bytes());
-            let cached_bin = cdir.join(format!("{url_hash}.bin"));
-            if let Ok(cached_bytes) =
-                read_bounded_regular_file_nofollow(&cached_bin, MAX_SCAN_PDF_BYTES, "cached PDF")
-            {
-                if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp {
-                    return Ok(cached_bytes);
+    if is_http_url(&eff_url) && exp.len() == 64 {
+        let candidate_urls: Vec<String> = [eff_url.clone(), target_ref_owned]
+            .into_iter()
+            .filter(|u| is_http_url(u))
+            .collect();
+        if !candidate_urls.is_empty() {
+            let exp_clone = exp.clone();
+            let eff_url_clone = eff_url.clone();
+            let cached_opt = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+                let cdir = resolve_connectors_cache_dir();
+                if !is_owned_non_symlink_dir(&cdir) {
+                    return None;
                 }
+                for cand_url in candidate_urls {
+                    let url_hash = compute_sha256(cand_url.as_bytes());
+                    let cached_bin = cdir.join(format!("{url_hash}.bin"));
+                    if let Ok(cached_bytes) = read_bounded_regular_file_nofollow(
+                        &cached_bin,
+                        MAX_SCAN_PDF_BYTES,
+                        "cached PDF",
+                    ) {
+                        if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp_clone {
+                            return Some(maybe_decompress_pdf_gzip(cached_bytes, &eff_url_clone));
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .map_err(|e| format!("Scan render cache task failed: {e}"))?;
+            if let Some(cached_bytes) = cached_opt {
+                return Ok(cached_bytes);
             }
         }
     }
 
-    let bytes = if is_http_url(eff_url) {
+    let fetched_bytes = if is_http_url(&eff_url) {
         let opts = FetchOptions {
             allow_private: allow_local_files,
             require_https: !allow_local_files,
             ..FetchOptions::default()
         };
-        let fetched = fetch_url(eff_url, &opts)
+        let fetched = fetch_url(&eff_url, &opts)
             .await
             .map_err(|e| format!("Could not fetch remote PDF for scan rendering: {e}"))?;
-        fetched.bytes
+        Some(fetched.bytes)
     } else {
         if !allow_local_files {
             return Err("Local PDF scan rendering requires --allow-local-files.".to_string());
         }
-        read_bounded_regular_file_nofollow(Path::new(eff_url), MAX_SCAN_PDF_BYTES, "local PDF")?
+        None
     };
 
-    if bytes.is_empty() {
-        return Err("Fetched PDF for scan rendering is empty.".to_string());
-    }
-    if exp.len() == 64 {
-        let actual = compute_sha256(&bytes);
-        if actual != exp {
-            return Err(format!(
-                "PDF SHA-256 mismatch during scan rendering (expected {exp}, got {actual})."
-            ));
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let bytes = match fetched_bytes {
+            Some(b) => b,
+            None => read_bounded_regular_file_nofollow(
+                Path::new(&eff_url),
+                MAX_SCAN_PDF_BYTES,
+                "local PDF",
+            )?,
+        };
+        if bytes.is_empty() {
+            return Err("Fetched PDF for scan rendering is empty.".to_string());
         }
-    }
-    Ok(bytes)
+        if exp.len() == 64 {
+            let actual = compute_sha256(&bytes);
+            if actual != exp {
+                return Err(format!(
+                    "PDF SHA-256 mismatch during scan rendering (expected {exp}, got {actual})."
+                ));
+            }
+        }
+        Ok(maybe_decompress_pdf_gzip(bytes, &eff_url))
+    })
+    .await
+    .map_err(|e| format!("Scan render PDF validation task failed: {e}"))?
 }
 
 fn json_value_is_zero_number(v: &Value) -> bool {
@@ -3687,7 +3785,7 @@ async fn cmd_read_claim_with_cancel(
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
-    if args.render_scans {
+    if args.render_scans && dataset.format.eq_ignore_ascii_case("pdf") {
         let Some(pdf_res) = run_cancellable(
             load_pdf_bytes_for_scan_render(
                 &target_ref,
@@ -3717,72 +3815,80 @@ async fn cmd_read_claim_with_cancel(
                 return ExitCode::from(1);
             }
         };
-        let parent_dir = target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(&e),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
-            &page_texts,
-            table_pages.as_deref(),
-            target_pages.as_deref(),
-        );
-        let Some(render_res) = run_cancellable(
-            render_pdf_pages_to_pngs_with_options_async(
-                pdf_bytes,
-                pages,
-                scan_dir,
-                200,
-                MAX_SCAN_RENDER_PAGES,
-                is_fallback_probe,
-            ),
-            &cancel_rx,
-        )
-        .await
-        else {
-            abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-            eprintln!("[read-claim] interrupted during scan render; released lease {lease_id}.");
-            return ExitCode::from(130);
-        };
-        match render_res {
-            Ok(pngs) if !pngs.is_empty() => {
-                rendered_pngs = pngs;
-            }
-            Ok(_) => {
-                let msg = "Scan rendering produced 0 page images.";
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(msg),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans failed: {msg}");
-                return ExitCode::from(1);
-            }
-            Err(e) => {
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(&format!("Scan rendering failed: {e}")),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans failed: {e}");
-                return ExitCode::from(1);
+        if !looks_like_pdf_bytes(&pdf_bytes) {
+            eprintln!(
+                "[read-claim] skipping --render-scans: source bytes do not have a %PDF- header."
+            );
+        } else {
+            let parent_dir = target_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(&e),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
+                &page_texts,
+                table_pages.as_deref(),
+                target_pages.as_deref(),
+            );
+            let Some(render_res) = run_cancellable(
+                render_pdf_pages_to_pngs_with_options_async(
+                    pdf_bytes,
+                    pages,
+                    scan_dir,
+                    200,
+                    MAX_SCAN_RENDER_PAGES,
+                    is_fallback_probe,
+                ),
+                &cancel_rx,
+            )
+            .await
+            else {
+                abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+                eprintln!(
+                    "[read-claim] interrupted during scan render; released lease {lease_id}."
+                );
+                return ExitCode::from(130);
+            };
+            match render_res {
+                Ok(pngs) if !pngs.is_empty() => {
+                    rendered_pngs = pngs;
+                }
+                Ok(_) => {
+                    let msg = "Scan rendering produced 0 page images.";
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(msg),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans failed: {msg}");
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(&format!("Scan rendering failed: {e}")),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans failed: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     }
@@ -4578,7 +4684,7 @@ async fn cmd_swarm_claim_with_cancel(
                             25,
                         ) {
                             Ok(pages_out) => {
-                                if args.render_scans {
+                                if args.render_scans && ds.format.eq_ignore_ascii_case("pdf") {
                                     match run_cancellable(
                                         load_pdf_bytes_for_scan_render(
                                             &target_ref,
@@ -4594,67 +4700,73 @@ async fn cmd_swarm_claim_with_cancel(
                                             cancelled_post_claim = true;
                                         }
                                         Some(Ok(pdf_bytes)) => {
-                                            let parent_dir = target_path
-                                                .parent()
-                                                .filter(|p| !p.as_os_str().is_empty())
-                                                .unwrap_or_else(|| Path::new("."));
-                                            match safe_child_path(
-                                                parent_dir,
-                                                &format!("scans-{safe_task_id}"),
-                                            ) {
-                                                Ok(scan_dir) => {
-                                                    let (pnums, is_fallback_probe) =
-                                                        select_pages_to_render_scans_with_mode(
-                                                            &pages_out.pages,
-                                                            table_pages.as_deref(),
-                                                            target_pages.as_deref(),
-                                                        );
-                                                    match run_cancellable(
-                                                        render_pdf_pages_to_pngs_with_options_async(
-                                                            pdf_bytes,
-                                                            pnums,
-                                                            scan_dir,
-                                                            200,
-                                                            MAX_SCAN_RENDER_PAGES,
-                                                            is_fallback_probe,
-                                                        ),
-                                                        &cancel_rx,
-                                                    )
-                                                    .await
-                                                    {
-                                                        None => {
-                                                            cancelled_post_claim = true;
-                                                        }
-                                                        Some(Ok(pngs)) if !pngs.is_empty() => {
-                                                            rendered_pngs = pngs;
-                                                        }
-                                                        Some(Ok(_)) => {
-                                                            skip_err = Some((
-                                                                "execution_error".to_string(),
-                                                                "Scan rendering produced 0 page images."
-                                                                    .to_string(),
-                                                                true,
-                                                            ));
-                                                        }
-                                                        Some(Err(e)) => {
-                                                            skip_err = Some((
-                                                                "execution_error".to_string(),
-                                                                format!(
-                                                                    "Scan rendering failed: {e}"
-                                                                ),
-                                                                true,
-                                                            ));
+                                            if !looks_like_pdf_bytes(&pdf_bytes) {
+                                                eprintln!(
+                                                    "[swarm-claim] skipping --render-scans on {raw_task_id}: source bytes do not have a %PDF- header."
+                                                );
+                                            } else {
+                                                let parent_dir = target_path
+                                                    .parent()
+                                                    .filter(|p| !p.as_os_str().is_empty())
+                                                    .unwrap_or_else(|| Path::new("."));
+                                                match safe_child_path(
+                                                    parent_dir,
+                                                    &format!("scans-{safe_task_id}"),
+                                                ) {
+                                                    Ok(scan_dir) => {
+                                                        let (pnums, is_fallback_probe) =
+                                                            select_pages_to_render_scans_with_mode(
+                                                                &pages_out.pages,
+                                                                table_pages.as_deref(),
+                                                                target_pages.as_deref(),
+                                                            );
+                                                        match run_cancellable(
+                                                            render_pdf_pages_to_pngs_with_options_async(
+                                                                pdf_bytes,
+                                                                pnums,
+                                                                scan_dir,
+                                                                200,
+                                                                MAX_SCAN_RENDER_PAGES,
+                                                                is_fallback_probe,
+                                                            ),
+                                                            &cancel_rx,
+                                                        )
+                                                        .await
+                                                        {
+                                                            None => {
+                                                                cancelled_post_claim = true;
+                                                            }
+                                                            Some(Ok(pngs)) if !pngs.is_empty() => {
+                                                                rendered_pngs = pngs;
+                                                            }
+                                                            Some(Ok(_)) => {
+                                                                skip_err = Some((
+                                                                    "execution_error".to_string(),
+                                                                    "Scan rendering produced 0 page images."
+                                                                        .to_string(),
+                                                                    true,
+                                                                ));
+                                                            }
+                                                            Some(Err(e)) => {
+                                                                skip_err = Some((
+                                                                    "execution_error".to_string(),
+                                                                    format!(
+                                                                        "Scan rendering failed: {e}"
+                                                                    ),
+                                                                    true,
+                                                                ));
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                Err(e) => {
-                                                    skip_err = Some((
-                                                        "execution_error".to_string(),
-                                                        format!(
-                                                            "--render-scans rejected unsafe scan directory: {e}"
-                                                        ),
-                                                        true,
-                                                    ));
+                                                    Err(e) => {
+                                                        skip_err = Some((
+                                                            "execution_error".to_string(),
+                                                            format!(
+                                                                "--render-scans rejected unsafe scan directory: {e}"
+                                                            ),
+                                                            true,
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -6916,5 +7028,113 @@ mod tests {
             None => std::env::remove_var(ENV_CONFIG_PATH),
         }
         srv.abort();
+    }
+
+    #[test]
+    fn aw006_parse_domains_csv_strips_bom_and_leading_blank_lines() {
+        let csv = "\u{feff}\n   \n\"Domain\",status\nExample.GOV.IN,ok\nportal.nic.in,ok\n";
+        let mut out = HashSet::new();
+        parse_domains_from_csv_text(csv, &mut out);
+        assert!(!out.contains("domain"));
+        assert!(!out.contains("\u{feff}domain"));
+        assert!(out.contains("example.gov.in"));
+        assert!(out.contains("portal.nic.in"));
+        assert_eq!(out.len(), 2);
+
+        // Header keyword on a subsequent line after a real domain must not be dropped.
+        let mut out2 = HashSet::new();
+        parse_domains_from_csv_text("\nfirst.gov.in\ndomain\n", &mut out2);
+        assert!(out2.contains("first.gov.in"));
+        assert!(out2.contains("domain"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aw005_w1_expected_domains_rejects_symlink_and_oversized_csv() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let proj_dir = tmp.path().join("projects").join("gov-pages");
+        fs::create_dir_all(&proj_dir).expect("mkdir");
+        let target = proj_dir.join("real.csv");
+        fs::write(&target, "domain\nministry.gov.in\n").expect("write real");
+        let link = proj_dir.join("batch.csv");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let unit = json!({
+            "project_slug": "gov-pages",
+            "payload": {
+                "retrieval_url": "https://example.org/batch.csv"
+            }
+        });
+        let err = resolve_w1_expected_domains(&unit, None, Some("gov-pages"), Some(tmp.path()))
+            .expect_err("symlink W1 CSV must be rejected via O_NOFOLLOW");
+        assert!(err.contains("could not be located cleanly"));
+
+        let valid_unit = json!({
+            "project_slug": "gov-pages",
+            "payload": {
+                "retrieval_url": "https://example.org/real.csv"
+            }
+        });
+        let domains =
+            resolve_w1_expected_domains(&valid_unit, None, Some("gov-pages"), Some(tmp.path()))
+                .expect("regular W1 CSV must load cleanly");
+        assert_eq!(domains.len(), 1);
+        assert!(domains.contains("ministry.gov.in"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aw007_resolve_connectors_cache_dir_empty_home_uses_uid_scoped_0700_and_pdf_header_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+
+        let prev_cache = std::env::var("AIWATCHDOGS_CACHE_DIR").ok();
+        let prev_xdg = std::env::var("XDG_CACHE_HOME").ok();
+        let prev_home = std::env::var("HOME").ok();
+
+        std::env::remove_var("AIWATCHDOGS_CACHE_DIR");
+        std::env::remove_var("XDG_CACHE_HOME");
+        std::env::set_var("HOME", "");
+
+        let uid = current_process_uid().expect("uid");
+        let resolved_empty = resolve_connectors_cache_dir_in(tmp.path());
+        let expected = tmp.path().join(format!("aiwatchdogs-cache-{uid}"));
+        assert_eq!(resolved_empty, expected);
+        let mode = fs::metadata(&resolved_empty)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        std::env::remove_var("HOME");
+        let resolved_unset = resolve_connectors_cache_dir_in(tmp.path());
+        assert_eq!(resolved_unset, expected);
+
+        // Production wrapper resolves inside std::env::temp_dir()
+        assert_eq!(
+            resolve_connectors_cache_dir(),
+            std::env::temp_dir().join(format!("aiwatchdogs-cache-{uid}"))
+        );
+
+        match prev_cache {
+            Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
+            None => std::env::remove_var("AIWATCHDOGS_CACHE_DIR"),
+        }
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert!(looks_like_pdf_bytes(b"%PDF-1.7\n"));
+        assert!(looks_like_pdf_bytes(b"\xEF\xBB\xBF  \n%PDF-1.4\n"));
+        assert!(!looks_like_pdf_bytes(b"PK\x03\x04not a raw pdf"));
+        assert!(!looks_like_pdf_bytes(b"col1,col2\n1,2\n"));
     }
 }
