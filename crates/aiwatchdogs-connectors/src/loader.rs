@@ -2622,6 +2622,67 @@ fn resolve_provenance(
         if host == "d1jmc0u14z2tmp.cloudfront.net" {
             inferred_mirror = Some("CAG CloudFront Distribution".into());
         }
+    } else if host == "d1iqs11s118g8j.cloudfront.net" || host_matches(&host, "apfinance.gov.in") {
+        inferred_publisher = Some("Finance Department, Government of Andhra Pradesh".into());
+        inferred_landing = Some("https://apfinance.gov.in/".into());
+        if host == "d1iqs11s118g8j.cloudfront.net" {
+            inferred_mirror = Some("AP Finance CloudFront Distribution".into());
+        }
+    } else if host_matches(&host, "sebi.gov.in") {
+        inferred_publisher = Some("Securities and Exchange Board of India (SEBI)".into());
+        inferred_landing = Some("https://www.sebi.gov.in/".into());
+    } else if host_matches(&host, "cci.gov.in") {
+        inferred_publisher = Some("Competition Commission of India (CCI)".into());
+        inferred_landing = Some("https://www.cci.gov.in/".into());
+    } else if host_matches(&host, "trai.gov.in") {
+        inferred_publisher = Some("Telecom Regulatory Authority of India (TRAI)".into());
+        inferred_landing = Some("https://www.trai.gov.in/".into());
+    } else if host_matches(&host, "microdata.gov.in") {
+        inferred_publisher =
+            Some("Ministry of Statistics & Programme Implementation (NSO Microdata)".into());
+        inferred_landing = Some("https://microdata.gov.in/".into());
+    } else if host_matches(&host, "gstcouncil.gov.in") {
+        inferred_publisher = Some("Goods and Services Tax (GST) Council".into());
+        inferred_landing = Some("https://gstcouncil.gov.in/".into());
+    } else if host_matches(&host, "tn.gov.in") {
+        inferred_publisher = Some("Government of Tamil Nadu".into());
+        inferred_landing = Some("https://www.tn.gov.in/".into());
+    } else if host_matches(&host, "finhry.gov.in") {
+        inferred_publisher = Some("Finance Department, Government of Haryana".into());
+        inferred_landing = Some("https://finhry.gov.in/".into());
+    } else if host_matches(&host, "megfinance.gov.in") {
+        inferred_publisher = Some("Finance Department, Government of Meghalaya".into());
+        inferred_landing = Some("https://megfinance.gov.in/".into());
+    } else if host_matches(&host, "meghalaya.gov.in") {
+        inferred_publisher = Some("Government of Meghalaya".into());
+        inferred_landing = Some("https://www.meghalaya.gov.in/".into());
+    } else if host_matches(&host, "finance.rajasthan.gov.in") {
+        inferred_publisher = Some("Finance Department, Government of Rajasthan".into());
+        inferred_landing = Some("https://finance.rajasthan.gov.in/".into());
+    } else if host_matches(&host, "finance.tripura.gov.in") {
+        inferred_publisher = Some("Finance Department, Government of Tripura".into());
+        inferred_landing = Some("https://finance.tripura.gov.in/".into());
+    } else if host_matches(&host, "ica.tripura.gov.in") {
+        inferred_publisher =
+            Some("Information & Cultural Affairs Department, Government of Tripura".into());
+        inferred_landing = Some("https://ica.tripura.gov.in/".into());
+    } else if host_matches(&host, "dipr.mizoram.gov.in") {
+        inferred_publisher =
+            Some("Information & Public Relations Department, Government of Mizoram".into());
+        inferred_landing = Some("https://dipr.mizoram.gov.in/".into());
+    } else if host_matches(&host, "ipr.sikkim.gov.in") {
+        inferred_publisher =
+            Some("Information & Public Relations Department, Government of Sikkim".into());
+        inferred_landing = Some("https://ipr.sikkim.gov.in/".into());
+    } else if host_matches(&host, "wb.gov.in") {
+        inferred_publisher = Some("Government of West Bengal".into());
+        inferred_landing = Some("https://wb.gov.in/".into());
+    } else if host_matches(&host, "ladakh.gov.in") {
+        inferred_publisher = Some("Administration of Union Territory of Ladakh".into());
+        inferred_landing = Some("https://ladakh.gov.in/".into());
+    } else if host_matches(&host, "jkgad.nic.in") || host_matches(&host, "dipr.jk.gov.in") {
+        inferred_publisher = Some("Government of Jammu & Kashmir".into());
+        inferred_landing = Some(source_ref.to_string());
     } else if host_matches(&host, "cga.nic.in") {
         inferred_publisher = Some("Controller General of Accounts, Ministry of Finance".into());
         inferred_landing = Some(source_ref.to_string());
@@ -5572,6 +5633,66 @@ mod tests {
         assert!(
             victim_bin.exists() && victim_meta.exists(),
             "PII purge must NEVER traverse a symlinked cache directory to unlink target files"
+        );
+    }
+
+    #[test]
+    fn wave1_official_cdn_and_portal_provenance_inference() {
+        let empty = Map::new();
+        let ap_cdn = resolve_provenance(
+            "https://d1iqs11s118g8j.cloudfront.net/uploads/GO%27s/2026FIN_MS168_E.pdf",
+            None,
+            &empty,
+            "00",
+            None,
+            None,
+            1024,
+            "2026-12-06T00:00:00Z",
+            None,
+        );
+        assert_eq!(
+            ap_cdn.official_publisher.as_deref(),
+            Some("Finance Department, Government of Andhra Pradesh")
+        );
+        assert_eq!(
+            ap_cdn.source_landing_page.as_deref(),
+            Some("https://apfinance.gov.in/")
+        );
+        assert_eq!(
+            ap_cdn.mirror_name.as_deref(),
+            Some("AP Finance CloudFront Distribution")
+        );
+
+        let tn_cms = resolve_provenance(
+            "https://cms.tn.gov.in/cms_migrated/document/GO/hfw_e_427_MS_2026.pdf",
+            None,
+            &empty,
+            "00",
+            None,
+            None,
+            1024,
+            "2026-12-06T00:00:00Z",
+            None,
+        );
+        assert_eq!(
+            tn_cms.official_publisher.as_deref(),
+            Some("Government of Tamil Nadu")
+        );
+
+        let cci = resolve_provenance(
+            "https://www.cci.gov.in/images/antitrustorder/en/order1789038268.pdf",
+            None,
+            &empty,
+            "00",
+            None,
+            None,
+            1024,
+            "2026-12-06T00:00:00Z",
+            None,
+        );
+        assert_eq!(
+            cci.official_publisher.as_deref(),
+            Some("Competition Commission of India (CCI)")
         );
     }
 }
