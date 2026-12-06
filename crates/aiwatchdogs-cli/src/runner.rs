@@ -3737,6 +3737,7 @@ impl AgentRunner {
                 "queue_empty",
                 &json!({
                     "handle": self.config.handle,
+                    "provider": self.config.provider,
                     "retry_after_seconds": self.empty_retry_after,
                     "open_ai_tasks": self.open_ai_tasks,
                     "total_open": self.last_total_open,
@@ -7100,28 +7101,27 @@ impl AgentRunner {
                     && !self.can_run_document_reading()
                     && !waiting_for_daily_reset
                 {
-                    // CL-12: In continuous daemon mode without `--yield-to-ai`, emit once and
-                    // continue polling for deterministic / peer_verify tasks. When `--yield-to-ai`
+                    // CL-12: In continuous daemon mode without `--yield-to-ai`, emit an explicit
+                    // warning on the first empty poll and periodically (every 5 empty polls) while
+                    // continuing to poll for deterministic / peer_verify tasks. When `--yield-to-ai`
                     // is set (or in one-shot mode), exit immediately with `ai_tasks_waiting` so an
                     // AI coding agent seamlessly pivots back to `aiwatchdogs swarm-claim`.
+                    let wait_payload = json!({
+                        "handle": self.config.handle,
+                        "provider": self.config.provider,
+                        "open_ai_tasks": self.open_ai_tasks,
+                        "det_ready": self.last_det_ready,
+                        "total_open": self.last_total_open,
+                        "queue_hint": self.last_queue_hint,
+                        "continuous": continuous,
+                        "consecutive_empty": consecutive_empty,
+                    });
                     if !continuous || self.yield_to_ai || target_task_id.is_some() {
                         summary.stopped_reason = "ai_tasks_waiting".to_string();
-                        self.emit(
-                            "ai_tasks_waiting",
-                            &json!({
-                                "handle": self.config.handle,
-                                "open_ai_tasks": self.open_ai_tasks,
-                            }),
-                        );
+                        self.emit("ai_tasks_waiting", &wait_payload);
                         break;
-                    } else if consecutive_empty == 0 {
-                        self.emit(
-                            "ai_tasks_waiting",
-                            &json!({
-                                "handle": self.config.handle,
-                                "open_ai_tasks": self.open_ai_tasks,
-                            }),
-                        );
+                    } else if consecutive_empty.is_multiple_of(5) {
+                        self.emit("ai_tasks_waiting", &wait_payload);
                     }
                 }
                 if continuous && target_task_id.is_none() {
@@ -8948,6 +8948,91 @@ mod tests {
 
         assert_eq!(summary.stopped_reason, "ai_tasks_waiting");
         assert_eq!(runner.last_queue_hint(), Some("3 AI swarm task(s) waiting"));
+    }
+
+    #[tokio::test]
+    async fn live_swarm_rule_engine_emits_queue_hint_and_det_ready_on_ai_tasks_waiting() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/desk/next",
+            post(|| async {
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert("x-aiw-open-ai-tasks", "45".parse().unwrap());
+                hdrs.insert("x-aiw-det-ready", "0".parse().unwrap());
+                hdrs.insert(
+                    "x-aiw-queue-hint",
+                    "45 AI swarm task(s) open; 0 deterministic tasks ready"
+                        .parse()
+                        .unwrap(),
+                );
+                (StatusCode::NO_CONTENT, hdrs).into_response()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = captured.clone();
+        let on_event: EventCallback = Arc::new(move |ev: &str, data: &Value| {
+            cap_cb.lock().push((ev.to_string(), data.clone()));
+        });
+
+        let mut cfg = AgentConfig::new("hint_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.provider = "rule-engine".to_string();
+
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                on_event: Some(on_event),
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(3), false, None, None, false, false, None)
+            .await
+            .expect("run_loop");
+        srv.abort();
+
+        assert_eq!(summary.stopped_reason, "ai_tasks_waiting");
+        let events = captured.lock().clone();
+        let qe = events
+            .iter()
+            .find(|(ev, _)| ev == "queue_empty")
+            .map(|(_, d)| d)
+            .expect("queue_empty event");
+        assert_eq!(qe["provider"], json!("rule-engine"));
+        assert_eq!(qe["open_ai_tasks"], json!(45));
+        assert_eq!(qe["det_ready"], json!(0));
+        assert_eq!(
+            qe["queue_hint"],
+            json!("45 AI swarm task(s) open; 0 deterministic tasks ready")
+        );
+
+        let wait_ev = events
+            .iter()
+            .find(|(ev, _)| ev == "ai_tasks_waiting")
+            .map(|(_, d)| d)
+            .expect("ai_tasks_waiting event");
+        assert_eq!(wait_ev["provider"], json!("rule-engine"));
+        assert_eq!(wait_ev["open_ai_tasks"], json!(45));
+        assert_eq!(wait_ev["det_ready"], json!(0));
+        assert_eq!(
+            wait_ev["queue_hint"],
+            json!("45 AI swarm task(s) open; 0 deterministic tasks ready")
+        );
     }
 
     #[tokio::test]

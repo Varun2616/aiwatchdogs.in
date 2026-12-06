@@ -51,7 +51,7 @@ static METRIC_CURRENCY_OR_PCT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static METRIC_PREFIX_IN_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bin\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?(billions?|bn\.?|crores?|crs?\.?|millions?|mn\.?|lakhs?|lacs?|thousands?)\s*[:=\-–—]*\s*$",
+        r"(?i)\bin\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?(billions?|bn\.?|crores?|crs?\.?|millions?|mn\.?|lakhs?|lacs?|thousands?|['\u{2018}\u{2019}\u{02BC}`\u{2032}]000(?:['\u{2018}\u{2019}]?s)?|000['\u{2018}\u{2019}]?s)\s*[:=\-–—]*\s*$",
     )
     .expect("valid METRIC_PREFIX_IN_SCALE_RE")
 });
@@ -888,6 +888,150 @@ fn is_token_subseq(shorter: &[&str], longer: &[&str]) -> bool {
     longer.windows(n).any(|w| w == shorter)
 }
 
+const ENTITY_NAME_AGREEMENT_STOPWORDS: &[&str] = &[
+    "of",
+    "the",
+    "and",
+    "for",
+    "in",
+    "to",
+    "on",
+    "at",
+    "by",
+    "with",
+    "from",
+    "ltd",
+    "limited",
+    "govt",
+    "government",
+    "state",
+    "dept",
+    "department",
+    "ministry",
+    "office",
+    "india",
+];
+
+fn bounded_levenshtein_le(a: &str, b: &str, max_dist: usize) -> bool {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.len().abs_diff(bv.len()) > max_dist {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut curr: Vec<usize> = vec![0; bv.len() + 1];
+    for (i, &ac) in av.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &bc) in bv.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_dist {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bv.len()] <= max_dist
+}
+
+fn entity_numeric_qualifiers(norm: &str) -> BTreeSet<String> {
+    let mut nums = BTreeSet::new();
+    let mut cur = String::new();
+    for ch in norm.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            nums.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        nums.insert(cur);
+    }
+    nums
+}
+
+fn token_matches_initialism(acronym: &str, words: &[&str]) -> bool {
+    if acronym.len() < 3
+        || acronym.len() > 6
+        || !acronym.chars().all(|c| c.is_ascii_alphabetic())
+        || words.len() < acronym.len()
+    {
+        return false;
+    }
+    let all_initials: String = words
+        .iter()
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    if all_initials.contains(acronym) {
+        return true;
+    }
+    let content_initials: String = words
+        .iter()
+        .filter(|w| !matches!(**w, "of" | "the" | "and" | "for" | "in" | "to"))
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    content_initials.contains(acronym)
+}
+
+fn entity_names_agree_normalized(s1: &str, s2: &str, w1: &[&str], w2: &[&str]) -> bool {
+    let q1 = entity_numeric_qualifiers(s1);
+    let q2 = entity_numeric_qualifiers(s2);
+    // Reject conflicting explicit numeric qualifiers (e.g. "Corridor 3" vs "Corridor 4", "Ward 1" vs "Ward 2")
+    if !q1.is_empty() && !q2.is_empty() && !q1.is_subset(&q2) && !q2.is_subset(&q1) {
+        return false;
+    }
+
+    // Space/hyphen-collapsed exact match or 1-char Indian proper-noun spelling tolerance
+    // (e.g. "Tamil Nadu" vs "Tamilnadu", "Chhatisgarh" vs "Chhattisgarh") when digits match.
+    let c1: String = s1.chars().filter(|c| c.is_alphanumeric()).collect();
+    let c2: String = s2.chars().filter(|c| c.is_alphanumeric()).collect();
+    if !c1.is_empty() && c1 == c2 {
+        return true;
+    }
+    if q1 == q2
+        && c1.chars().count().min(c2.chars().count()) >= 7
+        && c1.chars().next() == c2.chars().next()
+        && bounded_levenshtein_le(&c1, &c2, 1)
+    {
+        return true;
+    }
+
+    // Acronym/initialism equivalence (e.g. "CMRL" <-> "Chennai Metro Rail Limited",
+    // "DMFT" <-> "District Mineral Foundation Trust").
+    if w1.iter().any(|tok| token_matches_initialism(tok, w2))
+        || w2.iter().any(|tok| token_matches_initialism(tok, w1))
+    {
+        return true;
+    }
+
+    // Unordered significant-token subset / high overlap
+    // (e.g. "DMFT East Singhbhum RFP" <-> "East Singhbhum DMFT RFP Earnest Money Deposit",
+    //  "Chennai Metro Rail Limited" <-> "Chennai Metro Rail Phase-2").
+    let sig1: BTreeSet<&str> = w1
+        .iter()
+        .copied()
+        .filter(|w| w.chars().count() >= 3 && !ENTITY_NAME_AGREEMENT_STOPWORDS.contains(w))
+        .collect();
+    let sig2: BTreeSet<&str> = w2
+        .iter()
+        .copied()
+        .filter(|w| w.chars().count() >= 3 && !ENTITY_NAME_AGREEMENT_STOPWORDS.contains(w))
+        .collect();
+    if sig1.is_empty() || sig2.is_empty() {
+        return false;
+    }
+    let overlap = sig1.intersection(&sig2).count();
+    let min_sz = sig1.len().min(sig2.len());
+    if overlap == min_sz && (min_sz >= 2 || sig1.iter().next().is_some_and(|t| t.len() >= 5)) {
+        return true;
+    }
+    overlap >= 2 && (overlap as f64) / (min_sz as f64) >= 0.6
+}
+
 fn row_strings_agree(key_name: &str, raw1: &str, raw2: &str) -> bool {
     if key_name == "unit" {
         if let (Some(m1), Some(m2)) = (
@@ -923,7 +1067,27 @@ fn row_strings_agree(key_name: &str, raw1: &str, raw2: &str) -> bool {
     if pol1 != pol2 {
         return false;
     }
-    is_token_subseq(&w1, &w2) || is_token_subseq(&w2, &w1)
+    if is_token_subseq(&w1, &w2) || is_token_subseq(&w2, &w1) {
+        return true;
+    }
+    if key_name == "entity_name" {
+        return entity_names_agree_normalized(&s1, &s2, &w1, &w2);
+    }
+    false
+}
+
+fn string_polarities_match(raw1: &str, raw2: &str) -> bool {
+    let s1 = norm_text(raw1);
+    let s2 = norm_text(raw2);
+    let pol1: BTreeSet<&str> = s1
+        .split_whitespace()
+        .filter(|w| POLARITY_FLIP_WORDS.contains(w))
+        .collect();
+    let pol2: BTreeSet<&str> = s2
+        .split_whitespace()
+        .filter(|w| POLARITY_FLIP_WORDS.contains(w))
+        .collect();
+    pol1 == pol2
 }
 
 fn extract_col_sums(val: Option<&Value>) -> BTreeMap<String, f64> {
@@ -1216,10 +1380,51 @@ pub fn verify_generalized_reading_agreement(
         };
     }
 
+    let parse_ctx_fields = |key: &str| -> BTreeSet<String> {
+        context
+            .get(key)
+            .or_else(|| context.get("reading").and_then(|r| r.get(key)))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let ctx_required_fields = parse_ctx_fields("required_fields");
+    let ctx_numeric_fields = parse_ctx_fields("numeric_fields");
+    let ctx_expected_gt: BTreeSet<String> = context
+        .get("expected_grand_total")
+        .or_else(|| {
+            context
+                .get("reading")
+                .and_then(|r| r.get("expected_grand_total"))
+        })
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| k.trim().to_string()).collect())
+        .unwrap_or_default();
+    let has_explicit_schema = !ctx_required_fields.is_empty() || !ctx_numeric_fields.is_empty();
+    let schema_has_monetary = ctx_required_fields.contains("amount_printed")
+        || ctx_required_fields.contains("amount_inr")
+        || ctx_numeric_fields.contains("amount_printed")
+        || ctx_numeric_fields.contains("amount_inr");
+    let is_required_schema_field = |k: &str| -> bool {
+        if !has_explicit_schema || clean_type == "union_budget_sbe" {
+            return true;
+        }
+        ctx_required_fields.contains(k)
+            || ctx_numeric_fields.contains(k)
+            || ctx_expected_gt.contains(k)
+            || (schema_has_monetary && matches!(k, "amount_printed" | "amount_inr" | "unit"))
+    };
+
     let gt_1 = extract_col_sums(r1.get("printed_grand_total"));
     let gt_2 = extract_col_sums(r2.get("printed_grand_total"));
     let both_have_gt = !gt_1.is_empty() && !gt_2.is_empty();
-    let is_budget_totals_mode = clean_type == "union_budget_sbe" || both_have_gt;
+    let is_budget_totals_mode = clean_type == "union_budget_sbe" || !ctx_expected_gt.is_empty();
 
     let mut sums_1 = extract_col_sums(
         context
@@ -1231,7 +1436,7 @@ pub fn verify_generalized_reading_agreement(
             .get("second_column_sums")
             .or_else(|| r2.get("column_sums")),
     );
-    if is_budget_totals_mode || !sums_1.is_empty() || !sums_2.is_empty() {
+    if is_budget_totals_mode || both_have_gt || !sums_1.is_empty() || !sums_2.is_empty() {
         if sums_1.is_empty() {
             sums_1 = compute_row_column_sums(&rows_1);
         }
@@ -1243,8 +1448,16 @@ pub fn verify_generalized_reading_agreement(
     let mut mismatches: Vec<String> = Vec::new();
     let first_cols: BTreeSet<String> = sums_1.keys().cloned().collect();
     let second_cols: BTreeSet<String> = sums_2.keys().cloned().collect();
-    let missing_cols: Vec<String> = first_cols.difference(&second_cols).cloned().collect();
-    let extra_cols: Vec<String> = second_cols.difference(&first_cols).cloned().collect();
+    let missing_cols: Vec<String> = first_cols
+        .difference(&second_cols)
+        .filter(|c| is_required_schema_field(c))
+        .cloned()
+        .collect();
+    let extra_cols: Vec<String> = second_cols
+        .difference(&first_cols)
+        .filter(|c| is_required_schema_field(c))
+        .cloned()
+        .collect();
     if !missing_cols.is_empty() {
         mismatches.push(format!(
             "missing column(s) vs first reader: {}",
@@ -1288,9 +1501,11 @@ pub fn verify_generalized_reading_agreement(
                     }
                 }
                 _ => {
-                    mismatches.push(format!(
-                        "printed_grand_total.{col} present on only one reader"
-                    ));
+                    if is_budget_totals_mode || ctx_expected_gt.contains(col.as_str()) {
+                        mismatches.push(format!(
+                            "printed_grand_total.{col} present on only one reader"
+                        ));
+                    }
                 }
             }
         }
@@ -1484,7 +1699,34 @@ pub fn verify_generalized_reading_agreement(
                         && !q2.is_empty()
                         && q1.len().min(q2.len()) >= 8
                         && (q2.contains(q1.as_str()) || q1.contains(q2.as_str()));
-                    if lbl_match || q_match {
+                    let q_token_match =
+                        if !lbl_match && !q_match && !q1.is_empty() && !q2.is_empty() {
+                            let qt1: BTreeSet<&str> =
+                                q1.split_whitespace().filter(|t| t.len() >= 2).collect();
+                            let qt2: BTreeSet<&str> =
+                                q2.split_whitespace().filter(|t| t.len() >= 2).collect();
+                            let min_qt = qt1.len().min(qt2.len());
+                            min_qt >= 4
+                                && (qt1.intersection(&qt2).count() as f64) / (min_qt as f64) >= 0.6
+                        } else {
+                            false
+                        };
+                    let ent_match = if !lbl_match && !q_match && !q_token_match {
+                        let e1 = rows_1[i1]
+                            .get("entity_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let e2 = rows_2[i2]
+                            .get("entity_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        !e1.trim().is_empty()
+                            && !e2.trim().is_empty()
+                            && row_strings_agree("entity_name", e1, e2)
+                    } else {
+                        false
+                    };
+                    if lbl_match || q_match || q_token_match || ent_match {
                         fuzzy_cands.push(i2);
                     }
                 }
@@ -1555,6 +1797,7 @@ pub fn verify_generalized_reading_agreement(
             }
         }
 
+        let mut uncorroborated_row_keys: HashSet<String> = HashSet::new();
         let all_row_num_keys: BTreeSet<String> =
             nums1.keys().chain(nums2.keys()).cloned().collect();
         for nk in all_row_num_keys {
@@ -1568,16 +1811,24 @@ pub fn verify_generalized_reading_agreement(
                     }
                 }
                 _ => {
-                    row_ok = false;
-                    row_field_mismatches.push(format!(
-                        "row '{lbl_preview}' missing numeric field '{nk}' on one reader"
-                    ));
+                    if is_required_schema_field(&nk) {
+                        row_ok = false;
+                        row_field_mismatches.push(format!(
+                            "row '{lbl_preview}' missing numeric field '{nk}' on one reader"
+                        ));
+                    } else {
+                        // Strip uncorroborated extra numeric column from corroborated_rows so it
+                        // can never leak into downstream X1 metric pools.
+                        uncorroborated_row_keys.insert(nk);
+                    }
                 }
             }
         }
 
-        // Compare ALL non-meta non-numeric fields across row1 ∪ row2 (strings, booleans, arrays,
-        // objects, type mismatches, and asymmetric non-null fields so uncorroborated fields cannot leak).
+        // Compare non-meta non-numeric fields across row1 ∪ row2. When context defines an explicit
+        // schema (`required_fields`/`numeric_fields` on non-SBE docs), unrequested optional fields
+        // present on only one reader (or free-text annotations with matching polarity) do not crash
+        // agreement and are stripped from `corroborated_rows` so uncorroborated data never leaks.
         let all_other_keys: BTreeSet<&String> = row1.keys().chain(row2.keys()).collect();
         for sk in all_other_keys {
             if META_SKIP_KEYS.contains(&sk.as_str())
@@ -1591,15 +1842,35 @@ pub fn verify_generalized_reading_agreement(
             if is_blank_or_null_val(v1) && is_blank_or_null_val(v2) {
                 continue;
             }
+            let req_key = is_required_schema_field(sk);
             if is_blank_or_null_val(v1) != is_blank_or_null_val(v2) {
-                row_ok = false;
-                row_field_mismatches.push(format!(
-                    "row '{lbl_preview}'.{sk} present on only one reader"
-                ));
+                if req_key {
+                    row_ok = false;
+                    row_field_mismatches.push(format!(
+                        "row '{lbl_preview}'.{sk} present on only one reader"
+                    ));
+                } else {
+                    uncorroborated_row_keys.insert(sk.clone());
+                }
                 continue;
             }
             if let (Some(val1), Some(val2)) = (v1, v2) {
                 if !row_values_agree(sk, val1, val2, abs_tol, num_rel_tol, 0) {
+                    let sk_low = sk.to_ascii_lowercase();
+                    let is_optional_free_text = !req_key
+                        && val1.is_string()
+                        && val2.is_string()
+                        && !sk_low.contains("status")
+                        && !sk_low.contains("recover")
+                        && !sk_low.contains("verdict")
+                        && string_polarities_match(
+                            val1.as_str().unwrap_or(""),
+                            val2.as_str().unwrap_or(""),
+                        );
+                    if is_optional_free_text {
+                        uncorroborated_row_keys.insert(sk.clone());
+                        continue;
+                    }
                     row_ok = false;
                     if let (Some(b1), Some(b2)) = (val1.as_bool(), val2.as_bool()) {
                         row_field_mismatches.push(format!(
@@ -1618,7 +1889,17 @@ pub fn verify_generalized_reading_agreement(
 
         if row_ok {
             consistent_rows += 1;
-            corroborated_rows.push(Value::Object(row1.clone()));
+            if uncorroborated_row_keys.is_empty() {
+                corroborated_rows.push(Value::Object(row1.clone()));
+            } else {
+                let mut clean_row = Map::with_capacity(row1.len());
+                for (k, v) in row1 {
+                    if !uncorroborated_row_keys.contains(k) {
+                        clean_row.insert(k.clone(), v.clone());
+                    }
+                }
+                corroborated_rows.push(Value::Object(clean_row));
+            }
         } else {
             uncorroborated_rows_r1.push(Value::Object(row1.clone()));
             uncorroborated_rows_r2_disputed.push(Value::Object(row2.clone()));
@@ -2614,21 +2895,63 @@ fn norm_quote_matches_row(norm_quote: &str, norm_row: &str) -> bool {
 
 fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
     let ck = col_key.trim().to_ascii_lowercase();
-    if ck.ends_with("_bn") || ck.ends_with("_billion") || ck.ends_with("_billions") {
-        Some(1_000_000_000.0)
-    } else if ck.ends_with("_cr") || ck.ends_with("_crore") || ck.ends_with("_crores") {
-        Some(10_000_000.0)
-    } else if ck.ends_with("_mn") || ck.ends_with("_million") || ck.ends_with("_millions") {
-        Some(1_000_000.0)
-    } else if ck.ends_with("_lakh")
-        || ck.ends_with("_lakhs")
-        || ck.ends_with("_lac")
-        || ck.ends_with("_lacs")
+    let parts: Vec<&str> = ck.split('_').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let last = *parts.last()?;
+    let prev = parts[parts.len() - 2];
+
+    // Numeric threshold qualifiers (e.g. `cases_paid_10_lakh`, `cases_paid_less_than_10_lakh`,
+    // `tenders_above_5_crore`) describe a monetary bucket on a count metric, NOT an INR unit!
+    let is_numeric_tok = |t: &str| {
+        t.bytes().any(|b| b.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    if is_numeric_tok(prev) {
+        return None;
+    }
+    const COUNT_PREFIXES: &[&str] = &[
+        "cases",
+        "count",
+        "num",
+        "deaths",
+        "beneficiaries",
+        "families",
+        "workers",
+        "persons",
+        "tenders",
+        "contracts",
+        "projects",
+        "schools",
+        "hospitals",
+    ];
+    if parts
+        .first()
+        .is_some_and(|first| COUNT_PREFIXES.contains(first))
+        && parts[1..parts.len() - 1].iter().any(|t| {
+            is_numeric_tok(t)
+                || matches!(
+                    *t,
+                    "below" | "above" | "under" | "over" | "less" | "more" | "upto" | "exceeding"
+                )
+        })
     {
+        return None;
+    }
+
+    if matches!(last, "bn" | "billion" | "billions") {
+        Some(1_000_000_000.0)
+    } else if matches!(last, "cr" | "crore" | "crores") {
+        Some(10_000_000.0)
+    } else if matches!(last, "mn" | "million" | "millions") {
+        Some(1_000_000.0)
+    } else if matches!(last, "lakh" | "lakhs" | "lac" | "lacs") {
         Some(100_000.0)
-    } else if ck.ends_with("_thousand") || ck.ends_with("_thousands") {
+    } else if matches!(last, "thousand" | "thousands")
+        || (matches!(last, "000" | "000s") && matches!(prev, "rs" | "inr" | "in" | "rupees"))
+    {
         Some(1_000.0)
-    } else if ck.ends_with("_inr") || ck.ends_with("_rs") || ck.ends_with("_rupees") {
+    } else if matches!(last, "inr" | "rs" | "rupees") {
         Some(1.0)
     } else {
         None
@@ -5299,6 +5622,398 @@ mod tests {
             json!(3),
             "page-2 Salary row must NOT be stolen by page-1 Salary row: {:?}",
             res_pg.errors
+        );
+    }
+
+    #[test]
+    fn live_swarm_reading_agreement_optional_fields_stripped_entity_variants_and_non_sbe_gt() {
+        // 1. Optional/asymmetric extra fields under explicit schema (Karnataka CAG 215-row pattern)
+        //    must agree AND strip uncorroborated extra fields from corroborated_rows!
+        let r1_ka = json!({
+            "rows": [
+                {
+                    "page": 12,
+                    "entity_name": "Karnataka Drug Logistics Society",
+                    "label": "Procurement Tender A",
+                    "amount_printed": 45.0,
+                    "unit": "crore",
+                    "amount_inr": 450_000_000.0,
+                    "financial_year": "2022-23",
+                    "measure": "Sanctioned budget",
+                    "verbatim_quote": "Karnataka Drug Logistics Society Tender A 45.0 crore"
+                },
+                {
+                    "page": 13,
+                    "entity_name": "Karnataka Drug Logistics Society",
+                    "label": "Procurement Tender B",
+                    "amount_printed": 12.5,
+                    "unit": "crore",
+                    "amount_inr": 125_000_000.0,
+                    "financial_year": "2022-23",
+                    "measure": "Expenditure",
+                    "verbatim_quote": "Karnataka Drug Logistics Society Tender B 12.5 crore"
+                }
+            ]
+        });
+        let r2_ka = json!({
+            "rows": [
+                {
+                    "page": 12,
+                    "entity_name": "Karnataka Drug Logistics Society",
+                    "label": "Tender A",
+                    "amount_printed": 45.0,
+                    "unit": "Cr",
+                    "amount_inr": 450_000_000.0,
+                    "period": "FY 2022-23",
+                    "fund_type": "State Plan",
+                    "status_text": "Audit observation",
+                    "verbatim_quote": "Karnataka Drug Logistics Society Tender A 45.0 crore"
+                },
+                {
+                    "page": 13,
+                    "entity_name": "Karnataka Drug Logistics Society",
+                    "label": "Tender B",
+                    "amount_printed": 12.5,
+                    "unit": "Cr",
+                    "amount_inr": 125_000_000.0,
+                    "period": "FY 2022-23",
+                    "fund_type": "State Plan",
+                    "status_text": "Audit observation",
+                    "verbatim_quote": "Karnataka Drug Logistics Society Tender B 12.5 crore"
+                }
+            ]
+        });
+        let ka_ctx = json!({
+            "document_type": "cag_health_procurement",
+            "required_fields": ["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+            "numeric_fields": ["amount_printed", "amount_inr"]
+        });
+        let res_ka = verify_generalized_reading_agreement(&r1_ka, &r2_ka, &ka_ctx);
+        assert!(
+            res_ka.accepted,
+            "asymmetric optional fields under explicit schema must agree: {:?}",
+            res_ka.errors
+        );
+        assert_eq!(res_ka.meta["consistent_rows"], json!(2));
+        let corrob_ka = res_ka.meta["corroborated_rows"].as_array().expect("rows");
+        assert_eq!(corrob_ka.len(), 2);
+        // Security: uncorroborated optional fields must be stripped before reaching Stage 3 X1!
+        for row in corrob_ka {
+            let obj = row.as_object().expect("obj");
+            assert!(
+                !obj.contains_key("measure"),
+                "uncorroborated 'measure' leaked into corroborated_rows"
+            );
+            assert!(
+                !obj.contains_key("status_text"),
+                "uncorroborated 'status_text' leaked into corroborated_rows"
+            );
+            assert!(obj.get("amount_printed").and_then(Value::as_f64).is_some());
+        }
+
+        // 2. Sewer-deaths extra numeric column + non-SBE partial printed_grand_total + Chhatisgarh typo
+        let r1_sw = json!({
+            "printed_grand_total": {"deaths_reported": 24, "compensation_paid_cases": 14},
+            "rows": [
+                {
+                    "page": 5,
+                    "entity_name": "Andhra Pradesh",
+                    "label": "Deaths of persons in sewers",
+                    "deaths_reported": 23,
+                    "compensation_paid_cases": 13,
+                    "compensation_pending_cases": 4,
+                    "fir_cases": 11,
+                    "verbatim_quote": "1 Andhra Pradesh 23 13 4"
+                },
+                {
+                    "page": 5,
+                    "entity_name": "Chhatisgarh",
+                    "label": "Deaths of persons in sewers",
+                    "deaths_reported": 1,
+                    "compensation_paid_cases": 1,
+                    "compensation_pending_cases": 0,
+                    "fir_cases": 1,
+                    "verbatim_quote": "3 Chhatisgarh 1 1 0"
+                }
+            ]
+        });
+        let r2_sw = json!({
+            "printed_grand_total": {"deaths_reported": 24},
+            "rows": [
+                {
+                    "page": 5,
+                    "entity_name": "Andhra Pradesh",
+                    "label": "Andhra Pradesh",
+                    "deaths_reported": 23,
+                    "compensation_paid_cases": 13,
+                    "compensation_pending_cases": 4,
+                    "verbatim_quote": "1 Andhra Pradesh 23 13 4"
+                },
+                {
+                    "page": 5,
+                    "entity_name": "Chhattisgarh",
+                    "label": "Chhattisgarh",
+                    "deaths_reported": 1,
+                    "compensation_paid_cases": 1,
+                    "compensation_pending_cases": 0,
+                    "verbatim_quote": "3 Chhattisgarh 1 1 0"
+                }
+            ]
+        });
+        let sw_ctx = json!({
+            "document_type": "sewer_death_compensation_table",
+            "required_fields": ["label", "entity_name", "deaths_reported", "compensation_paid_cases", "compensation_pending_cases"],
+            "numeric_fields": ["deaths_reported", "compensation_paid_cases", "compensation_pending_cases"]
+        });
+        let res_sw = verify_generalized_reading_agreement(&r1_sw, &r2_sw, &sw_ctx);
+        assert!(
+            res_sw.accepted,
+            "extra unrequested numeric column, Chhatisgarh typo, and partial non-SBE GT must agree: {:?}",
+            res_sw.errors
+        );
+        let corrob_sw = res_sw.meta["corroborated_rows"].as_array().expect("rows");
+        assert!(
+            corrob_sw
+                .iter()
+                .all(|r| !r.as_object().expect("obj").contains_key("fir_cases")),
+            "uncorroborated extra numeric column 'fir_cases' must be stripped from corroborated_rows"
+        );
+
+        // Divergent non-SBE printed_grand_total on a shared column MUST still fail!
+        let mut r2_sw_bad_gt = r2_sw.clone();
+        r2_sw_bad_gt["printed_grand_total"]["deaths_reported"] = json!(99);
+        assert!(
+            !verify_generalized_reading_agreement(&r1_sw, &r2_sw_bad_gt, &sw_ctx).accepted,
+            "divergent shared printed_grand_total must still fail"
+        );
+
+        // Opposing polarity in optional status_text when present on BOTH readers MUST still fail!
+        let r1_pol = json!({
+            "rows": [{
+                "page": 1,
+                "entity_name": "State Board",
+                "label": "Para 1",
+                "amount_printed": 10.0,
+                "unit": "crore",
+                "amount_inr": 100_000_000.0,
+                "status_text": "partially recovered",
+                "verbatim_quote": "State Board 10.0 crore"
+            }]
+        });
+        let r2_pol = json!({
+            "rows": [{
+                "page": 1,
+                "entity_name": "State Board",
+                "label": "Para 1",
+                "amount_printed": 10.0,
+                "unit": "crore",
+                "amount_inr": 100_000_000.0,
+                "status_text": "recovered",
+                "verbatim_quote": "State Board 10.0 crore"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&r1_pol, &r2_pol, &ka_ctx).accepted,
+            "opposing polarity in status_text present on both readers must fail"
+        );
+
+        // 3. Entity name wording/order/acronym variants + quote token-overlap pairing
+        assert!(row_strings_agree(
+            "entity_name",
+            "DMFT East Singhbhum RFP",
+            "East Singhbhum DMFT RFP Earnest Money Deposit"
+        ));
+        assert!(row_strings_agree(
+            "entity_name",
+            "CMRL",
+            "Chennai Metro Rail Limited"
+        ));
+        assert!(row_strings_agree(
+            "entity_name",
+            "Chennai Metro Rail Limited",
+            "Chennai Metro Rail Phase-2"
+        ));
+        assert!(row_strings_agree(
+            "entity_name",
+            "Chhatisgarh",
+            "Chhattisgarh"
+        ));
+        assert!(row_strings_agree("entity_name", "Tamil Nadu", "Tamilnadu"));
+        assert!(row_strings_agree("unit", "Rs. '000", "Rs. \u{2018}000"));
+        assert!(row_strings_agree("unit", "Rs. '000", "thousand"));
+        // Distinct entities / numeric qualifiers must NEVER agree!
+        assert!(!row_strings_agree(
+            "entity_name",
+            "Corridor 3",
+            "Corridor 4"
+        ));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "CMRL Phase II Corridor 3",
+            "CMRL Phase II Corridor 4"
+        ));
+        assert!(!row_strings_agree("entity_name", "Andhra Pradesh", "Bihar"));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "Scheme Alpha",
+            "Scheme Beta"
+        ));
+
+        // 4. Explicit null for omitted numeric column agrees when both omit, disagrees if one has a figure
+        let r1_null = json!({"rows": [{"page": 5, "entity_name": "Andhra Pradesh", "label": "Andhra Pradesh", "black_spots_identified": 466, "black_spots_rectified": null, "verbatim_quote": "1 Andhra Pradesh 466"}]});
+        let r2_null = json!({"rows": [{"page": 5, "entity_name": "Andhra Pradesh", "label": "Andhra Pradesh", "black_spots_identified": 466, "black_spots_rectified": null, "verbatim_quote": "1 Andhra Pradesh 466"}]});
+        let r2_num = json!({"rows": [{"page": 5, "entity_name": "Andhra Pradesh", "label": "Andhra Pradesh", "black_spots_identified": 466, "black_spots_rectified": 120, "verbatim_quote": "1 Andhra Pradesh 466 120"}]});
+        let bs_ctx = json!({
+            "document_type": "nh_black_spot_status_table",
+            "required_fields": ["label", "entity_name", "black_spots_identified", "black_spots_rectified"],
+            "numeric_fields": ["black_spots_identified", "black_spots_rectified"]
+        });
+        assert!(verify_generalized_reading_agreement(&r1_null, &r2_null, &bs_ctx).accepted);
+        assert!(!verify_generalized_reading_agreement(&r1_null, &r2_num, &bs_ctx).accepted);
+
+        // 5. Quote token-overlap pairing (slightly different quote boundaries + reordered entity_name)
+        let r1_q = json!({
+            "rows": [{
+                "page": 12,
+                "entity_name": "East Singhbhum DMFT RFP document fee",
+                "label": "RFP Document Fees",
+                "amount_printed": 5000,
+                "unit": "INR",
+                "amount_inr": 5000,
+                "verbatim_quote": "in form of bank demand draft of INR 5,000 drawn in favour of Deputy"
+            }]
+        });
+        let r2_q = json!({
+            "rows": [{
+                "page": 12,
+                "entity_name": "DMFT East Singhbhum RFP",
+                "label": "RFP document fee by bank demand draft",
+                "amount_printed": 5000,
+                "unit": "INR",
+                "amount_inr": 5000,
+                "verbatim_quote": "bank demand draft of INR 5,000 drawn in favour of Deputy Development"
+            }]
+        });
+        let res_q = verify_generalized_reading_agreement(&r1_q, &r2_q, &ka_ctx);
+        assert!(
+            res_q.accepted,
+            "overlapping quotes with reordered entity_name must pair and agree: {:?}",
+            res_q.errors
+        );
+    }
+
+    #[test]
+    fn live_swarm_x1_threshold_count_keys_and_rs_000_grounding() {
+        // 1. Threshold-qualified count keys must NOT be mistaken for monetary unit suffixes!
+        assert_eq!(col_name_inr_multiplier("cases_paid_10_lakh"), None);
+        assert_eq!(
+            col_name_inr_multiplier("cases_paid_less_than_10_lakh"),
+            None
+        );
+        assert_eq!(col_name_inr_multiplier("cases_paid_10_lakh_rs"), None);
+        assert_eq!(col_name_inr_multiplier("tenders_above_5_crore"), None);
+        assert_eq!(col_name_inr_multiplier("contracts_below_50_thousand"), None);
+        // True monetary column suffixes still return their exact INR multipliers
+        assert_eq!(col_name_inr_multiplier("unspent_crore"), Some(10_000_000.0));
+        assert_eq!(col_name_inr_multiplier("loss_lakhs"), Some(100_000.0));
+        assert_eq!(col_name_inr_multiplier("value_rs_000"), Some(1_000.0));
+        assert_eq!(col_name_inr_multiplier("recovered_amount_inr"), Some(1.0));
+
+        // 2. End-to-end X1 submission with truthful `cases_paid_10_lakh` & `cases_paid_less_than_10_lakh`
+        //    (the exact live Grok Build payload that previously triggered HTTP 422!)
+        let reading = json!({
+            "reading_task_id": "r-gujarat",
+            "document_sha256": SHA_A,
+            "source_url": "https://sansad.in/getFile/loksabhaquestions/annex/179/AU1391.pdf",
+            "extraction": {
+                "page": 5,
+                "rows": [{
+                    "page": 5,
+                    "entity_name": "Gujarat",
+                    "label": "Gujarat",
+                    "deaths_reported": 136,
+                    "compensation_paid_cases": 83,
+                    "compensation_partial_cases": 23,
+                    "verbatim_quote": "7 Gujarat 136 83 23"
+                }]
+            }
+        });
+        let sub = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Gujarat sewer death compensation gap: 83 full and 23 partial payments out of 136 deaths",
+                "summary": "Lok Sabha UQ 1391 Annexure-III reports 136 deaths in Gujarat with 83 cases paid Rs 10 lakh and 23 cases paid less than Rs 10 lakh.",
+                "severity": "high",
+                "entity_name": "Gujarat",
+                "monetary_exposure_inr": 0,
+                "anomaly_metrics": {
+                    "deaths_reported": 136,
+                    "cases_paid_10_lakh": 83,
+                    "cases_paid_less_than_10_lakh": 23
+                },
+                "benign_explanations": [
+                    "Legal heirs could not be traced in some historical cases from 1993 onwards.",
+                    "Some payments may be pending verification of court orders or district documentation."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-gujarat",
+                    "document_sha256": SHA_A,
+                    "page": 5,
+                    "verbatim_quote": "7 Gujarat 136 83 23"
+                }]
+            }]
+        });
+        let res = verify_cross_check_submission(&sub, &[reading], &json!({}));
+        assert!(
+            res.accepted,
+            "truthful threshold-qualified count keys must pass X1 grounding: {:?}",
+            res.errors
+        );
+
+        // 3. End-to-end X1 submission grounded on IBM Minerals `unit: "Rs. '000"` row
+        let ibm_reading = json!({
+            "reading_task_id": "r-bauxite",
+            "document_sha256": SHA_A,
+            "source_url": "https://ibm.gov.in/writereaddata/files/SPM_202122.pdf",
+            "extraction": {
+                "page": 10,
+                "rows": [{
+                    "page": 10,
+                    "entity_name": "Bauxite",
+                    "label": "Production Trend: Value, 2021-22(p)",
+                    "amount_printed": 24767048,
+                    "unit": "Rs. '000",
+                    "amount_inr": 24767048000_i64,
+                    "verbatim_quote": "Value (Rs. '000) 15784174 17836033 16299333 16793448 24767048"
+                }]
+            }
+        });
+        let ibm_sub = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Bauxite production value reached Rs 2,476.70 crore in 2021-22(p)",
+                "summary": "IBM Statistical Profiles of Minerals reports provisional Bauxite value of 24,767,048 (Rs. '000) in 2021-22(p).",
+                "severity": "medium",
+                "entity_name": "Bauxite",
+                "monetary_exposure_inr": 24767048000_i64,
+                "anomaly_metrics": {"value_rs_000": 24767048},
+                "benign_explanations": [
+                    "Provisional IBM valuation figures may be revised in final mineral statistics.",
+                    "Royalty collection figures are reported separately by state mining departments."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-bauxite",
+                    "document_sha256": SHA_A,
+                    "page": 10,
+                    "verbatim_quote": "Value (Rs. '000) 15784174 17836033 16299333 16793448 24767048"
+                }]
+            }]
+        });
+        let res_ibm = verify_cross_check_submission(&ibm_sub, &[ibm_reading], &json!({}));
+        assert!(
+            res_ibm.accepted,
+            "X1 submission citing Rs. '000 Stage 2 row must pass: {:?}",
+            res_ibm.errors
         );
     }
 }

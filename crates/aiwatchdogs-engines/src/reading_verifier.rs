@@ -51,6 +51,54 @@ static TEXT_SCALE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(billions?|crores?|millions?|lakhs?|lacs?|thousands?)")
         .expect("valid TEXT_SCALE_WORD_RE")
 });
+static DEVANAGARI_SCALE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(अरबों|अरब|करोड़ों|करोडों|करोड़|करोड|लाखों|लाख|हज़ारों|हजारों|हज़ार|हजार)")
+        .expect("valid DEVANAGARI_SCALE_WORD_RE")
+});
+static UNIT_THOUSAND_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Matches Indian statistical thousand notations in `unit` strings:
+    //   - Apostrophe/prime prefix: `'000`, `’000`, `‘000`, `` `000 ``, `′000`, `'000s`, `'000's`,
+    //     `Rs. '000`, `Rs.'000`, `₹ '000`, `INR '000`, `(in '000)`, `('000 Rs.)`
+    //   - Plural / trailing apostrophe: `000s`, `000's`, `(000s)`, `000'`
+    //   - Parenthesized / `in` / currency-prefixed bare `000`: `(000)`, `(in 000)`, `(Rs. 000)`,
+    //     `Rs. in 000`, `in 000`, `Rs. 000`, `₹ 000`, `INR 000`, `(000 Rs.)`
+    // Strictly rejects plain numbers like `50,000`, `Rs. 50,000`, `1,00,000`, `0.000`, `1000`,
+    // `2000s`, `50'000`, `0000`, and `Rs. 000.00`.
+    let apos = r"['\u{2018}\u{2019}\u{02BC}`\u{2032}]";
+    let cur = r"(?:₹|\b(?:rs\.?|inr|rupees?))";
+    let end_ok = r"(?:$|[^0-9,a-zA-Z.]|\.(?:$|[^0-9]))";
+    let pat = format!(
+        r"(?i)(?:(?:^|[^0-9]){apos}\s*000(?:{apos}?s)?{end_ok}|(?:^|[^0-9.,])000(?:{apos}s?|s){end_ok}|\(\s*(?:{cur}\s*)?(?:in\s+)?(?:{cur}\s*)?000(?:\s*{cur})?\s*\)|\bin\s+(?:{cur}\s*)?000{end_ok}|{cur}\s*(?:[/:\-]\s*)?000{end_ok})"
+    );
+    Regex::new(&pat).expect("valid UNIT_THOUSAND_MARKER_RE")
+});
+static TABLE_HEADER_THOUSAND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Matches thousand-scale table headers in page text (also inherited across multi-page tables):
+    //   - `Value (Rs. '000)`, `Rs.'000`, `Rs. ’000`, `Rs. ‘000`, `₹ '000`, `INR '000`, `Rs. in '000`
+    //   - `(in '000)`, `(in '000s)`, `(in 000)`, `(in 000s)`, `('000)`, `('000s)`, `(000s)`, `(000's)`
+    //   - `('000 Rs.)`, `(Rs. 000)`, `(Value in '000)`, `Rs. in 000`, `Unit: Rs. '000`, `Unit: '000`
+    let apos = r"['\u{2018}\u{2019}\u{02BC}`\u{2032}]";
+    let cur = r"(?:₹|\b(?:rs\.?|inr|rupees?))";
+    let hdr_kw = r"(?:₹|\b(?:rs\.?|inr|rupees?|amounts?|figures?|values?|expenditure|outlay|allocation|cost|unit|units|all\s+(?:amounts?|figures?|values?)))";
+    let th_tok = format!(r"(?:{apos}\s*000(?:{apos}?s)?|000(?:{apos}s?|s))");
+    let end_ok = r"(?:$|[^0-9,a-zA-Z.]|\.(?:$|[^0-9]))";
+    let pat = format!(
+        r"(?i)(?:{cur}\s*(?:in\s+)?{apos}\s*000(?:{apos}?s)?{end_ok}|\(\s*(?:{hdr_kw}\s+)?(?:in\s+)?(?:{cur}\s*)?{th_tok}(?:\s*{cur})?\s*\)|\(\s*(?:{hdr_kw}\s+)?in\s+(?:{cur}\s*)?000(?:\s*{cur})?\s*\)|\(\s*{cur}\s+000\s*\)|{hdr_kw}\s*[:=\-]?\s*(?:in\s+)?(?:{cur}\s*)?{th_tok}{end_ok}|{cur}\s+in\s+000{end_ok}|\bin\s+{cur}\s+000{end_ok})"
+    );
+    Regex::new(&pat).expect("valid TABLE_HEADER_THOUSAND_RE")
+});
+static TEXT_THOUSAND_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Standalone apostrophe/plural thousand markers and OCR-dropped `Rs. 000` in page text.
+    // Never matches plain comma/decimal/digit numbers like `50,000`, `Rs. 50,000`, `1,00,000`,
+    // `24,767,000`, `0.000`, `2000s`, or `50'000`.
+    let apos = r"['\u{2018}\u{2019}\u{02BC}`\u{2032}]";
+    let cur = r"(?:₹|\b(?:rs\.?|inr|rupees?))";
+    let end_ok = r"(?:$|[^0-9,a-zA-Z.]|\.(?:$|[^0-9]))";
+    let pat = format!(
+        r"(?i)(?:(?:^|[^0-9]){apos}000(?:{apos}?s)?{end_ok}|(?:^|[^0-9.,])000{apos}?s(?:$|[^0-9a-zA-Z])|{cur}\s+000{end_ok})"
+    );
+    Regex::new(&pat).expect("valid TEXT_THOUSAND_MARKER_RE")
+});
 static CONTEXTUAL_CURRENCY_ABBREV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:₹|\b(?:rs\.?|inr|rupees?))\s*(?:in\s+)?(?:\d[\d,]*(?:\.\d+)?\s*)?(crs?\.?|mn\.?|bn\.?)",
@@ -115,10 +163,16 @@ const UNIT_SCALE_MULTIPLIERS: &[(&str, f64)] = &[
     ("billions", 1_000_000_000.0),
     ("billion", 1_000_000_000.0),
     ("bn", 1_000_000_000.0),
+    ("अरबों", 1_000_000_000.0),
+    ("अरब", 1_000_000_000.0),
     ("crores", 10_000_000.0),
     ("crore", 10_000_000.0),
     ("crs", 10_000_000.0),
     ("cr", 10_000_000.0),
+    ("करोड़ों", 10_000_000.0),
+    ("करोडों", 10_000_000.0),
+    ("करोड़", 10_000_000.0),
+    ("करोड", 10_000_000.0),
     ("millions", 1_000_000.0),
     ("million", 1_000_000.0),
     ("mn", 1_000_000.0),
@@ -126,11 +180,170 @@ const UNIT_SCALE_MULTIPLIERS: &[(&str, f64)] = &[
     ("lakh", 100_000.0),
     ("lacs", 100_000.0),
     ("lac", 100_000.0),
+    ("लाखों", 100_000.0),
+    ("लाख", 100_000.0),
     ("thousands", 1_000.0),
     ("thousand", 1_000.0),
+    ("हज़ारों", 1_000.0),
+    ("हजारों", 1_000.0),
+    ("हज़ार", 1_000.0),
+    ("हजार", 1_000.0),
 ];
 
-const UNIT_BASE_CURRENCY_MARKERS: &[&str] = &["rupees", "rupee", "rs", "inr"];
+const UNIT_BASE_CURRENCY_MARKERS: &[&str] = &[
+    "rupees",
+    "rupee",
+    "rs",
+    "inr",
+    "रुपये",
+    "रुपए",
+    "रुपया",
+    "रुपयों",
+    "रु",
+];
+
+const ENTITY_GROUNDING_STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "from",
+    "with",
+    "that",
+    "this",
+    "under",
+    "into",
+    "over",
+    "about",
+    "state",
+    "india",
+    "govt",
+    "government",
+    "ministry",
+    "department",
+    "dept",
+    "office",
+    "total",
+    "year",
+    "years",
+    "limited",
+    "ltd",
+];
+
+const GENERIC_METRIC_ROW_WORDS: &[&str] = &[
+    "value",
+    "values",
+    "amount",
+    "amounts",
+    "rs",
+    "rs.",
+    "inr",
+    "rupee",
+    "rupees",
+    "total",
+    "grand",
+    "sub",
+    "net",
+    "gross",
+    "quantity",
+    "qty",
+    "production",
+    "royalty",
+    "revenue",
+    "capital",
+    "expenditure",
+    "outlay",
+    "allocation",
+    "cost",
+    "price",
+    "in",
+    "of",
+    "for",
+    "per",
+    "crore",
+    "crores",
+    "cr",
+    "cr.",
+    "crs",
+    "lakh",
+    "lakhs",
+    "lac",
+    "lacs",
+    "thousand",
+    "thousands",
+    "th",
+    "th.",
+    "million",
+    "millions",
+    "billion",
+    "billions",
+    "tonnes",
+    "tonne",
+    "mt",
+    "kg",
+    "unit",
+    "units",
+    "fy",
+    "p",
+];
+
+fn is_standalone_profile_page_title(
+    cand_lines: &[(String, String)],
+    entity_norm: &str,
+    entity_words: &[&str],
+    norm_quote: &str,
+) -> bool {
+    if cand_lines.len() < 5 || entity_norm.is_empty() {
+        return false;
+    }
+    let (raw_title, norm_title) = &cand_lines[0];
+    let trimmed_title = raw_title.trim();
+    if trimmed_title.is_empty()
+        || trimmed_title.chars().count() > 64
+        || trimmed_title.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let alpha_chars: Vec<char> = trimmed_title
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    if alpha_chars.len() < 3 {
+        return false;
+    }
+    let upper_count = alpha_chars
+        .iter()
+        .filter(|c| c.is_ascii_uppercase())
+        .count();
+    // Require uppercase-dominant standalone page title (e.g. "BAUXITE", "SALT (Rock)", "SILVER*"),
+    // never matching mixed-case notice headers like "Other Agency Notice".
+    if (upper_count as f64) / (alpha_chars.len() as f64) < 0.6 {
+        return false;
+    }
+    let title_matches_entity = norm_title == entity_norm
+        || (!norm_title.is_empty()
+            && entity_norm.contains(norm_title.as_str())
+            && norm_title.len() >= 3)
+        || (!entity_words.is_empty()
+            && norm_title
+                .split_whitespace()
+                .filter(|w| w.len() >= 3)
+                .all(|tw| entity_words.contains(&tw)));
+    if !title_matches_entity {
+        return false;
+    }
+    // Only allow page-title entity grounding when the quoted row itself is purely a generic
+    // metric/unit line (e.g. "Value (Rs. '000) 15784174 ... 24767048") with no competing subject
+    // words on the quoted line.
+    let quote_alpha_words: Vec<&str> = norm_quote
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.'))
+        .filter(|w| !w.is_empty() && w.chars().any(char::is_alphabetic))
+        .collect();
+    !quote_alpha_words.is_empty()
+        && quote_alpha_words
+            .iter()
+            .all(|w| GENERIC_METRIC_ROW_WORDS.contains(w))
+}
 
 pub(crate) fn strip_nul_chars_value(val: &Value) -> Value {
     match val {
@@ -637,7 +850,11 @@ fn ends_with_prose_connector(trimmed: &str) -> bool {
     false
 }
 
-fn line_looks_like_data_row_in_span(line: &str, prev_line: Option<&str>) -> bool {
+fn line_looks_like_data_row_in_span(
+    line: &str,
+    prev_line: Option<&str>,
+    next_line: Option<&str>,
+) -> bool {
     if !has_at_least_three_alpha(line) {
         return false;
     }
@@ -663,6 +880,10 @@ fn line_looks_like_data_row_in_span(line: &str, prev_line: Option<&str>) -> bool
     }
     if ENDS_WITH_FIGURE_OR_UNIT_RE.is_match(trimmed) {
         return true;
+    }
+    // Wrapped prose sentence: continues onto a lowercase next line without tabular delimiters
+    if next_line.is_some_and(|n| n.trim().chars().next().is_some_and(char::is_lowercase)) {
+        return false;
     }
     // Non-sentence tabular row (no trailing sentence period, non-lowercase start, non-connector ending)
     !trimmed.ends_with('.')
@@ -844,8 +1065,19 @@ pub(crate) fn within_tol(observed: f64, expected: f64, abs_tol: f64, rel_tol: f6
 }
 
 fn scale_token_to_multiplier(tok: &str) -> Option<f64> {
-    let low = tok.trim().to_ascii_lowercase();
-    let low = low.trim_end_matches('.');
+    let raw = tok.trim().trim_end_matches('.');
+    match raw {
+        "अरब" | "अरबों" => return Some(1_000_000_000.0),
+        "करोड़" | "करोड" | "करोड़ों" | "करोडों" => {
+            return Some(10_000_000.0)
+        }
+        "लाख" | "लाखों" => return Some(100_000.0),
+        "हजार" | "हज़ार" | "हजारों" | "हज़ारों" => {
+            return Some(1_000.0)
+        }
+        _ => {}
+    }
+    let low = raw.to_ascii_lowercase();
     if low.starts_with("billion") || low == "bn" {
         Some(1_000_000_000.0)
     } else if low.starts_with("crore") || low.starts_with("cr") {
@@ -869,6 +1101,10 @@ fn has_accounting_dr_cr_context(raw: &str) -> bool {
     ACCOUNTING_DEBIT_CREDIT_RE.is_match(&masked)
 }
 
+fn is_devanagari_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0900}'..='\u{0903}' | '\u{093A}'..='\u{094F}' | '\u{0951}'..='\u{0957}' | '\u{0962}'..='\u{0963}')
+}
+
 fn extract_table_header_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
     let mut found = BTreeSet::new();
     for caps in TABLE_HEADER_SCALE_RE.captures_iter(text) {
@@ -887,6 +1123,9 @@ fn extract_table_header_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
                 }
             }
         }
+    }
+    if TABLE_HEADER_THOUSAND_RE.is_match(text) {
+        found.insert(1_000.0_f64.to_bits());
     }
     found
 }
@@ -910,6 +1149,29 @@ pub(crate) fn extract_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
                 found.insert(mult.to_bits());
             }
         }
+    }
+
+    // Devanagari Indian scale words (`लाख`, `करोड़`, `हज़ार`, `अरब`)
+    for caps in DEVANAGARI_SCALE_WORD_RE.captures_iter(text) {
+        let Some(m) = caps.get(1) else { continue };
+        let prev_word = text[..m.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphabetic() || is_devanagari_combining_mark(c));
+        let next_word = text[m.end()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || is_devanagari_combining_mark(c));
+        if !prev_word && !next_word {
+            if let Some(mult) = scale_token_to_multiplier(m.as_str()) {
+                found.insert(mult.to_bits());
+            }
+        }
+    }
+
+    // Indian statistical thousand notations (`'000`, `’000`, `‘000`, `'000s`, `(000s)`, `Rs. 000`)
+    if TEXT_THOUSAND_MARKER_RE.is_match(text) {
+        found.insert(1_000.0_f64.to_bits());
     }
 
     // Currency + optional "in" + optional figure + Cr/Crs/Mn/Bn
@@ -974,14 +1236,24 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
 
     for tok in &tokens {
         for &(prefix, mult) in UNIT_SCALE_MULTIPLIERS {
-            if *tok == prefix || (prefix.len() >= 4 && tok.starts_with(prefix)) {
+            let prefix_chars = prefix.chars().count();
+            if *tok == prefix || (prefix.is_ascii() && prefix_chars >= 4 && tok.starts_with(prefix))
+            {
                 return Some(mult);
             }
         }
     }
+    // Check Indian statistical thousand markers on raw text (preserving apostrophes, commas, and
+    // parentheses so `"Rs. '000"`, `"(in '000)"`, `"(000s)"`, `"Rs. 000"` map to 1_000.0 while
+    // plain numbers like `"50,000"` or `"Rs. 50,000"` never false-positive).
+    if UNIT_THOUSAND_MARKER_RE.is_match(raw) {
+        return Some(1_000.0);
+    }
     for tok in &tokens {
         for &prefix in UNIT_BASE_CURRENCY_MARKERS {
-            if *tok == prefix || (prefix.len() >= 4 && tok.starts_with(prefix)) {
+            let prefix_chars = prefix.chars().count();
+            if *tok == prefix || (prefix.is_ascii() && prefix_chars >= 4 && tok.starts_with(prefix))
+            {
                 return Some(1.0);
             }
         }
@@ -1225,6 +1497,7 @@ fn parse_options<'a>(context: &'a Value) -> VerifyOptions<'a> {
         .map(|v| v as usize)
         .unwrap_or(1);
     let max_page = ctx_get(context, "max_page")
+        .or_else(|| ctx_get(context, "page_count"))
         .and_then(Value::as_u64)
         .map(|v| v as usize);
     let require_text_verification = ctx_get(context, "require_text_verification")
@@ -2680,9 +2953,43 @@ pub fn verify_document_extraction(
     }
 
     // 4. Validate extracted rows
-    let min_rows_eff = opts.min_rows.max(1);
+    let has_gt_or_multi_golden = !printed_gt.is_empty()
+        || opts.expected_grand_total.is_some_and(|m| !m.is_empty())
+        || opts
+            .golden_expected
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("rows"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() >= 2);
+    let single_record_declared = sub_obj
+        .get("single_record_document")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && sub_obj
+            .get("single_record_reason")
+            .or_else(|| sub_obj.get("reason"))
+            .or_else(|| sub_obj.get("notes"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().chars().count() >= 15);
+    let is_single_page_doc =
+        effective_max_page == Some(1) || (effective_max_page.is_none() && page_texts.len() == 1);
+    let allow_single_row_relaxation = opts.min_rows > 1
+        && !has_gt_or_multi_golden
+        && (is_single_page_doc || single_record_declared);
+    let min_rows_eff = if allow_single_row_relaxation {
+        1
+    } else {
+        opts.min_rows.max(1)
+    };
     let rows_slice: &[Value] = match sub_obj.get("rows").and_then(Value::as_array) {
         Some(arr) if arr.len() >= min_rows_eff && arr.len() <= MAX_EXTRACTION_ROWS => {
+            if allow_single_row_relaxation && arr.len() < opts.min_rows {
+                warnings.push(format!(
+                    "Accepted {} grounded row(s) despite min_rows={} (single-page or declared single-record document without grand total).",
+                    arr.len(),
+                    opts.min_rows
+                ));
+            }
             arr.as_slice()
         }
         Some(arr) if arr.len() > MAX_EXTRACTION_ROWS => {
@@ -2702,6 +3009,10 @@ pub fn verify_document_extraction(
     };
 
     let num_fields_set: HashSet<&str> = opts.numeric_fields.iter().map(String::as_str).collect();
+    let expected_gt_keys: HashSet<&str> = opts
+        .expected_grand_total
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
     let mut column_sums: BTreeMap<String, f64> =
         printed_gt.keys().map(|c| (c.clone(), 0.0)).collect();
     let mut seen_quotes: HashSet<(usize, String)> = HashSet::new();
@@ -2764,7 +3075,20 @@ pub fn verify_document_extraction(
             errors.push(format!("rows[{idx}] must include a non-empty 'label'."));
         }
 
+        let is_explicit_null_omitted_numeric = |field: &str| -> bool {
+            row.get(field) == Some(&Value::Null)
+                && num_fields_set.contains(field)
+                && field != "amount_printed"
+                && field != "amount_inr"
+                && !printed_gt.contains_key(field)
+                && !expected_gt_keys.contains(field)
+        };
+        let mut explicit_null_num_fields = 0usize;
         for rf in &opts.required_fields {
+            if is_explicit_null_omitted_numeric(rf) {
+                explicit_null_num_fields += 1;
+                continue;
+            }
             let missing = match row.get(rf) {
                 None | Some(Value::Null) => true,
                 Some(Value::String(s)) => s.trim().is_empty(),
@@ -2800,6 +3124,9 @@ pub fn verify_document_extraction(
                 continue;
             }
             if printed_gt.contains_key(k) || num_fields_set.contains(k.as_str()) {
+                if v.is_null() && is_explicit_null_omitted_numeric(k) {
+                    continue;
+                }
                 match to_float(v) {
                     None => errors.push(format!(
                         "rows[{idx}]['{k}'] must be a valid finite number (got {v})."
@@ -2835,6 +3162,11 @@ pub fn verify_document_extraction(
                     }
                 }
             }
+        }
+        if explicit_null_num_fields > 0 && row_nums.is_empty() {
+            errors.push(format!(
+                "rows[{idx}] cannot set all numeric fields to null; at least one printed numeric field is required."
+            ));
         }
 
         // Unit-exact INR normalization + contextual scale grounding
@@ -2965,11 +3297,15 @@ pub fn verify_document_extraction(
 
                     let mut span_lines: Vec<&str> = Vec::new();
                     let mut spans_multiple_data_rows = false;
+                    let has_grand_total_table = !printed_gt.is_empty()
+                        || opts.expected_grand_total.is_some_and(|m| !m.is_empty());
+                    let max_win_len = if has_grand_total_table {
+                        4usize
+                    } else {
+                        12usize
+                    };
                     if matching_lines.is_empty() && !cand_lines.is_empty() {
-                        'doc_win: for win_len in [2usize, 3, 4] {
-                            if cand_lines.len() < win_len {
-                                continue;
-                            }
+                        'doc_win: for win_len in 2..=max_win_len.min(cand_lines.len()) {
                             for start_i in 0..=(cand_lines.len() - win_len) {
                                 let joined_norm = cand_lines[start_i..start_i + win_len]
                                     .iter()
@@ -2989,9 +3325,18 @@ pub fn verify_document_extraction(
                             let mut data_row_count = 0usize;
                             let mut serial_row_count = 0usize;
                             let mut labeled_numeric_count = 0usize;
+                            let mut has_tabular_delim = false;
                             for (s_idx, &raw_ln) in span_lines.iter().enumerate() {
                                 let prev = (s_idx > 0).then(|| span_lines[s_idx - 1]);
-                                let (rest, has_serial) = strip_leading_row_serial(raw_ln.trim());
+                                let next = span_lines.get(s_idx + 1).copied();
+                                let trimmed = raw_ln.trim();
+                                if trimmed.contains('|')
+                                    || trimmed.contains('\t')
+                                    || trimmed.contains("   ")
+                                {
+                                    has_tabular_delim = true;
+                                }
+                                let (rest, has_serial) = strip_leading_row_serial(trimmed);
                                 if has_serial && has_at_least_three_alpha(raw_ln) {
                                     serial_row_count += 1;
                                 }
@@ -3000,17 +3345,28 @@ pub fn verify_document_extraction(
                                 {
                                     labeled_numeric_count += 1;
                                 }
-                                if line_looks_like_data_row_in_span(raw_ln, prev) {
+                                if line_looks_like_data_row_in_span(raw_ln, prev, next) {
                                     data_row_count += 1;
                                 }
                             }
-                            let has_grand_total_table = !printed_gt.is_empty()
-                                || opts.expected_grand_total.is_some_and(|m| !m.is_empty());
-                            if data_row_count >= 2
-                                || serial_row_count >= 2
-                                || (has_grand_total_table && labeled_numeric_count >= 2)
-                            {
-                                spans_multiple_data_rows = true;
+                            if span_lines.len() <= 4 {
+                                if data_row_count >= 2
+                                    || serial_row_count >= 2
+                                    || (has_grand_total_table && labeled_numeric_count >= 2)
+                                {
+                                    spans_multiple_data_rows = true;
+                                }
+                            } else {
+                                // Spans > 4 lines are permitted ONLY for pure non-tabular prose
+                                // (e.g. single-entity parliamentary answers like AU258), never for
+                                // tables or multi-row blocks.
+                                if has_grand_total_table
+                                    || has_tabular_delim
+                                    || data_row_count > 0
+                                    || serial_row_count >= 2
+                                {
+                                    spans_multiple_data_rows = true;
+                                }
                             }
                         }
                     }
@@ -3026,7 +3382,7 @@ pub fn verify_document_extraction(
                     {
                         grounded_failed += 1;
                         errors.push(format!(
-                            "rows[{idx}] verbatim_quote spans more than 4 lines on page {r_page} (cross-line figure mixing is not allowed)."
+                            "rows[{idx}] verbatim_quote spans more than {max_win_len} lines on page {r_page} (cross-line figure mixing is not allowed)."
                         ));
                     } else {
                         let empty_toks: Vec<f64> = Vec::new();
@@ -3114,15 +3470,33 @@ pub fn verify_document_extraction(
                                 errors.push(format!(
                                     "rows[{idx}].{fname} ('{preview}') is not grounded in page {r_page} text."
                                 ));
-                            } else if in_quote_ratio < 0.6 && fname != "unit" {
-                                if opts.required_fields.iter().any(|rf| rf == fname) {
-                                    grounded_failed += 1;
-                                    let preview: String = fval.chars().take(60).collect();
-                                    errors.push(format!(
-                                        "rows[{idx}].{fname} ('{preview}') is not grounded in verbatim_quote on page {r_page}."
-                                    ));
-                                } else {
-                                    row_str_unquoted = true;
+                            } else if in_quote_ratio < 0.6 && fname != "unit" && fname != "label" {
+                                // Allow compound entity_name values (e.g. "CMRL Phase II Corridor 4
+                                // Porur to Powerhouse") when the full name is grounded on the page
+                                // (>= 80%) AND at least one distinctive non-stopword token (or >= 2
+                                // tokens) matches inside verbatim_quote. Completely unquoted
+                                // entity_name values (q_hits == 0, e.g. ec03) still fail closed.
+                                let compound_entity_ok = fname == "entity_name"
+                                    && in_page_ratio >= 0.8
+                                    && (q_hits >= 2
+                                        || words.iter().any(|&w| {
+                                            w.chars().count() >= 4
+                                                && !ENTITY_GROUNDING_STOPWORDS.contains(&w)
+                                                && norm_q.contains(w)
+                                        })
+                                        || is_standalone_profile_page_title(
+                                            cand_lines, &nf, &words, &norm_q,
+                                        ));
+                                if !compound_entity_ok {
+                                    if opts.required_fields.iter().any(|rf| rf == fname) {
+                                        grounded_failed += 1;
+                                        let preview: String = fval.chars().take(60).collect();
+                                        errors.push(format!(
+                                            "rows[{idx}].{fname} ('{preview}') is not grounded in verbatim_quote on page {r_page}."
+                                        ));
+                                    } else {
+                                        row_str_unquoted = true;
+                                    }
                                 }
                             }
                         }
@@ -4488,5 +4862,370 @@ mod tests {
         let res_lbl =
             verify_budget_extraction(&empty_lbl, &s_pages, &json!({"expected_sha256": SHA_A}));
         assert!(!res_lbl.accepted, "empty SBE row label must be rejected");
+    }
+
+    #[test]
+    fn indian_thousand_unit_notations_devanagari_and_page_scale_grounding() {
+        // 1. All Indian statistical thousand notations resolve to 1_000.0
+        for raw_unit in [
+            "Rs. '000",
+            "Rs.'000",
+            "Rs '000",
+            "Rs. \u{2019}000",
+            "Rs. \u{2018}000",
+            "Rs. `000",
+            "Rs. \u{2032}000",
+            "₹ '000",
+            "₹'000",
+            "INR '000",
+            "INR'000",
+            "Rs. in '000",
+            "Rs. in \u{2018}000",
+            "Rs. (in '000)",
+            "₹ (in '000)",
+            "(in '000)",
+            "in '000",
+            "'000",
+            "'000s",
+            "'000's",
+            "(000s)",
+            "(000's)",
+            "('000)",
+            "('000 Rs.)",
+            "(000)",
+            "Rs. in 000",
+            "Rs. in 000s",
+            "Rs. 000",
+            "Rs. 000s",
+            "₹ 000",
+            "INR 000",
+            "Rupees in 000",
+            "Value (Rs. '000)",
+        ] {
+            assert_eq!(
+                try_unit_to_inr_multiplier(raw_unit),
+                Some(1_000.0),
+                "expected 1_000.0 for thousand unit notation {raw_unit:?}"
+            );
+        }
+
+        // 2. Plain rupee figures / comma numbers / decimals / decades MUST NEVER false-positive as 1_000.0
+        for non_thousand in [
+            "50,000",
+            "24,767,000",
+            "1,000",
+            "1000",
+            "0.000",
+            "2000s",
+            "50'000",
+            "0000",
+        ] {
+            assert_eq!(
+                try_unit_to_inr_multiplier(non_thousand),
+                None,
+                "plain number {non_thousand:?} must NOT parse as a currency unit"
+            );
+        }
+        for plain_rupee in ["Rs. 50,000", "₹ 1,00,000", "Rs. 000.50", "Rs. 2000"] {
+            assert_eq!(
+                try_unit_to_inr_multiplier(plain_rupee),
+                Some(1.0),
+                "plain rupee figure {plain_rupee:?} must stay 1.0, never 1_000.0"
+            );
+        }
+        assert_eq!(
+            try_unit_to_inr_multiplier("Rs. 10,000 crore"),
+            Some(10_000_000.0)
+        );
+
+        // 3. Devanagari Indian currency & scale units
+        assert_eq!(try_unit_to_inr_multiplier("रुपये"), Some(1.0));
+        assert_eq!(try_unit_to_inr_multiplier("रुपए"), Some(1.0));
+        assert_eq!(try_unit_to_inr_multiplier("रु."), Some(1.0));
+        assert_eq!(try_unit_to_inr_multiplier("हज़ार रुपये"), Some(1_000.0));
+        assert_eq!(try_unit_to_inr_multiplier("लाख रुपये"), Some(100_000.0));
+        assert_eq!(try_unit_to_inr_multiplier("करोड़ रुपये"), Some(10_000_000.0));
+        assert_eq!(try_unit_to_inr_multiplier("अरब"), Some(1_000_000_000.0));
+
+        // 4. Page-text scale grounding: positive thousand & Hindi cases
+        let th_bits = 1_000.0_f64.to_bits();
+        for pos_page in [
+            "Value (Rs. '000) 15784174 24767048",
+            "Value ( Rs. \u{2018}000 ) 80995698 97349550",
+            "Value (Rs. \u{2019}000) 347131039 963813280",
+            "Statement (in '000)\nItem A 450",
+            "Figures (000s)\nItem A 450",
+            "Outlay Rs. in 000\nItem A 450",
+            "Mineral Value Rs. 000\nItem A 450",
+        ] {
+            assert!(
+                extract_scale_multipliers_in_text(pos_page).contains(&th_bits),
+                "expected 1_000.0 scale grounded on: {pos_page}"
+            );
+        }
+        assert!(extract_table_header_scale_multipliers_in_text(
+            "Table 1 (Rs. in '000)\nItem A 450"
+        )
+        .contains(&th_bits));
+        assert!(
+            extract_scale_multipliers_in_text("कुल राशि (लाख रुपये में) 45.50")
+                .contains(&100_000.0_f64.to_bits())
+        );
+        assert!(extract_scale_multipliers_in_text("कुल व्यय 12.50 करोड़ रुपये")
+            .contains(&10_000_000.0_f64.to_bits()));
+
+        // 5. Page-text scale grounding: negative cases NEVER ground 1_000.0
+        for neg_page in [
+            "Payment of Rs. 50,000 made to contractor",
+            "Sanctioned amount ₹ 1,00,000 for ward work",
+            "Total outlay 24,767,000 rupees",
+            "Closing balance Rs. 000.00",
+            "In the 2000s road spending rose",
+            "Swiss format 50'000 francs",
+            "Rs. 10,000 crore allocated in budget",
+        ] {
+            assert!(
+                !extract_scale_multipliers_in_text(neg_page).contains(&th_bits),
+                "must NOT falsely ground 1_000.0 on: {neg_page}"
+            );
+        }
+        assert!(
+            extract_scale_multipliers_in_text("Rs. 10,000 crore allocated in budget")
+                .contains(&10_000_000.0_f64.to_bits())
+        );
+
+        // 6. End-to-end IBM Statistical Profiles of Minerals 2021-22 verification + ungrounded rejection
+        let mut ibm_pages = BTreeMap::new();
+        ibm_pages.insert(
+            10,
+            "BAUXITE\n\
+             A) Total Resources 1-4-2020(p) : 592938 2886682 3479620\n\
+             B) Mining Leases as on 31-3-2022(p) : 335 23817.25\n\
+             C) Mines Reporting Production : 134 126 20381 22494\n\
+             D) Production Trend : 2017-18 2018-19 2019-20 2020-21 2021-22(p)\n\
+                Quantity (Th. tonnes) 22786 23690 21825 20381 22494\n\
+                Value (Rs. '000) 15784174 17836033 16299333 16793448 24767048\n"
+                .to_string(),
+        );
+        let ibm_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 10,
+            "rows": [{
+                "page": 10,
+                "entity_name": "Bauxite",
+                "label": "Production Trend: Value, 2021-22(p)",
+                "amount_printed": 24767048,
+                "unit": "Rs. '000",
+                "amount_inr": 24767048000_i64,
+                "verbatim_quote": "Value (Rs. '000) 15784174 17836033 16299333 16793448 24767048"
+            }]
+        });
+        let ibm_ctx = json!({
+            "document_type": "ibm_mineral_royalty_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+            "numeric_fields": ["amount_printed", "amount_inr"]
+        });
+        let res_ibm = verify_document_extraction(&ibm_sub, &ibm_pages, &ibm_ctx);
+        assert!(
+            res_ibm.accepted,
+            "IBM Minerals Rs. '000 row must pass: {:?}",
+            res_ibm.errors
+        );
+
+        // Claiming Rs. '000 on a plain Rs. 50,000 page must STILL fail scale grounding!
+        let mut plain_pages = BTreeMap::new();
+        plain_pages.insert(1, "Scheme Alpha paid Rs. 50,000 in FY 2024-25.".to_string());
+        let bad_scale_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount_printed": 50000,
+                "unit": "Rs. '000",
+                "amount_inr": 50_000_000_i64,
+                "verbatim_quote": "Scheme Alpha paid Rs. 50,000 in FY 2024-25."
+            }]
+        });
+        let res_bad_scale = verify_document_extraction(
+            &bad_scale_sub,
+            &plain_pages,
+            &json!({"document_type": "audit_report", "expected_sha256": SHA_A}),
+        );
+        assert!(
+            !res_bad_scale.accepted,
+            "ungrounded Rs. '000 on plain Rs. 50,000 page must fail"
+        );
+        assert!(res_bad_scale
+            .errors
+            .iter()
+            .any(|e| e.contains("scale is not grounded")));
+    }
+
+    #[test]
+    fn live_swarm_friction_au258_prose_explicit_null_column_and_single_record_min_rows() {
+        // 1. Single-page parliamentary prose answer (AU258) spanning 10 prose lines + min_rows=2
+        let mut au258_pages = BTreeMap::new();
+        au258_pages.insert(
+            1,
+            "RAJYA SABHA UNSTARRED QUESTION NO - 258\n\
+             (a) to (c) Based on the road accident data provided by the Government of Madhya Pradesh\n\
+             for the years 2016 - 2022, Ministry has identified 491 nos. of black spots on various National\n\
+             Highways (NHs) in the State of Madhya Pradesh.\n\
+             Immediate short-term measures like provision of road markings, signages, crash\n\
+             barriers, raised pavement markers, delineators, closure of median openings, traffic calming\n\
+             measures, etc. have already been completed on 438 black spot locations for reducing the road\n\
+             accidents.\n\
+             Long-term rectification measures requiring improvement of road geometrics, junction\n\
+             improvements, spot widening of carriageway, construction of underpasses/overpasses, etc.\n\
+             have already been completed on 371 black spot locations.\n"
+                .to_string(),
+        );
+        let au258_quote = "(a) to (c) Based on the road accident data provided by the Government of Madhya Pradesh \
+            for the years 2016 - 2022, Ministry has identified 491 nos. of black spots on various National \
+            Highways (NHs) in the State of Madhya Pradesh. \
+            Immediate short-term measures like provision of road markings, signages, crash \
+            barriers, raised pavement markers, delineators, closure of median openings, traffic calming \
+            measures, etc. have already been completed on 438 black spot locations for reducing the road \
+            accidents. \
+            Long-term rectification measures requiring improvement of road geometrics, junction \
+            improvements, spot widening of carriageway, construction of underpasses/overpasses, etc. \
+            have already been completed on 371 black spot locations.";
+        let au258_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "entity_name": "Madhya Pradesh",
+                "label": "National Highways black spots in Madhya Pradesh",
+                "black_spots_identified": 491,
+                "black_spots_rectified": 371,
+                "verbatim_quote": au258_quote
+            }]
+        });
+        let au258_ctx = json!({
+            "document_type": "nh_black_spot_status_table",
+            "expected_sha256": SHA_A,
+            "page_count": 1,
+            "min_rows": 2,
+            "required_fields": ["label", "entity_name", "black_spots_identified", "black_spots_rectified"],
+            "numeric_fields": ["black_spots_identified", "black_spots_rectified"]
+        });
+        let res_au258 = verify_document_extraction(&au258_sub, &au258_pages, &au258_ctx);
+        assert!(
+            res_au258.accepted,
+            "AU258 10-line single-entity prose on 1-page doc must pass: {:?}",
+            res_au258.errors
+        );
+
+        // 2. Explicit `null` for genuinely omitted numeric column (AS183) passes, while missing key or all-null fails!
+        let mut as183_pages = BTreeMap::new();
+        as183_pages.insert(
+            5,
+            "Sl. No. | State | No. of Black Spot identified\n\
+             1 Andhra Pradesh 466\n\
+             2 Arunachal Pradesh 5\n"
+                .to_string(),
+        );
+        let as183_ctx = json!({
+            "document_type": "nh_black_spot_status_table",
+            "expected_sha256": SHA_A,
+            "min_rows": 2,
+            "required_fields": ["label", "entity_name", "black_spots_identified", "black_spots_rectified"],
+            "numeric_fields": ["black_spots_identified", "black_spots_rectified"]
+        });
+        let as183_explicit_null = json!({
+            "document_sha256": SHA_A,
+            "page": 5,
+            "rows": [
+                {"page": 5, "entity_name": "Andhra Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": 466, "black_spots_rectified": null, "verbatim_quote": "1 Andhra Pradesh 466"},
+                {"page": 5, "entity_name": "Arunachal Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": 5, "black_spots_rectified": null, "verbatim_quote": "2 Arunachal Pradesh 5"}
+            ]
+        });
+        let res_null_ok =
+            verify_document_extraction(&as183_explicit_null, &as183_pages, &as183_ctx);
+        assert!(
+            res_null_ok.accepted,
+            "explicit null for omitted numeric column must pass: {:?}",
+            res_null_ok.errors
+        );
+
+        // Omitting the key altogether MUST still fail!
+        let as183_omitted_key = json!({
+            "document_sha256": SHA_A,
+            "page": 5,
+            "rows": [
+                {"page": 5, "entity_name": "Andhra Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": 466, "verbatim_quote": "1 Andhra Pradesh 466"},
+                {"page": 5, "entity_name": "Arunachal Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": 5, "verbatim_quote": "2 Arunachal Pradesh 5"}
+            ]
+        });
+        assert!(
+            !verify_document_extraction(&as183_omitted_key, &as183_pages, &as183_ctx).accepted,
+            "completely omitted required key must still fail"
+        );
+
+        // Setting ALL numeric fields to null MUST fail!
+        let as183_all_null = json!({
+            "document_sha256": SHA_A,
+            "page": 5,
+            "rows": [
+                {"page": 5, "entity_name": "Andhra Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": null, "black_spots_rectified": null, "verbatim_quote": "1 Andhra Pradesh 466"},
+                {"page": 5, "entity_name": "Arunachal Pradesh", "label": "No. of Black Spot identified", "black_spots_identified": 5, "black_spots_rectified": null, "verbatim_quote": "2 Arunachal Pradesh 5"}
+            ]
+        });
+        assert!(
+            !verify_document_extraction(&as183_all_null, &as183_pages, &as183_ctx).accepted,
+            "all-null numeric row must fail"
+        );
+
+        // 3. Compound entity_name grounded on page + distinctive token in quote (CMRL) passes
+        let mut cmrl_pages = BTreeMap::new();
+        cmrl_pages.insert(
+            1,
+            "Chennai Metro Rail Limited (CMRL) Phase II Corridor 4 Press Release\n\
+             The 8 km Porur to Powerhouse viaduct has nine stations.\n"
+                .to_string(),
+        );
+        cmrl_pages.insert(
+            2,
+            "End of press release contact details and annexure note.".to_string(),
+        );
+        let cmrl_ctx = json!({
+            "document_type": "metro_corridor",
+            "expected_sha256": SHA_A,
+            "page_count": 2,
+            "min_rows": 2,
+            "required_fields": ["label", "entity_name", "length_km", "stations"],
+            "numeric_fields": ["length_km", "stations"]
+        });
+        // Multi-page doc with 1 row WITHOUT single_record_document fails min_rows=2
+        let cmrl_one_undeclared = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "entity_name": "CMRL Phase II Corridor 4 Porur to Powerhouse",
+                "label": "Porur to Powerhouse viaduct",
+                "length_km": 8.0,
+                "stations": 9,
+                "verbatim_quote": "The 8 km Porur to Powerhouse viaduct has nine stations."
+            }]
+        });
+        assert!(
+            !verify_document_extraction(&cmrl_one_undeclared, &cmrl_pages, &cmrl_ctx).accepted,
+            "multi-page doc without single_record_document=true must enforce min_rows=2"
+        );
+        // Same 1 row WITH explicit single_record_document=true + factual reason passes cleanly!
+        let mut cmrl_one_declared = cmrl_one_undeclared;
+        cmrl_one_declared["single_record_document"] = json!(true);
+        cmrl_one_declared["single_record_reason"] =
+            json!("Press release only prints one complete corridor length and station count pair.");
+        let res_cmrl_ok = verify_document_extraction(&cmrl_one_declared, &cmrl_pages, &cmrl_ctx);
+        assert!(
+            res_cmrl_ok.accepted,
+            "declared single-record multi-page doc with compound entity_name must pass: {:?}",
+            res_cmrl_ok.errors
+        );
     }
 }
