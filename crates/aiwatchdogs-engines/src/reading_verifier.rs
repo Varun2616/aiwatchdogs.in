@@ -319,15 +319,18 @@ fn is_standalone_profile_page_title(
     if (upper_count as f64) / (alpha_chars.len() as f64) < 0.6 {
         return false;
     }
+    let title_words: Vec<&str> = norm_title
+        .split_whitespace()
+        .filter(|w| w.len() >= 3)
+        .collect();
+    if title_words.is_empty() {
+        return false;
+    }
     let title_matches_entity = norm_title == entity_norm
         || (!norm_title.is_empty()
             && entity_norm.contains(norm_title.as_str())
             && norm_title.len() >= 3)
-        || (!entity_words.is_empty()
-            && norm_title
-                .split_whitespace()
-                .filter(|w| w.len() >= 3)
-                .all(|tw| entity_words.contains(&tw)));
+        || (!entity_words.is_empty() && title_words.iter().all(|tw| entity_words.contains(tw)));
     if !title_matches_entity {
         return false;
     }
@@ -5227,5 +5230,45 @@ mod tests {
             "declared single-record multi-page doc with compound entity_name must pass: {:?}",
             res_cmrl_ok.errors
         );
+
+        // 4. Short-word uppercase headers ("S. NO.", "A B C", "FY I II") must NEVER vacuously
+        //    ground an arbitrary unquoted entity_name via is_standalone_profile_page_title!
+        for short_hdr in ["S. NO.", "A B C", "FY I II"] {
+            let mut hdr_pages = BTreeMap::new();
+            hdr_pages.insert(
+                1,
+                format!(
+                    "{short_hdr}\n\
+                     Some Unrelated Entity Mentioned Later\n\
+                     Row A details\n\
+                     Row B details\n\
+                     Value (Rs. '000) 100 200 300\n"
+                ),
+            );
+            let bad_ent_sub = json!({
+                "document_sha256": SHA_A,
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "entity_name": "Some Unrelated Entity Mentioned Later",
+                    "label": "Value",
+                    "amount_printed": 300,
+                    "unit": "Rs. '000",
+                    "amount_inr": 300000,
+                    "verbatim_quote": "Value (Rs. '000) 100 200 300"
+                }]
+            });
+            let hdr_ctx = json!({
+                "document_type": "ibm_mineral_royalty_table",
+                "expected_sha256": SHA_A,
+                "required_fields": ["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+                "numeric_fields": ["amount_printed", "amount_inr"]
+            });
+            let res_hdr = verify_document_extraction(&bad_ent_sub, &hdr_pages, &hdr_ctx);
+            assert!(
+                !res_hdr.accepted,
+                "short uppercase header {short_hdr:?} must NOT vacuously ground unquoted entity_name"
+            );
+        }
     }
 }

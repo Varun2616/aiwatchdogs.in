@@ -952,11 +952,55 @@ fn entity_numeric_qualifiers(norm: &str) -> BTreeSet<String> {
     nums
 }
 
+const ACRONYM_DENYLIST: &[&str] = &[
+    "and", "for", "new", "all", "the", "per", "sub", "net", "tax", "act", "art", "sec", "vol",
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "yes",
+    "not", "non", "nil", "one", "two", "six", "ten",
+];
+
+fn extract_acronym_candidates(raw: &str, norm_words: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let alpha_words: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_alphabetic()))
+        .collect();
+    let has_lowercase = raw.chars().any(|c| c.is_ascii_lowercase());
+    // Extract uppercase acronym tokens only when the raw name is either a standalone single-word
+    // acronym (e.g. "CMRL") or mixed-case (e.g. "CMRL Phase II", "East Singhbhum DMFT RFP"),
+    // never treating ordinary words in an ALL-CAPS heading like "ROAD AND BUILDING" as acronyms.
+    if alpha_words.len() == 1 || has_lowercase {
+        for tok in alpha_words {
+            if (3..=6).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_uppercase()) {
+                let low = tok.to_ascii_lowercase();
+                if !ENTITY_NAME_AGREEMENT_STOPWORDS.contains(&low.as_str())
+                    && !ACRONYM_DENYLIST.contains(&low.as_str())
+                {
+                    out.push(low);
+                }
+            }
+        }
+    }
+    // Also permit a single-token >=4-char lowercased acronym (e.g. "cmrl") for exact initialism match.
+    if out.is_empty() && norm_words.len() == 1 {
+        let tok = norm_words[0];
+        if (4..=6).contains(&tok.len())
+            && tok.chars().all(|c| c.is_ascii_alphabetic())
+            && !ENTITY_NAME_AGREEMENT_STOPWORDS.contains(&tok)
+            && !ACRONYM_DENYLIST.contains(&tok)
+        {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
 fn token_matches_initialism(acronym: &str, words: &[&str]) -> bool {
     if acronym.len() < 3
         || acronym.len() > 6
         || !acronym.chars().all(|c| c.is_ascii_alphabetic())
         || words.len() < acronym.len()
+        || ENTITY_NAME_AGREEMENT_STOPWORDS.contains(&acronym)
+        || ACRONYM_DENYLIST.contains(&acronym)
     {
         return false;
     }
@@ -965,19 +1009,29 @@ fn token_matches_initialism(acronym: &str, words: &[&str]) -> bool {
         .filter_map(|w| w.chars().next())
         .filter(|c| c.is_ascii_alphabetic())
         .collect();
-    if all_initials.contains(acronym) {
-        return true;
-    }
     let content_initials: String = words
         .iter()
         .filter(|w| !matches!(**w, "of" | "the" | "and" | "for" | "in" | "to"))
         .filter_map(|w| w.chars().next())
         .filter(|c| c.is_ascii_alphabetic())
         .collect();
-    content_initials.contains(acronym)
+    if all_initials == acronym || content_initials == acronym {
+        return true;
+    }
+    // Only allow prefix match for >=4-char acronyms (e.g. "CMRL" matching
+    // "Chennai Metro Rail Limited Phase-2"); never match arbitrary 3-letter interior substrings.
+    acronym.len() >= 4
+        && (all_initials.starts_with(acronym) || content_initials.starts_with(acronym))
 }
 
-fn entity_names_agree_normalized(s1: &str, s2: &str, w1: &[&str], w2: &[&str]) -> bool {
+fn entity_names_agree_normalized(
+    raw1: &str,
+    raw2: &str,
+    s1: &str,
+    s2: &str,
+    w1: &[&str],
+    w2: &[&str],
+) -> bool {
     let q1 = entity_numeric_qualifiers(s1);
     let q2 = entity_numeric_qualifiers(s2);
     // Reject conflicting explicit numeric qualifiers (e.g. "Corridor 3" vs "Corridor 4", "Ward 1" vs "Ward 2")
@@ -1001,9 +1055,11 @@ fn entity_names_agree_normalized(s1: &str, s2: &str, w1: &[&str], w2: &[&str]) -
     }
 
     // Acronym/initialism equivalence (e.g. "CMRL" <-> "Chennai Metro Rail Limited",
-    // "DMFT" <-> "District Mineral Foundation Trust").
-    if w1.iter().any(|tok| token_matches_initialism(tok, w2))
-        || w2.iter().any(|tok| token_matches_initialism(tok, w1))
+    // "DMFT" <-> "District Mineral Foundation Trust"), restricted to genuine acronyms.
+    let acr1 = extract_acronym_candidates(raw1, w1);
+    let acr2 = extract_acronym_candidates(raw2, w2);
+    if acr1.iter().any(|tok| token_matches_initialism(tok, w2))
+        || acr2.iter().any(|tok| token_matches_initialism(tok, w1))
     {
         return true;
     }
@@ -1026,7 +1082,13 @@ fn entity_names_agree_normalized(s1: &str, s2: &str, w1: &[&str], w2: &[&str]) -
     }
     let overlap = sig1.intersection(&sig2).count();
     let min_sz = sig1.len().min(sig2.len());
-    if overlap == min_sz && (min_sz >= 2 || sig1.iter().next().is_some_and(|t| t.len() >= 5)) {
+    if overlap == min_sz
+        && (min_sz >= 2
+            || sig1
+                .intersection(&sig2)
+                .next()
+                .is_some_and(|t| t.chars().count() >= 5))
+    {
         return true;
     }
     overlap >= 2 && (overlap as f64) / (min_sz as f64) >= 0.6
@@ -1071,7 +1133,7 @@ fn row_strings_agree(key_name: &str, raw1: &str, raw2: &str) -> bool {
         return true;
     }
     if key_name == "entity_name" {
-        return entity_names_agree_normalized(&s1, &s2, &w1, &w2);
+        return entity_names_agree_normalized(raw1, raw2, &s1, &s2, &w1, &w2);
     }
     false
 }
@@ -2904,10 +2966,24 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
 
     // Numeric threshold qualifiers (e.g. `cases_paid_10_lakh`, `cases_paid_less_than_10_lakh`,
     // `tenders_above_5_crore`) describe a monetary bucket on a count metric, NOT an INR unit!
+    // Preserve calendar years (`budget_2024_crore`) and fiscal-year pairs (`be_2025_26_crore`,
+    // `actuals_2023_24_cr`, `allocation_2023_24_lakhs`) as dates, not threshold buckets.
     let is_numeric_tok = |t: &str| {
         t.bytes().any(|b| b.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.')
     };
-    if is_numeric_tok(prev) {
+    let is_year_tok = |t: &str| {
+        t.len() == 4
+            && t.bytes().all(|b| b.is_ascii_digit())
+            && t.parse::<u32>().is_ok_and(|y| (1900..=2099).contains(&y))
+    };
+    let is_fy_suffix_pair = |year_prev: &str, short_yr: &str| {
+        is_year_tok(year_prev)
+            && short_yr.len() == 2
+            && short_yr.bytes().all(|b| b.is_ascii_digit())
+    };
+    let prev_is_year_or_fy =
+        is_year_tok(prev) || (parts.len() >= 3 && is_fy_suffix_pair(parts[parts.len() - 3], prev));
+    if is_numeric_tok(prev) && !prev_is_year_or_fy {
         return None;
     }
     const COUNT_PREFIXES: &[&str] = &[
@@ -2928,10 +3004,12 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
     if parts
         .first()
         .is_some_and(|first| COUNT_PREFIXES.contains(first))
-        && parts[1..parts.len() - 1].iter().any(|t| {
-            is_numeric_tok(t)
+        && (1..parts.len() - 1).any(|idx| {
+            let t = parts[idx];
+            let is_yr = is_year_tok(t) || (idx >= 2 && is_fy_suffix_pair(parts[idx - 1], t));
+            (is_numeric_tok(t) && !is_yr)
                 || matches!(
-                    *t,
+                    t,
                     "below" | "above" | "under" | "over" | "less" | "more" | "upto" | "exceeding"
                 )
         })
@@ -5858,6 +5936,37 @@ mod tests {
             "Scheme Alpha",
             "Scheme Beta"
         ));
+        // Symmetry & short-shared-token negative checks (must inspect intersecting token, not sig1[0])
+        assert!(row_strings_agree("entity_name", "Abc Chennai", "Chennai"));
+        assert!(row_strings_agree("entity_name", "Chennai", "Abc Chennai"));
+        assert!(!row_strings_agree("entity_name", "Bihar Road", "The Road"));
+        assert!(!row_strings_agree("entity_name", "The Road", "Bihar Road"));
+        // Common lowercase / 3-letter words must NEVER trigger false initialism matches!
+        assert!(!row_strings_agree(
+            "entity_name",
+            "Road and Building",
+            "Assam National Development"
+        ));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "ROAD AND BUILDING",
+            "Assam National Development"
+        ));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "Ministry for Health",
+            "Food Organization Research"
+        ));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "New Delhi Municipal Council",
+            "National Energy Works Board"
+        ));
+        assert!(!row_strings_agree(
+            "entity_name",
+            "All India Institute",
+            "Andhra Land Lease Corporation"
+        ));
 
         // 4. Explicit null for omitted numeric column agrees when both omit, disagrees if one has a figure
         let r1_null = json!({"rows": [{"page": 5, "entity_name": "Andhra Pradesh", "label": "Andhra Pradesh", "black_spots_identified": 466, "black_spots_rectified": null, "verbatim_quote": "1 Andhra Pradesh 466"}]});
@@ -5913,11 +6022,36 @@ mod tests {
         assert_eq!(col_name_inr_multiplier("cases_paid_10_lakh_rs"), None);
         assert_eq!(col_name_inr_multiplier("tenders_above_5_crore"), None);
         assert_eq!(col_name_inr_multiplier("contracts_below_50_thousand"), None);
-        // True monetary column suffixes still return their exact INR multipliers
+        // True monetary column suffixes (including fiscal-year monetary columns!) still return exact INR multipliers
         assert_eq!(col_name_inr_multiplier("unspent_crore"), Some(10_000_000.0));
         assert_eq!(col_name_inr_multiplier("loss_lakhs"), Some(100_000.0));
         assert_eq!(col_name_inr_multiplier("value_rs_000"), Some(1_000.0));
         assert_eq!(col_name_inr_multiplier("recovered_amount_inr"), Some(1.0));
+        assert_eq!(
+            col_name_inr_multiplier("be_2025_26_crore"),
+            Some(10_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("re_2024_25_crore"),
+            Some(10_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("actuals_2023_24_cr"),
+            Some(10_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("budget_2024_crore"),
+            Some(10_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("allocation_2023_24_lakhs"),
+            Some(100_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("schools_2024_25_lakhs"),
+            Some(100_000.0)
+        );
+        assert_eq!(col_name_inr_multiplier("cases_above_2000_rs"), None);
 
         // 2. End-to-end X1 submission with truthful `cases_paid_10_lakh` & `cases_paid_less_than_10_lakh`
         //    (the exact live Grok Build payload that previously triggered HTTP 422!)
