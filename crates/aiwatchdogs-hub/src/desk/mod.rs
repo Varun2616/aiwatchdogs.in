@@ -9,9 +9,10 @@ use crate::db::{
 };
 use crate::quorum::{
     all_checks_passed, check_pairwise_verifier_independence, checks_map_to_json,
-    compute_project_progress, evaluate_pairwise_quorum, is_known_dispute_verdict,
-    is_unsupported_engine_note, norm_attr, norm_harness, norm_model, normalize_checks,
-    ParticipantIdentity, PeerVoteInput, DEFAULT_REQUIRED_QUORUM,
+    compute_project_progress, evaluate_pairwise_quorum, extract_participant_handle,
+    is_known_dispute_verdict, is_unsupported_engine_note, norm_attr, norm_harness, norm_model,
+    normalize_checks, participant_contributor_key, ParticipantIdentity, PeerVoteInput,
+    DEFAULT_REQUIRED_QUORUM,
 };
 use crate::sse::SSEBroker;
 use crate::HubError;

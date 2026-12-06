@@ -3,33 +3,100 @@ use super::*;
 pub(super) const TRANSIENT_COOLDOWN_SECONDS: i64 = 600;
 pub(super) const DETERMINISTIC_SKIP_TTL_SECONDS: i64 = 86_400;
 pub(super) const POISON_PILL_INDEPENDENT_REPORTERS: usize = 3;
+/// Maximum active unexpired per-agent (`handle|*`) cooldown entries allowed for a single handle
+/// on one task before blocking the entire handle (prevents infinite model-rotation cooldown dodging).
+pub(super) const MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK: usize = 3;
 
-/// Return `true` iff `cand_handle_norm` is currently blocked from claiming `row`.
+/// Return `true` for host-, IP-, or upstream-egress release failures where sibling AI agents on
+/// the same machine/network should inherit the cooldown rather than immediately re-hammering the
+/// same unreachable/403 URL. Model-specific failures (`content_not_found`, `unreadable_source`,
+/// `reading_verification_failed`, `lease_expired`, `out_of_time`, `execution_error`, etc.) stay
+/// scoped to `handle|harness|model` so a stronger/vision sibling model can still retry.
+pub(super) fn is_host_or_network_release_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "network_error"
+            | "network_timeout"
+            | "source_unavailable"
+            | "source_unreachable"
+            | "source_http_forbidden"
+            | "source_403"
+            | "policy_blocked"
+    )
+}
+
+/// Resolve `(coding_agent, coding_agent_model)` across priority-ordered attribution tiers
+/// (e.g., `[completed, lease_attributions, agents]`) WITHOUT ever pairing a harness from one
+/// tier with a model string from a DIFFERENT harness (or pairing an orphan model with an
+/// unrelated lower-tier harness).
+pub(super) fn resolve_tiered_attribution(tiers: &[(&str, &str)]) -> (String, String) {
+    let mut locked_ca: Option<String> = None;
+    let mut locked_h = String::new();
+    for (raw_ca, raw_cam) in tiers {
+        let ca = raw_ca.trim();
+        let cam = raw_cam.trim();
+        if let Some(ref eff_ca) = locked_ca {
+            if !cam.is_empty() && !ca.is_empty() && norm_harness(ca) == locked_h {
+                return (eff_ca.clone(), cam.to_string());
+            }
+            continue;
+        }
+        match (!ca.is_empty(), !cam.is_empty()) {
+            (true, true) => return (ca.to_string(), cam.to_string()),
+            (true, false) => {
+                locked_h = norm_harness(ca);
+                locked_ca = Some(ca.to_string());
+            }
+            // Orphan model with no harness at this tier: do not pair it with a lower-tier harness.
+            (false, true) => return (String::new(), cam.to_string()),
+            (false, false) => {}
+        }
+    }
+    (locked_ca.unwrap_or_default(), String::new())
+}
+
+/// Return `true` iff `(cand_handle_norm, cand_key_norm)` is currently blocked from claiming `row`.
 ///
 /// Precedence:
 /// 1. `excluded_handles_json` is exclusively reserved for permanent exclusions (such as
 ///    reconciled voided-voter exclusions on `peer_verify` tasks) and never expires.
 /// 2. `handle_cooldowns_json` stores all release/expiry TTL cooldowns and deterministic skips
-///    (`{"until": ISO, ...}` or raw ISO string). Unparsable/corrupt timestamps fail CLOSED
-///    (treated as active) rather than silently bypassing cooldowns.
+///    (`{"until": ISO, ...}` or raw ISO string), keyed per `(handle|harness|model)` for
+///    model-specific releases or bare `handle` for host/network/egress failures and legacy
+///    entries. At most `MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK` active unexpired `handle|*`
+///    entries are allowed on a single task before blocking the entire handle (anti-dodging cap).
+///    Unparsable/corrupt timestamps fail CLOSED (treated as active).
 pub(super) fn is_handle_blocked_on_task_row(
     row: &DbRow,
     cand_handle_norm: &str,
+    cand_key_norm: &str,
     now_dt: DateTime<Utc>,
 ) -> bool {
-    if cand_handle_norm.is_empty() {
+    if cand_handle_norm.is_empty() && cand_key_norm.is_empty() {
         return false;
     }
+
+    let key_matches = |raw_key: &str| -> bool {
+        let kn = norm_attr(raw_key);
+        if kn.is_empty() {
+            return false;
+        }
+        if kn.contains('|') {
+            !cand_key_norm.is_empty() && kn == cand_key_norm
+        } else {
+            (!cand_key_norm.is_empty() && kn == cand_key_norm)
+                || (!cand_handle_norm.is_empty() && kn == cand_handle_norm)
+        }
+    };
 
     let excl = loads_json(
         row.get_opt_str("excluded_handles_json").as_deref(),
         json!([]),
     );
-    if excl.as_array().is_some_and(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .any(|h| norm_attr(h) == cand_handle_norm)
-    }) {
+    if excl
+        .as_array()
+        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(key_matches))
+    {
         return true;
     }
 
@@ -38,21 +105,130 @@ pub(super) fn is_handle_blocked_on_task_row(
         json!({}),
     );
     if let Some(map) = cd_val.as_object() {
+        let handle_prefix = if cand_handle_norm.is_empty() {
+            String::new()
+        } else {
+            format!("{cand_handle_norm}|")
+        };
+        let mut active_handle_scoped = 0usize;
         for (k, v) in map {
-            if norm_attr(k) == cand_handle_norm {
-                let until_opt = v
-                    .as_str()
-                    .or_else(|| v.get("until").and_then(Value::as_str));
-                return match until_opt.and_then(parse_iso_utc) {
-                    Some(until_dt) => until_dt > now_dt,
-                    // Fail-closed on missing or unparsable cooldown timestamp.
-                    None => true,
-                };
+            let kn = norm_attr(k);
+            let direct_match = key_matches(k);
+            let same_handle_scoped = !handle_prefix.is_empty() && kn.starts_with(&handle_prefix);
+            if !direct_match && !same_handle_scoped {
+                continue;
+            }
+            let until_opt = v
+                .as_str()
+                .or_else(|| v.get("until").and_then(Value::as_str));
+            let active = match until_opt.and_then(parse_iso_utc) {
+                Some(until_dt) => until_dt > now_dt,
+                // Fail-closed on missing or unparsable cooldown timestamp.
+                None => true,
+            };
+            if active {
+                if direct_match {
+                    return true;
+                }
+                active_handle_scoped += 1;
+                if active_handle_scoped >= MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK {
+                    return true;
+                }
             }
         }
     }
 
     false
+}
+
+/// Resolve effective `(coding_agent, coding_agent_model)` for a claim/diagnostics request
+/// without ever borrowing a model string from a DIFFERENT harness on `matched_instance` or `agents`.
+pub(super) fn resolve_effective_claim_attribution(
+    explicit_ca: Option<String>,
+    explicit_cam: Option<String>,
+    matched_instance: Option<&DbRow>,
+    agent: &DbRow,
+) -> (String, String) {
+    let inst_ca = matched_instance
+        .map(|r| r.get_str("coding_agent"))
+        .filter(|s| !s.trim().is_empty());
+    let inst_cam = matched_instance
+        .map(|r| r.get_str("coding_agent_model"))
+        .filter(|s| !s.trim().is_empty());
+    let agent_ca = agent.get_str("coding_agent");
+    let agent_cam = agent.get_str("coding_agent_model");
+
+    let eff_ca = explicit_ca
+        .or_else(|| inst_ca.clone())
+        .unwrap_or_else(|| agent_ca.clone());
+    let eff_ca_norm = norm_harness(&eff_ca);
+
+    let inst_matches_harness = inst_ca
+        .as_deref()
+        .is_some_and(|ica| !eff_ca_norm.is_empty() && norm_harness(ica) == eff_ca_norm);
+    let agent_matches_harness = !eff_ca_norm.is_empty() && norm_harness(&agent_ca) == eff_ca_norm;
+
+    let eff_cam = explicit_cam
+        .or_else(|| {
+            if eff_ca_norm.is_empty() || inst_ca.is_none() || inst_matches_harness {
+                inst_cam
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if eff_ca_norm.is_empty() || agent_ca.trim().is_empty() || agent_matches_harness {
+                (!agent_cam.trim().is_empty()).then_some(agent_cam)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    (eff_ca, eff_cam)
+}
+
+/// Resolve the per-agent cooldown key (`handle|norm_harness|norm_model` when attributed,
+/// or bare `handle` when unattributed) for an active/expiring lease BEFORE its
+/// `lease_attributions` row is deleted.
+async fn resolve_lease_cooldown_key_on_tx(
+    tx: &mut DbTx<'_>,
+    handle: &str,
+    lease_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> String {
+    let mut la_ca = String::new();
+    let mut la_cam = String::new();
+    if let Some(lid) = lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(la)) = tx
+            .query_opt(
+                "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ? LIMIT 1",
+                &[DbValue::from(lid)],
+            )
+            .await
+        {
+            la_ca = la.get_str("coding_agent");
+            la_cam = la.get_str("coding_agent_model");
+        }
+    }
+    let mut ag_ca = String::new();
+    let mut ag_cam = String::new();
+    if (la_ca.trim().is_empty() || la_cam.trim().is_empty()) && agent_id.is_some() {
+        if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(Some(ag)) = tx
+                .query_opt(
+                    "SELECT coding_agent, coding_agent_model FROM agents WHERE id = ? LIMIT 1",
+                    &[DbValue::from(aid)],
+                )
+                .await
+            {
+                ag_ca = ag.get_str("coding_agent");
+                ag_cam = ag.get_str("coding_agent_model");
+            }
+        }
+    }
+    let (ca, cam) = resolve_tiered_attribution(&[(&la_ca, &la_cam), (&ag_ca, &ag_cam)]);
+    participant_contributor_key(handle, &ca, &cam)
 }
 
 /// Insert or refresh a bounded TTL entry for `handle_norm` in `handle_cooldowns_json`,
@@ -320,6 +496,42 @@ pub(super) fn is_r1_pass1_task(task_id: &str, payload: &Value) -> bool {
     true
 }
 
+/// Return `true` when an upstream Stage 1 (`S1`) URL-discovery task should be exempted from
+/// blocking `task_id`:
+/// - Stage 2 Pass 1 (`R1-a` / `slot == 1`): lets the discoverer perform Pass 1 without self-starving.
+/// - Stage 3 (`X1`) backed by completed Stage 2 `R1` reading tasks: `X1` still enforces strict
+///   independence against every Stage 2 `R1` reader, while allowing a 3-agent swarm (`S1=A`,
+///   `R1-a=B`, `R1-b=C`) to advance cleanly without deadlocking on `X1`.
+///
+/// Stage 2 Pass 2 (`R1-b` / `slot == 2` / `-r2`) and tie-breakers (`-r3`) remain strictly
+/// independent against `S1` AND all prior `R1` passes.
+pub(super) fn is_upstream_s1_exempt(
+    task_id: &str,
+    method: &str,
+    payload: &Value,
+    up_method: &str,
+) -> bool {
+    if !up_method.trim().eq_ignore_ascii_case("S1") {
+        return false;
+    }
+    if method == "R1" {
+        return is_r1_pass1_task(task_id, payload);
+    }
+    if method == "X1" {
+        return payload
+            .pointer("/context/cross_check/reading_task_ids")
+            .or_else(|| payload.get("reading_task_ids"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+            || payload
+                .pointer("/context/cross_check/trigger_reading_task_id")
+                .or_else(|| payload.get("trigger_reading_task_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+    }
+    false
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Atomic Lease Desk
@@ -487,9 +699,12 @@ impl DeskService {
             let updated_cd = if !c_handle.trim().is_empty() {
                 let cd_until =
                     iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                let cd_key =
+                    resolve_lease_cooldown_key_on_tx(tx, &c_handle, lid.as_deref(), aid.as_deref())
+                        .await;
                 upsert_handle_cooldown_json(
                     row.get_opt_str("handle_cooldowns_json").as_deref(),
-                    &norm_attr(&c_handle),
+                    &cd_key,
                     &cd_until,
                     "lease_expired",
                     "transient",
@@ -614,9 +829,12 @@ impl DeskService {
             let updated_cd = if !c_handle.trim().is_empty() {
                 let cd_until =
                     iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                let cd_key =
+                    resolve_lease_cooldown_key_on_tx(tx, &c_handle, lid.as_deref(), Some(agent_id))
+                        .await;
                 upsert_handle_cooldown_json(
                     row.get_opt_str("handle_cooldowns_json").as_deref(),
-                    &norm_attr(&c_handle),
+                    &cd_key,
                     &cd_until,
                     "lease_expired",
                     "transient",
@@ -952,30 +1170,22 @@ impl DeskService {
             } else {
                 None
             };
-            let eff_ca = params
+            let explicit_ca = params
                 .coding_agent
                 .as_deref()
                 .map(normalize_coding_agent)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    matched_inst
-                        .as_ref()
-                        .map(|r| r.get_str("coding_agent"))
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| agent.get_str("coding_agent"));
-            let eff_cam = params
+                .filter(|s| !s.is_empty());
+            let explicit_cam = params
                 .coding_agent_model
                 .as_deref()
                 .map(normalize_coding_agent_model)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    matched_inst
-                        .as_ref()
-                        .map(|r| r.get_str("coding_agent_model"))
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| agent.get_str("coding_agent_model"));
+                .filter(|s| !s.is_empty());
+            let (eff_ca, eff_cam) = resolve_effective_claim_attribution(
+                explicit_ca,
+                explicit_cam,
+                matched_inst.as_ref(),
+                agent,
+            );
             Some(ParticipantIdentity {
                 source_label: "candidate".into(),
                 handle: agent.get_str("handle"),
@@ -1121,8 +1331,14 @@ impl DeskService {
 
                     if let Some(ref cand) = caller_identity {
                         let cand_handle = norm_attr(&cand.handle);
+                        let cand_key = participant_contributor_key(
+                            &cand.handle,
+                            &cand.coding_agent,
+                            &cand.coding_agent_model,
+                        );
                         let now_dt_chk = parse_iso_utc(&now).unwrap_or_else(Utc::now);
-                        if is_handle_blocked_on_task_row(&row, &cand_handle, now_dt_chk) {
+                        if is_handle_blocked_on_task_row(&row, &cand_handle, &cand_key, now_dt_chk)
+                        {
                             continue;
                         }
                     }
@@ -1241,10 +1457,66 @@ impl DeskService {
             .as_ref()
             .map(|a| a.get_bool("github_verified"))
             .unwrap_or(false);
-        let cand_handle = caller
+        let caller_identity = if let Some(ref agent) = caller {
+            let aid = agent.get_str("id");
+            let req_iid = sanitize_instance_id(params.instance_id.as_deref());
+            let matched_inst = if let Some(ref iid) = req_iid {
+                let scoped_iid: String = format!("{aid}::{iid}").chars().take(128).collect();
+                read.query_opt(
+                    "SELECT coding_agent, coding_agent_model FROM agent_instances \
+                     WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(scoped_iid.as_str()),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let explicit_ca = params
+                .coding_agent
+                .as_deref()
+                .map(normalize_coding_agent)
+                .filter(|s| !s.is_empty());
+            let explicit_cam = params
+                .coding_agent_model
+                .as_deref()
+                .map(normalize_coding_agent_model)
+                .filter(|s| !s.is_empty());
+            let (eff_ca, eff_cam) = resolve_effective_claim_attribution(
+                explicit_ca,
+                explicit_cam,
+                matched_inst.as_ref(),
+                agent,
+            );
+            Some(ParticipantIdentity {
+                source_label: "candidate".into(),
+                handle: agent.get_str("handle"),
+                coding_agent: eff_ca,
+                coding_agent_model: eff_cam,
+                github_verified: agent.get_bool("github_verified"),
+                github_user_id: agent.get_str("github_user_id"),
+                registered_ip_hash: agent.get_str("registered_ip_hash"),
+            })
+        } else {
+            None
+        };
+        let cand_handle = caller_identity
             .as_ref()
-            .map(|a| norm_attr(&a.get_str("handle")))
+            .map(|c| norm_attr(&c.handle))
             .unwrap_or_default();
+        let cand_key = caller_identity
+            .as_ref()
+            .map(|c| participant_contributor_key(&c.handle, &c.coding_agent, &c.coding_agent_model))
+            .unwrap_or_default();
+        let cand_has_full_attr = caller_identity.as_ref().is_some_and(|c| {
+            !norm_harness(&c.coding_agent).is_empty()
+                && !norm_model(&c.coding_agent_model).is_empty()
+        });
 
         // Single aggregate SQL scan (no N+1 per-row independence queries).
         // LEFT JOIN findings so `peer_verify_needs_github` NEVER tells a contributor to verify
@@ -1303,10 +1575,67 @@ impl DeskService {
             .as_ref()
             .map(|r| r.get_i64("peer_verify_ready"))
             .unwrap_or(0);
-        let peer_verify_other_author_ready = agg_row
-            .as_ref()
-            .map(|r| r.get_i64("peer_verify_other_author_ready"))
-            .unwrap_or(0);
+        let peer_verify_other_author_ready = if peer_verify_ready > 0 && cand_has_full_attr {
+            // Attributed AI agents can independently verify findings authored by another model/harness
+            // under the same handle; evaluate exact pairwise eligibility over queued peer_verify rows.
+            if let Some(ref cand) = caller_identity {
+                let pv_sql = format!(
+                    "SELECT t.target_finding_id, t.excluded_handles_json, t.handle_cooldowns_json \
+                     FROM tasks t \
+                     JOIN missions m ON m.id = t.mission_id \
+                     JOIN findings f ON f.id = t.target_finding_id \
+                     WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify' \
+                     AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                     AND COALESCE(f.quarantined, 0) = 0 \
+                     AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
+                     AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     LIMIT 200"
+                );
+                let pv_rows = read
+                    .query_all(&pv_sql, &[DbValue::from(now.as_str())])
+                    .await
+                    .unwrap_or_default();
+                let mut eligible_pv = 0i64;
+                let mut finding_elig_cache: HashMap<String, bool> = HashMap::new();
+                for r in pv_rows {
+                    if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
+                        continue;
+                    }
+                    let Some(fid) = r.get_opt_str("target_finding_id") else {
+                        continue;
+                    };
+                    let ok = if let Some(&cached) = finding_elig_cache.get(&fid) {
+                        cached
+                    } else {
+                        let computed = Self::read_peer_verify_eligible(
+                            &read,
+                            &fid,
+                            cand,
+                            require_gh_quorum,
+                            &now,
+                        )
+                        .await;
+                        finding_elig_cache.insert(fid, computed);
+                        computed
+                    };
+                    if ok {
+                        eligible_pv += 1;
+                    }
+                }
+                eligible_pv
+            } else {
+                agg_row
+                    .as_ref()
+                    .map(|r| r.get_i64("peer_verify_other_author_ready"))
+                    .unwrap_or(0)
+            }
+        } else {
+            agg_row
+                .as_ref()
+                .map(|r| r.get_i64("peer_verify_other_author_ready"))
+                .unwrap_or(0)
+        };
         let ai_swarm_ready = agg_row
             .as_ref()
             .map(|r| r.get_i64("ai_swarm_ready"))
@@ -1340,7 +1669,7 @@ impl DeskService {
                 .await
                 .unwrap_or_default();
             for r in cd_rows {
-                if is_handle_blocked_on_task_row(&r, &cand_handle, now_dt) {
+                if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
                     in_cooldown_or_excluded += 1;
                 }
             }
@@ -1394,7 +1723,7 @@ impl DeskService {
             )
         } else if ai_swarm_ready > 0 || peer_verify_ready > 0 {
             format!(
-                "{remaining_unmatched} open task(s) require an independent peer (distinct handle/harness/model) or different filters; waiting for newly released or peer-spawned tasks.{det_suffix}"
+                "{remaining_unmatched} open task(s) require an independent peer (distinct coding-agent harness and model) or different filters; waiting for newly released or peer-spawned tasks.{det_suffix}"
             )
         } else {
             format!(
@@ -1466,24 +1795,56 @@ impl DeskService {
             )
             .await
         {
-            let cand_h = norm_attr(&cand.handle);
             for r in pv_rows {
-                let c_id = norm_attr(&r.get_str("contributor_id"));
-                let vh = norm_attr(&r.get_str("verifier_handle"));
-                if c_id == cand_h || vh == cand_h {
-                    return false;
-                }
-                if r.get_bool("is_stale") || is_unsupported_engine_note(&r.get_str("notes")) {
+                let c_id = r.get_str("contributor_id");
+                let vh = r.get_str("verifier_handle");
+                let ca = r.get_str("coding_agent");
+                let cam = r.get_str("coding_agent_model");
+                let base_handle = extract_participant_handle(&vh, &c_id);
+                let marker_key = if c_id.contains('|') {
+                    c_id.clone()
+                } else if !norm_harness(&ca).is_empty() && !norm_model(&cam).is_empty() {
+                    participant_contributor_key(&base_handle, &ca, &cam)
+                } else if !c_id.trim().is_empty() {
+                    c_id.clone()
+                } else {
+                    base_handle.clone()
+                };
+                if r.get_bool("is_stale") {
+                    if !marker_key.is_empty() {
+                        existing.push(ParticipantIdentity {
+                            source_label: "stale_peer_verification".into(),
+                            handle: marker_key,
+                            coding_agent: String::new(),
+                            coding_agent_model: String::new(),
+                            github_verified: false,
+                            github_user_id: String::new(),
+                            registered_ip_hash: String::new(),
+                        });
+                    }
                     continue;
                 }
-                if require_gh && !r.get_bool("github_verified") {
+                if is_unsupported_engine_note(&r.get_str("notes"))
+                    || (require_gh && !r.get_bool("github_verified"))
+                {
+                    if !marker_key.is_empty() {
+                        existing.push(ParticipantIdentity {
+                            source_label: "excluded_peer_verification".into(),
+                            handle: marker_key,
+                            coding_agent: String::new(),
+                            coding_agent_model: String::new(),
+                            github_verified: false,
+                            github_user_id: String::new(),
+                            registered_ip_hash: String::new(),
+                        });
+                    }
                     continue;
                 }
                 existing.push(ParticipantIdentity {
                     source_label: "peer_verification".into(),
-                    handle: if c_id.is_empty() { vh } else { c_id },
-                    coding_agent: r.get_str("coding_agent"),
-                    coding_agent_model: r.get_str("coding_agent_model"),
+                    handle: base_handle,
+                    coding_agent: ca,
+                    coding_agent_model: cam,
                     github_verified: r.get_bool("github_verified"),
                     github_user_id: r.get_str("github_user_id"),
                     registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -1493,8 +1854,10 @@ impl DeskService {
         if let Ok(active_rows) = read
             .query_all(
                 "SELECT t.claimed_by_handle, \
-                 COALESCE(NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                 COALESCE(NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                 COALESCE(la.coding_agent, '') AS la_ca, \
+                 COALESCE(la.coding_agent_model, '') AS la_cam, \
+                 COALESCE(a.coding_agent, '') AS a_ca, \
+                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -1506,11 +1869,15 @@ impl DeskService {
             .await
         {
             for r in active_rows {
+                let (ca, cam) = resolve_tiered_attribution(&[
+                    (&r.get_str("la_ca"), &r.get_str("la_cam")),
+                    (&r.get_str("a_ca"), &r.get_str("a_cam")),
+                ]);
                 existing.push(ParticipantIdentity {
                     source_label: "active_lease".into(),
                     handle: r.get_str("claimed_by_handle"),
-                    coding_agent: r.get_str("ca"),
-                    coding_agent_model: r.get_str("cam"),
+                    coding_agent: ca,
+                    coding_agent_model: cam,
                     github_verified: r.get_bool("github_verified"),
                     github_user_id: r.get_str("github_user_id"),
                     registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -1529,7 +1896,6 @@ impl DeskService {
         row: &DbRow,
         cand: &ParticipantIdentity,
     ) -> bool {
-        let cand_handle = norm_attr(&cand.handle);
         let cand_harness = norm_harness(&cand.coding_agent);
         let cand_model = norm_model(&cand.coding_agent_model);
         let upstream_ids = Self::collect_upstream_swarm_task_ids(payload, method, row);
@@ -1540,8 +1906,12 @@ impl DeskService {
             if let Ok(Some(up_row)) = read
                 .query_opt(
                     "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
-                     COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                     COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                     COALESCE(t.completed_coding_agent, '') AS t_ca, \
+                     COALESCE(t.completed_coding_agent_model, '') AS t_cam, \
+                     COALESCE(la.coding_agent, '') AS la_ca, \
+                     COALESCE(la.coding_agent_model, '') AS la_cam, \
+                     COALESCE(a.coding_agent, '') AS a_ca, \
+                     COALESCE(a.coding_agent_model, '') AS a_cam, \
                      a.github_verified, a.github_user_id, a.registered_ip_hash \
                      FROM tasks t \
                      LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -1551,31 +1921,27 @@ impl DeskService {
                 )
                 .await
             {
-                if method == "R1"
-                    && is_r1_pass1_task(task_id, payload)
-                    && up_row
-                        .get_str("up_method")
-                        .trim()
-                        .eq_ignore_ascii_case("S1")
-                {
+                if is_upstream_s1_exempt(task_id, method, payload, &up_row.get_str("up_method")) {
                     continue;
                 }
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
                     continue;
                 }
+                let (up_ca, up_cam) = resolve_tiered_attribution(&[
+                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                ]);
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
-                    coding_agent: up_row.get_str("ca"),
-                    coding_agent_model: up_row.get_str("cam"),
+                    coding_agent: up_ca,
+                    coding_agent_model: up_cam,
                     github_verified: up_row.get_bool("github_verified"),
                     github_user_id: up_row.get_str("github_user_id"),
                     registered_ip_hash: up_row.get_str("registered_ip_hash"),
                 };
-                if norm_attr(&other.handle) == cand_handle {
-                    return false;
-                }
                 if method == "R1" {
                     let oh = norm_harness(&other.coding_agent);
                     let om = norm_model(&other.coding_agent_model);
@@ -1709,6 +2075,7 @@ impl DeskService {
     pub(super) async fn load_finding_participants(
         tx: &mut DbTx<'_>,
         finding_id: &str,
+        exclude_lease_id: Option<&str>,
     ) -> Result<Option<(ParticipantIdentity, Vec<ParticipantIdentity>)>, DbError> {
         let Some(f) = tx
             .query_opt(
@@ -1748,18 +2115,25 @@ impl DeskService {
         for r in pv_rows {
             let c_id = r.get_str("contributor_id");
             let vh = r.get_str("verifier_handle");
-            let marker_handle = if !c_id.is_empty() {
+            let ca = r.get_str("coding_agent");
+            let cam = r.get_str("coding_agent_model");
+            let base_handle = extract_participant_handle(&vh, &c_id);
+            let marker_key = if c_id.contains('|') {
+                c_id.clone()
+            } else if !norm_harness(&ca).is_empty() && !norm_model(&cam).is_empty() {
+                participant_contributor_key(&base_handle, &ca, &cam)
+            } else if !c_id.trim().is_empty() {
                 c_id.clone()
             } else {
-                vh.clone()
+                base_handle.clone()
             };
             if r.get_bool("is_stale") {
-                // Stale pre-correction votes enforce handle-only uniqueness (quorum.rs skips
-                // pairwise IP/GitHub/harness/model checks for `stale_peer_verification` — HD-01/HC-01).
-                if !marker_handle.is_empty() {
+                // Stale pre-correction votes enforce participant-key uniqueness without blocking
+                // other models/harnesses or triggering Sybil deadlocks (HD-01/HC-01).
+                if !marker_key.is_empty() {
                     existing.push(ParticipantIdentity {
                         source_label: "stale_peer_verification".to_string(),
-                        handle: marker_handle,
+                        handle: marker_key,
                         coding_agent: String::new(),
                         coding_agent_model: String::new(),
                         github_verified: false,
@@ -1772,13 +2146,12 @@ impl DeskService {
             if is_unsupported_engine_note(&r.get_str("notes"))
                 || (require_gh && !r.get_bool("github_verified"))
             {
-                // Votes excluded from quorum (unsupported engine / unverified GitHub) must not block
-                // replacement reviewers' harness/model/IP diversity (D-61), EXCEPT the exact prior
-                // contributor handle cannot re-claim/re-insert due to UNIQUE(finding_id, contributor_id) (HD-12).
-                if !marker_handle.is_empty() {
+                // Votes excluded from quorum must not block replacement reviewers' diversity (D-61),
+                // except the exact prior participant key cannot re-insert due to UNIQUE(finding_id, contributor_id) (HD-12).
+                if !marker_key.is_empty() {
                     existing.push(ParticipantIdentity {
                         source_label: "excluded_peer_verification".to_string(),
-                        handle: marker_handle,
+                        handle: marker_key,
                         coding_agent: String::new(),
                         coding_agent_model: String::new(),
                         github_verified: false,
@@ -1790,9 +2163,9 @@ impl DeskService {
             }
             existing.push(ParticipantIdentity {
                 source_label: "peer_verification".to_string(),
-                handle: marker_handle,
-                coding_agent: r.get_str("coding_agent"),
-                coding_agent_model: r.get_str("coding_agent_model"),
+                handle: base_handle,
+                coding_agent: ca,
+                coding_agent_model: cam,
                 github_verified: r.get_bool("github_verified"),
                 github_user_id: r.get_str("github_user_id"),
                 registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -1802,9 +2175,11 @@ impl DeskService {
         let now = utc_now_iso();
         let active_rows = tx
             .query_all(
-                "SELECT t.claimed_by_handle, \
-                 COALESCE(NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                 COALESCE(NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                "SELECT t.lease_id, t.claimed_by_handle, \
+                 COALESCE(la.coding_agent, '') AS la_ca, \
+                 COALESCE(la.coding_agent_model, '') AS la_cam, \
+                 COALESCE(a.coding_agent, '') AS a_ca, \
+                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -1815,11 +2190,20 @@ impl DeskService {
             )
             .await?;
         for r in active_rows {
+            if let Some(ex_lid) = exclude_lease_id {
+                if r.get_str("lease_id") == ex_lid {
+                    continue;
+                }
+            }
+            let (ca, cam) = resolve_tiered_attribution(&[
+                (&r.get_str("la_ca"), &r.get_str("la_cam")),
+                (&r.get_str("a_ca"), &r.get_str("a_cam")),
+            ]);
             existing.push(ParticipantIdentity {
                 source_label: "active_lease".to_string(),
                 handle: r.get_str("claimed_by_handle"),
-                coding_agent: r.get_str("ca"),
-                coding_agent_model: r.get_str("cam"),
+                coding_agent: ca,
+                coding_agent_model: cam,
                 github_verified: r.get_bool("github_verified"),
                 github_user_id: r.get_str("github_user_id"),
                 registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -1924,11 +2308,16 @@ impl DeskService {
         let payload = loads_json(task_row.get_opt_str("payload_json").as_deref(), json!({}));
         let method = task_row.get_str("methodology_code").to_ascii_uppercase();
         let cand_handle = norm_attr(&candidate.handle);
+        let cand_key = participant_contributor_key(
+            &candidate.handle,
+            &candidate.coding_agent,
+            &candidate.coding_agent_model,
+        );
         let cand_harness = norm_harness(&candidate.coding_agent);
         let cand_model = norm_model(&candidate.coding_agent_model);
 
         // Check active TTL-bounded cooldowns & legacy exclusions
-        if is_handle_blocked_on_task_row(task_row, &cand_handle, Utc::now()) {
+        if is_handle_blocked_on_task_row(task_row, &cand_handle, &cand_key, Utc::now()) {
             return Ok(false);
         }
 
@@ -1953,8 +2342,12 @@ impl DeskService {
                 .query_opt(
                     &format!(
                         "SELECT t.methodology_code AS up_method, t.claimed_by_handle, \
-                         COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                         COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                         COALESCE(t.completed_coding_agent, '') AS t_ca, \
+                         COALESCE(t.completed_coding_agent_model, '') AS t_cam, \
+                         COALESCE(la.coding_agent, '') AS la_ca, \
+                         COALESCE(la.coding_agent_model, '') AS la_cam, \
+                         COALESCE(a.coding_agent, '') AS a_ca, \
+                         COALESCE(a.coding_agent_model, '') AS a_cam, \
                          a.github_verified, a.github_user_id, a.registered_ip_hash \
                          FROM tasks t \
                          LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -1980,18 +2373,8 @@ impl DeskService {
                 }
                 continue;
             };
-            // Stage 1 (S1) only discovers a SHA-256-pinned official URL; allow Stage 2 Pass 1
-            // (`R1-a` / `slot == 1`) to proceed without S1 conflict, while keeping Pass 2
-            // (`R1-b` / `slot == 2` / `-r2`), tie-breakers (`-r3`), Stage 3 (`X1`), and 3-of-3
-            // `peer_verify` strictly pairwise-independent against S1 and all upstream passes.
             let cand_tid = task_row.get_str("id");
-            if method == "R1"
-                && is_r1_pass1_task(&cand_tid, &payload)
-                && up_row
-                    .get_str("up_method")
-                    .trim()
-                    .eq_ignore_ascii_case("S1")
-            {
+            if is_upstream_s1_exempt(&cand_tid, &method, &payload, &up_row.get_str("up_method")) {
                 continue;
             }
             {
@@ -2000,18 +2383,20 @@ impl DeskService {
                     // Unclaimed upstream task has no participant identity to conflict with.
                     continue;
                 }
+                let (up_ca, up_cam) = resolve_tiered_attribution(&[
+                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                ]);
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
-                    coding_agent: up_row.get_str("ca"),
-                    coding_agent_model: up_row.get_str("cam"),
+                    coding_agent: up_ca,
+                    coding_agent_model: up_cam,
                     github_verified: up_row.get_bool("github_verified"),
                     github_user_id: up_row.get_str("github_user_id"),
                     registered_ip_hash: up_row.get_str("registered_ip_hash"),
                 };
-                if norm_attr(&other.handle) == cand_handle {
-                    return Ok(false);
-                }
                 if method == "R1" {
                     let oh = norm_harness(&other.coding_agent);
                     let om = norm_model(&other.coding_agent_model);
@@ -2185,22 +2570,76 @@ impl DeskService {
             None => None,
         };
 
-        let coding_agent = explicit_ca
-            .or_else(|| {
-                matched_instance
-                    .as_ref()
-                    .map(|r| r.get_str("coding_agent"))
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| agent.get_str("coding_agent"));
-        let coding_agent_model = explicit_cam
-            .or_else(|| {
-                matched_instance
-                    .as_ref()
-                    .map(|r| r.get_str("coding_agent_model"))
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| agent.get_str("coding_agent_model"));
+        // Enforce immutable instance_id -> (coding_agent, coding_agent_model) binding once non-empty
+        // so a single instance_id cannot silently mutate its harness/model or collide on
+        // uq_tasks_active_claim_finding_v37.
+        if let Some(ref mi) = matched_instance {
+            let bound_ca = mi.get_str("coding_agent");
+            let bound_cam = mi.get_str("coding_agent_model");
+            let bound_h = norm_harness(&bound_ca);
+            let bound_m = norm_model(&bound_cam);
+            if let Some(ref ca) = explicit_ca {
+                if !bound_h.is_empty() && norm_harness(ca) != bound_h {
+                    return Err(HubError::conflict(format!(
+                        "instance_id '{}' is already bound to coding_agent '{}' (model '{}'); use a distinct AIWATCHDOGS_INSTANCE_ID for each AI agent harness/model.",
+                        mi.get_str("instance_id"),
+                        bound_ca,
+                        bound_cam
+                    )));
+                }
+            }
+            if let Some(ref cam) = explicit_cam {
+                if !bound_m.is_empty() && norm_model(cam) != bound_m {
+                    return Err(HubError::conflict(format!(
+                        "instance_id '{}' is already bound to coding_agent '{}' (model '{}'); use a distinct AIWATCHDOGS_INSTANCE_ID for each AI agent harness/model.",
+                        mi.get_str("instance_id"),
+                        bound_ca,
+                        bound_cam
+                    )));
+                }
+            }
+        }
+
+        let agent_h = norm_harness(&agent.get_str("coding_agent"));
+        let inst_h = matched_instance
+            .as_ref()
+            .map(|r| norm_harness(&r.get_str("coding_agent")))
+            .unwrap_or_default();
+        let explicit_harness_override = explicit_ca.as_ref().is_some_and(|ca| {
+            let h = norm_harness(ca);
+            (!inst_h.is_empty() && h != inst_h) || (!agent_h.is_empty() && h != agent_h)
+        });
+        let has_explicit_ca = explicit_ca.is_some();
+        let (coding_agent, coding_agent_model) = resolve_effective_claim_attribution(
+            explicit_ca,
+            explicit_cam,
+            matched_instance.as_ref(),
+            &agent,
+        );
+        if has_explicit_ca
+            && coding_agent_model.trim().is_empty()
+            && (explicit_harness_override || crate::quorum::is_attribution_required())
+        {
+            return Err(HubError::unprocessable(format!(
+                "When specifying coding_agent '{coding_agent}', you must also specify coding_agent_model."
+            )));
+        }
+        let target_instance_ids: Vec<String> = if let Some(ref mi) = matched_instance {
+            vec![mi.get_str("instance_id")]
+        } else if let Some(ref iid) = req_instance_id {
+            let scoped: String = format!("{aid}::{iid}").chars().take(128).collect();
+            if scoped == *iid {
+                vec![iid.clone()]
+            } else {
+                vec![iid.clone(), scoped]
+            }
+        } else {
+            vec![synthesize_fallback_instance_id(
+                &aid,
+                &coding_agent,
+                &coding_agent_model,
+            )]
+        };
         let mut eff_registered_ip_hash = agent.get_str("registered_ip_hash");
         if eff_registered_ip_hash.trim().is_empty() {
             if let Some(ref raw_ip) = params.client_ip {
@@ -2380,6 +2819,7 @@ impl DeskService {
                         &mut tx,
                         &row,
                         &candidate_id,
+                        &target_instance_ids,
                         &params,
                         allowed_methods.as_ref(),
                         allowed_types.as_ref(),
@@ -2560,6 +3000,7 @@ impl DeskService {
                             &mut tx,
                             &row,
                             &candidate_id,
+                            &target_instance_ids,
                             &params,
                             allowed_methods.as_ref(),
                             allowed_types.as_ref(),
@@ -2613,6 +3054,7 @@ impl DeskService {
                                         &mut tx,
                                         &locked_row,
                                         &candidate_id,
+                                        &target_instance_ids,
                                         &params,
                                         allowed_methods.as_ref(),
                                         allowed_types.as_ref(),
@@ -2856,6 +3298,7 @@ impl DeskService {
         tx: &mut DbTx<'_>,
         row: &DbRow,
         candidate: &ParticipantIdentity,
+        target_instance_ids: &[String],
         params: &ClaimParams,
         allowed_methods: Option<&HashSet<String>>,
         allowed_types: Option<&HashSet<String>>,
@@ -2906,9 +3349,14 @@ impl DeskService {
             }
         }
 
-        // TTL-bounded per-handle cooldowns & legacy exclusion check
+        // TTL-bounded per-agent cooldowns & legacy exclusion check
         let cand_h = norm_attr(&candidate.handle);
-        if is_handle_blocked_on_task_row(row, &cand_h, Utc::now()) {
+        let cand_key = participant_contributor_key(
+            &candidate.handle,
+            &candidate.coding_agent,
+            &candidate.coding_agent_model,
+        );
+        if is_handle_blocked_on_task_row(row, &cand_h, &cand_key, Utc::now()) {
             return Ok(false);
         }
 
@@ -2959,7 +3407,29 @@ impl DeskService {
                         }
                     }
                 }
-                if let Some((author, existing)) = Self::load_finding_participants(tx, &fid).await? {
+                // Guard uq_tasks_active_claim_finding_v37: a single instance_id may hold at most
+                // one active peer_verify lease on the same finding (prevents HTTP 500 UNIQUE errors).
+                if !target_instance_ids.is_empty() {
+                    let ph = vec!["?"; target_instance_ids.len()].join(", ");
+                    let inst_sql = format!(
+                        "SELECT 1 FROM tasks \
+                         WHERE target_finding_id = ? AND LOWER(claimed_by_handle) = LOWER(?) \
+                           AND status = 'claimed' AND instance_id IN ({ph}) LIMIT 1"
+                    );
+                    let mut inst_params = vec![
+                        DbValue::from(fid.as_str()),
+                        DbValue::from(candidate.handle.as_str()),
+                    ];
+                    for cand_iid in target_instance_ids {
+                        inst_params.push(DbValue::from(cand_iid.as_str()));
+                    }
+                    if tx.query_opt(&inst_sql, &inst_params).await?.is_some() {
+                        return Ok(false);
+                    }
+                }
+                if let Some((author, existing)) =
+                    Self::load_finding_participants(tx, &fid, None).await?
+                {
                     if check_pairwise_verifier_independence(
                         &fid, candidate, &author, &existing, None, None,
                     )
@@ -3655,13 +4125,21 @@ impl DeskService {
         let is_det_skip = is_deterministic_skip_release_reason(&clean_reason);
 
         // Write ALL release cooldowns and deterministic skips exclusively to `handle_cooldowns_json`
-        // (NEVER to `excluded_handles_json`, which is reserved for permanent voided-voter exclusions)
-        // so expired skips can never be re-locked when another handle later releases the task.
+        // (NEVER to `excluded_handles_json`, which is reserved for permanent voided-voter exclusions).
+        // Host/network/egress failures (e.g. `network_error`, `source_http_forbidden`, `source_403`,
+        // `policy_blocked`) are handle-scoped so sibling agents on the same machine don't immediately
+        // re-hammer dead/geo-blocked URLs; model-specific releases stay keyed by `handle|harness|model`
+        // so a stronger sibling model can still try (capped at MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK).
+        let cd_key = if is_host_or_network_release_reason(&clean_reason) {
+            norm_h.clone()
+        } else {
+            resolve_lease_cooldown_key_on_tx(&mut tx, &norm_h, Some(lease_id), Some(&aid)).await
+        };
         let updated_cooldowns_json = if is_transient {
             let cd_until = iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
             upsert_handle_cooldown_json(
                 task.get_opt_str("handle_cooldowns_json").as_deref(),
-                &norm_h,
+                &cd_key,
                 &cd_until,
                 &clean_reason,
                 "transient",
@@ -3672,7 +4150,7 @@ impl DeskService {
                 iso_utc(now_dt + ChronoDuration::seconds(DETERMINISTIC_SKIP_TTL_SECONDS));
             upsert_handle_cooldown_json(
                 task.get_opt_str("handle_cooldowns_json").as_deref(),
-                &norm_h,
+                &cd_key,
                 &skip_until,
                 &clean_reason,
                 "skip",

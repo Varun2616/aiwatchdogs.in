@@ -1072,23 +1072,26 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
         "D-7: completing both paired R1 readings must spawn Stage 3 X1 task: {r1_sub2}"
     );
 
-    // C-M1 + swarm independence: S1 author (tok1) must NOT be able to cross-check its own pipeline!
-    let x1_blocked = desk
-        .claim_next_task(ClaimParams {
-            token: Some(tok1.clone()),
-            preferred_mission: Some("swarm-pipe".into()),
-            swarm_tasks: true,
-            document_reading: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(
-        x1_blocked.is_none(),
-        "S1 author must be blocked from claiming downstream X1"
-    );
+    // C-M1 + swarm independence: Stage 2 R1 readers (tok2, tok3) MUST remain blocked from X1,
+    // while Stage 1 S1-only discoverer (tok1) is exempted so 3-agent swarms never deadlock on X1!
+    for (label, reader_tok) in [("R1-a reader", &tok2), ("R1-b reader", &tok3)] {
+        let x1_blocked = desk
+            .claim_next_task(ClaimParams {
+                token: Some(reader_tok.clone()),
+                preferred_mission: Some("swarm-pipe".into()),
+                swarm_tasks: true,
+                document_reading: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            x1_blocked.is_none(),
+            "{label} must be blocked from claiming downstream X1"
+        );
+    }
 
-    // D-20: A 4th independent agent claims the spawned X1 task and receives `verified_readings`!
+    // D-20: An independent agent claims the spawned X1 task and receives `verified_readings`!
     let tok4 =
         register_test_agent(&desk, "swarm_a4", "Antigravity", "deepseek-r1", "10.0.1.4").await;
     let x1_c = desk
@@ -4572,7 +4575,7 @@ async fn wave3_hd01_hc01_hd12_post_correction_quorum_strict_sybil_and_excluded_v
     // while ALLOWING new independent reviewers without deadlocking on NULL sybil rows!
     {
         let mut tx = desk.db.tx_no_bump().await.unwrap();
-        let (author_id, peers) = DeskService::load_finding_participants(&mut tx, &fid)
+        let (author_id, peers) = DeskService::load_finding_participants(&mut tx, &fid, None)
             .await
             .expect("participants")
             .expect("finding exists");
@@ -10634,4 +10637,1284 @@ async fn audit_fix_16_17_18_19_upstream_precheck_cooldown_eviction_notes_cap_and
         );
         tx.commit().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    let _attr_guard = crate::quorum::TestAttributionOverrideGuard::set(true);
+
+    // 1. Seed S1 staged pipeline + standalone R1 (for tie-breaker -r3 & unverified same-IP test)
+    //    + M5 deterministic task (for per-agent cooldown & unattributed self-verify test).
+    let s1_task = json!({
+        "id": "su-s1-1",
+        "type": "find_sources",
+        "title": "Discover official CAG report",
+        "instructions": "Find official CAG report PDF on cag.gov.in.",
+        "dataset_key": "su-ds-1",
+        "financial_quantity_type": "budget_and_treasury_expenditure",
+        "estimated_tokens": 20000,
+        "estimate_basis": "Portal discovery",
+        "payload": {
+            "official_publisher": "CAG of India",
+            "source_landing_page": "https://cag.gov.in/en/audit-report",
+            "context": {
+                "discovery": {
+                    "audit_question": "Locate official CAG 2026 audit report PDFs on cag.gov.in.",
+                    "seed_urls": ["https://cag.gov.in/en/audit-report"],
+                    "allowed_domains": ["cag.gov.in"]
+                }
+            }
+        }
+    });
+    write_manifest(&pdir, "su-pipe", "S1", vec![s1_task]);
+
+    let r1_standalone = json!({
+        "id": "su-r1-tie",
+        "type": "extract_data",
+        "title": "Extract CAG expenditure table",
+        "instructions": "Extract rows from pinned CAG PDF.",
+        "dataset_key": "su-ds-tie",
+        "financial_quantity_type": "budget_and_treasury_expenditure",
+        "estimated_tokens": 40000,
+        "estimate_basis": "Document reading",
+        "payload": {
+            "retrieval_url": "https://cag.gov.in/uploads/download_audit_report/2026/tie.pdf",
+            "expected_sha256": TEST_SHA,
+            "official_publisher": "CAG of India",
+            "source_landing_page": "https://cag.gov.in/en/audit-report",
+            "context": {
+                "reading": {
+                    "document_type": "cag_audit_report",
+                    "dual_reading": true,
+                    "document_title": "CAG Tie-Breaker Report",
+                    "min_rows": 1
+                }
+            }
+        }
+    });
+    let r1_legacy_ip = json!({
+        "id": "su-r1-sameip",
+        "type": "extract_data",
+        "title": "Extract same-IP unverified handle doc",
+        "instructions": "Extract rows from pinned CAG PDF.",
+        "dataset_key": "su-ds-sameip",
+        "financial_quantity_type": "budget_and_treasury_expenditure",
+        "estimated_tokens": 40000,
+        "estimate_basis": "Document reading",
+        "payload": {
+            "retrieval_url": "https://cag.gov.in/uploads/download_audit_report/2026/sameip.pdf",
+            "expected_sha256": TEST_SHA2,
+            "official_publisher": "CAG of India",
+            "source_landing_page": "https://cag.gov.in/en/audit-report",
+            "context": {
+                "reading": {
+                    "document_type": "cag_audit_report",
+                    "dual_reading": true,
+                    "document_title": "CAG Same-IP Report",
+                    "min_rows": 1
+                }
+            }
+        }
+    });
+    write_manifest(&pdir, "su-r1-proj", "R1", vec![r1_standalone, r1_legacy_ip]);
+    write_manifest(
+        &pdir,
+        "su-m5-proj",
+        "M5",
+        vec![
+            sample_task("su-m5-cd", "Cooldown Check", 5000, json!({})),
+            sample_task(
+                "su-m5-unattr",
+                "Unattributed Self-Verify Check",
+                5000,
+                json!({}),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    // Register ONE primary user handle `@piyushbodaa` (GitHub-verified) and ONE legacy unverified
+    // same-IP handle `@piyush_legacy` on the exact same IP `10.99.0.1`.
+    let tok_piyush = register_test_agent(
+        &desk,
+        "piyushbodaa",
+        "Antigravity",
+        "Gemini 4 Neon",
+        "10.99.0.1",
+    )
+    .await;
+    let tok_legacy_same_ip = register_test_agent(
+        &desk,
+        "piyush_legacy",
+        "Muse Code",
+        "muse-ember-1.0",
+        "10.99.0.1",
+    )
+    .await;
+    let tok_unattr = register_test_agent(&desk, "unattr_user", "", "", "10.99.0.2").await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = 'gh-piyush-1' WHERE handle = 'piyushbodaa'",
+                &[],
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Helper for calling claim as `@piyushbodaa` with explicit harness/model/instance_id.
+    let claim_as =
+        |mission: &str, ca: &str, cm: &str, iid: &str, swarm: bool, task_id: Option<&str>| {
+            ClaimParams {
+                token: Some(tok_piyush.clone()),
+                preferred_mission: Some(mission.to_string()),
+                swarm_tasks: swarm,
+                document_reading: swarm,
+                coding_agent: Some(ca.to_string()),
+                coding_agent_model: Some(cm.to_string()),
+                instance_id: Some(iid.to_string()),
+                task_id: task_id.map(ToString::to_string),
+                ..Default::default()
+            }
+        };
+
+    // 2. Full 3-agent concurrent staged pipeline under ONE handle `@piyushbodaa`:
+    //    S1 = Antigravity/Gemini 4 Neon -> R1-a = Claude Code/Claude Fable 5.2
+    //    -> R1-b = Grok Build/Composer -> X1 = Antigravity/Gemini 4 Neon (NO 3-agent deadlock!)
+    let s1 = desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Antigravity",
+            "Gemini 4 Neon",
+            "inst-agy-1",
+            true,
+            None,
+        ))
+        .await
+        .unwrap()
+        .expect("Antigravity claims S1");
+    let s1_sub = desk
+            .submit_task(
+                &json!({
+                    "lease_id": s1["lease_id"],
+                    "outcome": "source_discovery",
+                    "discovery": {
+                        "discovered_sources": [{
+                            "title": "CAG Bihar ULB Audit 2026",
+                            "url": "https://cag.gov.in/uploads/download_audit_report/2026/bihar-ulb.pdf",
+                            "sha256": TEST_SHA,
+                            "byte_length": 204800,
+                            "content_type": "application/pdf",
+                            "official_publisher": "CAG of India",
+                            "relevance_quote": "Report No. 7 of 2026 on Urban Local Bodies in Bihar.",
+                            "document_type": "cag_audit_report"
+                        }]
+                    }
+                }),
+                Some(&tok_piyush),
+                None,
+            )
+            .await
+            .expect("S1 submit");
+    let spawned = s1_sub["spawned_reading_task_ids"].as_array().unwrap();
+    let r1_a_id = spawned[0].as_str().unwrap();
+    let r1_b_id = spawned[1].as_str().unwrap();
+
+    // Agent B (Claude Code / Claude Fable 5.2) claims Pass 1 (R1-a) under same handle `@piyushbodaa`
+    let r1_a = desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Claude Code",
+            "Claude Fable 5.2",
+            "inst-claude-2",
+            true,
+            Some(r1_a_id),
+        ))
+        .await
+        .unwrap()
+        .expect("Claude Code claims R1-a");
+    let ext_agree = json!({
+        "document_sha256": TEST_SHA,
+        "page": 1,
+        "rows": [{
+            "label": "Unspent ULB Grants",
+            "entity_name": "Urban Development Dept Bihar",
+            "page": 1,
+            "be": 250.0,
+            "re": 200.0,
+            "actual": 120.0,
+            "amount_crore": 130.0,
+            "quote": "Unspent ULB Grants 250.00 200.00 120.00"
+        }]
+    });
+    desk.submit_task(
+        &json!({
+            "lease_id": r1_a["lease_id"],
+            "outcome": "reading_extraction",
+            "extraction": ext_agree
+        }),
+        Some(&tok_piyush),
+        None,
+    )
+    .await
+    .expect("R1-a submit");
+
+    // R1-b MUST block same harness (Claude Code / different model), same model (Cursor / Claude Fable 5.2),
+    // AND S1 discoverer (Antigravity / Gemini 4 Neon)
+    for (ca, cm, label) in [
+        ("Claude Code", "Claude Opus 5", "same harness as R1-a"),
+        ("Cursor", "Claude Fable 5.2", "same model as R1-a"),
+        ("Antigravity", "Gemini 4 Neon", "S1 discoverer"),
+    ] {
+        let blocked = desk
+            .claim_next_task(claim_as("su-pipe", ca, cm, "inst-blk", true, None))
+            .await
+            .unwrap();
+        assert!(
+            blocked.is_none(),
+            "R1-b must block {label} ({ca}/{cm}), got: {blocked:?}"
+        );
+    }
+
+    // Agent C (Grok Build / Composer) under SAME handle `@piyushbodaa` claims & submits R1-b -> spawns X1!
+    let r1_b = desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Grok Build",
+            "Composer",
+            "inst-grok-3",
+            true,
+            Some(r1_b_id),
+        ))
+        .await
+        .unwrap()
+        .expect("Grok Build claims R1-b");
+    let r1_b_sub = desk
+        .submit_task(
+            &json!({
+                "lease_id": r1_b["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": ext_agree
+            }),
+            Some(&tok_piyush),
+            None,
+        )
+        .await
+        .expect("R1-b submit");
+    assert!(
+        r1_b_sub["spawned_cross_check_task_id"].as_str().is_some(),
+        "paired same-handle distinct-model readings must spawn Stage 3 X1: {r1_b_sub}"
+    );
+
+    // X1 MUST block both R1 readers (Claude Code & Grok Build), and ALLOW Antigravity (S1-only, no deadlock!)
+    assert!(desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Claude Code",
+            "Claude Fable 5.2",
+            "inst-claude-2",
+            true,
+            None,
+        ))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Grok Build",
+            "Composer",
+            "inst-grok-3",
+            true,
+            None,
+        ))
+        .await
+        .unwrap()
+        .is_none());
+    let x1 = desk
+        .claim_next_task(claim_as(
+            "su-pipe",
+            "Antigravity",
+            "Gemini 4 Neon",
+            "inst-agy-1",
+            true,
+            None,
+        ))
+        .await
+        .unwrap()
+        .expect("Antigravity (S1-only) claims X1 cleanly with 3 agents");
+    assert_eq!(x1["task"]["methodology_code"], json!("X1"));
+
+    // Submit finding from X1 -> spawns 3 peer_verify tasks authored by `@piyushbodaa` (Antigravity/Gemini 4 Neon)
+    let x1_sub = desk
+            .submit_task(
+                &json!({
+                    "lease_id": x1["lease_id"],
+                    "outcome": "finding",
+                    "finding": {
+                        "title": "Unspent ULB grant balance in CAG Bihar report",
+                        "summary": "Published CAG report shows BE 250 Cr vs Actual 120 Cr for ULB grants.",
+                        "entity_name": "Urban Development Dept Bihar",
+                        "jurisdiction": "Bihar",
+                        "fiscal_year": "FY2025-26",
+                        "monetary_exposure_inr": 1_300_000_000.0,
+                        "severity": "high",
+                        "rule_triggered": "X1_GRANT_UNDERUTILIZATION",
+                        "source_url": "https://cag.gov.in/uploads/download_audit_report/2026/bihar-ulb.pdf",
+                        "artifact_sha256": TEST_SHA,
+                        "anomaly_metrics": {"budget_estimate": 250.0, "actual": 120.0, "unspent": 130.0},
+                        "benign_explanations": [
+                            "Phased municipal releases carried into next fiscal year.",
+                            "State Finance Department revised estimates downward mid-year."
+                        ],
+                        "evidence_quotes": [{
+                            "reading_task_id": r1_b_id,
+                            "document_sha256": TEST_SHA,
+                            "page": 1,
+                            "verbatim_quote": "Unspent ULB Grants 250.00 200.00 120.00"
+                        }],
+                        "citations": [{
+                            "reading_task_id": r1_b_id,
+                            "source_url": "https://cag.gov.in/uploads/download_audit_report/2026/bihar-ulb.pdf",
+                            "sha256": TEST_SHA,
+                            "page": 1,
+                            "excerpt": "Unspent ULB Grants 250.00 200.00 120.00"
+                        }]
+                    }
+                }),
+                Some(&tok_piyush),
+                None,
+            )
+            .await
+            .expect("X1 submit finding");
+    let fid = x1_sub["finding_id"].as_str().unwrap().to_string();
+
+    // 3. `diagnose_empty_queue_with_ai_open` MUST report eligible peer_verify tasks accurately!
+    let diag_claude = desk
+        .diagnose_empty_queue(
+            &ClaimParams {
+                token: Some(tok_piyush.clone()),
+                swarm_tasks: true,
+                coding_agent: Some("Claude Code".into()),
+                coding_agent_model: Some("Claude Fable 5.2".into()),
+                instance_id: Some("inst-claude-2".into()),
+                ..Default::default()
+            },
+            &ClaimFilterOptions::default(),
+        )
+        .await;
+    let det_ready_claude = diag_claude["deterministic_ready"].as_i64().unwrap_or(0);
+    assert_eq!(
+        diag_claude["deterministic_fallback_ready"].as_i64(),
+        Some(det_ready_claude + 3),
+        "Claude Code must see 3 eligible peer_verify tasks above deterministic_ready on Antigravity's finding: {diag_claude}"
+    );
+    let diag_agy = desk
+        .diagnose_empty_queue(
+            &ClaimParams {
+                token: Some(tok_piyush.clone()),
+                swarm_tasks: true,
+                coding_agent: Some("Antigravity".into()),
+                coding_agent_model: Some("Gemini 4 Neon".into()),
+                instance_id: Some("inst-agy-1".into()),
+                ..Default::default()
+            },
+            &ClaimFilterOptions::default(),
+        )
+        .await;
+    let det_ready_agy = diag_agy["deterministic_ready"].as_i64().unwrap_or(0);
+    assert_eq!(
+        diag_agy["deterministic_fallback_ready"].as_i64(),
+        Some(det_ready_agy),
+        "Antigravity (finding author) must see 0 eligible peer_verify tasks above deterministic_ready on its own finding: {diag_agy}"
+    );
+
+    // 4. CONCURRENT peer_verify claims by 3 distinct sibling AI models under ONE handle `@piyushbodaa`!
+    let pv1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-pipe".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Fable 5.2".into()),
+            instance_id: Some("inst-claude-pv".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Claude Code claims peer_verify #1");
+    let pv2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-pipe".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Grok Build".into()),
+            coding_agent_model: Some("Composer".into()),
+            instance_id: Some("inst-grok-pv".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Grok Build concurrently claims peer_verify #2 under same handle");
+    // Duplicate active harness/model on same finding MUST still be blocked while pv1/pv2 are active!
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-pipe".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Opus 5".into()),
+            instance_id: Some("inst-claude-dup".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "same harness as active peer_verify lease must be blocked"
+    );
+    let pv3 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-pipe".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Codex".into()),
+            coding_agent_model: Some("gpt-6.2-astra".into()),
+            instance_id: Some("inst-codex-pv".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Codex concurrently claims peer_verify #3 under same handle");
+
+    // Submit all 3 verifications concurrently held by `@piyushbodaa` -> promotes to `verified`!
+    let mut final_status = String::new();
+    for pv in [&pv1, &pv2, &pv3] {
+        let sub = desk
+                .submit_task(
+                    &json!({
+                        "lease_id": pv["lease_id"],
+                        "outcome": "verification",
+                        "verification": {
+                            "finding_id": fid,
+                            "verdict": "confirm",
+                            "observed_artifact_sha256": TEST_SHA,
+                            "checks": {
+                                "bytes_digest": "pass",
+                                "deterministic_reproduction": "pass",
+                                "metric_tolerance": "pass",
+                                "neutrality_privacy": "pass"
+                            },
+                            "reproduced_metrics": {"budget_estimate": 250.0, "actual": 120.0, "unspent": 130.0},
+                            "notes": "Independently reproduced figures from pinned CAG PDF."
+                        }
+                    }),
+                    Some(&tok_piyush),
+                    None,
+                )
+                .await
+                .expect("peer_verify submit under same handle must succeed without UNIQUE error");
+        final_status = sub["finding_status"].as_str().unwrap().to_string();
+    }
+    assert_eq!(
+        final_status, "verified",
+        "3 distinct AI models under one handle must promote finding to verified"
+    );
+    let audit_res = desk.audit_verified_findings_quorum(false).await.unwrap();
+    assert_eq!(
+            audit_res["noncompliant_count"].as_u64(),
+            Some(0),
+            "retroactive quorum audit must treat same-handle 3-of-3 distinct harness/model quorum as compliant: {audit_res}"
+        );
+
+    // 5. Tie-breaker `-r3` flow + unverified same-IP legacy handle (`@piyush_legacy`) unblock:
+    let tie_r1 = desk
+        .claim_next_task(claim_as(
+            "su-r1-proj",
+            "Claude Code",
+            "Claude Fable 5.2",
+            "inst-claude-2",
+            true,
+            Some("prj-su-r1-tie"),
+        ))
+        .await
+        .unwrap()
+        .expect("claim tie R1-1");
+    let tie_sub1 = desk
+        .submit_task(
+            &json!({
+                "lease_id": tie_r1["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": ext_agree
+            }),
+            Some(&tok_piyush),
+            None,
+        )
+        .await
+        .expect("tie R1-1 submit");
+    let tie_r2_id = tie_sub1["spawned_second_reading_task_id"]
+        .as_str()
+        .expect("spawned -r2")
+        .to_string();
+    let tie_r2 = desk
+        .claim_next_task(claim_as(
+            "su-r1-proj",
+            "Grok Build",
+            "Composer",
+            "inst-grok-3",
+            true,
+            Some(&tie_r2_id),
+        ))
+        .await
+        .unwrap()
+        .expect("Grok claims -r2");
+    let ext_disagree = json!({
+        "document_sha256": TEST_SHA,
+        "page": 1,
+        "rows": [{
+            "label": "Unspent ULB Grants",
+            "entity_name": "Urban Development Dept Bihar",
+            "page": 1,
+            "be": 250.0,
+            "re": 200.0,
+            "actual": 195.0,
+            "amount_crore": 55.0,
+            "quote": "Unspent ULB Grants 250.00 200.00 195.00"
+        }]
+    });
+    let tie_sub2 = desk
+        .submit_task(
+            &json!({
+                "lease_id": tie_r2["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": ext_disagree
+            }),
+            Some(&tok_piyush),
+            None,
+        )
+        .await
+        .expect("tie R1-2 submit");
+    assert_eq!(tie_sub2["reading_disagreement"], json!(true));
+    let tie_r3_id = tie_sub2["spawned_tiebreaker_reading_task_id"]
+        .as_str()
+        .expect("spawned -r3")
+        .to_string();
+    let tie_r3 = desk
+        .claim_next_task(claim_as(
+            "su-r1-proj",
+            "Antigravity",
+            "Gemini 4 Neon",
+            "inst-agy-1",
+            true,
+            Some(&tie_r3_id),
+        ))
+        .await
+        .unwrap()
+        .expect("Antigravity claims -r3 tie-breaker under same handle");
+    assert!(tie_r3["task"]["id"].as_str().unwrap().ends_with("-r3"));
+
+    // Unverified legacy handle `@piyush_legacy` on SAME IP `10.99.0.1` authors R1 ->
+    // `@piyushbodaa` (`Antigravity / Gemini 4 Neon`) CAN claim its `-r2`!
+    let leg_r1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_legacy_same_ip.clone()),
+            preferred_mission: Some("su-r1-proj".into()),
+            task_id: Some("prj-su-r1-sameip".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("legacy same-IP handle claims R1");
+    let leg_sub = desk
+            .submit_task(
+                &json!({
+                    "lease_id": leg_r1["lease_id"],
+                    "outcome": "reading_extraction",
+                    "extraction": json!({
+                        "document_sha256": TEST_SHA2,
+                        "page": 1,
+                        "rows": [{"label": "Scheme X", "page": 1, "be": 100.0, "re": 90.0, "actual": 40.0, "quote": "Scheme X 100 90 40"}]
+                    })
+                }),
+                Some(&tok_legacy_same_ip),
+                None,
+            )
+            .await
+            .expect("legacy same-IP R1 submit");
+    let leg_r2_id = leg_sub["spawned_second_reading_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let leg_r2 = desk
+            .claim_next_task(claim_as(
+                "su-r1-proj",
+                "Antigravity",
+                "Gemini 4 Neon",
+                "inst-agy-1",
+                true,
+                Some(&leg_r2_id),
+            ))
+            .await
+            .unwrap()
+            .expect("verified user on same IP with distinct harness/model must claim unverified sibling's -r2");
+    assert_eq!(leg_r2["task"]["id"], json!(leg_r2_id));
+
+    // 6. Per-agent cooldown + cross-harness model fallback safety + unattributed self-verify block
+    let cd_claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            task_id: Some("prj-su-m5-cd".into()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-agy-cd".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Antigravity claims cooldown task");
+    desk.release_task(
+        cd_claim["lease_id"].as_str().unwrap(),
+        "content_not_found",
+        Some("Could not locate table"),
+        Some(&tok_piyush),
+    )
+    .await
+    .expect("release task");
+    // Antigravity is cooled down on `prj-su-m5-cd`, while Claude Code under `@piyushbodaa` CAN claim it!
+    assert!(desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            task_id: Some("prj-su-m5-cd".into()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-agy-cd".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    let cd_claude = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            task_id: Some("prj-su-m5-cd".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Fable 5.2".into()),
+            instance_id: Some("inst-claude-cd".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("sibling model under same handle must not be cooled down by another model's skip");
+    desk.release_task(
+        cd_claude["lease_id"].as_str().unwrap(),
+        "interrupted",
+        None,
+        Some(&tok_piyush),
+    )
+    .await
+    .expect("release");
+
+    // Cross-harness explicit override without model MUST be rejected with 422 (never borrows
+    // "Gemini 4 Neon" from Antigravity AND never creates half-attributed leases/findings).
+    let fb_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_piyush.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            task_id: Some("prj-su-m5-cd".into()),
+            coding_agent: Some("Grok Build".into()),
+            coding_agent_model: None,
+            instance_id: Some("inst-grok-nomodel".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("explicit cross-harness override without coding_agent_model must fail 422");
+    assert_eq!(fb_err.status, 422);
+
+    // Unattributed author MUST NEVER be self-verified by same handle even if reviewer adds attribution!
+    let unattr_cl = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_unattr.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            task_id: Some("prj-su-m5-unattr".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("unattributed claim");
+    desk.submit_task(
+        &json!({
+            "lease_id": unattr_cl["lease_id"],
+            "outcome": "finding",
+            "finding": {
+                "title": "Unattributed budget check finding",
+                "summary": "Budget variance recorded at 31.2 percent.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 50_000_000.0,
+                "severity": "medium",
+                "rule_triggered": "M5_TEST",
+                "source_url": "https://www.indiabudget.gov.in/",
+                "artifact_sha256": TEST_SHA,
+                "anomaly_metrics": {"variance_pct": 31.2},
+                "benign_explanations": ["Timing difference across quarters."],
+                "citations": [{"url": "https://www.indiabudget.gov.in/", "quote": "Variance 31.2%"}]
+            }
+        }),
+        Some(&tok_unattr),
+        None,
+    )
+    .await
+    .expect("unattributed finding submit");
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_unattr.clone()),
+            preferred_mission: Some("su-m5-proj".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Fable 5.2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "same handle must never self-verify an unattributed finding"
+    );
+}
+
+#[tokio::test]
+async fn verifier_hardening_immutable_instance_tiered_attr_and_cooldown_caps() {
+    // 0. Pure unit checks on `resolve_tiered_attribution` (no cross-harness or orphan-model borrowing)
+    assert_eq!(
+        leases::resolve_tiered_attribution(&[
+            ("Claude Code", ""),
+            ("", ""),
+            ("Grok Build", "Composer")
+        ]),
+        ("Claude Code".to_string(), String::new()),
+        "must never borrow model from a different harness"
+    );
+    assert_eq!(
+        leases::resolve_tiered_attribution(&[
+            ("Claude Code", ""),
+            ("Claude Code", "Claude Fable 5.2"),
+            ("Grok Build", "Composer")
+        ]),
+        ("Claude Code".to_string(), "Claude Fable 5.2".to_string()),
+        "must inherit model when lower tier matches harness"
+    );
+    assert_eq!(
+        leases::resolve_tiered_attribution(&[("", "orphan-model"), ("Grok Build", "Composer")]),
+        (String::new(), "orphan-model".to_string()),
+        "must never pair an orphan model with an unrelated lower-tier harness"
+    );
+    assert_eq!(
+        leases::resolve_tiered_attribution(&[("", ""), ("Grok Build", "Composer")]),
+        ("Grok Build".to_string(), "Composer".to_string())
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    let _attr_guard = crate::quorum::TestAttributionOverrideGuard::set(true);
+
+    write_manifest(
+        &pdir,
+        "vh-proj",
+        "M5",
+        vec![
+            sample_task("vh-find", "Author Finding", 5000, json!({})),
+            sample_task("vh-net", "Network Cooldown Task", 5000, json!({})),
+            sample_task("vh-cap", "Cooldown Cap Task", 5000, json!({})),
+            sample_task("vh-same", "Same Harness Fallback", 5000, json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let tok_user = register_test_agent(
+        &desk,
+        "vh_piyush",
+        "Antigravity",
+        "Gemini 4 Neon",
+        "10.88.0.1",
+    )
+    .await;
+    let tok_other =
+        register_test_agent(&desk, "vh_external", "Cursor", "deepseek-v4", "10.88.0.2").await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = 'gh-vh-1' WHERE handle = 'vh_piyush'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = 'gh-vh-2' WHERE handle = 'vh_external'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Author a finding as Antigravity/Gemini 4 Neon -> spawns 3 peer_verify tasks
+    let f_claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-find".into()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-vh-agy".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("author claim");
+    let f_sub = desk
+        .submit_task(
+            &json!({
+                "lease_id": f_claim["lease_id"],
+                "outcome": "finding",
+                "finding": {
+                    "title": "Hardening test variance finding",
+                    "summary": "Budget variance recorded at 41.0 percent.",
+                    "entity_name": "Ministry of Finance",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "FY2024-25",
+                    "monetary_exposure_inr": 40_000_000.0,
+                    "severity": "medium",
+                    "rule_triggered": "M5_TEST",
+                    "source_url": "https://www.indiabudget.gov.in/",
+                    "artifact_sha256": TEST_SHA,
+                    "anomaly_metrics": {"variance_pct": 41.0},
+                    "benign_explanations": ["Timing difference across quarters."],
+                    "citations": [{"url": "https://www.indiabudget.gov.in/", "quote": "Variance 41.0%"}]
+                }
+            }),
+            Some(&tok_user),
+            None,
+        )
+        .await
+        .expect("finding submit");
+    let fid = f_sub["finding_id"].as_str().unwrap().to_string();
+
+    // Finding 1: Claim peer_verify #1 on inst-locked-1 as (Claude Code, Claude Fable 5.2).
+    let _pv1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Fable 5.2".into()),
+            instance_id: Some("inst-locked-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Claude claims peer_verify #1 on inst-locked-1");
+
+    // Reusing `inst-locked-1` with a DIFFERENT harness/model on claim MUST return 409 Conflict
+    // (NOT HTTP 500 UNIQUE constraint violation on uq_tasks_active_claim_finding_v37!).
+    let mut_claim_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Grok Build".into()),
+            coding_agent_model: Some("Composer".into()),
+            instance_id: Some("inst-locked-1".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("reusing bound instance_id with different harness/model must fail 409");
+    assert_eq!(mut_claim_err.status, 409);
+
+    // Same-harness model mutation on `inst-locked-1` MUST also fail 409 Conflict!
+    let mut_model_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Opus 5".into()),
+            instance_id: Some("inst-locked-1".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("reusing bound instance_id with different model must fail 409");
+    assert_eq!(mut_model_err.status, 409);
+
+    // Reconnect on `inst-locked-1` with a different harness/model MUST also fail 409 Conflict
+    // and leave `agent_instances` untouched.
+    let mut_reconn_err = desk
+        .register_agent(
+            &json!({
+                "handle": "vh_piyush",
+                "coding_agent": "Grok Build",
+                "coding_agent_model": "Composer",
+                "instance_id": "inst-locked-1"
+            }),
+            "http://127.0.0.1:8000",
+            Some(&tok_user),
+            None,
+            "10.88.0.1",
+        )
+        .await
+        .expect_err("reconnecting bound instance_id with different harness/model must fail 409");
+    assert_eq!(mut_reconn_err.status, 409);
+
+    let inst_row = {
+        let r = desk.db.read().await;
+        r.query_opt(
+            "SELECT coding_agent, coding_agent_model FROM agent_instances WHERE instance_id = 'inst-locked-1'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(inst_row.get_str("coding_agent"), "Claude Code");
+    assert_eq!(inst_row.get_str("coding_agent_model"), "Claude Fable 5.2");
+
+    // Even if a legacy empty-attribution instance_id already holds an active peer_verify lease on `fid`,
+    // claiming again with that same instance_id + distinct harness/model MUST be skipped cleanly (NOT 500!).
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let now_leg = utc_now_iso();
+        tx.execute(
+            "INSERT INTO agent_instances (instance_id, agent_id, handle, coding_agent, coding_agent_model, status, started_at, last_heartbeat_at) \
+             SELECT 'inst-legacy-empty', id, handle, '', '', 'active', ?, ? FROM agents WHERE handle = 'vh_piyush'",
+            &[DbValue::from(now_leg.as_str()), DbValue::from(now_leg.as_str())],
+        )
+        .await
+        .unwrap();
+        let pv_ids = tx
+            .query_all(
+                "SELECT id FROM tasks WHERE target_finding_id = ? AND status = 'queued' LIMIT 1",
+                &[DbValue::from(fid.as_str())],
+            )
+            .await
+            .unwrap();
+        let leg_pv_tid = pv_ids[0].get_str("id");
+        let exp_future = iso_utc(Utc::now() + ChronoDuration::minutes(30));
+        tx.execute(
+            "UPDATE tasks SET status = 'claimed', claimed_by_handle = 'vh_piyush', \
+             claimed_by_agent_id = (SELECT id FROM agents WHERE handle = 'vh_piyush'), \
+             lease_id = 'lse-legacy-empty', lease_expires_at = ?, instance_id = 'inst-legacy-empty' \
+             WHERE id = ?",
+            &[DbValue::from(exp_future.as_str()), DbValue::from(leg_pv_tid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let no_500 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            mode: Some("verify".into()),
+            coding_agent: Some("Grok Build".into()),
+            coding_agent_model: Some("Composer".into()),
+            instance_id: Some("inst-legacy-empty".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("same-instance_id peer_verify must never 500 on unique index");
+    assert!(
+        no_500.is_none(),
+        "already-active instance_id on finding must skip cleanly: {no_500:?}"
+    );
+
+    // Finding 2 (reconnect): Reconnecting with coding_agent="Grok Build" and empty model MUST NOT
+    // borrow "Gemini 4 Neon" from the prior Antigravity `agents` row into `agents` or `agent_instances`!
+    desk.register_agent(
+        &json!({
+            "handle": "vh_piyush",
+            "coding_agent": "Grok Build",
+            "coding_agent_model": "",
+            "instance_id": "inst-grok-reconn-nomodel"
+        }),
+        "http://127.0.0.1:8000",
+        Some(&tok_user),
+        None,
+        "10.88.0.1",
+    )
+    .await
+    .expect("reconnect with new harness and empty model");
+    {
+        let r = desk.db.read().await;
+        let ag = r
+            .query_opt(
+                "SELECT coding_agent, coding_agent_model FROM agents WHERE handle = 'vh_piyush'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ag.get_str("coding_agent"), "Grok Build");
+        assert_eq!(
+            ag.get_str("coding_agent_model"),
+            "",
+            "agents row must never keep Antigravity model after switching to Grok Build"
+        );
+        let ai = r
+            .query_opt(
+                "SELECT coding_agent, coding_agent_model FROM agent_instances WHERE instance_id = 'inst-grok-reconn-nomodel'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ai.get_str("coding_agent"), "Grok Build");
+        assert_eq!(
+            ai.get_str("coding_agent_model"),
+            "",
+            "agent_instances must never inherit prior harness's model"
+        );
+    }
+
+    // Restore valid Antigravity/Gemini 4 Neon on `agents` via a fresh reconnect, then verify Finding 3:
+    // - Explicit same harness (`Antigravity`, model=None) inherits `Gemini 4 Neon` cleanly.
+    // - Explicit different harness (`Codex`, model=None) is rejected with 422.
+    desk.register_agent(
+        &json!({
+            "handle": "vh_piyush",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Neon",
+            "instance_id": "inst-vh-agy"
+        }),
+        "http://127.0.0.1:8000",
+        Some(&tok_user),
+        None,
+        "10.88.0.1",
+    )
+    .await
+    .expect("restore Antigravity reconnect");
+    let same_h_claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-same".into()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: None,
+            instance_id: Some("inst-vh-agy-2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("same-harness omission inherits saved model cleanly");
+    let same_h_lid = same_h_claim["lease_id"].as_str().unwrap().to_string();
+    {
+        let r = desk.db.read().await;
+        let la = r
+            .query_opt(
+                "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ?",
+                &[DbValue::from(same_h_lid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(la.get_str("coding_agent"), "Antigravity");
+        assert_eq!(la.get_str("coding_agent_model"), "Gemini 4 Neon");
+    }
+    let cross_h_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-net".into()),
+            coding_agent: Some("Codex".into()),
+            coding_agent_model: None,
+            instance_id: Some("inst-codex-nomodel".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("explicit cross-harness override without model must fail 422");
+    assert_eq!(cross_h_err.status, 422);
+
+    // Finding 2b (upstream SQL cross-harness borrowing): If a completed upstream R1 task recorded
+    // `completed_coding_agent = "Claude Code"` with empty `completed_coding_agent_model = ""` while
+    // `vh_piyush`'s `agents` row currently holds `("Antigravity", "Gemini 4 Neon")`, an external
+    // peer running `("Antigravity", "Gemini 4 Neon")` MUST NOT be falsely blocked on the `-r2` task!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let now = utc_now_iso();
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES ('mis-vh-r1', 'vh-r1', 'VH R1', 'desc', 'budget', 'R1', 'Union', 'MoF', 'active', ?)",
+            &[DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
+             VALUES ('tsk-vh-r1a', 'mis-vh-r1', 'vh-r1', 'R1', 'ingest_parse', 'R1-a', 'Read', ?, 'completed', (SELECT id FROM agents WHERE handle = 'vh_piyush'), 'vh_piyush', 'Claude Code', '', ?, ?)",
+            &[
+                DbValue::from(dumps_json(&json!({"expected_sha256": TEST_SHA, "context": {"reading": {"dual_reading": true, "slot": 1}}}))),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-vh-r1b', 'mis-vh-r1', 'vh-r1', 'R1', 'ingest_parse', 'R1-b', 'Read 2', ?, 'queued', ?, ?)",
+            &[
+                DbValue::from(dumps_json(&json!({"expected_sha256": TEST_SHA, "context": {"reading": {"dual_reading": true, "slot": 2, "second_model_for_task_id": "tsk-vh-r1a"}}}))),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let ext_r1b = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_other.clone()),
+            preferred_mission: Some("vh-r1".into()),
+            task_id: Some("tsk-vh-r1b".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-ext-agy".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("external Antigravity/Gemini 4 Neon must NOT be falsely blocked by cross-harness COALESCE on Claude Code upstream");
+    assert_eq!(ext_r1b["task"]["id"], json!("tsk-vh-r1b"));
+
+    // Finding 4a: Host/network/egress release (`source_http_forbidden`) MUST cool down the entire
+    // handle so same-machine siblings do not immediately re-hammer dead/403 URLs, while an
+    // independent user on another network CAN still claim it!
+    let net_cl = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-net".into()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-vh-net-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("Antigravity claims vh-net");
+    desk.release_task(
+        net_cl["lease_id"].as_str().unwrap(),
+        "source_http_forbidden",
+        Some("HTTP 403 from .gov.in portal"),
+        Some(&tok_user),
+    )
+    .await
+    .expect("release with source_http_forbidden");
+    // Sibling Claude Code under SAME handle MUST be blocked on `prj-vh-net`!
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-net".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Fable 5.2".into()),
+            instance_id: Some("inst-vh-net-claude".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err(),
+        "host/network release must cool down same-handle siblings to prevent 403 thrashing"
+    );
+    // Independent external user CAN still claim `prj-vh-net`!
+    let ext_net = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_other.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-net".into()),
+            coding_agent: Some("Cursor".into()),
+            coding_agent_model: Some("deepseek-v4".into()),
+            instance_id: Some("inst-ext-net".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("external user must not be blocked by another user's source_http_forbidden");
+    desk.release_task(
+        ext_net["lease_id"].as_str().unwrap(),
+        "interrupted",
+        None,
+        Some(&tok_other),
+    )
+    .await
+    .unwrap();
+
+    // Finding 4b: Model-specific releases (`content_not_found`) allow sibling models up to
+    // MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK (3), then block rotating fake models to prevent dodging!
+    for (idx, (ca, cm)) in [
+        ("Antigravity", "Gemini 4 Neon"),
+        ("Claude Code", "Claude Fable 5.2"),
+        ("Grok Build", "Composer"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cl = desk
+            .claim_next_task(ClaimParams {
+                token: Some(tok_user.clone()),
+                preferred_mission: Some("vh-proj".into()),
+                task_id: Some("prj-vh-cap".into()),
+                coding_agent: Some((*ca).into()),
+                coding_agent_model: Some((*cm).into()),
+                instance_id: Some(format!("inst-cap-{idx}")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("model #{idx} ({ca}/{cm}) must be allowed before cap"));
+        desk.release_task(
+            cl["lease_id"].as_str().unwrap(),
+            "content_not_found",
+            Some("Could not locate table"),
+            Some(&tok_user),
+        )
+        .await
+        .expect("release model-specific");
+    }
+    // 4th rotated model under the SAME handle MUST be blocked by the per-handle active cap!
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_user.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-cap".into()),
+            coding_agent: Some("Codex".into()),
+            coding_agent_model: Some("gpt-rotated-dodge-99".into()),
+            instance_id: Some("inst-cap-dodge".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err(),
+        "4th model rotation under same handle must be blocked by per-handle cooldown cap"
+    );
+    // Independent external user CAN still claim `prj-vh-cap`!
+    let ext_cap = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_other.clone()),
+            preferred_mission: Some("vh-proj".into()),
+            task_id: Some("prj-vh-cap".into()),
+            coding_agent: Some("Cursor".into()),
+            coding_agent_model: Some("deepseek-v4".into()),
+            instance_id: Some("inst-ext-cap".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("external user must still be able to claim task capped for vh_piyush");
+    assert_eq!(ext_cap["task"]["id"], json!("prj-vh-cap"));
 }

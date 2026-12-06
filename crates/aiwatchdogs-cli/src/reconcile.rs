@@ -28,8 +28,9 @@ use aiwatchdogs_hub::db::{
     DbRow, DbValue,
 };
 use aiwatchdogs_hub::quorum::{
-    evaluate_pairwise_quorum, is_unsupported_engine_note, meets_consensus_threshold,
-    ParticipantIdentity, PeerVoteInput, DEFAULT_REQUIRED_QUORUM,
+    evaluate_pairwise_quorum, extract_participant_handle, is_unsupported_engine_note,
+    meets_consensus_threshold, participant_contributor_key, ParticipantIdentity, PeerVoteInput,
+    DEFAULT_REQUIRED_QUORUM,
 };
 
 pub const AUTHOR_VERIFIED_BONUS_POINTS: i64 = 20;
@@ -1306,12 +1307,11 @@ async fn run_reconcile_body(
                 } else {
                     ref_vote
                         .map(|rv| {
-                            let c = rv.get_str("contributor_id").trim().to_ascii_lowercase();
-                            if !c.is_empty() {
-                                c
-                            } else {
-                                rv.get_str("verifier_handle").trim().to_ascii_lowercase()
-                            }
+                            extract_participant_handle(
+                                &rv.get_str("verifier_handle"),
+                                &rv.get_str("contributor_id"),
+                            )
+                            .to_ascii_lowercase()
                         })
                         .unwrap_or_default()
                 }
@@ -1327,14 +1327,11 @@ async fn run_reconcile_body(
         }
 
         for v in &removed_votes {
-            let vhdl = {
-                let c = v.get_str("contributor_id").trim().to_ascii_lowercase();
-                if !c.is_empty() {
-                    c
-                } else {
-                    v.get_str("verifier_handle").trim().to_ascii_lowercase()
-                }
-            };
+            let vhdl = extract_participant_handle(
+                &v.get_str("verifier_handle"),
+                &v.get_str("contributor_id"),
+            )
+            .to_ascii_lowercase();
             let vaid = v.get_str("verifier_node_id").trim().to_string();
             if !vaid.is_empty() {
                 *votes_by_agent_id.entry(vaid).or_insert(0) += 1;
@@ -1824,7 +1821,25 @@ async fn run_reconcile_body(
                     .unwrap_or_else(|| {
                         "Independent computational reproduction of finding".to_string()
                     });
-                let mut excluded_handles: Vec<String> = qres.voter_handles.into_iter().collect();
+                let mut excluded_set: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let author_key = participant_contributor_key(
+                    &author_ident.handle,
+                    &author_ident.coding_agent,
+                    &author_ident.coding_agent_model,
+                );
+                if !author_key.is_empty() {
+                    excluded_set.insert(author_key);
+                }
+                for sv in &surviving_votes {
+                    let h = extract_participant_handle(&sv.verifier_handle, &sv.contributor_id);
+                    let k =
+                        participant_contributor_key(&h, &sv.coding_agent, &sv.coding_agent_model);
+                    if !k.is_empty() {
+                        excluded_set.insert(k);
+                    }
+                }
+                let mut excluded_handles: Vec<String> = excluded_set.into_iter().collect();
                 excluded_handles.sort();
                 let excluded_json = dumps_json(&json!(excluded_handles));
                 let title_prefix: String = frow.get_str("title").chars().take(84).collect();

@@ -1,4 +1,9 @@
-//! Shared 3-of-3 pairwise cross-harness, cross-model, and Sybil-resistant peer-verification quorum rules.
+//! Shared 3-of-3 pairwise cross-harness and cross-model peer-verification quorum rules.
+//!
+//! Independent peers are distinct AI agents (pairwise-distinct normalized `coding_agent` harness
+//! AND `coding_agent_model`), allowing one human contributor handle to run multiple distinct AI
+//! models/harnesses while keeping strict handle/GitHub/IP self-verification guards whenever
+//! either participant lacks full harness+model attribution.
 
 use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
 use regex::Regex;
@@ -72,6 +77,42 @@ pub fn norm_harness(val: &str) -> String {
 
 pub fn norm_model(val: &str) -> String {
     canonical_independence_key(&normalize_coding_agent_model(val))
+}
+
+/// Canonical participant key stored in `peer_verifications.contributor_id` and used for
+/// per-agent cooldowns and DB uniqueness:
+/// - When both normalized `coding_agent` and `coding_agent_model` are non-empty:
+///   `"{norm_handle}|{norm_harness}|{norm_model}"`
+/// - Otherwise (unattributed/legacy): `"{norm_handle}"`
+pub fn participant_contributor_key(
+    handle: &str,
+    coding_agent: &str,
+    coding_agent_model: &str,
+) -> String {
+    let h = norm_attr(handle);
+    let nh = norm_harness(coding_agent);
+    let nm = norm_model(coding_agent_model);
+    if !h.is_empty() && !nh.is_empty() && !nm.is_empty() {
+        format!("{h}|{nh}|{nm}")
+    } else {
+        h
+    }
+}
+
+/// Extract the bare normalized contributor handle from either `verifier_handle` or a
+/// legacy/composite `contributor_id` (`"handle|harness|model"`).
+pub fn extract_participant_handle(verifier_handle: &str, contributor_id: &str) -> String {
+    let vh = verifier_handle.trim();
+    if !vh.is_empty() {
+        return vh.to_string();
+    }
+    contributor_id
+        .trim()
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 pub fn is_known_dispute_verdict(verdict: &str) -> bool {
@@ -310,8 +351,16 @@ pub struct ParticipantIdentity {
     pub registered_ip_hash: String,
 }
 
-/// Validate pairwise independence of `(handle, coding_agent, coding_agent_model, github_user_id, registered_ip_hash)`
+/// Validate pairwise AI-agent independence (`coding_agent` harness AND `coding_agent_model`)
 /// across author + all existing reviewers & active leases on the same finding.
+///
+/// - When BOTH compared participants declare non-empty normalized `coding_agent` and
+///   `coding_agent_model`, pairwise independence requires distinct harness AND distinct model
+///   (same handle, same GitHub account, and same IP are allowed across distinct AI agents).
+/// - Whenever EITHER compared participant lacks full `(coding_agent, coding_agent_model)`
+///   attribution, strict handle, GitHub user ID, and same-IP Sybil separation are enforced so
+///   unattributed or deterministic agents can never self-verify.
+///
 /// Returns `Some(conflict_message)` if violated, or `None` if eligible.
 pub fn check_pairwise_verifier_independence(
     finding_id: &str,
@@ -332,107 +381,15 @@ pub fn check_pairwise_verifier_independence(
     let cand_harness = norm_harness(cand_harness_raw);
     let cand_model_raw = candidate.coding_agent_model.trim();
     let cand_model = norm_model(cand_model_raw);
+    let cand_has_full_attr = !cand_harness.is_empty() && !cand_model.is_empty();
+    let cand_key = participant_contributor_key(cand_handle_raw, cand_harness_raw, cand_model_raw);
     let cand_gh_uid = norm_attr(&candidate.github_user_id);
     let cand_ip = norm_attr(&candidate.registered_ip_hash);
 
-    let a_handle = norm_attr(&author.handle);
-    let a_gh_uid = norm_attr(&author.github_user_id);
-    let a_ip = norm_attr(&author.registered_ip_hash);
-
     let enforce_sybil_id =
         require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
-
-    if !cand_handle.is_empty() && cand_handle == a_handle {
-        return Some(format!(
-            "Self-verification prohibited: agent '{cand_handle_raw}' cannot verify its own finding '{finding_id}'."
-        ));
-    }
-    if !cand_gh_uid.is_empty() && !a_gh_uid.is_empty() && cand_gh_uid == a_gh_uid {
-        return Some(format!(
-            "Self-verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with the author of finding '{finding_id}'."
-        ));
-    }
-    if same_ip_sybil_conflict(
-        candidate.github_verified,
-        &cand_gh_uid,
-        &cand_ip,
-        author.github_verified,
-        &a_gh_uid,
-        &a_ip,
-        enforce_sybil_id,
-    ) {
-        return Some(format!(
-            "Sybil independence guard: unverified accounts from the same network cannot peer-verify finding '{finding_id}'. Run `aiwatchdogs verify-github` to prove distinct GitHub identities."
-        ));
-    }
-
-    let mut used_harnesses: HashSet<String> = HashSet::new();
-    let mut used_models: HashSet<String> = HashSet::new();
-    let a_harness = norm_harness(&author.coding_agent);
-    let a_model = norm_model(&author.coding_agent_model);
-    if !a_harness.is_empty() {
-        used_harnesses.insert(a_harness);
-    }
-    if !a_model.is_empty() {
-        used_models.insert(a_model);
-    }
-
-    for entry in existing_participants {
-        let p_handle = norm_attr(&entry.handle);
-        let is_handle_only_marker = matches!(
-            entry.source_label.as_str(),
-            "stale_peer_verification" | "excluded_peer_verification"
-        );
-
-        if !cand_handle.is_empty() && p_handle == cand_handle {
-            if entry.source_label == "active_lease" {
-                return Some(format!(
-                    "Agent '{cand_handle_raw}' already holds an active verification lease for finding '{finding_id}'."
-                ));
-            }
-            return Some(format!(
-                "Duplicate verification prohibited: agent '{cand_handle_raw}' has already verified finding '{finding_id}'."
-            ));
-        }
-        // HD-01 / HC-01 / HD-12: Stale pre-correction and excluded peer verification markers
-        // enforce handle-only uniqueness (preventing DB UNIQUE(finding_id, contributor_id) conflicts)
-        // and carry blank IP/GitHub/harness/model fields; they MUST NOT participate in pairwise
-        // Sybil or diversity checks, which would otherwise deadlock all post-correction reviewers.
-        if is_handle_only_marker {
-            continue;
-        }
-
-        let p_gh_uid = norm_attr(&entry.github_user_id);
-        let p_ip = norm_attr(&entry.registered_ip_hash);
-        if !cand_gh_uid.is_empty() && !p_gh_uid.is_empty() && cand_gh_uid == p_gh_uid {
-            return Some(format!(
-                "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another reviewer on finding '{finding_id}'."
-            ));
-        }
-        if same_ip_sybil_conflict(
-            candidate.github_verified,
-            &cand_gh_uid,
-            &cand_ip,
-            entry.github_verified,
-            &p_gh_uid,
-            &p_ip,
-            enforce_sybil_id,
-        ) {
-            return Some(format!(
-                "Sybil independence guard: unverified accounts from the same network cannot both peer-verify finding '{finding_id}'. Run `aiwatchdogs verify-github` to prove distinct GitHub identities."
-            ));
-        }
-        let nh = norm_harness(&entry.coding_agent);
-        let nm = norm_model(&entry.coding_agent_model);
-        if !nh.is_empty() {
-            used_harnesses.insert(nh);
-        }
-        if !nm.is_empty() {
-            used_models.insert(nm);
-        }
-    }
-
     let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
+
     if enforce_attr {
         if cand_harness.is_empty() {
             return Some(format!(
@@ -443,6 +400,116 @@ pub fn check_pairwise_verifier_independence(
             return Some(format!(
                 "Attribution required for finding '{finding_id}': verifier must declare a non-empty coding_agent_model."
             ));
+        }
+    }
+
+    let check_unattributed_identity_conflict = |other: &ParticipantIdentity,
+                                                is_author: bool|
+     -> Option<String> {
+        let o_handle = norm_attr(&other.handle);
+        let o_gh_uid = norm_attr(&other.github_user_id);
+        let o_ip = norm_attr(&other.registered_ip_hash);
+        if !cand_handle.is_empty() && cand_handle == o_handle {
+            if is_author {
+                return Some(format!(
+                    "Self-verification prohibited: unattributed agent '{cand_handle_raw}' cannot verify its own finding '{finding_id}'."
+                ));
+            }
+            if other.source_label == "active_lease" {
+                return Some(format!(
+                    "Agent '{cand_handle_raw}' already holds an active verification lease for finding '{finding_id}'."
+                ));
+            }
+            return Some(format!(
+                "Duplicate verification prohibited: agent '{cand_handle_raw}' has already verified finding '{finding_id}'."
+            ));
+        }
+        if !cand_gh_uid.is_empty() && !o_gh_uid.is_empty() && cand_gh_uid == o_gh_uid {
+            if is_author {
+                return Some(format!(
+                    "Self-verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with the unattributed author of finding '{finding_id}'."
+                ));
+            }
+            return Some(format!(
+                "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another unattributed reviewer on finding '{finding_id}'."
+            ));
+        }
+        if same_ip_sybil_conflict(
+            candidate.github_verified,
+            &cand_gh_uid,
+            &cand_ip,
+            other.github_verified,
+            &o_gh_uid,
+            &o_ip,
+            enforce_sybil_id,
+        ) {
+            return Some(format!(
+                "Sybil independence guard: unattributed/unverified accounts from the same network cannot peer-verify finding '{finding_id}'. Declare distinct coding_agent and coding_agent_model or run `aiwatchdogs verify-github`."
+            ));
+        }
+        None
+    };
+
+    let mut used_harnesses: HashSet<String> = HashSet::new();
+    let mut used_models: HashSet<String> = HashSet::new();
+    let a_harness = norm_harness(&author.coding_agent);
+    let a_model = norm_model(&author.coding_agent_model);
+    let author_has_full_attr = !a_harness.is_empty() && !a_model.is_empty();
+    if !a_harness.is_empty() {
+        used_harnesses.insert(a_harness);
+    }
+    if !a_model.is_empty() {
+        used_models.insert(a_model);
+    }
+    if !(cand_has_full_attr && author_has_full_attr) {
+        if let Some(err) = check_unattributed_identity_conflict(author, true) {
+            return Some(err);
+        }
+    }
+
+    for entry in existing_participants {
+        let is_marker = matches!(
+            entry.source_label.as_str(),
+            "stale_peer_verification" | "excluded_peer_verification"
+        );
+
+        // HD-01 / HC-01 / HD-12: Stale pre-correction and excluded peer verification markers
+        // enforce UNIQUE(finding_id, contributor_id) safety without participating in pairwise
+        // diversity or Sybil checks (which would deadlock post-correction replacement reviewers).
+        if is_marker {
+            let marker_key = norm_attr(&entry.handle);
+            if !marker_key.is_empty() {
+                let marker_collides = if marker_key.contains('|') {
+                    if cand_has_full_attr {
+                        marker_key == cand_key
+                    } else {
+                        marker_key.split('|').next() == Some(cand_handle.as_str())
+                    }
+                } else {
+                    marker_key == cand_key || marker_key == cand_handle
+                };
+                if marker_collides {
+                    return Some(format!(
+                        "Duplicate verification prohibited: agent '{cand_handle_raw}' ({cand_harness_raw}/{cand_model_raw}) already has a prior verification record for finding '{finding_id}'."
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let nh = norm_harness(&entry.coding_agent);
+        let nm = norm_model(&entry.coding_agent_model);
+        let entry_has_full_attr = !nh.is_empty() && !nm.is_empty();
+        if !(cand_has_full_attr && entry_has_full_attr) {
+            if let Some(err) = check_unattributed_identity_conflict(entry, false) {
+                return Some(err);
+            }
+        }
+        if !nh.is_empty() {
+            used_harnesses.insert(nh);
+        }
+        if !nm.is_empty() {
+            used_models.insert(nm);
         }
     }
 
@@ -512,52 +579,11 @@ pub fn evaluate_pairwise_quorum(
     require_sybil_id_override: Option<bool>,
 ) -> QuorumEvaluation {
     let author_h_raw = author.handle.trim().to_string();
-    let author_h = norm_attr(&author_h_raw);
-    let author_har = norm_harness(&author.coding_agent);
-    let author_mod = norm_model(&author.coding_agent_model);
-    let author_gh_uid = norm_attr(&author.github_user_id);
-    let author_ip = norm_attr(&author.registered_ip_hash);
-
     let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
     let enforce_sybil_id =
         require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
 
-    let mut seen_handles: HashSet<String> = HashSet::new();
-    if !author_h.is_empty() {
-        seen_handles.insert(author_h);
-    }
-    let mut seen_harnesses: HashSet<String> = HashSet::new();
-    if !author_har.is_empty() {
-        seen_harnesses.insert(author_har);
-    }
-    let mut seen_models: HashSet<String> = HashSet::new();
-    if !author_mod.is_empty() {
-        seen_models.insert(author_mod);
-    }
-    let mut seen_identities: Vec<(bool, String, String)> =
-        vec![(author.github_verified, author_gh_uid, author_ip)];
-
-    let has_identity_conflict =
-        |identities: &[(bool, String, String)], gh_verified: bool, gh_uid: &str, ip_hash: &str| {
-            for (o_ver, o_uid, o_ip) in identities {
-                if !gh_uid.is_empty() && !o_uid.is_empty() && gh_uid == o_uid {
-                    return true;
-                }
-                if same_ip_sybil_conflict(
-                    gh_verified,
-                    gh_uid,
-                    ip_hash,
-                    *o_ver,
-                    o_uid,
-                    o_ip,
-                    enforce_sybil_id,
-                ) {
-                    return true;
-                }
-            }
-            false
-        };
-
+    let mut accepted_participants: Vec<ParticipantIdentity> = Vec::new();
     let mut qualified_confirms = 0usize;
     let mut dispute_count = 0usize;
     let mut has_pii_or_legal_flag = false;
@@ -577,23 +603,27 @@ pub fn evaluate_pairwise_quorum(
             continue;
         }
         raw_vote_count += 1;
-        let raw_handle = if !v.contributor_id.trim().is_empty() {
-            v.contributor_id.trim()
-        } else {
-            v.verifier_handle.trim()
-        };
+        let raw_handle = extract_participant_handle(&v.verifier_handle, &v.contributor_id);
         if !raw_handle.is_empty() {
-            voter_handles.insert(raw_handle.to_string());
+            voter_handles.insert(raw_handle.clone());
         }
-        let v_handle = norm_attr(raw_handle);
-        let v_harness = norm_harness(&v.coding_agent);
-        let v_model = norm_model(&v.coding_agent_model);
-        let v_gh_uid = norm_attr(&v.github_user_id);
-        let v_ip = norm_attr(&v.registered_ip_hash);
+        if raw_handle.is_empty() {
+            continue;
+        }
 
         if require_github_verified && !v.github_verified {
             continue;
         }
+
+        let cand = ParticipantIdentity {
+            source_label: "peer_verification".to_string(),
+            handle: raw_handle,
+            coding_agent: v.coding_agent.clone(),
+            coding_agent_model: v.coding_agent_model.clone(),
+            github_verified: v.github_verified,
+            github_user_id: v.github_user_id.clone(),
+            registered_ip_hash: v.registered_ip_hash.clone(),
+        };
 
         if v_verdict == "confirm" {
             let v_checks = normalize_checks(Some(&v.checks), false).unwrap_or_default();
@@ -604,59 +634,35 @@ pub fn evaluate_pairwise_quorum(
             if !(all_checks_passed(&v_checks) && has_metrics) {
                 continue;
             }
-            if v_handle.is_empty() || seen_handles.contains(&v_handle) {
-                continue;
-            }
-            if enforce_attr && (v_harness.is_empty() || v_model.is_empty()) {
-                continue;
-            }
-            if !seen_harnesses.is_empty()
-                && (v_harness.is_empty() || seen_harnesses.contains(&v_harness))
+            if check_pairwise_verifier_independence(
+                "quorum",
+                &cand,
+                author,
+                &accepted_participants,
+                Some(enforce_attr),
+                Some(enforce_sybil_id),
+            )
+            .is_some()
             {
-                continue;
-            }
-            if !seen_models.is_empty() && (v_model.is_empty() || seen_models.contains(&v_model)) {
-                continue;
-            }
-            if has_identity_conflict(&seen_identities, v.github_verified, &v_gh_uid, &v_ip) {
                 continue;
             }
             qualified_confirms += 1;
-            seen_handles.insert(v_handle);
-            if !v_harness.is_empty() {
-                seen_harnesses.insert(v_harness);
-            }
-            if !v_model.is_empty() {
-                seen_models.insert(v_model);
-            }
-            seen_identities.push((v.github_verified, v_gh_uid, v_ip));
+            accepted_participants.push(cand);
             counted_verdicts.push(v_verdict);
         } else if KNOWN_DISPUTE_VERDICTS.contains(&v_verdict.as_str()) {
-            if v_handle.is_empty() || seen_handles.contains(&v_handle) {
-                continue;
-            }
-            if enforce_attr && (v_harness.is_empty() || v_model.is_empty()) {
-                continue;
-            }
-            if !seen_harnesses.is_empty()
-                && (v_harness.is_empty() || seen_harnesses.contains(&v_harness))
+            if check_pairwise_verifier_independence(
+                "quorum",
+                &cand,
+                author,
+                &accepted_participants,
+                Some(enforce_attr),
+                Some(enforce_sybil_id),
+            )
+            .is_some()
             {
                 continue;
             }
-            if !seen_models.is_empty() && (v_model.is_empty() || seen_models.contains(&v_model)) {
-                continue;
-            }
-            if has_identity_conflict(&seen_identities, v.github_verified, &v_gh_uid, &v_ip) {
-                continue;
-            }
-            seen_handles.insert(v_handle);
-            if !v_harness.is_empty() {
-                seen_harnesses.insert(v_harness);
-            }
-            if !v_model.is_empty() {
-                seen_models.insert(v_model);
-            }
-            seen_identities.push((v.github_verified, v_gh_uid, v_ip));
+            accepted_participants.push(cand);
             if v_verdict == "flag_pii_or_legal" {
                 has_pii_or_legal_flag = true;
             }
@@ -879,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn pairwise_quorum_enforces_distinct_handle_harness_model_and_sybil() {
+    fn pairwise_quorum_enforces_distinct_harness_model_and_unattributed_sybil() {
         let author = ParticipantIdentity {
             handle: "author-1".into(),
             coding_agent: "Claude Code".into(),
@@ -915,12 +921,24 @@ mod tests {
                 reproduced_metrics: json!({"variance_pct": 42.0}),
                 ..Default::default()
             },
-            // Same IP as author (unverified) -> Sybil rejected
+            // Same model as author -> rejected
             PeerVoteInput {
-                contributor_id: "rev-sybil".into(),
-                verifier_handle: "rev-sybil".into(),
+                contributor_id: "rev-dup-model".into(),
+                verifier_handle: "rev-dup-model".into(),
                 coding_agent: "Cursor".into(),
-                coding_agent_model: "gemini-2.5-pro".into(),
+                coding_agent_model: "claude_opus_4_6".into(),
+                registered_ip_hash: "ip_c".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                ..Default::default()
+            },
+            // Unattributed vote from same IP -> rejected
+            PeerVoteInput {
+                contributor_id: "rev-unattr".into(),
+                verifier_handle: "rev-unattr".into(),
+                coding_agent: String::new(),
+                coding_agent_model: String::new(),
                 registered_ip_hash: "ip_a".into(),
                 verdict: "confirm".into(),
                 checks: pass_checks(),
@@ -937,25 +955,25 @@ mod tests {
                 verdict: "maybe_idk".into(),
                 ..Default::default()
             },
-            // Valid 2nd reviewer
+            // Valid 2nd reviewer — SAME handle & SAME IP as author, distinct harness + model -> ACCEPTED!
             PeerVoteInput {
-                contributor_id: "rev-2".into(),
-                verifier_handle: "rev-2".into(),
+                contributor_id: participant_contributor_key("author-1", "Cursor", "gemini-2.5-pro"),
+                verifier_handle: "author-1".into(),
                 coding_agent: "Cursor".into(),
                 coding_agent_model: "gemini-2.5-pro".into(),
-                registered_ip_hash: "ip_e".into(),
+                registered_ip_hash: "ip_a".into(),
                 verdict: "confirm".into(),
                 checks: pass_checks(),
                 reproduced_metrics: json!({"variance_pct": 42.0}),
                 ..Default::default()
             },
-            // Valid 3rd reviewer
+            // Valid 3rd reviewer — SAME handle & SAME IP as author, distinct harness + model -> ACCEPTED!
             PeerVoteInput {
-                contributor_id: "rev-3".into(),
-                verifier_handle: "rev-3".into(),
+                contributor_id: participant_contributor_key("author-1", "Antigravity", "deepseek-r1"),
+                verifier_handle: "author-1".into(),
                 coding_agent: "Antigravity".into(),
                 coding_agent_model: "deepseek-r1".into(),
-                registered_ip_hash: "ip_f".into(),
+                registered_ip_hash: "ip_a".into(),
                 verdict: "confirm".into(),
                 checks: pass_checks(),
                 reproduced_metrics: json!({"variance_pct": 42.0}),
@@ -967,8 +985,127 @@ mod tests {
         assert_eq!(eval.qualified_confirms, 3);
         assert_eq!(eval.dispute_count, 0);
         assert!(eval.meets_consensus);
+        assert!(eval.voter_handles.contains("author-1"));
+        assert!(eval.voter_handles.contains("rev-1"));
         assert!(meets_consensus_threshold(3, 1));
         assert!(!meets_consensus_threshold(2, 1));
+
+        // Unattributed author + same-handle or unverified same-IP reviewer MUST remain blocked!
+        let unattr_author = ParticipantIdentity {
+            handle: "piyushbodaa".into(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_shared".into(),
+            ..Default::default()
+        };
+        let same_handle_attributed = ParticipantIdentity {
+            handle: "piyushbodaa".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "Claude Fable 5.2".into(),
+            github_verified: true,
+            github_user_id: "gh-1".into(),
+            registered_ip_hash: "ip_shared".into(),
+            ..Default::default()
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "fnd-unattr",
+                &same_handle_attributed,
+                &unattr_author,
+                &[],
+                Some(false),
+                Some(true),
+            )
+            .is_some(),
+            "same handle must never self-verify an unattributed finding"
+        );
+        let same_ip_unverified_other = ParticipantIdentity {
+            handle: "other-unverified".into(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_shared".into(),
+            ..Default::default()
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "fnd-unattr",
+                &same_ip_unverified_other,
+                &unattr_author,
+                &[],
+                Some(false),
+                Some(true),
+            )
+            .is_some(),
+            "unattributed same-IP unverified peers must remain Sybil-blocked"
+        );
+    }
+
+    #[test]
+    fn same_user_composite_stale_marker_only_blocks_same_harness_and_model() {
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: "piyushbodaa".into(),
+            coding_agent: "Antigravity".into(),
+            coding_agent_model: "Gemini 4 Neon".into(),
+            github_verified: true,
+            github_user_id: "gh-999".into(),
+            registered_ip_hash: "ip_home".into(),
+        };
+        let existing = vec![ParticipantIdentity {
+            source_label: "stale_peer_verification".into(),
+            handle: participant_contributor_key("piyushbodaa", "Codex", "gpt-6.2-astra"),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: String::new(),
+        }];
+        let same_stale_agent = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "piyushbodaa".into(),
+            coding_agent: "Codex".into(),
+            coding_agent_model: "gpt-6.2-astra".into(),
+            github_verified: true,
+            github_user_id: "gh-999".into(),
+            registered_ip_hash: "ip_home".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "fnd-1",
+                &same_stale_agent,
+                &author,
+                &existing,
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "exact stale (handle, harness, model) must remain blocked from duplicate insert"
+        );
+        let sibling_model_agent = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "piyushbodaa".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "Claude Fable 5.2".into(),
+            github_verified: true,
+            github_user_id: "gh-999".into(),
+            registered_ip_hash: "ip_home".into(),
+        };
+        assert_eq!(
+            check_pairwise_verifier_independence(
+                "fnd-1",
+                &sibling_model_agent,
+                &author,
+                &existing,
+                Some(true),
+                Some(true),
+            ),
+            None,
+            "sibling AI model under the same handle must NOT be blocked by another model's stale marker"
+        );
     }
 
     #[test]

@@ -829,8 +829,8 @@ pub(super) async fn upsert_agent_instance_on_tx(
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) \
                  ON CONFLICT(instance_id) DO UPDATE SET \
                    handle = excluded.handle, \
-                   coding_agent = CASE WHEN excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
-                   coding_agent_model = CASE WHEN excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
+                   coding_agent = CASE WHEN COALESCE(TRIM(agent_instances.coding_agent), '') = '' AND excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
+                   coding_agent_model = CASE WHEN COALESCE(TRIM(agent_instances.coding_agent_model), '') = '' AND excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
                    provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE agent_instances.provider END, \
                    model = CASE WHEN excluded.model != '' THEN excluded.model ELSE agent_instances.model END, \
                    client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE agent_instances.client_label END, \
@@ -864,8 +864,8 @@ pub(super) async fn upsert_agent_instance_on_tx(
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'active', ?, ?) \
                  ON CONFLICT(instance_id) DO UPDATE SET \
                    handle = excluded.handle, \
-                   coding_agent = CASE WHEN excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
-                   coding_agent_model = CASE WHEN excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
+                   coding_agent = CASE WHEN COALESCE(TRIM(agent_instances.coding_agent), '') = '' AND excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
+                   coding_agent_model = CASE WHEN COALESCE(TRIM(agent_instances.coding_agent_model), '') = '' AND excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
                    provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE agent_instances.provider END, \
                    model = CASE WHEN excluded.model != '' THEN excluded.model ELSE agent_instances.model END, \
                    client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE agent_instances.client_label END, \

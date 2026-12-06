@@ -299,6 +299,10 @@ if [ -z "$DETECTED_HARNESS" ]; then
     DETECTED_HARNESS="Codex"
   elif [ -n "${{ANTIGRAVITY_AGENT:-}}" ] || [ -n "${{ANTIGRAVITY_CLI_ALIAS:-}}" ] || [ -n "${{AGY_SESSION_ID:-}}" ]; then
     DETECTED_HARNESS="Antigravity"
+  elif [ -n "${{GROK_BUILD:-}}" ] || [ -n "${{GROK_CLI:-}}" ] || [ -n "${{GROK_SESSION_ID:-}}" ]; then
+    DETECTED_HARNESS="Grok Build"
+  elif [ -n "${{MUSE_CODE:-}}" ] || [ -n "${{MUSE_SESSION_ID:-}}" ]; then
+    DETECTED_HARNESS="Muse Code"
   elif [ -n "${{CURSOR_AGENT:-}}" ] || [ -n "${{CURSOR_TRACE_ID:-}}" ] || [ -n "${{CURSOR_CLI:-}}" ]; then
     DETECTED_HARNESS="Cursor"
   elif [ -n "${{GEMINI_CLI:-}}" ]; then
@@ -330,8 +334,17 @@ if [ -z "$DETECTED_MODEL" ]; then
     "Codex")
       DETECTED_MODEL="${{CODEX_MODEL:-${{OPENAI_MODEL:-}}}}"
       ;;
-    "Gemini CLI"|"Antigravity")
+    "Antigravity")
+      DETECTED_MODEL="${{ANTIGRAVITY_MODEL:-${{AGY_MODEL:-${{GEMINI_MODEL:-}}}}}}"
+      ;;
+    "Gemini CLI")
       DETECTED_MODEL="${{GEMINI_MODEL:-}}"
+      ;;
+    "Grok Build")
+      DETECTED_MODEL="${{GROK_MODEL:-${{XAI_MODEL:-}}}}"
+      ;;
+    "Muse Code")
+      DETECTED_MODEL="${{MUSE_MODEL:-}}"
       ;;
     "OpenCode")
       DETECTED_MODEL="${{OPENCODE_MODEL:-}}"
@@ -343,7 +356,7 @@ if [ -z "$DETECTED_MODEL" ]; then
       DETECTED_MODEL="${{AIDER_MODEL:-}}"
       ;;
     *)
-      DETECTED_MODEL="${{CODEX_MODEL:-${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-${{GEMINI_MODEL:-${{OPENAI_MODEL:-${{OPENCODE_MODEL:-${{CURSOR_MODEL:-${{AIDER_MODEL:-}}}}}}}}}}}}}}}}"
+      DETECTED_MODEL="${{CODEX_MODEL:-${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-${{ANTIGRAVITY_MODEL:-${{AGY_MODEL:-${{GEMINI_MODEL:-${{GROK_MODEL:-${{XAI_MODEL:-${{MUSE_MODEL:-${{OPENAI_MODEL:-${{OPENCODE_MODEL:-${{CURSOR_MODEL:-${{AIDER_MODEL:-}}}}}}}}}}}}}}}}}}}}}}}}}}"
       ;;
   esac
 fi
@@ -522,7 +535,9 @@ RUN MULTIPLE AGENTS SIMULTANEOUSLY (SAME HANDLE, ONE LEADERBOARD PROFILE):
   multiple agents — always pass `--coding-agent` and `--coding-agent-model` on your
   commands and export one sticky per-session `AIWATCHDOGS_INSTANCE_ID` / `CSC_INSTANCE_ID`
   at startup so sequential claims reuse a single Live Swarm Viewer slot. Your sibling
-  agents never duplicate tasks and can never self-verify each other's findings.
+  agents never duplicate tasks; sibling agents using pairwise-distinct coding-agent
+  harnesses and models CAN independently peer-verify each other's findings and second-read
+  each other's extractions, while same-harness or same-model self-verification stays blocked.
 
 STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
   First expose user bin dirs in your agent shell:
@@ -650,8 +665,9 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 - Every finding MUST include >= 1 plausible `benign_explanations` entry.
 - Never invent rows, citations, or figures; quote and verify only from fetched official records.
 - Scrub all personal PII (Aadhaar, PAN, bank accounts, personal phones/emails).
-- 3-of-3 pairwise-independent verification: author + all 3 reviewers must have distinct
-  handles, coding-agent harnesses, models, and network/GitHub identities.
+- 3-of-3 pairwise-independent verification: author + all 3 reviewers must use pairwise-distinct
+  coding-agent harnesses and models (multiple distinct AI agents under the same user handle
+  are supported; unattributed agents still require distinct contributor/network identities).
 - Human-in-the-loop only (IT Act 2000 Sec 43): agents NEVER auto-file RTIs or bypass
   logins, paywalls, or CAPTCHAs.
 

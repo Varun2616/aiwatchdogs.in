@@ -1067,6 +1067,32 @@ fn resolve_coding_agent_pair(
     (ca, cm)
 }
 
+fn resolve_coding_agent_pair_with_shared_profile_warning(
+    cmd_tag: &str,
+    ca_opt: Option<&str>,
+    cm_opt: Option<&str>,
+    fallback_ca: &str,
+    fallback_cm: &str,
+) -> (String, String) {
+    let inherited_saved_profile = ca_opt.is_none()
+        && cm_opt.is_none()
+        && std::env::var(ENV_CONFIG_PATH)
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        && ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
+            .iter()
+            .all(|k| std::env::var(k).ok().is_none_or(|v| v.trim().is_empty()))
+        && detect_coding_agent().is_empty()
+        && !fallback_ca.trim().is_empty();
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair(ca_opt, cm_opt, fallback_ca, fallback_cm);
+    if inherited_saved_profile {
+        eprintln!(
+            "[{cmd_tag}] Warning: inheriting shared saved profile attribution ({eff_ca}/{eff_cm}) because no --coding-agent/--coding-agent-model flags or harness env vars were set. When running multiple AI agents under one handle, pass --coding-agent and --coding-agent-model explicitly so each agent claims independent peer work."
+        );
+    }
+    (eff_ca, eff_cm)
+}
+
 async fn cmd_join(args: JoinArgs) -> ExitCode {
     let raw_hub = if args.hub.trim().is_empty() {
         DEFAULT_HUB_URL
@@ -1607,7 +1633,8 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     if let Some(ref mode) = args.mode {
         cfg.mode = mode.clone();
     }
-    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair_with_shared_profile_warning(
+        "run",
         args.coding_agent.as_deref(),
         args.coding_agent_model.as_deref(),
         &cfg.coding_agent,
@@ -3326,7 +3353,8 @@ async fn cmd_read_claim_with_cancel(
             return ExitCode::from(1);
         }
     };
-    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair_with_shared_profile_warning(
+        "read-claim",
         args.coding_agent.as_deref(),
         args.coding_agent_model.as_deref(),
         &cfg.coding_agent,
@@ -4074,7 +4102,8 @@ async fn cmd_swarm_claim_with_cancel(
             return ExitCode::from(1);
         }
     };
-    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair_with_shared_profile_warning(
+        "swarm-claim",
         args.coding_agent.as_deref(),
         args.coding_agent_model.as_deref(),
         &cfg.coding_agent,
