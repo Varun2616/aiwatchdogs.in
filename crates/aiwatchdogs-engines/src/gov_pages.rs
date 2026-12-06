@@ -2278,12 +2278,24 @@ impl LiveReader {
     }
 }
 
+fn sanitize_live_timeout(timeout_secs: f64) -> Duration {
+    let clamped = if timeout_secs.is_finite() {
+        timeout_secs.clamp(0.2, 3600.0)
+    } else {
+        SITE_TIMEOUT_SECONDS
+    };
+    Duration::from_secs_f64(clamped)
+}
+
 async fn observe_live(
     domain: &str,
     start_url: &str,
     timeout_secs: f64,
 ) -> Result<Value, &'static str> {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.2));
+    let timeout_dur = sanitize_live_timeout(timeout_secs);
+    let deadline = Instant::now()
+        .checked_add(timeout_dur)
+        .ok_or("fetch_failed")?;
     let mut reader = LiveReader::new(domain.to_string());
 
     let home_budget = deadline
@@ -3298,5 +3310,28 @@ mod tests {
             )],
         );
         assert_eq!(res_labeled["checks"]["form_input_labels"], "observed");
+    }
+
+    #[test]
+    fn aw014_sanitize_live_timeout_handles_non_finite_and_extreme_values() {
+        assert_eq!(
+            sanitize_live_timeout(f64::NAN),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            sanitize_live_timeout(f64::INFINITY),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            sanitize_live_timeout(f64::NEG_INFINITY),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(sanitize_live_timeout(1e30), Duration::from_secs_f64(3600.0));
+        assert_eq!(sanitize_live_timeout(-5.0), Duration::from_secs_f64(0.2));
+        assert_eq!(sanitize_live_timeout(25.5), Duration::from_secs_f64(25.5));
+        for val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30, -5.0, 25.5] {
+            let dur = sanitize_live_timeout(val);
+            assert!(Instant::now().checked_add(dur).is_some());
+        }
     }
 }

@@ -668,9 +668,21 @@ impl SSEBroker {
     ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static {
         let broker = self.clone();
         let mut rx = self.tx.subscribe();
-        let eff_keepalive = Duration::from_secs_f64(keepalive_seconds.max(5.0));
+        let eff_keepalive_secs = if keepalive_seconds.is_finite() {
+            keepalive_seconds.clamp(5.0, 60.0)
+        } else {
+            15.0
+        };
+        let eff_keepalive = Duration::from_secs_f64(eff_keepalive_secs);
+        let eff_max_dur = max_duration_seconds.map(|d| {
+            if d.is_finite() {
+                d.clamp(0.5, 86400.0)
+            } else {
+                60.0
+            }
+        });
         let deadline =
-            max_duration_seconds.map(|d| Instant::now() + Duration::from_secs_f64(d.max(0.5)));
+            eff_max_dur.and_then(|d| Instant::now().checked_add(Duration::from_secs_f64(d)));
         let (out_tx, out_rx) =
             tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(64);
 
@@ -831,12 +843,8 @@ impl SSEBroker {
             }
 
             let initial_floor = since_id.map(|s| s.max(0)).unwrap_or(db_latest);
-            let eff_gap_ttl = max_duration_seconds
-                .map(|d| {
-                    broker
-                        .gap_ttl
-                        .max(Duration::from_secs_f64(d.max(0.5) + 30.0))
-                })
+            let eff_gap_ttl = eff_max_dur
+                .map(|d| broker.gap_ttl.max(Duration::from_secs_f64(d + 30.0)))
                 .unwrap_or(broker.gap_ttl);
             let mut sub = SubscriberCursor {
                 initial_floor,
@@ -1418,5 +1426,28 @@ mod tests {
             rec2_dbg.contains("server_shutdown") && rec2_dbg.contains("\\\"last_event_id\\\":3"),
             "live subscriber must advance contiguous_id past suppressed tail #3: {rec2_dbg}"
         );
+    }
+
+    #[tokio::test]
+    async fn aw_003_subscribe_sanitizes_non_finite_and_extreme_durations() {
+        use tokio_stream::StreamExt;
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db, 10, 10);
+
+        for (ka, md) in [
+            (f64::NAN, Some(f64::NAN)),
+            (f64::INFINITY, Some(f64::INFINITY)),
+            (f64::NEG_INFINITY, Some(f64::NEG_INFINITY)),
+            (f64::MAX, Some(f64::MAX)),
+        ] {
+            let slot = broker.acquire_client_slot("198.51.100.90").expect("slot");
+            let mut stream = Box::pin(broker.subscribe(slot, ka, Some(1), md, None));
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("connected")
+                .expect("item")
+                .expect("ok");
+            assert!(format!("{first:?}").contains("connected"));
+        }
     }
 }

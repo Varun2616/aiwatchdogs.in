@@ -2412,7 +2412,12 @@ impl HubClient {
     ) -> Result<Self, HubError> {
         let validated =
             validate_hub_url_opts(hub_url, allow_insecure_http).map_err(HubError::Config)?;
-        let default_timeout = Duration::from_secs_f64(timeout_secs.clamp(1.0, 300.0));
+        let eff_timeout_secs = if timeout_secs.is_finite() {
+            timeout_secs.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let default_timeout = Duration::from_secs_f64(eff_timeout_secs);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(default_timeout)
@@ -2475,7 +2480,12 @@ impl HubClient {
         delay_secs: f64,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(), HubError> {
-        let dur = Duration::from_secs_f64(delay_secs.max(0.01));
+        let eff_delay = if delay_secs.is_finite() {
+            delay_secs.clamp(0.01, 3600.0)
+        } else {
+            1.0
+        };
+        let dur = Duration::from_secs_f64(eff_delay);
         if let Some(rx) = cancel_rx {
             if *rx.borrow() {
                 return Err(HubError::Stopped);
@@ -2925,9 +2935,21 @@ impl AgentRunner {
             enable_swarm_tasks: opts.enable_swarm_tasks,
             yield_to_ai: opts.yield_to_ai,
             allow_legacy_ruleset: opts.allow_legacy_ruleset,
-            poll_interval: opts.poll_interval.max(0.1),
-            request_timeout: opts.request_timeout.clamp(1.0, 300.0),
-            keepalive_interval: opts.keepalive_interval,
+            poll_interval: if opts.poll_interval.is_finite() {
+                opts.poll_interval.clamp(0.1, 3600.0)
+            } else {
+                2.0
+            },
+            request_timeout: if opts.request_timeout.is_finite() {
+                opts.request_timeout.clamp(1.0, 300.0)
+            } else {
+                30.0
+            },
+            keepalive_interval: if opts.keepalive_interval.is_finite() {
+                opts.keepalive_interval.min(3600.0)
+            } else {
+                LEASE_KEEPALIVE_INTERVAL_SECONDS
+            },
             on_event: opts.on_event,
             unreleased_leases: Arc::new(Mutex::new(Vec::new())),
             last_summary: None,
@@ -4024,10 +4046,18 @@ impl AgentRunner {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         *self.last_heartbeat_at.lock() = Instant::now();
 
-        let interval_secs = self.keepalive_interval;
-        let beat_timeout = Duration::from_secs_f64(
-            KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
-        );
+        let interval_secs = if self.keepalive_interval.is_finite() {
+            self.keepalive_interval.clamp(0.01, 3600.0)
+        } else {
+            LEASE_KEEPALIVE_INTERVAL_SECONDS
+        };
+        let safe_req_timeout = if self.request_timeout.is_finite() {
+            self.request_timeout.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let beat_timeout =
+            Duration::from_secs_f64(KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS.min(safe_req_timeout));
         let hub = self.hub.clone();
         let lease_id_owned = lease_id.to_string();
         let lease_lost = Arc::clone(&self.lease_lost);
@@ -4048,7 +4078,7 @@ impl AgentRunner {
                 }
                 tokio::select! {
                     _ = stop_rx.wait_for(|&stopped| stopped) => break,
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait_for.max(0.01))) => {}
+                    _ = tokio::time::sleep(Duration::from_secs_f64(if wait_for.is_finite() { wait_for.clamp(0.01, 3600.0) } else { interval_secs })) => {}
                 }
                 if *stop_rx.borrow() {
                     break;
@@ -4234,9 +4264,13 @@ impl AgentRunner {
 
     /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.
     pub async fn release_on_interrupt(&self, lease_id: &str) {
-        let timeout = Duration::from_secs_f64(
-            INTERRUPT_RELEASE_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
-        );
+        let safe_req_timeout = if self.request_timeout.is_finite() {
+            self.request_timeout.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let timeout =
+            Duration::from_secs_f64(INTERRUPT_RELEASE_TIMEOUT_SECONDS.min(safe_req_timeout));
         let released = self
             .release(
                 lease_id,
@@ -8081,8 +8115,8 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.7.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.7.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.8.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
@@ -10628,5 +10662,38 @@ mod tests {
         srv.abort();
         assert_eq!(ds.sha256, expected_sha);
         assert_eq!(ds.records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aw014_non_finite_timeouts_never_panic_in_hub_client_or_runner() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let client = HubClient::new("https://aiwatchdogs.in", "awd_tok_test", bad, false)
+                .expect("non-finite timeout must sanitize cleanly instead of panicking");
+            assert_eq!(client.default_timeout, Duration::from_secs(30));
+
+            let cfg = AgentConfig::new("aw014", "https://aiwatchdogs.in");
+            let runner = AgentRunner::new(
+                cfg,
+                AgentRunnerOptions {
+                    request_timeout: bad,
+                    poll_interval: bad,
+                    keepalive_interval: bad,
+                    protocol_capture: Some(Arc::new(Mutex::new(None))),
+                    ..AgentRunnerOptions::default()
+                },
+            )
+            .expect("AgentRunner::new must sanitize non-finite float options");
+            assert_eq!(runner.request_timeout, 30.0);
+            assert!(runner.poll_interval.is_finite());
+            assert!(runner.keepalive_interval.is_finite());
+        }
+
+        let (_tx, rx) = watch::channel(true);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = HubClient::sleep_or_stop(bad, Some(&rx))
+                .await
+                .expect_err("pre-signalled stop wakes immediately without panicking");
+            assert!(matches!(err, HubError::Stopped));
+        }
     }
 }

@@ -531,6 +531,7 @@ fn build_pinned_provider_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, ProviderError> {
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
     if matches!(parsed.host(), Some(Host::Domain(_))) {

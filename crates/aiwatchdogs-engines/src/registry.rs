@@ -695,6 +695,106 @@ fn sanitize_and_lint_lead(
     Ok(lead)
 }
 
+fn non_empty_sha_lower(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn has_non_empty_str(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn record_is_secondary(rec: &Record) -> bool {
+    rec.get("document")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|d| d.eq_ignore_ascii_case("secondary"))
+}
+
+fn digest_gate_failure_reason(records: &[Record], ctx: &Context) -> Option<&'static str> {
+    let expected_sha = non_empty_sha_lower(ctx.get("expected_sha256"));
+    let observed_sha = non_empty_sha_lower(ctx.get("observed_sha256"));
+    let primary_ctx_mismatch = expected_sha
+        .as_ref()
+        .zip(observed_sha.as_ref())
+        .is_some_and(|(exp, obs)| exp != obs);
+    let primary_rec_mismatch = expected_sha.as_deref().is_some_and(|exp| {
+        records.iter().any(|rec| {
+            !record_is_secondary(rec)
+                && ["observed_sha256", "sha256"]
+                    .iter()
+                    .any(|k| non_empty_sha_lower(rec.get(*k)).is_some_and(|sha| sha != exp))
+        })
+    });
+    let primary_sha_mismatch = primary_ctx_mismatch || primary_rec_mismatch;
+    let primary_digest_failed = ctx.get("digest_verified") == Some(&Value::Bool(false));
+
+    let expected_sec_sha = non_empty_sha_lower(ctx.get("secondary_expected_sha256"));
+    let has_secondary_records_ctx = ctx
+        .get("secondary_records")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let has_secondary_doc_record = records.iter().any(record_is_secondary);
+    let has_secondary_context = expected_sec_sha.is_some()
+        || has_non_empty_str(ctx.get("secondary_sha256"))
+        || has_non_empty_str(ctx.get("secondary_observed_sha256"))
+        || has_non_empty_str(ctx.get("observed_secondary_sha256"))
+        || has_non_empty_str(ctx.get("secondary_url"))
+        || has_non_empty_str(ctx.get("secondary_dataset_url"))
+        || has_secondary_records_ctx
+        || has_secondary_doc_record;
+
+    let secondary_digest_failed =
+        has_secondary_context && ctx.get("secondary_digest_verified") == Some(&Value::Bool(false));
+    let secondary_ctx_sha_mismatch = has_secondary_context
+        && expected_sec_sha.as_deref().is_some_and(|exp| {
+            [
+                "secondary_observed_sha256",
+                "observed_secondary_sha256",
+                "secondary_sha256",
+            ]
+            .iter()
+            .any(|k| non_empty_sha_lower(ctx.get(*k)).is_some_and(|sha| sha != exp))
+        });
+    let secondary_rec_sha_mismatch = has_secondary_context
+        && expected_sec_sha.as_deref().is_some_and(|exp| {
+            let rec_mismatch = records.iter().any(|rec| {
+                let keys: &[&str] = if record_is_secondary(rec) {
+                    &["secondary_sha256", "observed_sha256", "sha256"]
+                } else {
+                    &["secondary_sha256"]
+                };
+                keys.iter()
+                    .any(|k| non_empty_sha_lower(rec.get(*k)).is_some_and(|sha| sha != exp))
+            });
+            let ctx_sec_recs_mismatch = ctx
+                .get("secondary_records")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_object).any(|sr| {
+                        ["secondary_sha256", "observed_sha256", "sha256"]
+                            .iter()
+                            .any(|k| non_empty_sha_lower(sr.get(*k)).is_some_and(|sha| sha != exp))
+                    })
+                });
+            rec_mismatch || ctx_sec_recs_mismatch
+        });
+    let secondary_sha_mismatch = secondary_ctx_sha_mismatch || secondary_rec_sha_mismatch;
+
+    if primary_sha_mismatch {
+        Some("primary_sha256_mismatch")
+    } else if secondary_sha_mismatch {
+        Some("secondary_sha256_mismatch")
+    } else if primary_digest_failed || secondary_digest_failed {
+        Some("digest_verification_failed")
+    } else {
+        None
+    }
+}
+
 /// Run one of the 17 registered deterministic civic-audit engines with fingerprint manifest,
 /// nested `as_of_date` propagation, DPDP PII scrub, BNS Sec 356 neutrality lint, and plain briefs.
 pub fn run_engine(
@@ -706,6 +806,8 @@ pub fn run_engine(
     let Some(entry) = lookup_dispatchable(&norm_code) else {
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
+
+    let digest_failure = digest_gate_failure_reason(records, ctx);
 
     let keep_secondary_url = CITATION_SECONDARY_URL_METHODS.contains(&norm_code.as_str());
     let mut effective_ctx = Context::new();
@@ -720,6 +822,46 @@ pub fn run_engine(
     let normalized_as_of = resolve_as_of_date(&norm_code, &effective_ctx);
     if let Some(aod) = &normalized_as_of {
         effective_ctx.insert("as_of_date".into(), Value::String(aod.clone()));
+    }
+
+    if let Some(reason) = digest_failure {
+        let fingerprint =
+            get_engine_fingerprint(&norm_code, &effective_ctx, normalized_as_of.as_deref())?;
+        let script_hash = fingerprint
+            .get("combined_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let uneval_count = records.len().max(1);
+        let summary =
+            format!("{norm_code} unevaluable: artifact SHA-256 verification failed ({reason}).");
+        let mut engine_meta = Map::new();
+        engine_meta.insert("verdict".into(), Value::String("unevaluable".to_string()));
+        engine_meta.insert("reason".into(), Value::String(reason.to_string()));
+        engine_meta.insert("unevaluable_count".into(), Value::from(uneval_count));
+        engine_meta.insert("summary".into(), Value::String(summary.clone()));
+        if let Some(ref aod) = normalized_as_of {
+            engine_meta.insert("as_of_date".into(), Value::String(aod.clone()));
+        }
+        let mut res = EngineRunResult {
+            methodology_code: norm_code,
+            engine_version: ENGINE_VERSION.to_string(),
+            ruleset_version: entry.ruleset_version.to_string(),
+            script_hash,
+            summary,
+            records_scanned: records.len(),
+            monetary_audited_inr: 0.0,
+            leads: Vec::new(),
+            omitted_leads: 0,
+            cleared_count: 0,
+            unevaluable_count: uneval_count,
+            as_of_date: normalized_as_of,
+            fingerprint_manifest: fingerprint,
+            engine_meta,
+            amount_type: String::new(),
+        };
+        res.sanitize();
+        return Ok(res);
     }
 
     let output = dispatch_engine(&norm_code, records, &effective_ctx)?;
@@ -1136,5 +1278,95 @@ mod tests {
         });
         let top_ctx = build_canonical_fingerprint_context(&top_payload);
         assert_eq!(top_ctx.get("as_of_date"), Some(&json!("2026-11-27")));
+    }
+
+    #[test]
+    fn aw012_central_digest_gate_fails_closed_for_legacy_engines_and_secondary_context() {
+        let m1_records: Vec<Record> = (0..4)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "tender_id": format!("T-10{i}"),
+                    "buyer_name": "PWD Division I",
+                    "vendor_name": "Acme Infra Pvt Ltd",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "award_value_inr": 5_000_000.0,
+                    "fiscal_year": "FY2024-25"
+                }))
+                .expect("record")
+            })
+            .collect();
+
+        // 1. digest_verified: false fails closed on legacy engine M1
+        let mut ctx_false = Context::new();
+        ctx_false.insert("digest_verified".into(), json!(false));
+        let res_false = run_engine("M1", &m1_records, &ctx_false).expect("M1 digest false");
+        assert!(res_false.leads.is_empty());
+        assert_eq!(res_false.unevaluable_count, 4);
+        assert_eq!(res_false.engine_meta["verdict"], json!("unevaluable"));
+        assert_eq!(
+            res_false.engine_meta["reason"],
+            json!("digest_verification_failed")
+        );
+
+        // 2. Primary ctx observed_sha256 vs expected_sha256 mismatch fails closed on M1
+        let mut ctx_pri_mismatch = Context::new();
+        ctx_pri_mismatch.insert("expected_sha256".into(), json!("a".repeat(64)));
+        ctx_pri_mismatch.insert("observed_sha256".into(), json!("b".repeat(64)));
+        let res_pri =
+            run_engine("M1", &m1_records, &ctx_pri_mismatch).expect("M1 primary mismatch");
+        assert!(res_pri.leads.is_empty());
+        assert_eq!(res_pri.unevaluable_count, 4);
+        assert_eq!(
+            res_pri.engine_meta["reason"],
+            json!("primary_sha256_mismatch")
+        );
+
+        // 3. Per-record sha256 mismatch fails closed on M1
+        let mut recs_bad_sha = m1_records.clone();
+        recs_bad_sha[1].insert("sha256".into(), json!("c".repeat(64)));
+        let mut ctx_exp_only = Context::new();
+        ctx_exp_only.insert("expected_sha256".into(), json!("a".repeat(64)));
+        let res_rec = run_engine("M1", &recs_bad_sha, &ctx_exp_only).expect("M1 rec sha mismatch");
+        assert!(res_rec.leads.is_empty());
+        assert_eq!(res_rec.unevaluable_count, 4);
+        assert_eq!(
+            res_rec.engine_meta["reason"],
+            json!("primary_sha256_mismatch")
+        );
+
+        // 4. secondary_digest_verified: false fails closed when secondary_url is present (even on
+        //    engines where STRIPPED_ENGINE_CTX_KEYS strips secondary_url before dispatch)
+        let mut ctx_sec_url = Context::new();
+        ctx_sec_url.insert("digest_verified".into(), json!(true));
+        ctx_sec_url.insert("secondary_digest_verified".into(), json!(false));
+        ctx_sec_url.insert(
+            "secondary_url".into(),
+            json!("https://eprocure.gov.in/secondary.csv"),
+        );
+        let res_sec_url = run_engine("M1", &m1_records, &ctx_sec_url).expect("M1 secondary_url");
+        assert!(res_sec_url.leads.is_empty());
+        assert_eq!(res_sec_url.unevaluable_count, 4);
+        assert_eq!(
+            res_sec_url.engine_meta["reason"],
+            json!("digest_verification_failed")
+        );
+
+        // 5. Secondary SHA mismatch fails closed on P1 when secondary_expected_sha256 + secondary_sha256 mismatch
+        let mut ctx_sec_sha = Context::new();
+        ctx_sec_sha.insert("secondary_expected_sha256".into(), json!("a".repeat(64)));
+        ctx_sec_sha.insert("secondary_sha256".into(), json!("b".repeat(64)));
+        let res_sec_sha = run_engine("P1", &[], &ctx_sec_sha).expect("P1 secondary sha mismatch");
+        assert!(res_sec_sha.leads.is_empty());
+        assert_eq!(res_sec_sha.unevaluable_count, 1);
+        assert_eq!(
+            res_sec_sha.engine_meta["reason"],
+            json!("secondary_sha256_mismatch")
+        );
+
+        // 6. expected_sha256 alone without observed_sha256 or digest_verified: false still evaluates normally
+        let res_ok = run_engine("M1", &m1_records, &ctx_exp_only).expect("M1 expected_sha256 only");
+        assert_eq!(res_ok.unevaluable_count, 0);
+        assert_eq!(res_ok.leads.len(), 1);
     }
 }

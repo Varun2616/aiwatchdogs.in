@@ -53,6 +53,8 @@ const RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 
 static RATE_LIMIT_MAP: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+const RATE_LIMIT_MAP_MAX_ENTRIES: usize = 4096;
+const MAX_POLITE_INTERVAL_FALLBACK: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Result of a validated, bounded HTTP fetch.
 #[derive(Debug, Clone)]
@@ -130,9 +132,31 @@ pub async fn polite_wait(host: &str, min_interval: Duration) {
         let mut guard = RATE_LIMIT_MAP.lock();
         let now = Instant::now();
         let prev = guard.get(&key).copied();
+        if guard.len() >= RATE_LIMIT_MAP_MAX_ENTRIES {
+            guard.retain(|k, v| k == &key || *v > now);
+            while guard.len() >= RATE_LIMIT_MAP_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, v)| *v)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
         let target = match prev {
-            Some(last) if last + min_interval > now => last + min_interval,
-            _ => now,
+            Some(last) => match last.checked_add(min_interval) {
+                Some(next) if next > now => next,
+                Some(_) => now,
+                None => last
+                    .checked_add(MAX_POLITE_INTERVAL_FALLBACK)
+                    .filter(|&next| next > now)
+                    .unwrap_or(now),
+            },
+            None => now,
         };
         guard.insert(key.clone(), target);
         (target, prev)
@@ -2092,5 +2116,46 @@ mod tests {
             .await
             .expect_err("BOM-prefixed HTML CAPTCHA must be blocked");
         assert!(matches!(err_bom_waf, ConnectorError::AccessDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn polite_wait_avoids_duration_overflow_and_prunes_expired_entries_aw011() {
+        // 1. Duration::MAX must never panic on Instant + Duration overflow
+        let overflow_host = "aw011-overflow.invalid";
+        polite_wait(overflow_host, Duration::MAX).await;
+        let res = tokio::time::timeout(
+            Duration::from_millis(20),
+            polite_wait(overflow_host, Duration::MAX),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "second polite_wait with Duration::MAX should clamp cleanly and wait instead of panicking"
+        );
+        RATE_LIMIT_MAP.lock().remove(overflow_host);
+
+        // 2. RATE_LIMIT_MAP prunes expired entries (*v <= now) once cap is reached
+        {
+            let mut guard = RATE_LIMIT_MAP.lock();
+            let past = Instant::now() - Duration::from_secs(5);
+            for i in 0..(RATE_LIMIT_MAP_MAX_ENTRIES + 64) {
+                guard.insert(format!("aw011-expired-{i}.invalid"), past);
+            }
+        }
+        let fresh_host = "aw011-fresh.invalid";
+        polite_wait(fresh_host, Duration::from_nanos(1)).await;
+        {
+            let mut guard = RATE_LIMIT_MAP.lock();
+            assert!(
+                guard.len() <= RATE_LIMIT_MAP_MAX_ENTRIES,
+                "RATE_LIMIT_MAP exceeded cap after pruning: {}",
+                guard.len()
+            );
+            assert!(
+                !guard.contains_key("aw011-expired-0.invalid"),
+                "expired entries must be pruned when cap is exceeded"
+            );
+            guard.remove(fresh_host);
+        }
     }
 }

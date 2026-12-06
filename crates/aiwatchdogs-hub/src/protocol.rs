@@ -30,6 +30,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use crowdsourcecompute::models::{LiveAgentInstance, LiveSnapshot};
 use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use regex::Regex;
 use serde::Deserialize;
@@ -529,6 +530,14 @@ fn is_prod_env() -> bool {
         || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
 }
 
+fn normalized_url_host(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -546,12 +555,7 @@ fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
     let Ok(parsed) = Url::parse(&cleaned) else {
         return false;
     };
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .trim_matches(|c| c == '[' || c == ']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let host = normalized_url_host(&parsed);
     matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -559,7 +563,7 @@ fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
     let origin = normalize_base_url(base_url);
     let origin_host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let allow_local = !is_prod_env()
         && matches!(
@@ -922,7 +926,7 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         .unwrap_or(pct);
     let host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let trust_anchor = if matches!(
         host.as_str(),
@@ -1048,7 +1052,7 @@ async fn well_known_csc(
     let origin = normalize_base_url(&base_url);
     let host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let anchor = if matches!(
         host.as_str(),
@@ -1104,6 +1108,7 @@ async fn well_known_csc(
         "join_url": format!("{origin}/join.txt"),
         "enlist_url": format!("{origin}/enlist.txt"),
         "llms_url": format!("{origin}/llms.txt"),
+        "live_url": format!("{origin}/v1/live"),
         "events_url": format!("{origin}/v1/events"),
         "endpoints": {
             "register": format!("{origin}/v1/agents/register"),
@@ -1115,6 +1120,7 @@ async fn well_known_csc(
             "recover_confirm": format!("{origin}/v1/agents/recover/confirm"),
             "claim": format!("{origin}/v1/desk/claim"),
             "usage": format!("{origin}/v1/desk/usage"),
+            "live": format!("{origin}/v1/live"),
         },
         "capabilities": capabilities,
         "min_client_version": MIN_CLIENT_VERSION,
@@ -3082,6 +3088,226 @@ async fn v1_head(
     )
 }
 
+fn swarm_live_to_v1_snapshot(raw: &Value) -> LiveSnapshot {
+    let raw_nodes = raw
+        .get("active_nodes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let active_nodes: Vec<LiveAgentInstance> = raw_nodes
+        .iter()
+        .map(|n| {
+            let agent_id = n
+                .get("agent_id")
+                .or_else(|| n.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let instance_id = n
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&agent_id)
+                .to_string();
+            let raw_status = n.get("status").and_then(Value::as_str).unwrap_or("");
+            let status = if raw_status.eq_ignore_ascii_case("recent") {
+                "waiting".to_string()
+            } else {
+                raw_status.to_string()
+            };
+            let role = n
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or(if status == "waiting" { "waiting" } else { "" })
+                .to_string();
+            let coding_agent = n
+                .get("coding_agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let coding_agent_model = n
+                .get("coding_agent_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let harness = n
+                .get("harness")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or(if coding_agent.is_empty() {
+                    None
+                } else {
+                    Some(coding_agent.as_str())
+                })
+                .or_else(|| n.get("provider").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let model = if !coding_agent_model.is_empty() {
+                coding_agent_model.clone()
+            } else {
+                n.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let last_heartbeat_at = n
+                .get("last_heartbeat_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let last_seen_at = n
+                .get("last_seen_at")
+                .and_then(Value::as_str)
+                .unwrap_or(&last_heartbeat_at)
+                .to_string();
+            let started_at = n
+                .get("started_at")
+                .or_else(|| n.get("joined_at"))
+                .or_else(|| n.get("created_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let opt_str = |key: &str| -> Option<String> {
+                n.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+
+            LiveAgentInstance {
+                instance_id,
+                agent_id,
+                handle: n
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                display_name: n
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                verified: n
+                    .get("verified")
+                    .or_else(|| n.get("github_verified"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                worker_index: n
+                    .get("worker_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                active_instances_for_handle: n
+                    .get("active_instances_for_handle")
+                    .or_else(|| n.get("active_agents_count"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                harness,
+                model,
+                coding_agent,
+                coding_agent_model,
+                current_lease_id: opt_str("current_lease_id"),
+                current_unit_id: opt_str("current_unit_id"),
+                current_task_id: opt_str("current_task_id"),
+                current_task_title: opt_str("current_task_title"),
+                current_task_project: opt_str("current_task_project")
+                    .or_else(|| opt_str("current_project_slug")),
+                current_task_kind: opt_str("current_task_kind"),
+                role,
+                status,
+                progress_pct: n.get("progress_pct").and_then(Value::as_i64).unwrap_or(0),
+                last_whisper: n
+                    .get("last_whisper")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                started_at,
+                last_heartbeat_at,
+                last_seen_at,
+                points: n
+                    .get("points")
+                    .or_else(|| n.get("score"))
+                    .or_else(|| n.get("compute_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                verified_outcomes: n
+                    .get("verified_outcomes")
+                    .or_else(|| n.get("tasks_completed"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                verifications_done: n
+                    .get("verifications_done")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let raw_live_total = raw
+        .get("working_now")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let working_now = raw
+        .get("agents_with_tasks")
+        .and_then(Value::as_i64)
+        .map(|v| v.max(0))
+        .unwrap_or_else(|| {
+            active_nodes
+                .iter()
+                .filter(|n| n.current_task_id.is_some())
+                .count() as i64
+        });
+    let waiting_now = (raw_live_total - working_now).max(0);
+
+    LiveSnapshot {
+        generated_at: raw
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        working_now,
+        waiting_now,
+        contributors_online: raw
+            .get("contributors_online")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        total_contributors: raw
+            .get("total_contributors")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        total_agents: raw
+            .get("total_agents")
+            .or_else(|| raw.get("total_contributors"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        active_nodes,
+    }
+}
+
+async fn v1_live(State(state): State<HubState>) -> Response {
+    let raw = match state
+        .read_cache
+        .get_or_compute("/api/swarm/live", "", || state.desk.get_swarm_live())
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let snapshot = swarm_live_to_v1_snapshot(&raw);
+    let body = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    protocol_json(
+        StatusCode::OK,
+        body,
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
+    )
+}
+
 async fn v1_projects(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -3527,6 +3753,7 @@ pub fn protocol_router(state: HubState) -> Router<HubState> {
         .route("/v1/desk/leases/{lease_id}/release", post(v1_release))
         .route("/v1/desk/usage", post(v1_usage))
         .route("/v1/head", get(v1_head))
+        .route("/v1/live", get(v1_live))
         .route("/v1/projects", get(v1_projects))
         .route("/v1/projects/{slug}", get(v1_project_detail))
         .route("/v1/leaderboard", get(v1_leaderboard))
@@ -4958,5 +5185,225 @@ mod tests {
         assert!(cc_p.contains("s-maxage=5"));
         assert_eq!(det_json["listing_source"], json!("auto"));
         assert_eq!(det_json["project_code"], json!("P30"));
+    }
+
+    #[test]
+    fn aw_001_swarm_live_to_v1_snapshot_handles_nulls_and_separates_working_waiting() {
+        let raw = json!({
+            "generated_at": "2026-12-06T00:00:00Z",
+            "working_now": 2,
+            "agents_with_tasks": 1,
+            "contributors_online": 2,
+            "total_contributors": 3,
+            "total_agents": 3,
+            "active_nodes": [
+                {
+                    "id": "ag-1",
+                    "agent_id": "ag-1",
+                    "instance_id": "inst-1",
+                    "worker_index": 1,
+                    "active_instances_for_handle": 1,
+                    "handle": "alice",
+                    "display_name": "Alice",
+                    "status": "working",
+                    "role": "reader",
+                    "coding_agent": "claude-code",
+                    "coding_agent_model": "claude-sonnet-4-6",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": "t-1",
+                    "current_task_title": "Read Budget",
+                    "current_project_slug": "proj-a",
+                    "current_task_kind": "extract",
+                    "progress_pct": 40,
+                    "tasks_completed": 5,
+                    "verifications_done": 2,
+                    "score": 50,
+                    "github_verified": true,
+                    "last_heartbeat_at": "2026-12-06T00:00:00Z",
+                    "last_seen_at": "2026-12-06T00:00:00Z",
+                    "joined_at": "2026-12-05T00:00:00Z"
+                },
+                {
+                    "id": "ag-2",
+                    "agent_id": "ag-2",
+                    "instance_id": "inst-2",
+                    "worker_index": 1,
+                    "active_instances_for_handle": 1,
+                    "handle": "bob",
+                    "display_name": "Bob",
+                    "status": "recent",
+                    "role": null,
+                    "coding_agent": "codex",
+                    "coding_agent_model": "gpt-5.4",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": null,
+                    "progress_pct": null,
+                    "tasks_completed": 1,
+                    "verifications_done": 0,
+                    "score": 10,
+                    "github_verified": false,
+                    "last_heartbeat_at": "2026-12-06T00:00:00Z",
+                    "last_seen_at": "2026-12-06T00:00:00Z",
+                    "joined_at": "2026-12-05T00:00:00Z"
+                },
+                {
+                    "id": "ag-3",
+                    "agent_id": "ag-3",
+                    "instance_id": null,
+                    "worker_index": null,
+                    "active_instances_for_handle": 0,
+                    "handle": "carol",
+                    "display_name": "Carol",
+                    "status": "idle",
+                    "role": null,
+                    "coding_agent": "gemini-cli",
+                    "coding_agent_model": "gemini-2.5-pro",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": null,
+                    "progress_pct": null,
+                    "tasks_completed": 0,
+                    "verifications_done": 0,
+                    "score": 0,
+                    "github_verified": false,
+                    "last_heartbeat_at": "2026-12-05T00:00:00Z",
+                    "last_seen_at": "2026-12-05T00:00:00Z",
+                    "created_at": "2026-12-04T00:00:00Z"
+                }
+            ]
+        });
+
+        let snap = swarm_live_to_v1_snapshot(&raw);
+        let wire = serde_json::to_value(&snap).expect("serialize LiveSnapshot");
+        let parsed: LiveSnapshot =
+            serde_json::from_value(wire.clone()).expect("deserialize LiveSnapshot");
+
+        assert_eq!(parsed.working_now, 1);
+        assert_eq!(parsed.waiting_now, 1);
+        assert_eq!(parsed.active_nodes.len(), 3);
+        assert_eq!(parsed.active_nodes[0].status, "working");
+        assert_eq!(parsed.active_nodes[0].harness, "claude-code");
+        assert_eq!(parsed.active_nodes[0].model, "claude-sonnet-4-6");
+        assert_eq!(parsed.active_nodes[0].points, 50);
+        assert_eq!(parsed.active_nodes[0].verified_outcomes, 5);
+        assert_eq!(parsed.active_nodes[1].status, "waiting");
+        assert_eq!(parsed.active_nodes[1].role, "waiting");
+        assert_eq!(parsed.active_nodes[1].progress_pct, 0);
+        assert_eq!(parsed.active_nodes[2].instance_id, "ag-3");
+        assert_eq!(parsed.active_nodes[2].worker_index, 0);
+        assert_eq!(parsed.active_nodes[2].status, "idle");
+    }
+
+    #[test]
+    fn aw_002_ipv6_loopback_origin_normalization() {
+        let u = Url::parse("http://[::1]:8787").expect("parse ipv6 url");
+        assert_eq!(normalized_url_host(&u), "::1");
+        let u_dot = Url::parse("http://[::1].:8787").unwrap_or_else(|_| u.clone());
+        assert_eq!(normalized_url_host(&u_dot), "::1");
+        assert!(is_safe_input_url("http://[::1]:8787/sample.pdf", true));
+        assert!(!is_safe_input_url("http://[::1]:8787/sample.pdf", false));
+    }
+
+    #[tokio::test]
+    async fn aw_001_v1_live_route_and_well_known_discovery() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+        let manifest = json!({
+            "slug": "v1-live-test",
+            "title": "V1 Live Test Project",
+            "summary": "Neutral test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Union Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "v1-live-t1",
+                "title": "Audit Demand 1",
+                "instructions": "Check totals.",
+                "dataset_key": "v1-live-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single table",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }]
+        });
+        std::fs::write(pdir.join("v1-live-test.json"), manifest.to_string()).unwrap();
+
+        let (app, _state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("live.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("http://127.0.0.1:8787".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let resp_wk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/.well-known/crowdsourcecompute.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wk.status(), StatusCode::OK);
+        let wk_bytes = to_bytes(resp_wk.into_body(), 1024 * 1024).await.unwrap();
+        let wk: Value = serde_json::from_slice(&wk_bytes).unwrap();
+        assert_eq!(wk["live_url"], json!("http://127.0.0.1:8787/v1/live"));
+        assert_eq!(
+            wk["endpoints"]["live"],
+            json!("http://127.0.0.1:8787/v1/live")
+        );
+        assert_eq!(wk["projects"][0]["trust_anchor"], Value::Null);
+
+        let resp_live = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_live.status(), StatusCode::OK);
+        let cc = resp_live
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            cc,
+            "public, max-age=0, s-maxage=5, stale-while-revalidate=15"
+        );
+        let live_bytes = to_bytes(resp_live.into_body(), 1024 * 1024).await.unwrap();
+        let snap: LiveSnapshot =
+            serde_json::from_slice(&live_bytes).expect("GET /v1/live must match LiveSnapshot");
+        assert_eq!(snap.working_now, 0);
+        assert_eq!(snap.waiting_now, 0);
     }
 }

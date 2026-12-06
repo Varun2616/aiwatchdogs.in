@@ -766,6 +766,11 @@ fn extract_int_opt(val: Option<&Value>) -> i64 {
     }
 }
 
+fn extract_positive_int_opt(val: Option<&Value>) -> Option<i64> {
+    let n = extract_int_opt(val);
+    (n > 0).then_some(n)
+}
+
 fn select_matching_assurance_rows<'a>(
     primary_rows: &'a [Record],
     spec: &Map<String, Value>,
@@ -1231,15 +1236,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         "Lok Sabha"
     };
-    let loksabha_raw = row
-        .get("loksabha")
-        .filter(|v| is_non_empty_val(v))
-        .or_else(|| spec.get("loksabha").filter(|v| is_non_empty_val(v)));
-    let loksabha: Option<i64> = if house_code == "LS"
-        && loksabha_raw.is_some()
-        && !val_to_str(loksabha_raw).trim().is_empty()
-    {
-        Some(extract_int_opt(loksabha_raw))
+    let loksabha: Option<i64> = if house_code == "LS" {
+        extract_positive_int_opt(row.get("loksabha"))
+            .or_else(|| extract_positive_int_opt(spec.get("loksabha")))
     } else {
         None
     };
@@ -2901,5 +2900,60 @@ mod tests {
         let res = crate::registry::run_engine("P6", &rows, &ctx)
             .expect("P6 via registry::run_engine must pass neutrality lint");
         assert_eq!(res.leads.len(), 1);
+    }
+
+    #[test]
+    fn aw012_run_p6_loksabha_never_emits_zero_and_falls_back_to_spec() {
+        for bad_row_val in [
+            json!(false),
+            json!(true),
+            json!("N/A"),
+            json!(0),
+            json!("0"),
+        ] {
+            let rows = vec![rec(json!({
+                "assuNo": "LS-100",
+                "loksabha": bad_row_val,
+                "status": "PENDING",
+                "date": "2024-01-01"
+            }))];
+            let mut ctx_fallback = Context::new();
+            ctx_fallback.insert("as_of_date".into(), json!("2025-01-01"));
+            ctx_fallback.insert(
+                "parliaments_to_do_list".into(),
+                json!({
+                    "assurance_ref": "LS-100",
+                    "house_code": "LS",
+                    "loksabha": 17,
+                    "ministry": "Health"
+                }),
+            );
+            let out_fallback = run_p6(&rows, &ctx_fallback).expect("p6 fallback to spec loksabha");
+            assert_eq!(out_fallback.leads.len(), 1);
+            assert_eq!(
+                out_fallback.leads[0].anomaly_metrics.get("loksabha"),
+                Some(&json!(17)),
+                "invalid row loksabha {bad_row_val:?} must fall back to spec.loksabha=17"
+            );
+
+            let mut ctx_none = Context::new();
+            ctx_none.insert("as_of_date".into(), json!("2025-01-01"));
+            ctx_none.insert(
+                "parliaments_to_do_list".into(),
+                json!({
+                    "assurance_ref": "LS-100",
+                    "house_code": "LS",
+                    "loksabha": "N/A",
+                    "ministry": "Health"
+                }),
+            );
+            let out_none = run_p6(&rows, &ctx_none).expect("p6 null loksabha when both invalid");
+            assert_eq!(out_none.leads.len(), 1);
+            assert_eq!(
+                out_none.leads[0].anomaly_metrics.get("loksabha"),
+                Some(&Value::Null),
+                "invalid row and spec loksabha {bad_row_val:?} must emit null, never 0"
+            );
+        }
     }
 }
