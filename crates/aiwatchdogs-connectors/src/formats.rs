@@ -8569,9 +8569,11 @@ mod tests {
                     .expect("adversarial non-XRef scan must succeed");
             assert_eq!(res, 0, "{label} should decompress 0 bytes");
             let elapsed = start.elapsed();
+            // Allow up to 5s to accommodate unoptimized debug + cargo-llvm-cov instrumentation
+            // on shared CI runners; any O(N^2) regression on 5 MiB takes minutes.
             assert!(
-                elapsed < Duration::from_secs(1),
-                "{label} took {:?}, expected strictly linear < 1s",
+                elapsed < Duration::from_secs(5),
+                "{label} took {:?}, expected strictly linear < 5s",
                 elapsed
             );
         }
