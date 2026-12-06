@@ -735,6 +735,70 @@ fn spawn_signal_cancel() -> watch::Receiver<bool> {
     rx
 }
 
+fn format_queue_empty_message(data: &Value) -> String {
+    let open_ai = data
+        .get("open_ai_tasks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let det_ready = data.get("det_ready").and_then(Value::as_u64);
+    let provider = data
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let hint = data
+        .get("queue_hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hint_suffix = hint.map(|h| format!("; hint: {h}")).unwrap_or_default();
+    if open_ai > 0 {
+        let is_rule_engine = provider.is_empty() || provider.eq_ignore_ascii_case("rule-engine");
+        if is_rule_engine {
+            let det_str = det_ready
+                .map(|d| format!("det_ready={d}, "))
+                .unwrap_or_default();
+            format!(
+                "[queue_empty] no deterministic tasks available ({det_str}{open_ai} AI swarm task(s) waiting{hint_suffix}) — WARNING: '--provider rule-engine' cannot claim S1/R1/X1 AI swarm tasks; stop this worker (or pass --yield-to-ai) and run 'aiwatchdogs swarm-claim --wait --coding-agent <AGENT> --coding-agent-model <MODEL>' instead."
+            )
+        } else {
+            format!(
+                "[queue_empty] no eligible tasks available ({open_ai} AI swarm task(s) waiting{hint_suffix})"
+            )
+        }
+    } else if let Some(h) = hint {
+        format!("[queue_empty] no eligible tasks right now ({h})")
+    } else {
+        "[queue_empty] no open tasks right now".to_string()
+    }
+}
+
+fn format_ai_tasks_waiting_message(data: &Value) -> String {
+    let open_ai = data
+        .get("open_ai_tasks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let det_ready = data.get("det_ready").and_then(Value::as_u64);
+    let provider = data
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rule-engine");
+    let hint = data
+        .get("queue_hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let det_str = det_ready
+        .map(|d| format!("det_ready={d}"))
+        .unwrap_or_else(|| "deterministic queue empty".to_string());
+    let hint_suffix = hint.map(|h| format!(" ({h})")).unwrap_or_default();
+    format!(
+        "[ai_tasks_waiting] WARNING: {det_str} while {open_ai} AI swarm task(s) are open{hint_suffix}. '--provider {provider}' cannot claim S1/R1/X1 tasks — stop this worker (or pass --yield-to-ai) and run 'aiwatchdogs swarm-claim --wait --coding-agent <AGENT> --coding-agent-model <MODEL>' with a sticky AIWATCHDOGS_INSTANCE_ID."
+    )
+}
+
 fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
     Arc::new(|event: &str, data: &Value| match event {
         "registered" => {
@@ -805,22 +869,10 @@ fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
             );
         }
         "queue_empty" => {
-            let open_ai = data
-                .get("open_ai_tasks")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let hint = data
-                .get("queue_hint")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if open_ai > 0 {
-                eprintln!("[queue_empty] no deterministic tasks available ({open_ai} AI swarm task(s) waiting)");
-            } else if let Some(h) = hint {
-                eprintln!("[queue_empty] no eligible tasks right now ({h})");
-            } else {
-                eprintln!("[queue_empty] no open tasks right now");
-            }
+            eprintln!("{}", format_queue_empty_message(data));
+        }
+        "ai_tasks_waiting" => {
+            eprintln!("{}", format_ai_tasks_waiting_message(data));
         }
         _ => {}
     })
@@ -1067,6 +1119,66 @@ fn resolve_coding_agent_pair(
     (ca, cm)
 }
 
+fn diagnose_coding_agent_attribution_warnings(
+    cmd_tag: &str,
+    ca_opt: Option<&str>,
+    cm_opt: Option<&str>,
+    fallback_ca: &str,
+    fallback_cm: &str,
+    eff_ca: &str,
+    eff_cm: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let has_dedicated_config = std::env::var(ENV_CONFIG_PATH)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_explicit_ca_flag = ca_opt.is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_cm_flag = cm_opt.is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_env_ca = ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let has_explicit_env_cm = ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let detected_ca = detect_coding_agent();
+    let detected_cm = detect_coding_agent_model_for((!eff_ca.is_empty()).then_some(eff_ca));
+
+    let inherited_saved_profile = !has_explicit_ca_flag
+        && !has_explicit_cm_flag
+        && !has_dedicated_config
+        && !has_explicit_env_ca
+        && detected_ca.is_empty()
+        && !fallback_ca.trim().is_empty();
+    if inherited_saved_profile {
+        warnings.push(format!(
+            "[{cmd_tag}] Warning: inheriting shared saved profile attribution ({eff_ca}/{eff_cm}) because no --coding-agent/--coding-agent-model flags or harness env vars were set. When running multiple AI agents under one handle, pass --coding-agent and --coding-agent-model explicitly so each agent claims independent peer work."
+        ));
+    } else if !has_explicit_cm_flag
+        && !has_dedicated_config
+        && !has_explicit_env_cm
+        && detected_cm.is_empty()
+        && !fallback_cm.trim().is_empty()
+        && !eff_cm.is_empty()
+        && eff_cm.eq_ignore_ascii_case(&normalize_coding_agent_model(fallback_cm))
+    {
+        warnings.push(format!(
+            "[{cmd_tag}] Warning: inheriting saved --coding-agent-model '{eff_cm}' from shared profile for '{eff_ca}'. Pass --coding-agent-model explicitly when running concurrent agents under one handle."
+        ));
+    }
+
+    if eff_ca.is_empty() {
+        warnings.push(format!(
+            "[{cmd_tag}] Warning: no --coding-agent/--coding-agent-model specified or detected; claiming without model attribution prevents independent same-handle peer verification. Pass --coding-agent <AGENT> --coding-agent-model <MODEL>."
+        ));
+    } else if eff_cm.is_empty() {
+        warnings.push(format!(
+            "[{cmd_tag}] Warning: coding agent '{eff_ca}' has no --coding-agent-model set or detected; pass --coding-agent-model <MODEL> (or set AIWATCHDOGS_CODING_AGENT_MODEL) to avoid HTTP 422 cross-harness rejections and enable independent same-handle peer verification."
+        ));
+    }
+
+    warnings
+}
+
 fn resolve_coding_agent_pair_with_shared_profile_warning(
     cmd_tag: &str,
     ca_opt: Option<&str>,
@@ -1074,23 +1186,56 @@ fn resolve_coding_agent_pair_with_shared_profile_warning(
     fallback_ca: &str,
     fallback_cm: &str,
 ) -> (String, String) {
-    let inherited_saved_profile = ca_opt.is_none()
-        && cm_opt.is_none()
-        && std::env::var(ENV_CONFIG_PATH)
-            .ok()
-            .is_none_or(|v| v.trim().is_empty())
-        && ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
-            .iter()
-            .all(|k| std::env::var(k).ok().is_none_or(|v| v.trim().is_empty()))
-        && detect_coding_agent().is_empty()
-        && !fallback_ca.trim().is_empty();
     let (eff_ca, eff_cm) = resolve_coding_agent_pair(ca_opt, cm_opt, fallback_ca, fallback_cm);
-    if inherited_saved_profile {
-        eprintln!(
-            "[{cmd_tag}] Warning: inheriting shared saved profile attribution ({eff_ca}/{eff_cm}) because no --coding-agent/--coding-agent-model flags or harness env vars were set. When running multiple AI agents under one handle, pass --coding-agent and --coding-agent-model explicitly so each agent claims independent peer work."
-        );
+    for w in diagnose_coding_agent_attribution_warnings(
+        cmd_tag,
+        ca_opt,
+        cm_opt,
+        fallback_ca,
+        fallback_cm,
+        &eff_ca,
+        &eff_cm,
+    ) {
+        eprintln!("{w}");
     }
     (eff_ca, eff_cm)
+}
+
+fn diagnose_instance_id_warning(
+    cmd_tag: &str,
+    explicit: Option<&str>,
+    resolved_id: &str,
+) -> Option<String> {
+    let has_explicit = explicit.is_some_and(|s| !s.trim().is_empty())
+        || [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"]
+            .iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    if has_explicit {
+        return None;
+    }
+    if resolved_id.starts_with("inst-sess-") {
+        Some(format!(
+            "[{cmd_tag}] Warning: no --instance-id or {ENV_INSTANCE_ID} set; using session-derived slot '{resolved_id}'. Export a sticky {ENV_INSTANCE_ID} (e.g. 'export {ENV_INSTANCE_ID}=<agent>-1') when running multiple agents or restarting sessions to avoid throwaway 'inst-sess-*' slots."
+        ))
+    } else {
+        Some(format!(
+            "[{cmd_tag}] Warning: no --instance-id or {ENV_INSTANCE_ID} set; using ephemeral slot '{resolved_id}'. Export a sticky {ENV_INSTANCE_ID} (e.g. 'export {ENV_INSTANCE_ID}=<agent>-1') for concurrent multi-agent runs so leases and live-swarm slots stay attributed to one worker."
+        ))
+    }
+}
+
+fn resolve_instance_id_with_sticky_warning(
+    cmd_tag: &str,
+    explicit: Option<&str>,
+    coding_agent: &str,
+    coding_agent_model: &str,
+) -> String {
+    let resolved =
+        resolve_coding_agent_session_instance_id(explicit, coding_agent, coding_agent_model);
+    if let Some(w) = diagnose_instance_id_warning(cmd_tag, explicit, &resolved) {
+        eprintln!("{w}");
+    }
+    resolved
 }
 
 async fn cmd_join(args: JoinArgs) -> ExitCode {
@@ -1362,6 +1507,15 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
 
     if args.no_run {
         return ExitCode::SUCCESS;
+    }
+
+    if args.continuous
+        && !args.yield_to_ai
+        && runner.config.provider.eq_ignore_ascii_case("rule-engine")
+    {
+        eprintln!(
+            "[join] Note: running deterministic '--provider rule-engine --continuous' (cannot claim S1/R1/X1 AI swarm tasks; pass --yield-to-ai to exit when AI swarm tasks are waiting, or use 'aiwatchdogs swarm-claim --wait' for coding agents)."
+        );
     }
 
     let cancel_rx = spawn_signal_cancel();
@@ -3363,7 +3517,8 @@ async fn cmd_read_claim_with_cancel(
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
 
-    let eff_instance_id = resolve_coding_agent_session_instance_id(
+    let eff_instance_id = resolve_instance_id_with_sticky_warning(
+        "read-claim",
         args.instance_id.as_deref(),
         &cfg.coding_agent,
         &cfg.coding_agent_model,
@@ -4112,7 +4267,8 @@ async fn cmd_swarm_claim_with_cancel(
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
 
-    let eff_instance_id = resolve_coding_agent_session_instance_id(
+    let eff_instance_id = resolve_instance_id_with_sticky_warning(
+        "swarm-claim",
         args.instance_id.as_deref(),
         &cfg.coding_agent,
         &cfg.coding_agent_model,
@@ -5366,6 +5522,129 @@ mod tests {
         match prev_cfg {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+    }
+
+    #[test]
+    fn live_swarm_cli_warnings_preserve_queue_hint_and_guard_sticky_instance_and_attribution() {
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. queue_empty preserves x-aiw-queue-hint EVEN when open_ai_tasks > 0 AND warns rule-engine!
+        let qe_msg = format_queue_empty_message(&json!({
+            "provider": "rule-engine",
+            "open_ai_tasks": 45,
+            "det_ready": 0,
+            "queue_hint": "45 AI swarm task(s) waiting; 0 deterministic tasks open"
+        }));
+        assert!(
+            qe_msg.contains("45 AI swarm task(s) waiting; 0 deterministic tasks open"),
+            "queue_hint must NOT be swallowed when open_ai_tasks > 0: {qe_msg}"
+        );
+        assert!(qe_msg.contains("WARNING"));
+        assert!(qe_msg.contains("swarm-claim --wait"));
+
+        let wait_msg = format_ai_tasks_waiting_message(&json!({
+            "provider": "rule-engine",
+            "open_ai_tasks": 45,
+            "det_ready": 0,
+            "queue_hint": "all 45 open tasks require AI swarm workers"
+        }));
+        assert!(wait_msg.contains("[ai_tasks_waiting] WARNING"));
+        assert!(wait_msg.contains("det_ready=0"));
+        assert!(wait_msg.contains("all 45 open tasks require AI swarm workers"));
+        assert!(wait_msg.contains("AIWATCHDOGS_INSTANCE_ID"));
+
+        // 2. Sticky instance ID warning fires for inst-sess-* and ephemeral inst-*, silent when explicit/env set
+        let saved_inst = std::env::var(ENV_INSTANCE_ID).ok();
+        let saved_csc_inst = std::env::var("CSC_INSTANCE_ID").ok();
+        std::env::remove_var(ENV_INSTANCE_ID);
+        std::env::remove_var("CSC_INSTANCE_ID");
+
+        let w_sess =
+            diagnose_instance_id_warning("swarm-claim", None, "inst-sess-0123456789abcdef")
+                .expect("missing AIWATCHDOGS_INSTANCE_ID with inst-sess-* must warn");
+        assert!(w_sess.contains("inst-sess-0123456789abcdef"));
+        assert!(w_sess.contains(ENV_INSTANCE_ID));
+
+        let w_eph = diagnose_instance_id_warning("swarm-claim", None, "inst-42677-deadbeef")
+            .expect("missing AIWATCHDOGS_INSTANCE_ID with ephemeral inst-* must warn");
+        assert!(w_eph.contains("ephemeral"));
+
+        assert!(
+            diagnose_instance_id_warning("swarm-claim", Some("hermes-1"), "hermes-1").is_none(),
+            "explicit --instance-id must not warn"
+        );
+        std::env::set_var(ENV_INSTANCE_ID, "hermes-sticky-1");
+        assert!(
+            diagnose_instance_id_warning("swarm-claim", None, "hermes-sticky-1").is_none(),
+            "env AIWATCHDOGS_INSTANCE_ID must not warn"
+        );
+
+        // 3. Coding agent attribution warnings catch missing model and unattributed fallback
+        let saved_cfg = std::env::var(ENV_CONFIG_PATH).ok();
+        let saved_ca = std::env::var("AIWATCHDOGS_CODING_AGENT").ok();
+        let saved_cm = std::env::var("AIWATCHDOGS_CODING_AGENT_MODEL").ok();
+        let saved_csc_h = std::env::var("CSC_HARNESS").ok();
+        let saved_csc_m = std::env::var("CSC_MODEL").ok();
+        std::env::remove_var(ENV_CONFIG_PATH);
+        std::env::remove_var("AIWATCHDOGS_CODING_AGENT");
+        std::env::remove_var("AIWATCHDOGS_CODING_AGENT_MODEL");
+        std::env::remove_var("CSC_HARNESS");
+        std::env::remove_var("CSC_MODEL");
+
+        let w_no_model = diagnose_coding_agent_attribution_warnings(
+            "swarm-claim",
+            Some("Hermes Agent"),
+            None,
+            "Claude Code",
+            "claude-opus-4-6",
+            "Hermes Agent",
+            "",
+        );
+        assert!(
+            w_no_model
+                .iter()
+                .any(|w| w.contains("HTTP 422") && w.contains("--coding-agent-model")),
+            "missing coding_agent_model must warn explicitly: {w_no_model:?}"
+        );
+
+        let w_unattr =
+            diagnose_coding_agent_attribution_warnings("swarm-claim", None, None, "", "", "", "");
+        assert!(
+            w_unattr
+                .iter()
+                .any(|w| w.contains("without model attribution")),
+            "completely empty attribution must warn explicitly: {w_unattr:?}"
+        );
+
+        let w_explicit = diagnose_coding_agent_attribution_warnings(
+            "swarm-claim",
+            Some("Hermes Agent"),
+            Some("hermes-4"),
+            "Claude Code",
+            "claude-opus-4-6",
+            "Hermes Agent",
+            "hermes-4",
+        );
+        assert!(
+            w_explicit.is_empty(),
+            "explicit --coding-agent + --coding-agent-model must produce 0 warnings: {w_explicit:?}"
+        );
+
+        // Restore env
+        for (k, v) in [
+            (ENV_INSTANCE_ID, saved_inst),
+            ("CSC_INSTANCE_ID", saved_csc_inst),
+            (ENV_CONFIG_PATH, saved_cfg),
+            ("AIWATCHDOGS_CODING_AGENT", saved_ca),
+            ("AIWATCHDOGS_CODING_AGENT_MODEL", saved_cm),
+            ("CSC_HARNESS", saved_csc_h),
+            ("CSC_MODEL", saved_csc_m),
+        ] {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
         }
     }
 
