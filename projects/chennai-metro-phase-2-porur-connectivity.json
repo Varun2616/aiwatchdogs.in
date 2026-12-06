@@ -89,7 +89,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Chennai Metro Discover · CMRL Phase II project status pages",
-      "instructions": "Fingerprint the CMRL Phase II project-status page and up to 2 linked official CMRL status documents giving Corridor 4 and Corridor 5 stretches, lengths, stations and progress. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "instructions": "Browse the CMRL Phase II project-status page to locate and fingerprint up to 3 static linked official CMRL status PDFs/documents giving Corridor 4 and Corridor 5 stretches, lengths, stations and progress (do NOT submit the dynamic HTML landing page itself; prefer immutable PDF/CSV/XLSX links). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
       "dataset_key": "cmp2-s1-cmrl-status",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,

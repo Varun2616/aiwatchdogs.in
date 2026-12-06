@@ -700,10 +700,10 @@ impl DeskService {
                 )));
             }
             let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
-            if eval.qualified_confirms < req_q || !eval.meets_consensus {
+            if !eval.qualifies_for_auto_verification(req_q) {
                 return Err(HubError::conflict(format!(
-                    "Finding '{finding_id}' has not reached independent {req_q}-of-{req_q} pairwise peer quorum ({}/{req_q}, consensus={:.2}). Use editorial_status='editorially_verified' to record an editorial determination.",
-                    eval.qualified_confirms, eval.consensus
+                    "Finding '{finding_id}' has not reached uncontested independent {req_q}-of-{req_q} pairwise peer quorum ({}/{req_q}, disputes={}, substantive_disputes={}, consensus={:.2}). Use editorial_status='editorially_verified' to record an explicit editorial adjudication.",
+                    eval.qualified_confirms, eval.dispute_count, eval.substantive_dispute_count, eval.consensus
                 )));
             }
         }
@@ -1295,15 +1295,20 @@ impl DeskService {
                 .get_i64("required_quorum")
                 .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
             let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
-            if eval.qualified_confirms >= req_q && eval.meets_consensus {
+            if eval.qualifies_for_auto_verification(req_q) {
                 continue;
             }
+            let substantive_dispute_held = eval.has_substantive_dispute
+                && eval.qualified_confirms >= req_q
+                && eval.meets_consensus;
             noncompliant.push(json!({
                 "finding_id": fid,
                 "mission_slug": row.get_str("mission_slug"),
                 "status": row.get_str("status"),
                 "qualified_confirms": eval.qualified_confirms,
                 "dispute_count": eval.dispute_count,
+                "substantive_dispute_count": eval.substantive_dispute_count,
+                "requires_editorial_resolution": substantive_dispute_held,
                 "effective_votes": eval.effective_votes,
                 "raw_vote_count": eval.raw_vote_count,
                 "excluded_votes": eval.raw_vote_count.saturating_sub(eval.effective_votes),
@@ -1313,10 +1318,21 @@ impl DeskService {
 
             if reopen_noncompliant {
                 tx.mark_mutated();
+                let next_status = if substantive_dispute_held {
+                    "needs_adjudication"
+                } else {
+                    "peer_review"
+                };
+                let hold_notice = if substantive_dispute_held {
+                    "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting."
+                } else {
+                    "Reopened for independent peer review after retroactive quorum independence audit."
+                };
                 tx.execute(
-                    "UPDATE findings SET status = 'peer_review', confirm_count = ?, \
+                    "UPDATE findings SET status = ?, confirm_count = ?, \
                      dispute_count = ?, verification_score = ? WHERE id = ?",
                     &[
+                        DbValue::from(next_status),
                         DbValue::Int(eval.qualified_confirms as i64),
                         DbValue::Int(eval.dispute_count as i64),
                         DbValue::Float(eval.consensus),
@@ -1343,24 +1359,32 @@ impl DeskService {
                 .await?;
                 tx.execute(
                     "UPDATE rti_drafts SET status = 'editorial_hold', \
-                     editorial_notice = 'Reopened for independent peer review after retroactive quorum independence audit.', \
+                     editorial_notice = ?, \
                      version = version + 1, updated_at = ? WHERE finding_id = ?",
-                    &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
+                    &[
+                        DbValue::from(hold_notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(fid.as_str()),
+                    ],
                 )
                 .await?;
-                let open_pv = tx
-                    .query_opt(
-                        "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
-                         AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
-                        &[DbValue::from(fid.as_str())],
-                    )
-                    .await?
-                    .map(|r| r.get_i64("c").max(0) as usize)
-                    .unwrap_or(0);
-                let target = req_q.max(eval.dispute_count.saturating_mul(3));
-                let deficit = target
-                    .saturating_sub(eval.qualified_confirms)
-                    .saturating_sub(open_pv);
+                let deficit = if substantive_dispute_held {
+                    0
+                } else {
+                    let open_pv = tx
+                        .query_opt(
+                            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
+                             AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?
+                        .map(|r| r.get_i64("c").max(0) as usize)
+                        .unwrap_or(0);
+                    let target = req_q.max(eval.dispute_count.saturating_mul(3));
+                    target
+                        .saturating_sub(eval.qualified_confirms)
+                        .saturating_sub(open_pv)
+                };
                 if deficit > 0 {
                     // HD-13: Preserve parent task payload (expected_sha256, secondary_expected_sha256),
                     // dataset_key, financial_quantity_type, and source_release_task_id on respawned tasks.

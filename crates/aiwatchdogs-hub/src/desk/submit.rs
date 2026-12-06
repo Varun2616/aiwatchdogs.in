@@ -2144,6 +2144,7 @@ impl DeskService {
 
                 let prev_was_verified =
                     matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
+                let mut requires_editorial_resolution = false;
 
                 if eval.has_pii_or_legal_flag {
                     // HD-10: Scan ALL finding columns (not only title+summary) on peer PII/legal flag.
@@ -2205,7 +2206,7 @@ impl DeskService {
                 }
 
                 if !quarantined_now {
-                    if eval.qualified_confirms >= req_quorum && eval.meets_consensus {
+                    if eval.qualifies_for_auto_verification(req_quorum) {
                         new_status = if prev_status == "corrected" || prev_status == "rti_filed" {
                             prev_status.clone()
                         } else {
@@ -2329,6 +2330,13 @@ impl DeskService {
                                 eval.dispute_count,
                             );
                         let target_votes_for_split = req_quorum.saturating_add(eval.dispute_count);
+                        // Substantive dispute (e.g. `dispute` with `metric_tolerance: fail` or
+                        // `deterministic_reproduction: fail`, or `reject_false_positive`) MUST NOT
+                        // silently auto-promote 3-1 to `verified` or draft an RTI — hold in
+                        // `needs_adjudication` for explicit editorial adjudication once split votes complete.
+                        let substantive_dispute_held = eval.has_substantive_dispute
+                            && eval.qualified_confirms >= req_quorum
+                            && eval.meets_consensus;
                         let tiebreak_reachable = is_split
                             && can_reach_with_tiebreak
                             && eval.effective_votes < target_votes_for_split;
@@ -2337,11 +2345,85 @@ impl DeskService {
                             && can_reach_with_tiebreak
                             && eval.effective_votes < req_quorum;
                         let unreachable_dispute = eval.dispute_count > 0
+                            && !substantive_dispute_held
                             && !tiebreak_reachable
                             && !keep_open_for_fp
                             && !keep_open_initial_dispute;
 
-                        if tiebreak_reachable {
+                        if substantive_dispute_held {
+                            requires_editorial_resolution = true;
+                            new_status = "needs_adjudication".to_string();
+                            tx.execute(
+                                "UPDATE findings SET status = 'needs_adjudication', confirm_count = ?, \
+                                 dispute_count = ?, verification_score = ? WHERE id = ?",
+                                &[
+                                    DbValue::Int(eval.qualified_confirms as i64),
+                                    DbValue::Int(eval.dispute_count as i64),
+                                    DbValue::Float(eval.consensus),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            if prev_was_verified {
+                                if let Some(aaid) = finding_row
+                                    .get_opt_str("submitted_by_agent_id")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    tx.execute(
+                                        "UPDATE agents SET findings_verified = CASE WHEN findings_verified > 0 THEN findings_verified - 1 ELSE 0 END WHERE id = ?",
+                                        &[DbValue::from(aaid.as_str())],
+                                    )
+                                    .await?;
+                                }
+                                tx.execute(
+                                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
+                                    &[DbValue::from(mid.as_str())],
+                                )
+                                .await?;
+                            }
+                            Self::cancel_remaining_peer_verify_tasks(
+                                &mut tx,
+                                &finding_id,
+                                &tid,
+                                &now,
+                            )
+                            .await?;
+                            tx.execute(
+                                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                                 editorial_notice = 'Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting.', \
+                                 version = version + 1, updated_at = ? \
+                                 WHERE finding_id = ? AND status = 'draft'",
+                                &[
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            let mut held_ev = Map::new();
+                            held_ev.insert("finding_id".into(), json!(finding_id));
+                            held_ev.insert("mission_slug".into(), json!(mslug));
+                            held_ev.insert("confirm_count".into(), json!(eval.qualified_confirms));
+                            held_ev.insert("dispute_count".into(), json!(eval.dispute_count));
+                            held_ev.insert(
+                                "substantive_dispute_count".into(),
+                                json!(eval.substantive_dispute_count),
+                            );
+                            held_ev.insert("requires_editorial_resolution".into(), json!(true));
+                            if let Ok(env) = self
+                                .broker
+                                .persist_event(
+                                    &mut tx,
+                                    "substantive_dispute_held",
+                                    held_ev,
+                                    Some(&now),
+                                    Some(&finding_id),
+                                )
+                                .await
+                            {
+                                envelopes.push(env);
+                            }
+                        } else if tiebreak_reachable {
                             let prev_finding_status = finding_row.get_str("status");
                             new_status = "needs_adjudication".to_string();
                             tx.execute(
@@ -2570,6 +2652,8 @@ impl DeskService {
                     "verification_status": new_status,
                     "confirm_count": eval.qualified_confirms,
                     "dispute_count": eval.dispute_count,
+                    "substantive_dispute_count": eval.substantive_dispute_count,
+                    "requires_editorial_resolution": requires_editorial_resolution,
                     "required_quorum": req_quorum,
                     "rti_draft_id": rti_draft_id,
                     "quarantined": quarantined_now,
@@ -3053,11 +3137,34 @@ impl DeskService {
 
         // Structural completeness guard for R1 tasks without local pinned page_texts:
         // require non-empty extracted rows/records/sections meeting min_rows (>= 1).
-        let min_rows = reading_ctx
+        // Align with reading_verifier.rs: allow 1 row on single-page or explicitly flagged
+        // `single_record_document: true` documents that do not declare `expected_grand_total`.
+        let raw_min_rows = reading_ctx
             .get("min_rows")
+            .or_else(|| reading_ctx.pointer("/extraction_schema/min_rows"))
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1) as usize;
+        let has_expected_grand_total = reading_ctx
+            .get("expected_grand_total")
+            .or_else(|| reading_ctx.pointer("/extraction_schema/expected_grand_total"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        let is_single_record_doc = ext_obj
+            .get("single_record_document")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || ext_obj.get("page_count").and_then(Value::as_u64) == Some(1)
+            || ext_obj.get("pages_checked").and_then(Value::as_u64) == Some(1)
+            || ext_obj
+                .get("pages_checked")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 1);
+        let min_rows = if raw_min_rows > 1 && !has_expected_grand_total && is_single_record_doc {
+            1
+        } else {
+            raw_min_rows
+        };
         let items_opt = ext_obj
             .get("rows")
             .or_else(|| ext_obj.get("records"))

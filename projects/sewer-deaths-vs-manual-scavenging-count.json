@@ -94,17 +94,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -141,17 +141,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -188,17 +188,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -235,17 +235,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -282,17 +282,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -329,17 +329,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -376,17 +376,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -423,17 +423,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -470,17 +470,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -517,17 +517,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -564,17 +564,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -611,17 +611,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -658,17 +658,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -705,17 +705,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -752,17 +752,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -799,17 +799,17 @@
             "max_sources": 3,
             "extraction_schema": {
               "document_type": "sewer_death_compensation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -936,17 +936,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -983,17 +983,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -1030,17 +1030,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -1077,17 +1077,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -1124,17 +1124,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -1171,17 +1171,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,
@@ -1218,17 +1218,17 @@
             "max_sources": 2,
             "extraction_schema": {
               "document_type": "msje_annual_report_sanitation_table",
-              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid (`compensation_paid_cases`), and ONLY if separately printed: partial-payment cases (`compensation_partial_cases`, e.g. '< Rs. 10 lakh') and unpaid/pending/not-confirmed cases (`compensation_pending_cases`). NEVER map partial-payment columns into `compensation_pending_cases` and NEVER derive `compensation_pending_cases = deaths_reported - compensation_paid_cases` unless printed. Omit any column not printed in the table. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "deaths_reported",
-                "compensation_paid_cases",
-                "compensation_pending_cases"
+                "compensation_paid_cases"
               ],
               "numeric_fields": [
                 "deaths_reported",
                 "compensation_paid_cases",
+                "compensation_partial_cases",
                 "compensation_pending_cases"
               ],
               "min_rows": 2,

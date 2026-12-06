@@ -850,12 +850,17 @@ impl DeskService {
         let ph = vec!["?"; uniq.len()].join(", ");
 
         // Score windows
+        let min_cut = if cut_today < cut_24h {
+            cut_today
+        } else {
+            cut_24h
+        };
         let mut sp = vec![
             DbValue::from(cut_10m),
             DbValue::from(cut_1h),
             DbValue::from(cut_today),
             DbValue::from(cut_24h),
-            DbValue::from(cut_24h),
+            DbValue::from(min_cut),
         ];
         for h in &uniq {
             sp.push(DbValue::from(h.as_str()));
@@ -878,16 +883,12 @@ impl DeskService {
             e.score_24h = r.get_i64("s24").max(0);
         }
 
-        // Check windows
-        let min_cut = if cut_today < cut_24h {
-            cut_today
-        } else {
-            cut_24h
-        };
+        // Check windows (sargable completed_at/updated_at predicate for idx_tasks_completed_at)
         let mut cp = vec![
             DbValue::from(cut_10m),
             DbValue::from(cut_1h),
             DbValue::from(cut_today),
+            DbValue::from(min_cut),
             DbValue::from(min_cut),
         ];
         for h in &uniq {
@@ -899,7 +900,8 @@ impl DeskService {
              COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c1h, \
              COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS ctoday \
              FROM tasks t \
-             WHERE t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? \
+             WHERE t.status = 'completed' \
+               AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
                AND LOWER(t.claimed_by_handle) IN ({ph}) \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY LOWER(t.claimed_by_handle)"
@@ -1464,10 +1466,15 @@ impl DeskService {
                 &format!(
                     "SELECT t.claimed_by_handle, COALESCE(t.completed_at, t.updated_at) AS done_at \
                      FROM tasks t WHERE t.mission_slug = ? AND t.status = 'completed' \
-                     AND t.claimed_by_handle IS NOT NULL AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                     AND t.claimed_by_handle IS NOT NULL \
+                     AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 ),
-                &[DbValue::from(slug), DbValue::from(cut_36h.as_str())],
+                &[
+                    DbValue::from(slug),
+                    DbValue::from(cut_36h.as_str()),
+                    DbValue::from(cut_36h.as_str()),
+                ],
             )
             .await?
         } else {
@@ -1475,10 +1482,13 @@ impl DeskService {
                 &format!(
                     "SELECT t.claimed_by_handle, COALESCE(t.completed_at, t.updated_at) AS done_at \
                      FROM tasks t WHERE t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
-                     AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                     AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 ),
-                &[DbValue::from(cut_36h.as_str())],
+                &[
+                    DbValue::from(cut_36h.as_str()),
+                    DbValue::from(cut_36h.as_str()),
+                ],
             )
             .await?
         };
@@ -2462,32 +2472,67 @@ impl DeskService {
 
     fn mission_summary_select_sql(where_clause: &str) -> String {
         format!(
-            "SELECT m.*, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'queued' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS queued_tasks, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'claimed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS claimed_tasks, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'completed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS done_tasks, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS active_total_tasks, \
-             (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined') AS in_review_cnt, \
-             (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined') AS verified_cnt, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_total, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status = 'completed' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_done, \
-             (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed') AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}) AS pv_open \
-             FROM missions m WHERE {where_clause}"
+            "WITH target_missions AS ( \
+                SELECT m.* FROM missions m WHERE {where_clause} \
+             ), \
+             t_agg AS ( \
+                SELECT t.mission_id, \
+                       COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'queued' THEN 1 ELSE 0 END), 0) AS queued_tasks, \
+                       COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_tasks, \
+                       COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'completed' THEN 1 ELSE 0 END), 0) AS done_tasks, \
+                       COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS active_total_tasks, \
+                       COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_total, \
+                       COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' AND t.status = 'completed' THEN 1 ELSE 0 END), 0) AS pv_done, \
+                       COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed') THEN 1 ELSE 0 END), 0) AS pv_open \
+                FROM tasks t \
+                JOIN target_missions tm ON tm.id = t.mission_id \
+                WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                GROUP BY t.mission_id \
+             ), \
+             f_agg AS ( \
+                SELECT f.mission_id, \
+                       COALESCE(SUM(CASE WHEN f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') THEN 1 ELSE 0 END), 0) AS in_review_cnt, \
+                       COALESCE(SUM(CASE WHEN f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') THEN 1 ELSE 0 END), 0) AS verified_cnt \
+                FROM findings f \
+                JOIN target_missions tm ON tm.id = f.mission_id \
+                WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                GROUP BY f.mission_id \
+             ) \
+             SELECT m.*, \
+                    COALESCE(ta.queued_tasks, 0) AS queued_tasks, \
+                    COALESCE(ta.claimed_tasks, 0) AS claimed_tasks, \
+                    COALESCE(ta.done_tasks, 0) AS done_tasks, \
+                    COALESCE(ta.active_total_tasks, 0) AS active_total_tasks, \
+                    COALESCE(fa.in_review_cnt, 0) AS in_review_cnt, \
+                    COALESCE(fa.verified_cnt, 0) AS verified_cnt, \
+                    COALESCE(ta.pv_total, 0) AS pv_total, \
+                    COALESCE(ta.pv_done, 0) AS pv_done, \
+                    COALESCE(ta.pv_open, 0) AS pv_open \
+             FROM target_missions m \
+             LEFT JOIN t_agg ta ON ta.mission_id = m.id \
+             LEFT JOIN f_agg fa ON fa.mission_id = m.id"
         )
     }
 
-    pub async fn list_missions(&self) -> Result<Value, HubError> {
-        let read = self.db.read().await;
+    async fn list_missions_on_read(
+        &self,
+        read: &crate::db::DbRead<'_>,
+    ) -> Result<Vec<Value>, HubError> {
         // HD-17: Apply TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL consistently with detail/tasks views.
         let sql = format!(
             "{} ORDER BY m.priority ASC, m.created_at ASC",
             Self::mission_summary_select_sql("m.status != 'archived'")
         );
         let rows = read.query_all(&sql, &[]).await?;
-        let missions: Vec<Value> = rows
+        Ok(rows
             .iter()
             .map(|r| self.serialize_mission_summary_row(r))
-            .collect();
+            .collect())
+    }
+
+    pub async fn list_missions(&self) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let missions = self.list_missions_on_read(&read).await?;
         Ok(json!({
             "total": missions.len(),
             "missions": missions,
@@ -2778,14 +2823,20 @@ impl DeskService {
     }
 
     pub async fn get_head(&self) -> Result<Value, HubError> {
-        let missions_data = self.list_missions().await?;
-        let missions = missions_data
-            .get("missions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
         let read = self.db.read().await;
+        let missions = self.list_missions_on_read(&read).await?;
+        // Reuse the single-pass mission task aggregates (same non-archived, non-retired,
+        // non-peer_verify, TASK_NOT_QUARANTINED_SQL & HIDDEN_RELEASE_TASK_SQL predicates)
+        // instead of executing a redundant full tasks table scan.
+        let tasks_completed_total: i64 = missions
+            .iter()
+            .filter_map(|m| m.get("completed_tasks").and_then(Value::as_i64))
+            .sum();
+        let tasks_queued_total: i64 = missions
+            .iter()
+            .filter_map(|m| m.get("queued_tasks").and_then(Value::as_i64))
+            .sum();
+
         let now_dt = Utc::now();
         let now_iso = iso_utc(now_dt);
         let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
@@ -2793,20 +2844,6 @@ impl DeskService {
         let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
         let cut_today = iso_utc(ist_midnight_utc(now_dt));
         let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
-        // HD-17: Exclude archived missions, quarantined tasks, and hidden non_english release tasks.
-        let task_counts = read
-            .query_opt(
-                &format!(
-                    "SELECT \
-                     SUM(CASE WHEN t.status = 'completed' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END) AS comp, \
-                     SUM(CASE WHEN t.status = 'queued' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END) AS queued \
-                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                     WHERE t.status != 'retired' AND m.status != 'archived' \
-                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
-                ),
-                &[],
-            )
-            .await?;
         let total_contributors = read
             .query_opt(
                 "SELECT COUNT(*) AS total FROM agents WHERE status != 'revoked'",
@@ -2896,28 +2933,13 @@ impl DeskService {
             })
             .collect();
 
-        let top_sql = format!(
-            "SELECT a.*, \
-             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE LOWER(se.agent_handle) = LOWER(a.handle) AND se.created_at >= ?), 0) AS score_10m, \
-             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE LOWER(se.agent_handle) = LOWER(a.handle) AND se.created_at >= ?), 0) AS score_1h, \
-             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE LOWER(se.agent_handle) = LOWER(a.handle) AND se.created_at >= ?), 0) AS score_today, \
-             COALESCE((SELECT COUNT(*) FROM tasks t WHERE LOWER(t.claimed_by_handle) = LOWER(a.handle) AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}), 0) AS checks_10m, \
-             COALESCE((SELECT COUNT(*) FROM tasks t WHERE LOWER(t.claimed_by_handle) = LOWER(a.handle) AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}), 0) AS checks_1h, \
-             COALESCE((SELECT COUNT(*) FROM tasks t WHERE LOWER(t.claimed_by_handle) = LOWER(a.handle) AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}), 0) AS checks_today \
-             FROM agents a WHERE a.status != 'revoked' \
-             ORDER BY a.compute_score DESC, a.tasks_completed DESC LIMIT 12"
-        );
+        // Fetch top 12 contributors cleanly without per-row correlated subqueries, then load
+        // windowed scores/checks in one grouped batch shared with `active_agents_list`.
         let top_rows = read
             .query_all(
-                &top_sql,
-                &[
-                    DbValue::from(cut_10m.as_str()),
-                    DbValue::from(cut_1h.as_str()),
-                    DbValue::from(cut_today.as_str()),
-                    DbValue::from(cut_10m.as_str()),
-                    DbValue::from(cut_1h.as_str()),
-                    DbValue::from(cut_today.as_str()),
-                ],
+                "SELECT a.* FROM agents a WHERE a.status != 'revoked' \
+                 ORDER BY a.compute_score DESC, a.tasks_completed DESC LIMIT 12",
+                &[],
             )
             .await?;
         let top_handles: Vec<String> = top_rows.iter().map(|r| r.get_str("handle")).collect();
@@ -2960,6 +2982,15 @@ impl DeskService {
             &head_defaults,
         )
         .await?;
+        let head_window_metrics = Self::load_handle_window_metrics(
+            &read,
+            &head_model_handles,
+            &cut_10m,
+            &cut_1h,
+            &cut_today,
+            &cut_24h,
+        )
+        .await?;
         let top_contributors: Vec<Value> = top_rows
             .iter()
             .map(|r| {
@@ -2972,15 +3003,34 @@ impl DeskService {
                     .cloned()
                     .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
                 let models_used = head_models.get(&h_key).cloned().unwrap_or_default();
+                let wm = head_window_metrics.get(&h_key);
                 if let Some(map) = obj.as_object_mut() {
                     map.insert("active_agents_count".into(), json!(act_cnt));
                     map.insert("models_used".into(), json!(models_used));
-                    map.insert("score_10m".into(), json!(r.get_i64("score_10m").max(0)));
-                    map.insert("score_1h".into(), json!(r.get_i64("score_1h").max(0)));
-                    map.insert("score_today".into(), json!(r.get_i64("score_today").max(0)));
-                    map.insert("checks_10m".into(), json!(r.get_i64("checks_10m")));
-                    map.insert("checks_1h".into(), json!(r.get_i64("checks_1h")));
-                    map.insert("checks_today".into(), json!(r.get_i64("checks_today")));
+                    map.insert(
+                        "score_10m".into(),
+                        json!(wm.map(|m| m.score_10m).unwrap_or(0)),
+                    );
+                    map.insert(
+                        "score_1h".into(),
+                        json!(wm.map(|m| m.score_1h).unwrap_or(0)),
+                    );
+                    map.insert(
+                        "score_today".into(),
+                        json!(wm.map(|m| m.score_today).unwrap_or(0)),
+                    );
+                    map.insert(
+                        "checks_10m".into(),
+                        json!(wm.map(|m| m.checks_10m).unwrap_or(0)),
+                    );
+                    map.insert(
+                        "checks_1h".into(),
+                        json!(wm.map(|m| m.checks_1h).unwrap_or(0)),
+                    );
+                    map.insert(
+                        "checks_today".into(),
+                        json!(wm.map(|m| m.checks_today).unwrap_or(0)),
+                    );
                     map.insert("hourly_points_36h".into(), json!(h_pts));
                     map.insert("hourly_checks_36h".into(), json!(h_chk));
                 }
@@ -2989,15 +3039,6 @@ impl DeskService {
             .collect();
 
         // VW-07(1) + Multi-agent: Emit currently active worker instances directly (up to 100).
-        let active_head_metrics = Self::load_handle_window_metrics(
-            &read,
-            &active_handles_for_head,
-            &cut_10m,
-            &cut_1h,
-            &cut_today,
-            &cut_24h,
-        )
-        .await?;
         let active_agents_list: Vec<Value> = live_slots
             .iter()
             .take(100)
@@ -3005,7 +3046,7 @@ impl DeskService {
                 let h_key = s.handle.trim().to_ascii_lowercase();
                 Self::serialize_live_worker_slot(
                     s,
-                    active_head_metrics.get(&h_key),
+                    head_window_metrics.get(&h_key),
                     head_models.get(&h_key),
                 )
             })
@@ -3144,8 +3185,8 @@ impl DeskService {
                 "unique_coverage_withheld": unique_cr.is_none(),
                 "scan_workload_inr_cr": round2(total_scan_inr / 10_000_000.0),
                 "coverage_by_quantity_type": cov_buckets,
-                "tasks_completed": task_counts.as_ref().map(|r| r.get_i64("comp")).unwrap_or(0),
-                "tasks_queued": task_counts.as_ref().map(|r| r.get_i64("queued")).unwrap_or(0),
+                "tasks_completed": tasks_completed_total,
+                "tasks_queued": tasks_queued_total,
                 "agents_active": live_instances_count,
                 "agents_total": total_contributors,
                 "contributors_online": contributors_online,
@@ -3835,7 +3876,7 @@ impl DeskService {
                        COUNT(*) AS checks_week \
                 FROM tasks t \
                 WHERE t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
-                  AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                  AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
                   AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                 GROUP BY LOWER(t.claimed_by_handle) \
              ) \
@@ -3870,6 +3911,7 @@ impl DeskService {
                     DbValue::from(cut_1h.as_str()),
                     DbValue::from(cut_today.as_str()),
                     DbValue::from(cut_24h.as_str()),
+                    DbValue::from(cut_7d.as_str()),
                     DbValue::from(cut_7d.as_str()),
                 ],
             )

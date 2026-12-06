@@ -61,9 +61,9 @@ pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; d
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
 
-pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND NOT EXISTS (SELECT 1 FROM findings fq WHERE (fq.task_id = t.id OR (t.target_finding_id IS NOT NULL AND fq.id = t.target_finding_id)) AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined')))";
+pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND NOT EXISTS (SELECT 1 FROM findings fq WHERE fq.task_id = t.id AND (fq.quarantined = 1 OR fq.status = 'quarantined')) AND (t.target_finding_id IS NULL OR NOT EXISTS (SELECT 1 FROM findings fq2 WHERE fq2.id = t.target_finding_id AND (fq2.quarantined = 1 OR fq2.status = 'quarantined'))))";
 
-pub const HIDDEN_RELEASE_TASK_SQL: &str = "NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND (ri.task_id = t.id OR (t.source_release_task_id IS NOT NULL AND ri.task_id = t.source_release_task_id)))";
+pub const HIDDEN_RELEASE_TASK_SQL: &str = "(NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ri.task_id = t.id) AND (t.source_release_task_id IS NULL OR NOT EXISTS (SELECT 1 FROM release_items ri2 WHERE ri2.status = 'non_english' AND ri2.task_id IS NOT NULL AND ri2.task_id = t.source_release_task_id)))";
 
 mod agents;
 mod catalog;
