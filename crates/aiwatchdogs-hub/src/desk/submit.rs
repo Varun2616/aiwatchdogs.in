@@ -107,6 +107,62 @@ impl DeskService {
         Ok(0)
     }
 
+    /// Award the +20 author bonus when a finding reaches quorum verification.
+    ///
+    /// `score_events` is deduplicated on (handle, event_type, ref_id), so after a retraction has
+    /// clawed the bonus back (`finding_verified_author_bonus_clawback`), a plain re-insert of the
+    /// bonus would be a no-op and a finding that is re-verified (e.g. moved back to `peer_review`
+    /// by the editorial desk and confirmed again) would leave its author at 0. In that case the
+    /// clawback is reversed instead: its row is removed and its points restored, so the ledger
+    /// again holds exactly one +20 bonus and a later retraction can claw it back again.
+    pub(super) async fn award_author_verified_bonus(
+        tx: &mut DbTx<'_>,
+        agent_id: Option<&str>,
+        agent_handle: &str,
+        finding_id: &str,
+        now: &str,
+    ) -> Result<i64, DbError> {
+        let clawback = tx
+            .query_opt(
+                "SELECT id, points FROM score_events \
+                 WHERE event_type = 'finding_verified_author_bonus_clawback' \
+                 AND agent_handle = ? AND ref_id = ? LIMIT 1",
+                &[DbValue::from(agent_handle), DbValue::from(finding_id)],
+            )
+            .await?;
+        let Some(cb) = clawback else {
+            return Self::record_score_event(
+                tx,
+                agent_id,
+                agent_handle,
+                "finding_verified_author_bonus",
+                Some(finding_id),
+                now,
+            )
+            .await;
+        };
+        let pts = cb.get_i64("points").abs();
+        tx.execute(
+            "DELETE FROM score_events WHERE id = ?",
+            &[DbValue::from(cb.get_str("id").as_str())],
+        )
+        .await?;
+        if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "UPDATE agents SET compute_score = compute_score + ? WHERE id = ?",
+                &[DbValue::Int(pts), DbValue::from(aid)],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "UPDATE agents SET compute_score = compute_score + ? WHERE handle = ?",
+                &[DbValue::Int(pts), DbValue::from(agent_handle)],
+            )
+            .await?;
+        }
+        Ok(pts)
+    }
+
     /// Idempotently claw back submission, confirm-verification, and author-bonus points when a
     /// finding is retracted via compensating negative `score_events` (floored at 0).
     pub(super) async fn clawback_retracted_finding_points(
@@ -2233,12 +2289,11 @@ impl DeskService {
                         if !matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected") {
                             let author_aid = finding_row.get_opt_str("submitted_by_agent_id");
                             let author_h = finding_row.get_str("submitted_by");
-                            let _ = Self::record_score_event(
+                            let _ = Self::award_author_verified_bonus(
                                 &mut tx,
                                 author_aid.as_deref(),
                                 &author_h,
-                                "finding_verified_author_bonus",
-                                Some(&finding_id),
+                                &finding_id,
                                 &now,
                             )
                             .await?;

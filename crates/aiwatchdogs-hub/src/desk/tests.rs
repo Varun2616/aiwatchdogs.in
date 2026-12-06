@@ -13670,3 +13670,109 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
         "auto-listed mission standalone R1 must spawn dual-model -r2 task identically to just-released: {sub_r1}"
     );
 }
+
+#[tokio::test]
+async fn author_bonus_is_restored_when_a_retracted_finding_is_reverified() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "rebonus-proj",
+        "M5",
+        vec![sample_task("rb-1", "Re-verify Task", 10000, json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+    let _tok = register_test_agent(
+        &desk,
+        "rb_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.9.0.1",
+    )
+    .await;
+
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    let aid = tx
+        .query_opt("SELECT id FROM agents WHERE handle = 'rb_author'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("id");
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, created_at) \
+         SELECT 'fnd-rebonus', id, slug, 'budget', 'M5', 'T', 'S', 'E', 'Union of India', '2024-25', 'rb_author', ?, 'verified', ? \
+         FROM missions WHERE slug = 'rebonus-proj'",
+        &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    let row = tx
+        .query_opt("SELECT * FROM findings WHERE id = 'fnd-rebonus'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+
+    async fn score(tx: &mut DbTx<'_>) -> (i64, i64, i64) {
+        let sc = tx
+            .query_opt(
+                "SELECT compute_score FROM agents WHERE handle = 'rb_author'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("compute_score");
+        let count = |t: &'static str| {
+            format!("SELECT COUNT(*) AS c FROM score_events WHERE event_type = '{t}' AND ref_id = 'fnd-rebonus'")
+        };
+        let bonus = tx
+            .query_opt(&count("finding_verified_author_bonus"), &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        let claw = tx
+            .query_opt(&count("finding_verified_author_bonus_clawback"), &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        (sc, bonus, claw)
+    }
+    let base = score(&mut tx).await.0;
+
+    // Verified -> retracted -> re-verified -> retracted again.
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base + 20, 1, 0));
+    DeskService::clawback_retracted_finding_points(&mut tx, "fnd-rebonus", &row, &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base, 1, 1));
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(
+        score(&mut tx).await,
+        (base + 20, 1, 0),
+        "re-verification must restore the +20 bonus"
+    );
+    DeskService::clawback_retracted_finding_points(&mut tx, "fnd-rebonus", &row, &now)
+        .await
+        .unwrap();
+    assert_eq!(
+        score(&mut tx).await,
+        (base, 1, 1),
+        "a second retraction must claw it back again"
+    );
+    // Awarding twice without a retraction in between stays idempotent.
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base + 20, 1, 0));
+}
