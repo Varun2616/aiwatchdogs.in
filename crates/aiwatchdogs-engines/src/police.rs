@@ -872,8 +872,14 @@ mod tests {
 
         let infrastructure = "Total- Police Infrastructure ... 2447.76 2447.76 ... 3152.36 3152.36 ... 1986.28 1986.28 ... 4379.20 4379.20";
         // total {actual:1, be:3, re:5, be_next:7}; capital {actual:0, be:2, re:4, be_next:6}
-        assert_eq!([1, 3, 5, 7].map(|p| at(infrastructure, p)), [2447.76, 3152.36, 1986.28, 4379.20]);
-        assert_eq!([0, 2, 4, 6].map(|p| at(infrastructure, p)), [2447.76, 3152.36, 1986.28, 4379.20]);
+        assert_eq!(
+            [1, 3, 5, 7].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
+        assert_eq!(
+            [0, 2, 4, 6].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
 
         let jk = "6. Jammu & Kashmir Police  ... ... ... 9046.17 743.25 9789.42 8420.71 245.23 8665.94 8897.72 428.01 9325.73";
         // total {be:2, re:5, be_next:8}; capital {be:1, re:4, be_next:7}
