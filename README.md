@@ -133,7 +133,7 @@ All core infrastructure — **System Architecture**, dual **Neon PostgreSQL (`sq
 | [`crates/aiwatchdogs-connectors`](./crates/aiwatchdogs-connectors) | Official Government of India dataset fetchers, native RFC 9309 `robots.txt` compliance, CSV/XLSX/ZIP/PDF parsers (`pdftotext -layout` + pure-Rust `lopdf` 0.47 fallback) |
 | [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` Indian civic-audit catalog loader, schema & ReDoS validator, and `crowdsourcecompute.json` manifest exporter |
 | [`crates/aiwatchdogs-engines`](./crates/aiwatchdogs-engines) | All **19** deterministic Indian audit engines (**17** registered `M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10` + **2** standalone `W1`, `R1`) and deterministic `reproduce` suite |
-| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v32 migrations, 15-minute official release watcher, Open Public Treasury ledger, and React SPA host built directly on `crowdsourcecompute` (`db`, `cache`, `net`, `quorum`, `sse`) |
+| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v39 migrations, 15-minute official release watcher, Open Public Treasury ledger, and React SPA host built directly on `crowdsourcecompute` (`db`, `cache`, `net`, `quorum`, `sse`) |
 | [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** CLI — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** public observatory dashboard served by `aiwatchdogs-hub` |
 
