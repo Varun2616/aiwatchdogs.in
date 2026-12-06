@@ -848,7 +848,7 @@ async fn project_feed_atom(
                 let read = db.read().await;
                 let row = read
                     .query_opt(
-                        "SELECT slug, title FROM missions WHERE slug = ? AND is_community_project = 1",
+                        "SELECT slug, title FROM missions WHERE slug = ? AND (is_community_project = 1 OR COALESCE(listing_source, 'manual') = 'auto') AND status != 'archived'",
                         &[DbValue::from(slug_c.as_str())],
                     )
                     .await?
@@ -3351,7 +3351,7 @@ async fn sitemap_xml(
                 let read = db.read().await;
                 let slug_rows = read
                     .query_all(
-                        "SELECT slug FROM missions WHERE is_community_project = 1 AND status != 'archived' ORDER BY slug ASC",
+                        "SELECT slug FROM missions WHERE (is_community_project = 1 OR COALESCE(listing_source, 'manual') = 'auto') AND status != 'archived' ORDER BY slug ASC",
                         &[],
                     )
                     .await?;
@@ -3807,14 +3807,26 @@ async fn inject_spa_route_metadata(
             let read = state.db.read().await;
             if let Ok(Some(row)) = read
                 .query_opt(
-                    "SELECT slug, title, description, methodology_code FROM missions WHERE slug = ?",
+                    "SELECT slug, title, description, methodology_code, \
+                     COALESCE(listing_source, 'manual') AS listing_source, project_scope_json \
+                     FROM missions WHERE slug = ? AND status != 'archived'",
                     &[DbValue::from(resolved_slug.as_str())],
                 )
                 .await
             {
                 let slug_s = row.get_str("slug");
                 let method = row.get_str("methodology_code");
-                let pcode = state.desk.resolve_project_code(&slug_s, &method);
+                let ls = row.get_str("listing_source");
+                let scope_val: Value = row
+                    .get_opt_str("project_scope_json")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let pcode = state
+                    .desk
+                    .resolve_project_code_for_mission_on_read(
+                        &read, &slug_s, &ls, &scope_val, &method,
+                    )
+                    .await;
                 let proj_title = clean_meta(&row.get_str("title"), 140);
                 let prefix = if pcode.is_empty() {
                     String::new()

@@ -456,15 +456,39 @@ pub fn check_pairwise_verifier_independence(
                 "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another unattributed reviewer on finding '{finding_id}'."
             ));
         }
-        if same_ip_sybil_conflict(
-            candidate.github_verified,
-            &cand_gh_uid,
-            &cand_ip,
-            other.github_verified,
-            &o_gh_uid,
-            &o_ip,
-            enforce_sybil_id,
-        ) {
+        // Historical pre-IP-hashing accounts (joined before `registered_ip_hash` existed,
+        // `o_ip == ""` and `!other.github_verified`) that declared a non-empty `coding_agent`
+        // harness without a `coding_agent_model` would otherwise fail `other_has_id` and
+        // permanently deadlock ALL downstream `-r2` / `peer_verify` work for every contributor.
+        // When `candidate` IS a GitHub-verified, fully-attributed, distinct-handle (and distinct
+        // canonical handle), distinct-harness peer and `other` has no recorded IP collision
+        // (`o_ip.is_empty()`), enforce candidate identity + harness/model separation without
+        // deadlocking on the historical account's missing IP hash. Completely unattributed
+        // accounts (`o_harness == ""`), unverified candidates, same-handle/canonical-handle
+        // accounts, same-harness accounts, and any non-empty same-IP pair STILL fail closed.
+        let o_harness = norm_harness(&other.coding_agent);
+        let cand_canon = aiwatchdogs_core::canonical_handle_key(&cand_handle);
+        let o_canon = aiwatchdogs_core::canonical_handle_key(&o_handle);
+        let legacy_pre_ip_partial_harness_exempt = o_ip.is_empty()
+            && !other.github_verified
+            && !o_harness.is_empty()
+            && cand_has_full_attr
+            && candidate.github_verified
+            && !cand_gh_uid.is_empty()
+            && cand_harness != o_harness
+            && (cand_canon.is_empty() || cand_canon != o_canon);
+
+        if !legacy_pre_ip_partial_harness_exempt
+            && same_ip_sybil_conflict(
+                candidate.github_verified,
+                &cand_gh_uid,
+                &cand_ip,
+                other.github_verified,
+                &o_gh_uid,
+                &o_ip,
+                enforce_sybil_id,
+            )
+        {
             return Some(format!(
                 "Sybil independence guard: unattributed/unverified accounts from the same network cannot peer-verify finding '{finding_id}'. Declare distinct coding_agent and coding_agent_model or run `aiwatchdogs verify-github`."
             ));
@@ -1471,5 +1495,159 @@ mod tests {
             evaluate_pairwise_quorum(&author, &failed_nr_3_1, true, Some(true), Some(true));
         assert!(eval_fnr.has_substantive_dispute);
         assert!(!eval_fnr.qualifies_for_auto_verification(3));
+    }
+
+    #[test]
+    fn legacy_pre_ip_partial_harness_unblocks_verified_distinct_peer_without_weakening_sybil_guards(
+    ) {
+        // Pre-Nov-28 unverified historical account (`cynathor`-class): declared harness
+        // `Claude Code` without `coding_agent_model` and lacks `registered_ip_hash`.
+        let legacy_partial_author = ParticipantIdentity {
+            source_label: "upstream".into(),
+            handle: "cynathor".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: String::new(),
+        };
+
+        // 1. GitHub-verified, fully-attributed, distinct-handle, distinct-harness peer -> ALLOWED
+        let verified_distinct = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "piyushbodaa".into(),
+            coding_agent: "Antigravity".into(),
+            coding_agent_model: "Gemini 4 Neon".into(),
+            github_verified: true,
+            github_user_id: "gh-101".into(),
+            registered_ip_hash: "ip_piyush".into(),
+        };
+        assert_eq!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &verified_distinct,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            ),
+            None,
+            "GitHub-verified distinct-harness peer must NOT be permanently deadlocked by pre-IP partial-harness upstream"
+        );
+
+        // 2. Same-harness peer (even GitHub-verified external handle) -> STILL BLOCKED
+        let same_harness_ext = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "so309dnskn".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "claude-sonnet-5-5".into(),
+            github_verified: true,
+            github_user_id: "gh-202".into(),
+            registered_ip_hash: "ip_ext".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &same_harness_ext,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "same harness (Claude Code) must stay blocked"
+        );
+
+        // 3. Unverified distinct-harness peer (`cursor-agent`) -> STILL BLOCKED
+        let unverified_distinct = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "cursor-agent".into(),
+            coding_agent: "Cursor".into(),
+            coding_agent_model: "Composer".into(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_cursor".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &unverified_distinct,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "unverified candidate must NOT bypass missing-IP Sybil guard against unverified legacy upstream"
+        );
+
+        // 4. Same handle or same canonical handle (`cyn-athor`) -> STILL BLOCKED
+        let same_handle = ParticipantIdentity {
+            handle: "cynathor".into(),
+            ..verified_distinct.clone()
+        };
+        assert!(check_pairwise_verifier_independence(
+            "tsk-sw-r1-024ca52eae42-r2",
+            &same_handle,
+            &legacy_partial_author,
+            &[],
+            Some(true),
+            Some(true),
+        )
+        .is_some());
+        let same_canon = ParticipantIdentity {
+            handle: "cyn-athor".into(),
+            ..verified_distinct.clone()
+        };
+        assert!(check_pairwise_verifier_independence(
+            "tsk-sw-r1-024ca52eae42-r2",
+            &same_canon,
+            &legacy_partial_author,
+            &[],
+            Some(true),
+            Some(true),
+        )
+        .is_some());
+
+        // 5. Non-empty same-IP partial-harness alt -> STILL BLOCKED
+        let same_ip_partial = ParticipantIdentity {
+            registered_ip_hash: "ip_piyush".into(),
+            ..legacy_partial_author.clone()
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &verified_distinct,
+                &same_ip_partial,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "known same-IP unverified partial-harness account must remain Sybil-blocked"
+        );
+
+        // 6. Completely unattributed pre-IP account (`o_harness == ""`, e.g. `piyushbodaa-2` / `rahz`) -> STILL BLOCKED
+        let fully_unattributed_pre_ip = ParticipantIdentity {
+            source_label: "upstream".into(),
+            handle: "rahz".into(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: String::new(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-unattr-r2",
+                &verified_distinct,
+                &fully_unattributed_pre_ip,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "completely unattributed pre-IP account (empty harness and model) must stay fail-closed"
+        );
     }
 }

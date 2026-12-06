@@ -74,7 +74,7 @@ impl DeskService {
             if state_matches {
                 let mission_cnt = conn
                     .query_opt(
-                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                         &[],
                     )
                     .await
@@ -166,7 +166,7 @@ impl DeskService {
                 .read()
                 .await
                 .query_opt(
-                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                     &[],
                 )
                 .await
@@ -210,7 +210,9 @@ impl DeskService {
                     .trim()
                     .to_ascii_lowercase();
                 if status_low != "archived" {
-                    if let Some(code) = pf.project_code() {
+                    if let Some(code) = pf.project_code().or_else(|| {
+                        aiwatchdogs_projects::canonical_project_code(&slug).map(ToString::to_string)
+                    }) {
                         new_codes.insert(slug.clone(), code);
                     }
                     for old in former_slugs(&pf.data) {
@@ -271,6 +273,27 @@ impl DeskService {
         for pf in &loaded.valid {
             let slug = pf.slug().to_string();
             let mid = project_mission_id(&slug);
+            // Never overwrite, hide, or archive auto-listed missions created by release feeds.
+            if let Some(existing_ls) = tx
+                .query_opt(
+                    "SELECT id, COALESCE(listing_source, 'manual') AS listing_source \
+                     FROM missions WHERE slug = ? OR id = ? LIMIT 1",
+                    &[DbValue::from(slug.as_str()), DbValue::from(mid.as_str())],
+                )
+                .await?
+            {
+                if existing_ls
+                    .get_str("listing_source")
+                    .eq_ignore_ascii_case("auto")
+                {
+                    synced_mission_ids.insert(existing_ls.get_str("id"));
+                    tracing::warn!(
+                        slug = %slug,
+                        "Skipping manual catalog overwrite of auto-listed mission"
+                    );
+                    continue;
+                }
+            }
             synced_mission_ids.insert(mid.clone());
 
             let title = pf
@@ -356,7 +379,7 @@ impl DeskService {
                 if old_mid != mid || old_slug != slug {
                     let old_row = tx
                         .query_opt(
-                            "SELECT id FROM missions WHERE id = ? OR slug = ? LIMIT 1",
+                            "SELECT id FROM missions WHERE (id = ? OR slug = ?) AND COALESCE(listing_source, 'manual') != 'auto' LIMIT 1",
                             &[
                                 DbValue::from(old_mid.as_str()),
                                 DbValue::from(old_slug.as_str()),
@@ -408,8 +431,8 @@ impl DeskService {
                     ministry_or_authority, statutory_anchors_json, status, priority, \
                     financial_quantity_type, posted_by_name, posted_by_handle, posted_by_url, \
                     project_sources_json, project_scope_json, enlisted_pr_url, is_community_project, \
-                    planned_tasks_json, created_at\
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) \
+                    listing_source, planned_tasks_json, created_at\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'manual', ?, ?) \
                  ON CONFLICT(slug) DO UPDATE SET \
                     title = excluded.title, \
                     description = excluded.description, \
@@ -428,7 +451,9 @@ impl DeskService {
                     project_scope_json = excluded.project_scope_json, \
                     enlisted_pr_url = excluded.enlisted_pr_url, \
                     is_community_project = 1, \
-                    planned_tasks_json = excluded.planned_tasks_json",
+                    listing_source = 'manual', \
+                    planned_tasks_json = excluded.planned_tasks_json \
+                 WHERE COALESCE(missions.listing_source, 'manual') != 'auto'",
                 &[
                     DbValue::from(mid.as_str()),
                     DbValue::from(slug.as_str()),
@@ -1065,11 +1090,11 @@ impl DeskService {
             .await?;
         }
 
-        // Archive community projects whose files were truly removed from disk —
-        // NEVER archiving a project whose file is still present on disk but failed validation!
+        // Archive manual community projects whose files were truly removed from disk —
+        // NEVER archiving auto-listed feed projects or projects whose file failed validation!
         let existing_community = tx
             .query_all(
-                "SELECT id FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                "SELECT id FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                 &[],
             )
             .await?;
@@ -1077,7 +1102,7 @@ impl DeskService {
             let mid = row.get_str("id");
             if !synced_mission_ids.contains(&mid) && !invalid_mission_ids.contains(&mid) {
                 tx.execute(
-                    "UPDATE missions SET status = 'archived' WHERE id = ?",
+                    "UPDATE missions SET status = 'archived' WHERE id = ? AND COALESCE(listing_source, 'manual') != 'auto'",
                     &[DbValue::from(mid.as_str())],
                 )
                 .await?;

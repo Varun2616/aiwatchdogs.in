@@ -675,15 +675,19 @@ impl DeskService {
             loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
         let parent_dataset_key = task.get_str("dataset_key");
         let parent_fq_type = task.get_str("financial_quantity_type");
-        let parent_source_rel = task
-            .get_opt_str("source_release_task_id")
-            .or_else(|| (mslug == "just-released").then(|| tid.clone()));
         let mission_row = tx
             .query_opt(
                 "SELECT * FROM missions WHERE id = ?",
                 &[DbValue::from(mid.as_str())],
             )
             .await?;
+        let is_release_mission = mslug == "just-released"
+            || mission_row
+                .as_ref()
+                .is_some_and(|r| r.get_str("listing_source").eq_ignore_ascii_case("auto"));
+        let parent_source_rel = task
+            .get_opt_str("source_release_task_id")
+            .or_else(|| is_release_mission.then(|| tid.clone()));
         let pillar = mission_row
             .as_ref()
             .map(|r| r.get_str("pillar"))
@@ -3677,14 +3681,25 @@ impl DeskService {
             .filter(|s| !s.is_empty() && *s != r1_task_id)
             .map(ToString::to_string);
 
-        let is_dual_pipeline = sibling_id.is_some()
+        let mut is_dual_pipeline = sibling_id.is_some()
             || mission_slug == "just-released"
+            || source_release_task_id.is_some_and(|s| !s.trim().is_empty())
             || reading_ctx
                 .get("dual_reading")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             || reading_ctx.get("discovered_by_task_id").is_some()
             || r1_payload.get("discovered_by_task_id").is_some();
+
+        if !is_dual_pipeline && !mission_id.trim().is_empty() {
+            is_dual_pipeline = tx
+                .query_opt(
+                    "SELECT COALESCE(listing_source, 'manual') AS ls FROM missions WHERE id = ? LIMIT 1",
+                    &[DbValue::from(mission_id)],
+                )
+                .await?
+                .is_some_and(|r| r.get_str("ls").eq_ignore_ascii_case("auto"));
+        }
 
         if !is_dual_pipeline {
             return Ok(ReadingPipelineAdvance::default());
@@ -3785,14 +3800,25 @@ impl DeskService {
             github_user_id: current_agent.get_str("github_user_id"),
             registered_ip_hash: current_agent.get_str("registered_ip_hash"),
         };
-        let (sib_ca, sib_cam) = super::leases::resolve_tiered_attribution(&[
-            (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
-            (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
-            (&sib_row.get_str("a_ca"), &sib_row.get_str("a_cam")),
-        ]);
+        let sib_handle = sib_row.get_str("claimed_by_handle");
+        let same_handle_sib = norm_attr(&sib_handle) == norm_attr(current_handle);
+        let (sib_ca, sib_cam) = if same_handle_sib {
+            // Same-handle sibling reading: NEVER fall back to mutable `agents` row so pre-v37
+            // NULL-attribution readings fail closed identically to claim-time eligibility.
+            super::leases::resolve_tiered_attribution(&[
+                (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
+                (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
+            ])
+        } else {
+            super::leases::resolve_tiered_attribution(&[
+                (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
+                (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
+                (&sib_row.get_str("a_ca"), &sib_row.get_str("a_cam")),
+            ])
+        };
         let sib_ident = ParticipantIdentity {
             source_label: "reader1".into(),
-            handle: sib_row.get_str("claimed_by_handle"),
+            handle: sib_handle,
             coding_agent: sib_ca,
             coding_agent_model: sib_cam,
             github_verified: sib_row.get_bool("github_verified"),

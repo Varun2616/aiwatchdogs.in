@@ -1355,6 +1355,15 @@ impl DeskService {
                 sql.push_str(" AND t.mission_slug = ?");
                 base_params.push(DbValue::from(slug.as_str()));
             }
+            if let Some(ref raw_tid) = params.task_id {
+                let clean_tid = raw_tid.trim();
+                if !clean_tid.is_empty() {
+                    let prefixed = project_task_id(clean_tid);
+                    sql.push_str(" AND (t.id = ? OR t.id = ?)");
+                    base_params.push(DbValue::from(clean_tid));
+                    base_params.push(DbValue::from(prefixed));
+                }
+            }
             if let Some(max_tok) = params.max_estimated_tokens {
                 sql.push_str(" AND (t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)");
                 base_params.push(DbValue::Int(max_tok));
@@ -1572,6 +1581,16 @@ impl DeskService {
             None
         };
         let read = self.db.read().await;
+        let preferred_slug = params
+            .preferred_mission
+            .as_deref()
+            .map(|s| self.resolve_slug(s))
+            .filter(|s| !s.is_empty());
+        let mission_filter_sql = if preferred_slug.is_some() {
+            " AND m.slug = ?"
+        } else {
+            ""
+        };
         let require_gh_quorum = require_github_verified_quorum();
         let caller_gh_verified = caller
             .as_ref()
@@ -1638,6 +1657,187 @@ impl DeskService {
                 && !norm_model(&c.coding_agent_model).is_empty()
         });
 
+        if let Some(raw_tid) = params
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let prefixed = project_task_id(raw_tid);
+            let sql_target = format!(
+                "SELECT t.id, t.mission_slug, t.status, t.task_type, t.available_at, \
+                 t.excluded_handles_json, t.handle_cooldowns_json, \
+                 COALESCE(m.status, '') AS mission_status, \
+                 CASE WHEN ({TASK_NOT_QUARANTINED_SQL}) AND ({HIDDEN_RELEASE_TASK_SQL}) THEN 0 ELSE 1 END AS is_hidden_or_quarantined \
+                 FROM tasks t \
+                 LEFT JOIN missions m ON m.id = t.mission_id \
+                 WHERE t.id = ? OR t.id = ? LIMIT 1"
+            );
+            let target_row = read
+                .query_opt(
+                    &sql_target,
+                    &[DbValue::from(raw_tid), DbValue::from(prefixed.as_str())],
+                )
+                .await
+                .ok()
+                .flatten();
+
+            let (unit_state, avail_at_out, retry_after_s, total_open_u, in_cd, delayed, hint) =
+                match target_row {
+                    None => (
+                        "not_found".to_string(),
+                        Value::Null,
+                        15i64,
+                        0i64,
+                        0i64,
+                        0i64,
+                        format!("Requested task '{raw_tid}' was not found."),
+                    ),
+                    Some(row) => {
+                        let tid = row.get_str("id");
+                        let m_slug = row.get_str("mission_slug");
+                        let m_status = row.get_str("mission_status");
+                        let t_status = row.get_str("status");
+                        let is_hidden_or_quar = row.get_i64("is_hidden_or_quarantined") != 0
+                            || t_status.eq_ignore_ascii_case("quarantined");
+                        let avail_raw = row.get_opt_str("available_at").unwrap_or_default();
+                        let avail_norm = avail_raw.replace("+00:00", "Z");
+                        let avail_dt = if avail_norm.is_empty() {
+                            None
+                        } else {
+                            parse_iso_utc(&avail_norm)
+                        };
+                        let in_backoff = avail_dt.is_some_and(|dt| dt > now_dt);
+
+                        // Check hidden/quarantined and inactive mission BEFORE comparing
+                        // `preferred_slug` so hidden/quarantined task metadata is never leaked.
+                        if is_hidden_or_quar {
+                            (
+                                "quarantined".to_string(),
+                                Value::Null,
+                                15,
+                                0,
+                                0,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' is quarantined or no longer active."
+                                ),
+                            )
+                        } else if !m_status.eq_ignore_ascii_case("active") {
+                            (
+                                t_status,
+                                Value::Null,
+                                15,
+                                0,
+                                0,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' belongs to an inactive project (status '{m_status}')."
+                                ),
+                            )
+                        } else if let Some(pref) =
+                            preferred_slug.as_deref().filter(|s| *s != m_slug)
+                        {
+                            (
+                                t_status,
+                                if avail_raw.is_empty() {
+                                    Value::Null
+                                } else {
+                                    json!(avail_norm)
+                                },
+                                15,
+                                0,
+                                0,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' belongs to project '{m_slug}', not '{pref}'."
+                                ),
+                            )
+                        } else if !t_status.eq_ignore_ascii_case("queued") {
+                            (
+                                t_status.clone(),
+                                Value::Null,
+                                15,
+                                0,
+                                0,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' is currently '{t_status}' (not queued for claiming)."
+                                ),
+                            )
+                        } else if in_backoff {
+                            let rem_s = avail_dt
+                                .map(|dt| (dt - now_dt).num_seconds().max(1))
+                                .unwrap_or(15);
+                            let ra = rem_s.clamp(1, 60);
+                            (
+                                "backoff".to_string(),
+                                json!(avail_norm),
+                                ra,
+                                1,
+                                0,
+                                1,
+                                format!(
+                                    "Requested task '{tid}' is in transient retry backoff until {avail_norm} ({rem_s}s remaining)."
+                                ),
+                            )
+                        } else if !cand_handle.is_empty()
+                            && is_handle_blocked_on_task_row(&row, &cand_handle, &cand_key, now_dt)
+                        {
+                            (
+                                "cooldown_or_excluded".to_string(),
+                                Value::Null,
+                                15,
+                                1,
+                                1,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' is in a temporary cooldown or exclusion window for your handle."
+                                ),
+                            )
+                        } else {
+                            (
+                                t_status,
+                                Value::Null,
+                                15,
+                                1,
+                                0,
+                                0,
+                                format!(
+                                    "Requested task '{tid}' is queued but did not match this agent's filters or peer-independence requirements."
+                                ),
+                            )
+                        }
+                    }
+                };
+
+            let mut out = json!({
+                "requested_unit_id": raw_tid,
+                "requested_unit_state": unit_state,
+                "available_at": avail_at_out,
+                "retry_after_s": retry_after_s,
+                "total_open_units": total_open_u,
+                "eligible_open_units": 0,
+                "eligible_ai_open": 0,
+                "peer_verify_ready": 0,
+                "ai_swarm_ready": 0,
+                "deterministic_ready": 0,
+                "deterministic_fallback_ready": 0,
+                "peer_verify_needs_github": 0,
+                "in_cooldown_or_excluded": in_cd,
+                "delayed_backoff": delayed,
+                "legacy_null_attribution_blocked": 0,
+                "legacy_peer_verify_null_attribution": 0,
+                "legacy_swarm_null_attribution": 0,
+                "awaiting_independent_peer": 0,
+                "hint": hint,
+            });
+            if let (Some(ref slug), Some(obj)) = (preferred_slug, out.as_object_mut()) {
+                obj.insert("project".into(), json!(slug));
+            }
+            return out;
+        }
+
         // Single aggregate SQL scan (no N+1 per-row independence queries).
         // LEFT JOIN findings so `peer_verify_needs_github` NEVER tells a contributor to verify
         // GitHub for findings they themselves authored (which they can never self-verify!).
@@ -1662,27 +1862,24 @@ impl DeskService {
              FROM tasks t \
              JOIN missions m ON m.id = t.mission_id \
              LEFT JOIN findings f ON f.id = t.target_finding_id \
-             WHERE t.status = 'queued' AND m.status = 'active' \
+             WHERE t.status = 'queued' AND m.status = 'active'{mission_filter_sql} \
              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         );
-        let agg_row = read
-            .query_opt(
-                &agg_sql,
-                &[
-                    DbValue::from(now.as_str()),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(cand_handle.as_str()),
-                    DbValue::from(cand_handle.as_str()),
-                    DbValue::from(cand_handle.as_str()),
-                    DbValue::from(cand_handle.as_str()),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(now.as_str()),
-                ],
-            )
-            .await
-            .ok()
-            .flatten();
+        let mut agg_params = vec![
+            DbValue::from(now.as_str()),
+            DbValue::from(now.as_str()),
+            DbValue::from(now.as_str()),
+            DbValue::from(cand_handle.as_str()),
+            DbValue::from(cand_handle.as_str()),
+            DbValue::from(cand_handle.as_str()),
+            DbValue::from(cand_handle.as_str()),
+            DbValue::from(now.as_str()),
+            DbValue::from(now.as_str()),
+        ];
+        if let Some(ref slug) = preferred_slug {
+            agg_params.push(DbValue::from(slug.as_str()));
+        }
+        let agg_row = read.query_opt(&agg_sql, &agg_params).await.ok().flatten();
         let total_open = agg_row
             .as_ref()
             .map(|r| r.get_i64("total_open"))
@@ -1699,11 +1896,17 @@ impl DeskService {
         let peer_verify_other_author_ready = if peer_verify_ready > 0 && !cand_handle.is_empty() {
             let pv_sql = format!(
                 "SELECT t.target_finding_id, t.excluded_handles_json, t.handle_cooldowns_json, \
-                 f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model \
+                 f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model, \
+                 CASE WHEN EXISTS ( \
+                     SELECT 1 FROM peer_verifications pv \
+                     WHERE pv.finding_id = t.target_finding_id \
+                       AND LOWER(pv.verifier_handle) = ? \
+                       AND COALESCE(pv.stale, 0) = 0 \
+                 ) THEN 1 ELSE 0 END AS already_verified_by_handle \
                  FROM tasks t \
                  JOIN missions m ON m.id = t.mission_id \
                  JOIN findings f ON f.id = t.target_finding_id \
-                 WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify' \
+                 WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify'{mission_filter_sql} \
                  AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
                  AND COALESCE(f.quarantined, 0) = 0 \
                  AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
@@ -1711,8 +1914,13 @@ impl DeskService {
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  LIMIT 200"
             );
+            let mut pv_params = vec![DbValue::from(cand_handle.as_str())];
+            if let Some(ref slug) = preferred_slug {
+                pv_params.push(DbValue::from(slug.as_str()));
+            }
+            pv_params.push(DbValue::from(now.as_str()));
             let pv_rows = read
-                .query_all(&pv_sql, &[DbValue::from(now.as_str())])
+                .query_all(&pv_sql, &pv_params)
                 .await
                 .unwrap_or_default();
             let mut eligible_pv = 0i64;
@@ -1724,7 +1932,8 @@ impl DeskService {
                 let Some(fid) = r.get_opt_str("target_finding_id") else {
                     continue;
                 };
-                let same_author_legacy_null = norm_attr(&r.get_str("submitted_by")) == cand_handle
+                let same_author = norm_attr(&r.get_str("submitted_by")) == cand_handle;
+                let same_author_legacy_null = same_author
                     && (norm_harness(&r.get_str("submitted_coding_agent")).is_empty()
                         || norm_model(&r.get_str("submitted_coding_agent_model")).is_empty());
                 if same_author_legacy_null {
@@ -1751,16 +1960,13 @@ impl DeskService {
                             eligible_pv += 1;
                         }
                     }
+                } else if !same_author && r.get_i64("already_verified_by_handle") == 0 {
+                    // Unattributed caller: count only unblocked other-author findings so
+                    // `peer_verify_needs_github` never double-counts tasks in `in_cooldown_or_excluded`.
+                    eligible_pv += 1;
                 }
             }
-            if cand_has_full_attr && caller_identity.is_some() {
-                eligible_pv
-            } else {
-                agg_row
-                    .as_ref()
-                    .map(|r| r.get_i64("peer_verify_other_author_ready"))
-                    .unwrap_or(0)
-            }
+            eligible_pv
         } else {
             agg_row
                 .as_ref()
@@ -1783,20 +1989,34 @@ impl DeskService {
                 0
             };
 
-        // Lightweight single-query in-memory scan ONLY over rows that carry cooldowns/exclusions (no nested DB calls).
+        // Lightweight single-query in-memory scan ONLY over ready claimable rows that carry
+        // cooldowns/exclusions (excluding orphaned peer_verify tasks for non-accepting findings,
+        // matching `peer_verify_ready` so diagnostic buckets partition cleanly without drift).
         let mut in_cooldown_or_excluded = 0i64;
         if total_open > delayed_backoff && !cand_handle.is_empty() {
             let cd_sql = format!(
                 "SELECT t.excluded_handles_json, t.handle_cooldowns_json \
-                 FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                 WHERE t.status = 'queued' AND m.status = 'active' \
+                 FROM tasks t \
+                 JOIN missions m ON m.id = t.mission_id \
+                 LEFT JOIN findings f ON f.id = t.target_finding_id \
+                 WHERE t.status = 'queued' AND m.status = 'active'{mission_filter_sql} \
                  AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND (t.task_type != 'peer_verify' OR ( \
+                     f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
+                     AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
+                     AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
+                 )) \
                  AND (COALESCE(TRIM(t.handle_cooldowns_json), '{{}}') != '{{}}' OR COALESCE(TRIM(t.excluded_handles_json), '[]') != '[]') \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  LIMIT 500"
             );
+            let mut cd_params = Vec::new();
+            if let Some(ref slug) = preferred_slug {
+                cd_params.push(DbValue::from(slug.as_str()));
+            }
+            cd_params.push(DbValue::from(now.as_str()));
             let cd_rows = read
-                .query_all(&cd_sql, &[DbValue::from(now.as_str())])
+                .query_all(&cd_sql, &cd_params)
                 .await
                 .unwrap_or_default();
             for r in cd_rows {
@@ -1819,22 +2039,28 @@ impl DeskService {
         };
 
         // Single batched scan over ready R1/X1 tasks to distinguish legacy NULL-attribution
-        // same-handle blocks (which strictly require a different GitHub handle) from active
-        // cooldowns and same-handle independent-peer waits (zero N+1 queries).
+        // same-handle blocks (which strictly require a different GitHub handle) and completely
+        // unattributed pre-IP-hashing upstream blocks from active cooldowns and normal
+        // independent-peer waits (zero N+1 queries).
         let mut legacy_ai_null_attr = 0i64;
         if ai_swarm_ready > 0 && !cand_handle.is_empty() {
             let ai_sql = format!(
                 "SELECT t.id, t.methodology_code, t.payload_json, t.source_release_task_id, \
                  t.excluded_handles_json, t.handle_cooldowns_json \
                  FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                 WHERE t.status = 'queued' AND m.status = 'active' \
+                 WHERE t.status = 'queued' AND m.status = 'active'{mission_filter_sql} \
                  AND t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('R1', 'X1') \
                  AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  LIMIT 200"
             );
+            let mut ai_params = Vec::new();
+            if let Some(ref slug) = preferred_slug {
+                ai_params.push(DbValue::from(slug.as_str()));
+            }
+            ai_params.push(DbValue::from(now.as_str()));
             let ai_rows = read
-                .query_all(&ai_sql, &[DbValue::from(now.as_str())])
+                .query_all(&ai_sql, &ai_params)
                 .await
                 .unwrap_or_default();
             let mut ai_candidates: Vec<(String, String, Value, Vec<String>)> = Vec::new();
@@ -1872,7 +2098,10 @@ impl DeskService {
                      COALESCE(la.coding_agent, '') AS la_ca, \
                      COALESCE(la.coding_agent_model, '') AS la_cam, \
                      COALESCE(a.coding_agent, '') AS a_ca, \
-                     COALESCE(a.coding_agent_model, '') AS a_cam \
+                     COALESCE(a.coding_agent_model, '') AS a_cam, \
+                     COALESCE(a.github_verified, 0) AS a_gh_ver, \
+                     COALESCE(a.github_user_id, '') AS a_gh_uid, \
+                     COALESCE(a.registered_ip_hash, '') AS a_ip \
                      FROM tasks t \
                      LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
                      LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
@@ -1882,7 +2111,8 @@ impl DeskService {
                     .query_all(&up_sql, &up_params)
                     .await
                     .unwrap_or_default();
-                let mut up_map: HashMap<String, (String, String, bool)> = HashMap::new();
+                let mut up_map: HashMap<String, (String, String, bool, bool, bool)> =
+                    HashMap::new();
                 for ur in up_rows {
                     let uid = ur.get_str("id");
                     let up_method = ur.get_str("up_method");
@@ -1901,19 +2131,30 @@ impl DeskService {
                             (&ur.get_str("a_ca"), &ur.get_str("a_cam")),
                         ])
                     };
-                    let has_full =
-                        !norm_harness(&up_ca).is_empty() && !norm_model(&up_cam).is_empty();
-                    up_map.insert(uid, (up_method, up_h, has_full));
+                    let has_harness = !norm_harness(&up_ca).is_empty();
+                    let has_full = has_harness && !norm_model(&up_cam).is_empty();
+                    let up_has_id = !ur.get_str("a_ip").trim().is_empty()
+                        || (ur.get_bool("a_gh_ver") && !ur.get_str("a_gh_uid").trim().is_empty());
+                    up_map.insert(uid, (up_method, up_h, has_harness, has_full, up_has_id));
                 }
+                let strict_sybil = crate::quorum::is_strict_sybil_identity_required();
                 for (tid, method, payload, up_ids) in ai_candidates {
                     let blocked_by_legacy_null = up_ids.iter().any(|uid| {
-                        let Some((up_method, up_h, has_full)) = up_map.get(uid) else {
+                        let Some((up_method, up_h, has_harness, has_full, up_has_id)) =
+                            up_map.get(uid)
+                        else {
                             return false;
                         };
                         if is_upstream_s1_exempt(&tid, &method, &payload, up_method) {
                             return false;
                         }
-                        !up_h.is_empty() && *up_h == cand_handle && !*has_full
+                        if up_h.is_empty() {
+                            return false;
+                        }
+                        let same_handle_null = *up_h == cand_handle && !*has_full;
+                        let cross_handle_unattributed_no_id =
+                            strict_sybil && *up_h != cand_handle && !*has_harness && !*up_has_id;
+                        same_handle_null || cross_handle_unattributed_no_id
                     });
                     if blocked_by_legacy_null {
                         legacy_ai_null_attr += 1;
@@ -1923,7 +2164,7 @@ impl DeskService {
         }
 
         let legacy_null_attribution_blocked = legacy_pv_null_attr + legacy_ai_null_attr;
-        let ready_total = (total_open - delayed_backoff).max(0);
+        let ready_total = (peer_verify_ready + ai_swarm_ready + det_ready).max(0);
         let awaiting_independent_peer = (ready_total
             - peer_verify_needs_github
             - in_cooldown_or_excluded
@@ -1994,7 +2235,7 @@ impl DeskService {
             )
         };
 
-        json!({
+        let mut out = json!({
             "total_open_units": total_open,
             "eligible_open_units": 0,
             "eligible_ai_open": eligible_ai_open,
@@ -2010,7 +2251,11 @@ impl DeskService {
             "legacy_swarm_null_attribution": legacy_ai_null_attr,
             "awaiting_independent_peer": awaiting_independent_peer,
             "hint": hint,
-        })
+        });
+        if let (Some(ref slug), Some(obj)) = (preferred_slug, out.as_object_mut()) {
+            obj.insert("project".into(), json!(slug));
+        }
+        out
     }
 
     async fn read_peer_verify_eligible(

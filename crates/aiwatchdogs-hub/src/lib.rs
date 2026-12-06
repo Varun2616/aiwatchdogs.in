@@ -940,7 +940,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                 .read()
                 .await
                 .query_opt(
-                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                     &[],
                 )
                 .await
