@@ -62,7 +62,7 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "ad48e861de7494c5068f4b7b40f4e291fd6cf7c7";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f86476c72feb3c221166ca114ba6e1663bd4de6f";
 pub const CSC_INSTALL_COMMIT: &str = "fb4486b53564904c25400ebc54301f625fb6b3f6";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/fb4486b53564904c25400ebc54301f625fb6b3f6/scripts/install.sh";
