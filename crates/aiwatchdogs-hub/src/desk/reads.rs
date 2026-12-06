@@ -3386,10 +3386,10 @@ impl DeskService {
 
         let order_sql = match params.sort.as_deref().unwrap_or("latest") {
             "oldest" => "f.created_at ASC, f.id ASC",
-            "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC",
-            "largest" => "COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at DESC",
+            "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC, f.id DESC",
+            "largest" => "COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at DESC, f.id DESC",
             "top" => {
-                "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC"
+                "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC, f.id DESC"
             }
             _ => "f.created_at DESC, f.id DESC",
         };

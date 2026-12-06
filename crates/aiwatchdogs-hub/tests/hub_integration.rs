@@ -1686,6 +1686,40 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
         "F129: sitemap.xml must paginate past 100 findings"
     );
 
+    // Ranked sorts break ties on id, so equal-ranked findings (one submission often shares a
+    // created_at) keep one order across LIMIT/OFFSET pages: none repeated, none skipped.
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        for tag in ["a", "b", "c", "d"] {
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, created_at) \
+                 SELECT ?, id, slug, 'budget', 'M5', 'Tie', 'S', 'Authority', 'Union of India', '2024-25', 9.0e12, 'high', 'M5-1', 'https://example.gov.in', 'seed_agent', 'verified', 'verified', '2026-11-21T00:00:00Z' \
+                 FROM missions WHERE slug = 'm5-http-proj'",
+                &[DbValue::from(format!("fnd-tie-{tag}"))],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let mut tie_ids = Vec::new();
+    for offset in [0, 2] {
+        let (st_tie, _, tie) = get_json(
+            &app,
+            &format!("/api/findings?mission=m5-http-proj&sort=largest&limit=2&offset={offset}"),
+        )
+        .await;
+        assert_eq!(st_tie, StatusCode::OK, "sort=largest page {offset}: {tie}");
+        for item in tie["items"].as_array().expect("items") {
+            tie_ids.push(item["id"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(
+        tie_ids,
+        ["fnd-tie-d", "fnd-tie-c", "fnd-tie-b", "fnd-tie-a"],
+        "sort=largest must order equal-ranked findings by id across pages"
+    );
+
     // 6. HC-12: /v1/events/stream enforces v1_version_guard_middleware & dynamic upgrade_url.
     let (st_v1_sse, _, body_v1_sse) = send_req(
         &app,
