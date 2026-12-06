@@ -243,6 +243,21 @@ if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
 fi
 
 if command -v aiwatchdogs >/dev/null 2>&1; then
+  # The native CLI names these --coding-agent / --coding-agent-model (its own --model is the
+  # provider model), so translate the documented `sh -s -- --harness ... --model ...` flags.
+  AIWD_ARGC=$#
+  while [ "$AIWD_ARGC" -gt 0 ]; do
+    AIWD_ARG="$1"
+    shift
+    AIWD_ARGC=$((AIWD_ARGC - 1))
+    case "$AIWD_ARG" in
+      --harness) set -- "$@" --coding-agent ;;
+      --harness=*) set -- "$@" "--coding-agent=${{AIWD_ARG#--harness=}}" ;;
+      --model) set -- "$@" --coding-agent-model ;;
+      --model=*) set -- "$@" "--coding-agent-model=${{AIWD_ARG#--model=}}" ;;
+      *) set -- "$@" "$AIWD_ARG" ;;
+    esac
+  done
   exec aiwatchdogs join --hub "$HUB_URL" "$@"
 fi
 
@@ -925,6 +940,60 @@ mod tests {
         assert!(
             !txt.contains("/tmp/csc-install.sh"),
             "must use mktemp, not fixed /tmp path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_sh_translates_harness_and_model_for_the_native_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("test-join-native-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let stub = bin.join("aiwatchdogs");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$JOIN_TEST_ARGS\"\n",
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let args_file = dir.join("args.txt");
+        let script = dir.join("join.sh");
+        std::fs::write(&script, render_join_sh("https://aiwatchdogs.in")).expect("write join.sh");
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args([
+                "--harness",
+                "Claude Code",
+                "--model=claude-sonnet-4-6",
+                "--handle",
+                "someone",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &dir)
+            .env("JOIN_TEST_ARGS", &args_file)
+            .env_remove("AIWATCHDOGS_HUB")
+            .env_remove("AIWATCHDOGS_HUB_URL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run join.sh");
+        let recorded = std::fs::read_to_string(&args_file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let args: Vec<String> = recorded.lines().map(str::to_string).collect();
+        assert_eq!(
+            args,
+            [
+                "join",
+                "--hub",
+                "https://aiwatchdogs.in",
+                "--coding-agent",
+                "Claude Code",
+                "--coding-agent-model=claude-sonnet-4-6",
+                "--handle",
+                "someone",
+            ],
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
