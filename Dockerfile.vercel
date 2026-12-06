@@ -10,6 +10,11 @@ RUN npm ci
 COPY web/index.html web/vite.config.ts web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json ./
 COPY web/src/ ./src/
 COPY web/public/ ./public/
+# Vite inlines VITE_* variables at build time; web/src/lib/analytics.ts only loads Google
+# Analytics when this is set. Pass it with `--build-arg VITE_GA_MEASUREMENT_ID=G-XXXXXXX`
+# (empty by default, which keeps analytics off for local and self-hosted builds).
+ARG VITE_GA_MEASUREMENT_ID=""
+ENV VITE_GA_MEASUREMENT_ID=$VITE_GA_MEASUREMENT_ID
 RUN npm run build
 
 # Stage 2: Build native Rust release binary (aiwatchdogs-hub) with cached dependencies
