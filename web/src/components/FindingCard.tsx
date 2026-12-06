@@ -276,8 +276,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
         style={{
           margin: 0,
           fontSize: compact ? 18 : 21,
-          fontWeight: 400,
-          lineHeight: 1.28,
+          lineHeight: 1.22,
           fontStyle: unverified ? 'italic' : 'normal',
           color: unverified ? 'var(--ink-2)' : 'var(--ink)',
           overflowWrap: 'break-word',

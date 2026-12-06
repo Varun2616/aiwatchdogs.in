@@ -55,6 +55,12 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
   const tag = causeTag(entry);
   return (
     <li className="pulse-item" title={entry.title}>
+      <div className="pulse-top">
+        <span className={`pulse-status ${tag.badgeClass}`} title={tag.description}>
+          {entry.cause_label || tag.label}
+        </span>
+        <span className="pulse-when">{formatRelativeTime(entry.ended_at)}</span>
+      </div>
       <a
         className="pulse-headline"
         href={`/findings/${encodeURIComponent(entry.id)}`}
@@ -68,15 +74,9 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
       </a>
       {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
       <div className="pulse-meta">
-        <span className="pulse-when">
-          {formatRelativeTime(entry.ended_at)} —{' '}
-          <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`}>
-            {shortProject(entry.project_title, entry.mission_slug)}
-          </Link>
-        </span>
-        <span className="pulse-status" title={tag.description}>
-          {entry.cause_label || tag.label}
-        </span>
+        <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`} className="pulse-entity">
+          {shortProject(entry.project_title, entry.mission_slug)}
+        </Link>
         {evidence && (
           <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
             Source evidence

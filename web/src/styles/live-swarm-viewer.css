@@ -1,7 +1,7 @@
 /* =========================================================================
    AI Watchdogs · India — Live Swarm Viewer, Live Agent Strip, Hero Live Feed
    & GitHub Avatar Stylesheet (scoped strictly under .lsv-* classes)
-   Harmonizes with tokens.css (Geist Serif + Geist Mono + Tiranga palette)
+   Harmonizes with tokens.css (Eczar + IBM Plex Mono + Tiranga palette)
    ========================================================================= */
 
 /* -------------------------------------------------------------------------
@@ -174,7 +174,7 @@
   box-shadow: 0 1px 2px var(--x-1b1a17-a04-sh), 0 4px 14px var(--x-1b1a17-a06-sh);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 15px;
   line-height: 1.2;
 }
 
@@ -240,7 +240,7 @@
   background: transparent;
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 500;
   white-space: nowrap;
   border-radius: var(--r-999, 999px);
@@ -298,7 +298,7 @@
 }
 
 .lsv-strip-popover-title {
-  font-size: 11.5px;
+  font-size: 13px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--x-6e685d);
@@ -332,19 +332,19 @@
 }
 
 .lsv-strip-popover-viewer-link {
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 .lsv-strip-popover-body {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 15px;
   line-height: 1.5;
   color: var(--ink-2);
 }
 
 .lsv-strip-popover-code {
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.5;
   padding: 9px 11px;
   background: var(--x-fafafa);
@@ -374,7 +374,7 @@
   background: none;
   border: none;
   padding: 0;
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3);
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -416,7 +416,7 @@
   background: var(--paper);
   border: 1px solid var(--rule);
   border-radius: var(--r-999, 999px);
-  font-size: 12.5px;
+  font-size: 14px;
   line-height: 1.2;
   color: var(--ink);
   white-space: nowrap;
@@ -449,7 +449,7 @@
 
 .lsv-join-time {
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--x-7d776d);
 }
 
@@ -482,7 +482,7 @@
 
 .lsv-feed-kicker {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 500;
   letter-spacing: 0.13em;
   text-transform: uppercase;
@@ -491,7 +491,7 @@
 
 .lsv-feed-active-badge {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--flag-green-deep);
   background: var(--x-eaf6e8);
   border: 1px solid var(--x-c2e3be);
@@ -545,7 +545,7 @@
   justify-content: space-between;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.3;
   color: var(--x-7d776d);
 }
@@ -600,7 +600,7 @@
 .lsv-feed-body {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 14.5px;
+  font-size: 16px;
   line-height: 1.5;
   color: var(--ink);
   display: -webkit-box;
@@ -624,7 +624,7 @@
   background: var(--ink);
   color: var(--paper);
   font-family: var(--font-sans);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.2;
   text-decoration: none;
@@ -664,7 +664,7 @@
   align-items: center;
   gap: 5px;
   font-family: var(--font-sans);
-  font-size: 14.5px;
+  font-size: 16px;
   font-weight: 500;
   color: var(--ink);
   text-decoration: underline;
@@ -695,7 +695,7 @@
 
 .lsv-progress-title {
   font-family: var(--font-sans);
-  font-size: 14.5px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--ink);
 }
@@ -722,7 +722,7 @@
 }
 
 .lsv-progress-tooltip {
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.45;
   padding: 9px 11px;
   background: var(--paper);
@@ -741,7 +741,7 @@
   position: relative;
   width: 100%;
   height: 12px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--x-e7e3da);
   display: flex;
   overflow: visible;
@@ -766,7 +766,7 @@
   top: -5px;
   width: 2.5px;
   height: 22px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: var(--mid);
   transform: translateX(-50%);
   transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1);
@@ -779,7 +779,7 @@
   gap: 10px;
   flex-wrap: wrap;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--x-7d776d);
 }
 
@@ -817,7 +817,7 @@
 .lsv-title {
   margin: 0;
   font-family: var(--font-serif);
-  font-weight: 400;
+  font-weight: var(--display-weight);
   font-size: clamp(28px, 3vw, 40px);
   line-height: 1.06;
   letter-spacing: -0.015em;
@@ -829,7 +829,7 @@
   align-items: center;
   gap: 7px;
   font-family: var(--font-code);
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ink-4, var(--x-6e685d));
 }
 
@@ -845,7 +845,7 @@
 
 .lsv-summary-stat {
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3, var(--ink-3));
 }
 
@@ -960,7 +960,7 @@
 
 .lsv-hub-word {
   font-family: var(--font-code);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.16em;
   line-height: 1.1;
@@ -969,7 +969,7 @@
 
 .lsv-hub-count {
   font-family: var(--font-code);
-  font-size: 8.5px;
+  font-size: 10px;
   color: var(--x-7ee081);
   letter-spacing: 0.04em;
 }
@@ -989,7 +989,7 @@
   border: 1px solid var(--x-e3dfd7);
   box-shadow: 0 2px 10px var(--x-1b1a17-a06-sh);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.3;
   color: var(--ink-3);
   white-space: nowrap;
@@ -1001,7 +1001,7 @@
 .lsv-root .lsv-stage.is-two-ring .lsv-hub-pill {
   top: calc(100% + 8px);
   padding: 3px 10px;
-  font-size: 10.5px;
+  font-size: 12px;
   max-width: 208px;
 }
 
@@ -1077,20 +1077,20 @@
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-handle {
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-sub {
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-activity {
-  font-size: 11.5px;
+  font-size: 13px;
   margin-top: 1px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-stats {
-  font-size: 10px;
+  font-size: 11.5px;
   margin-top: 1px;
 }
 
@@ -1110,16 +1110,16 @@
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-handle {
-  font-size: 11.25px;
+  font-size: 13px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-sub {
-  font-size: 10.5px;
+  font-size: 12px;
   gap: 4px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-activity {
-  font-size: 11px;
+  font-size: 12.5px;
   gap: 5px;
   margin-top: 0;
 }
@@ -1130,7 +1130,7 @@
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-stats {
-  font-size: 9.75px;
+  font-size: 11.5px;
   margin-top: 0;
 }
 
@@ -1227,7 +1227,7 @@
 
 .lsv-card-handle {
   font-family: var(--font-code);
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -1247,20 +1247,20 @@
   background: var(--sunk);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-code);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.2;
   color: var(--ink-2);
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-instance-badge {
-  font-size: 9.5px;
+  font-size: 11px;
   min-height: 15px;
   padding: 0 4px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-instance-badge {
-  font-size: 9px;
+  font-size: 10.5px;
   min-height: 14px;
   padding: 0 3.5px;
 }
@@ -1270,7 +1270,7 @@
   align-items: center;
   gap: 5px;
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.3;
   color: var(--x-6b655b);
   min-width: 0;
@@ -1295,7 +1295,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   line-height: 1.3;
   color: var(--ink);
   min-width: 0;
@@ -1320,7 +1320,7 @@
   justify-content: space-between;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--x-8a8479);
   margin-top: 2px;
 }
@@ -1328,7 +1328,7 @@
 .lsv-card-microbar {
   width: 44px;
   height: 4px;
-  border-radius: 999px;
+  border-radius: var(--r-999);
   background: var(--x-ece8e0);
   overflow: hidden;
   flex-shrink: 0;
@@ -1337,7 +1337,7 @@
 .lsv-card-microbar-fill {
   display: block;
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--r-999);
   transition: width 0.35s ease;
 }
 
@@ -1356,7 +1356,7 @@
   backdrop-filter: blur(4px);
   border: 1px solid var(--x-1b1a17-a08);
   font-family: var(--font-code);
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--x-6b655b);
 }
 
@@ -1387,7 +1387,7 @@
   border: 1px dashed var(--x-b9b2a5);
   border-radius: var(--r-999, 999px);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--x-2c2924);
   box-shadow: 0 2px 10px var(--x-1b1a17-a06-sh);
@@ -1405,7 +1405,7 @@
 .lsv-more-dots {
   color: var(--x-8a8479);
   letter-spacing: 0.06em;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 /* Always-visible strip for 17+ live agents directly below the radial stage */
@@ -1434,7 +1434,7 @@
   align-items: center;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -1443,7 +1443,7 @@
 
 .lsv-live-overflow-note {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--x-6b655b);
 }
 
@@ -1524,7 +1524,7 @@
 
 .lsv-inspector-handle {
   font-family: var(--font-code);
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 600;
   color: var(--ink);
   overflow-wrap: anywhere;
@@ -1538,7 +1538,7 @@
   background: var(--sunk);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--ink-2);
 }
@@ -1550,7 +1550,7 @@
   padding: 2px 9px;
   border-radius: var(--r-999, 999px);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .lsv-status-badge.is-live {
@@ -1568,7 +1568,7 @@
 .lsv-inspector-whisper {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 15.5px;
   line-height: 1.48;
   color: var(--x-2a2620);
   overflow-wrap: anywhere;
@@ -1581,7 +1581,7 @@
   gap: 12px;
   flex-wrap: wrap;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--x-7d776d);
 }
 
@@ -1601,7 +1601,7 @@
   background: var(--ink);
   color: var(--paper);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 500;
   text-decoration: none;
   transition: background-color 0.15s ease;
@@ -1659,7 +1659,7 @@
 .lsv-roster-title-row h3 {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: 18px;
+  font-size: 19px;
   font-weight: 500;
 }
 
@@ -1677,7 +1677,7 @@
   padding: 5px 11px;
   border-radius: var(--r-6, 6px);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3);
   transition: background-color 0.14s ease, color 0.14s ease;
 }
@@ -1729,7 +1729,7 @@
 
 .lsv-roster-seen {
   font-family: var(--font-code);
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--x-8a8479);
   flex-shrink: 0;
 }
@@ -1741,7 +1741,7 @@
   justify-content: center;
   gap: 8px;
   padding: 20px;
-  font-size: 13.5px;
+  font-size: 15px;
   color: var(--x-7d776d);
 }
 
@@ -1789,12 +1789,12 @@
 }
 
 .lsv-page-sse-copy {
-  font-size: 12px;
+  font-size: 13.5px;
   min-width: 0;
 }
 
 .lsv-page-sse-sub {
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3);
 }
 
@@ -1866,12 +1866,12 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 4px;
-  font-size: 12.5px;
+  font-size: 14px;
   min-width: 0;
 }
 
 .lsv-compute-stat {
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3);
   white-space: nowrap;
 }
@@ -1884,7 +1884,7 @@
   color: var(--ink);
   text-decoration: underline;
   text-underline-offset: 2px;
-  font-size: 12.5px;
+  font-size: 14px;
   overflow-wrap: anywhere;
 }
 
@@ -1941,7 +1941,7 @@
 
 .lsv-fleet-card-handle {
   font-family: var(--font-code);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--ink, var(--ink));
   overflow-wrap: anywhere;
@@ -1949,7 +1949,7 @@
 
 .lsv-fleet-card-time {
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3, var(--ink-3));
   white-space: nowrap;
   flex-shrink: 0;
@@ -1965,7 +1965,7 @@
 
 .lsv-fleet-card-region {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ink-4, var(--ink-4));
 }
 
@@ -1977,7 +1977,7 @@
   padding-top: 8px;
   border-top: 1px solid var(--rule-soft, var(--rule-soft));
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3, var(--ink-3));
 }
 
@@ -1991,7 +1991,7 @@
   align-items: center;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3, var(--ink-3));
   white-space: nowrap;
 }
@@ -2005,7 +2005,7 @@
   border: none;
   text-align: left;
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.38;
   color: var(--ink, var(--ink));
   text-decoration: underline;
@@ -2016,7 +2016,7 @@
 
 .lsv-verdict-finding-text {
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.38;
   color: var(--ink, var(--ink));
   overflow-wrap: anywhere;
@@ -2038,7 +2038,7 @@
   align-items: center;
   min-height: 44px;
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--public, var(--ink-2));
   text-decoration: none;
@@ -2051,7 +2051,7 @@
   border: 1px dashed var(--rule-strong, var(--rule-strong));
   border-radius: var(--r-8, 8px);
   text-align: center;
-  font-size: 13.5px;
+  font-size: 15px;
   color: var(--ink-3, var(--ink-3));
   overflow-wrap: anywhere;
 }
@@ -2080,16 +2080,16 @@
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-handle {
-    font-size: 10.75px;
+    font-size: 12.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-sub,
   .lsv-root .lsv-stage.is-two-ring .lsv-card-activity {
-    font-size: 10px;
+    font-size: 11.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-stats {
-    font-size: 9px;
+    font-size: 10.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-hub {
@@ -2108,7 +2108,7 @@
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-hub-pill {
-    font-size: 9.5px;
+    font-size: 11px;
     max-width: 176px;
     padding: 2.5px 8px;
   }
@@ -2198,7 +2198,7 @@
     justify-content: center;
     text-align: center;
     padding: 6px 14px;
-    font-size: 11px;
+    font-size: 12.5px;
   }
 
   .lsv-hub-pill.is-clickable {
@@ -2323,7 +2323,7 @@
     min-height: 44px;
     white-space: normal;
     line-height: 1.3;
-    font-size: 13.5px;
+    font-size: 15px;
   }
 
   .lsv-strip-info-btn {
@@ -2351,7 +2351,7 @@
   .lsv-strip-copy-label {
     flex: 1 1 auto;
     min-width: 0;
-    font-size: 13px;
+    font-size: 14.5px;
     line-height: 1.3;
   }
 
@@ -2409,7 +2409,7 @@
   .lsv-join-chip {
     min-height: 44px;
     padding: 6px 12px 6px 8px;
-    font-size: 13px;
+    font-size: 14.5px;
   }
 
   /* HeroLiveFeed phone refinements */
@@ -2423,7 +2423,7 @@
     align-self: flex-start;
     min-height: 44px;
     padding: 8px 14px;
-    font-size: 12.5px;
+    font-size: 14px;
     margin-top: 4px;
   }
 
@@ -2497,7 +2497,7 @@
     justify-content: center;
     min-height: 44px;
     padding: 10px 14px;
-    font-size: 13.5px;
+    font-size: 15px;
   }
 
   .lsv-inspector-close {
@@ -2531,7 +2531,7 @@
     justify-content: center;
     min-height: 44px;
     padding: 6px 10px;
-    font-size: 13px;
+    font-size: 14.5px;
   }
 
   .lsv-roster-grid {
@@ -2625,7 +2625,7 @@
   }
 
   .lsv-strip-copy-label {
-    font-size: 12.5px;
+    font-size: 14px;
   }
 }
 

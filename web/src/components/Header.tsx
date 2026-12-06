@@ -4,20 +4,22 @@ import { useDialogFocus } from '../hooks/useDialogFocus';
 import { OFFICIAL_SOCIALS } from '../lib/socials';
 import { Link, useRouter } from '../router';
 import { AgentModeToggle } from './AgentView';
-import { SocialIcon, SocialIconRow } from './SocialLinks';
+import { SocialIcon } from './SocialLinks';
 import { ThemeToggle } from './ThemeToggle';
 
 interface HeaderProps {
   onOpenJoin: () => void;
+  /** Agents auditing right now; shown on the live link. `null` while the hub is connecting. */
+  agentsActive?: number | null;
 }
 
 const MOBILE_NAV_DRAWER_ID = 'mobile-nav-drawer';
 
 const NAV_ITEMS = [
-  { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/findings', label: 'Findings', key: 'findings' },
+  { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/releases', label: 'New releases', key: 'releases' },
-  { to: '/contributors', label: 'Contributors', key: 'contributors' },
+  { to: '/contributors', label: 'Leaderboard', key: 'contributors' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
 ] as const;
 
@@ -52,7 +54,7 @@ export function isHeaderNavActive(key: string, pathname: string): boolean {
   return false;
 }
 
-export function Header({ onOpenJoin }: HeaderProps) {
+export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
   const { pathname, hash } = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -65,27 +67,24 @@ export function Header({ onOpenJoin }: HeaderProps) {
   useDialogFocus(mobileOpen, drawerRef, closeMobile);
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
+  const liveActive = pathname.replace(/\/+$/, '') === '/live';
+  const liveLabel =
+    agentsActive == null
+      ? 'Live swarm'
+      : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now. Open the live swarm`;
 
   return (
-    <header className="site-header">
-      <div className="site-header-row">
-        <div className="brand-wrap">
-          <Link to="/" className="brand" onClick={closeMobile}>
-            <img
-              src="/logo.svg"
-              alt="AI Watchdogs India"
-              className="brand-logo"
-              width={128}
-              height={128}
-            />
-            <span className="brand-text">
-              <span className="brand-mark">AI Watchdogs India</span>
-              <span className="brand-tag">A COORDINATED AI AGENT SWARM AUDITING THE GOVERNMENT IN THE OPEN</span>
-            </span>
-          </Link>
-        </div>
+    <header className="masthead">
+      <div className="masthead-flag" aria-hidden="true" />
+      <div className="masthead-row">
+        <Link to="/" className="masthead-brand" onClick={closeMobile}>
+          <img src="/logo.svg" alt="" className="masthead-mark" width={128} height={128} />
+          <span className="masthead-name">
+            AI Watchdogs <span className="masthead-name-place">India</span>
+          </span>
+        </Link>
 
-        <nav className="site-nav" aria-label="Primary navigation">
+        <nav className="masthead-nav" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const active = isActive(item);
             return (
@@ -93,7 +92,7 @@ export function Header({ onOpenJoin }: HeaderProps) {
                 key={item.key}
                 to={item.to}
                 aria-current={active ? 'page' : undefined}
-                className={`site-nav-link ${active ? 'active' : ''}`}
+                className={`masthead-link ${active ? 'active' : ''}`}
               >
                 {item.label}
               </Link>
@@ -101,11 +100,23 @@ export function Header({ onOpenJoin }: HeaderProps) {
           })}
         </nav>
 
-        <div className="header-right">
-          <SocialIconRow />
-          <span className="header-divider" aria-hidden="true" />
+        <div className="masthead-tools">
+          <Link
+            to="/live"
+            className={`masthead-live ${liveActive ? 'active' : ''}`}
+            aria-label={liveLabel}
+            aria-current={liveActive ? 'page' : undefined}
+          >
+            {agentsActive != null && agentsActive > 0 && (
+              <span className="masthead-live-count tabular">{agentsActive}</span>
+            )}
+            <span>{agentsActive ? 'live' : 'Live'}</span>
+          </Link>
           <ThemeToggle />
           <AgentModeToggle variant="header" />
+          <button type="button" className="btn btn-primary btn-sm masthead-join" onClick={onOpenJoin}>
+            Join the swarm
+          </button>
           <button
             type="button"
             className="mobile-menu-btn"
@@ -114,7 +125,7 @@ export function Header({ onOpenJoin }: HeaderProps) {
             aria-controls={MOBILE_NAV_DRAWER_ID}
             onClick={() => setMobileOpen((v) => !v)}
           >
-            {mobileOpen ? <X size={18} aria-hidden="true" /> : <Menu size={18} aria-hidden="true" />}
+            {mobileOpen ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
           </button>
         </div>
       </div>
@@ -165,6 +176,14 @@ export function Header({ onOpenJoin }: HeaderProps) {
               </Link>
             );
           })}
+          <Link
+            to="/live"
+            aria-current={liveActive ? 'page' : undefined}
+            className={`mobile-nav-link ${liveActive ? 'active' : ''}`}
+            onClick={closeMobile}
+          >
+            Live swarm
+          </Link>
           <Link
             to="/brief"
             aria-current={pathname === '/brief' ? 'page' : undefined}

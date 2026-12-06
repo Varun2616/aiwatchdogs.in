@@ -714,7 +714,7 @@ function AppShell() {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <Header onOpenJoin={() => setJoinOpen(true)} />
+      <Header onOpenJoin={() => setJoinOpen(true)} agentsActive={effectiveWorkingNow} />
 
       {headError && (
         <div className="offline-banner" role="alert">

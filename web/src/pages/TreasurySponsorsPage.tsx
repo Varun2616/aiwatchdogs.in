@@ -287,19 +287,13 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const sponsorList = sponsors?.sponsors ?? [];
 
   return (
-    <div className="container" style={{ paddingTop: 28, paddingBottom: 56, maxWidth: 1040 }}>
-      <header style={{ marginBottom: 20 }}>
-        <div className="kicker font-mono" style={{ marginBottom: 6 }}>
-          OPEN FUNDING · TRANSPARENCY
-        </div>
-        <h1 className="font-serif" style={{ margin: '0 0 8px', fontSize: 32, lineHeight: 1.2 }}>
-          {heading}
-        </h1>
-        <p style={{ margin: '0 0 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink-2)', maxWidth: 760 }}>
-          {subtitle}
-        </p>
+    <div className="container treasury-page">
+      <header className="page-head">
+        <div className="kicker page-head-kicker">Open funding · Transparency</div>
+        <h1 className="page-head-title">{heading}</h1>
+        <p className="page-head-lead">{subtitle}</p>
 
-        <nav className="filter-bar" aria-label="Funding sections" style={{ marginBottom: 14 }}>
+        <nav className="filter-bar treasury-tabs" aria-label="Funding sections">
           <Link to="/back" className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}>
             Back the Swarm
           </Link>
@@ -322,7 +316,6 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
         <div
           className="card card-pad-sm"
           style={{
-            borderLeft: '3px solid var(--ep-verified-fg)',
             display: 'flex',
             alignItems: 'flex-start',
             gap: 10,

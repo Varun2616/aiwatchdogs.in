@@ -178,7 +178,6 @@ function PulseItem({
   const headline = finding.headline || clip(finding.title, 140);
   const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
   const status = getFindingTag(finding.status);
-  const verified = finding.status === 'verified';
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
   const sourceIsOfficial = Boolean(
@@ -196,6 +195,15 @@ function PulseItem({
 
   return (
     <li className="pulse-item">
+      <div className="pulse-top">
+        <span className={`pulse-status ${status.badgeClass}`} title={status.description}>
+          {status.label}
+          {checks}
+        </span>
+        <span className="pulse-when">
+          {formatRelativeTime(finding.verified_at || finding.created_at)}
+        </span>
+      </div>
       <a
         className="pulse-headline"
         href={`/findings/${encodeURIComponent(String(finding.id))}`}
@@ -209,14 +217,7 @@ function PulseItem({
       </a>
       {brief && <p className="pulse-brief">{brief}</p>}
       <div className="pulse-meta">
-        <span className="pulse-when">
-          {formatRelativeTime(finding.verified_at || finding.created_at)}
-          {entity && <> — {entity}</>}
-        </span>
-        <span className={verified ? 'pulse-status pulse-status-verified' : 'pulse-status'} title={status.description}>
-          {status.label}
-          {checks}
-        </span>
+        {entity && <span className="pulse-entity">{entity}</span>}
         {source && (
           <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
             {sourceLabel}

@@ -51,6 +51,10 @@ function ReleaseRow({ item, categoryLabel }: { item: ReleaseItem; categoryLabel:
   const auditStage = resolveReleaseAuditStage(item);
   return (
     <li className="pulse-item" title={item.title}>
+      <div className="pulse-top">
+        <span className="pulse-status tag-mono">{categoryLabel}</span>
+        <span className="pulse-when">{formatRelativeTime(item.first_seen_at)}</span>
+      </div>
       {href ? (
         <a className="pulse-headline" href={href} target="_blank" rel="noopener noreferrer">
           {clip(item.title, 140)}
@@ -59,10 +63,7 @@ function ReleaseRow({ item, categoryLabel }: { item: ReleaseItem; categoryLabel:
         <span className="pulse-headline">{clip(item.title, 140)}</span>
       )}
       <div className="pulse-meta">
-        <span className="pulse-when">
-          {formatRelativeTime(item.first_seen_at)} — {item.publisher}
-        </span>
-        <span className="pulse-status">{categoryLabel}</span>
+        <span className="pulse-entity">{item.publisher}</span>
         {auditStage && (
           <Link to="/projects/just-released" className="pulse-source" title={auditStage.title}>
             <span className={auditStage.badgeClass}>{auditStage.label}</span>

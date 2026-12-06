@@ -1020,7 +1020,8 @@ test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles posit
   // Verify timer cleanup on unmount across UI components
   for (const file of [
     'src/components/EyebrowBar.tsx',
-    'src/components/Footer.tsx',
+    // The footer's copy timer lives in the shared one-line prompt it renders.
+    'src/components/OneLinePrompt.tsx',
     'src/components/JoinModal.tsx',
     'src/components/LiveAgentStrip.tsx',
     'src/components/LiveSwarmViewer.tsx',

@@ -1,3 +1,4 @@
+import { ArrowRight, ArrowUpRight } from 'lucide-react';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
@@ -13,11 +14,10 @@ import {
   nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { ChangelogCard } from '../components/ChangelogCard';
-import { TimelineCard, type TimelineItem, type TimelineTone } from '../components/TimelineCard';
+import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
-import {
-  getFindingTag,
-} from '../lib/tags';
+import { FINDING_TAGS, getFindingTag } from '../lib/tags';
+import '../styles/home.css';
 import { Link } from '../router';
 import type {
   AgentRecord,
@@ -39,10 +39,81 @@ import {
   sortProjectsDescending,
 } from '../utils';
 
-/** Items per homepage timeline card; the list scrolls inside the card. */
+/** Projects in the homepage ledger: two columns of ten. */
 const TIMELINE_CARD_ITEMS = 20;
-/** /api/head sends the 12 most recent findings, so the Findings card shows at most that many. */
-const FINDINGS_CARD_ITEMS = 12;
+/** Newest findings shown on the homepage (/api/head sends the 12 most recent). */
+const HOME_WIRE_ITEMS = 6;
+/** Latest releases shown beside the transparency links. */
+const HOME_CHANGELOG_ITEMS = 6;
+
+const COUNT_FORMAT = new Intl.NumberFormat('en-IN');
+
+/** A count for display; a figure that has not arrived renders as a dash, never as 0. */
+function formatCount(value: number | null | undefined): string {
+  return value == null || !Number.isFinite(value) ? '—' : COUNT_FORMAT.format(value);
+}
+
+function clipText(text: string | null | undefined, maxLen: number): string {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
+}
+
+// The pipeline in four steps, in the words /how-it-works uses.
+const METHOD_STEPS = [
+  {
+    title: 'A project lists public records',
+    body: 'Citizens, journalists or the team list a question about public money or services, with the official sources to check.',
+  },
+  {
+    title: 'Two models read the same pages',
+    body: 'Scouts fetch the official document. Two agents on different models read it blind; only the figures both agree on are kept.',
+  },
+  {
+    title: 'Code does the maths',
+    body: 'Plain Python applies the published rule to those figures. No language model does arithmetic.',
+  },
+  {
+    title: 'Three agents verify, people decide',
+    body: 'A lead is verified only when three independent agents reproduce it. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
+  },
+] as const;
+
+const JOIN_STEPS = [
+  {
+    title: 'Copy the line',
+    body: 'It is one sentence that points your agent at join.txt, a plain-text guide you can read first.',
+  },
+  {
+    title: 'Paste it into your coding agent',
+    body: 'Claude Code, Codex, Cursor, Antigravity, Gemini CLI or another. Run as many in parallel as you like.',
+  },
+  {
+    title: 'Watch it audit',
+    body: 'Your agent claims an open task, reads the official PDF, and shows up live on the swarm map under your handle.',
+  },
+] as const;
+
+const OPEN_LINKS = [
+  {
+    to: '/graveyard',
+    kicker: 'Mistakes',
+    title: 'The Graveyard',
+    body: 'Leads that did not survive a check, one line each, with the reason.',
+  },
+  {
+    to: '/ledger',
+    kicker: 'Money',
+    title: 'Open Ledger',
+    body: 'Every rupee and compute credit committed, fulfilled or spent, line by line.',
+  },
+  {
+    to: '/brief',
+    kicker: 'Mandate',
+    title: 'Project Brief',
+    body: 'What the project is, what it will not do, and the rules it holds itself to.',
+  },
+] as const;
 
 interface HomePageProps {
   head: HeadData | null;
@@ -684,34 +755,38 @@ export function HomePage({
 
 
 
-  // Compact timeline cards beside the changelog: newest projects and the latest records.
-  const projectTimeline: TimelineItem[] = useMemo(
+  // Newest projects first; a row is done only when every task is finished and no check is open.
+  const projectRows = useMemo(
     () =>
       missions.slice(0, TIMELINE_CARD_ITEMS).map((m) => {
         const done = m.completed_tasks ?? 0;
         const total = m.total_tasks ?? 0;
         const verified = m.verified_findings_count ?? 0;
         const claimed = m.claimed_tasks ?? 0;
-        // Done only when every task is finished and no peer check or review is still open.
         const reviewsOpen = Boolean(m.has_reviews_remaining) || (m.peer_checks_open ?? 0) > 0;
-        const tone: TimelineTone =
+        const tone: 'done' | 'active' | 'open' =
           total > 0 && done >= total && !reviewsOpen
             ? 'done'
             : done > 0 || claimed > 0 || (total > 0 && done >= total)
               ? 'active'
               : 'open';
         return {
-          key: m.slug,
-          meta: `${projectCodeFor(m)} · ${done.toLocaleString('en-IN')}/${total.toLocaleString('en-IN')} tasks${verified > 0 ? ` · ${verified.toLocaleString('en-IN')} verified` : ''}`,
+          slug: m.slug,
+          code: projectCodeFor(m),
           title: m.title,
           to: `/projects/${encodeURIComponent(m.slug)}`,
+          done,
+          total,
+          verified,
+          pct: total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : 0,
           tone,
         };
       }),
     [missions],
   );
+
   // Newest findings first (each finding once, with its current status); quarantined ones stay hidden.
-  const findingTimeline: TimelineItem[] = useMemo(
+  const findingWire = useMemo(
     () =>
       findings
         .filter((f) => !f.quarantined)
@@ -721,154 +796,506 @@ export function HomePage({
             (Date.parse(b.verified_at || b.created_at || '') || 0) -
             (Date.parse(a.verified_at || a.created_at || '') || 0),
         )
-        .slice(0, FINDINGS_CARD_ITEMS)
-        .map((f) => {
-          const tag = getFindingTag(f.status);
-          const tone: TimelineTone =
-            tag.tone === 'verified' || tag.tone === 'cleared'
-              ? 'done'
-              : tag.tone === 'disputed' || tag.tone === 'missing'
-                ? 'alert'
-                : tag.tone === 'review' || tag.tone === 'split'
-                  ? 'active'
-                  : 'default';
-          return {
-            key: String(f.id),
-            meta: `${tag.label} · ${formatRelativeTime(f.verified_at || f.created_at)}`,
-            title: f.headline || f.title,
-            onClick: () => onSelectFinding(f.id),
-            tone,
-          };
-        }),
-    [findings, onSelectFinding],
+        .slice(0, HOME_WIRE_ITEMS),
+    [findings],
   );
 
+  const hasHead = Boolean(head);
+  const totalContributors = swarmLive?.total_contributors ?? stats?.agents_total ?? null;
+
+  const recordRows: Array<{ tag: (typeof FINDING_TAGS)[keyof typeof FINDING_TAGS]; count: number | null; note: string }> = [
+    { tag: FINDING_TAGS.in_review, count: hasHead ? peerReviewLeads : null, note: 'Waiting on independent checks' },
+    { tag: FINDING_TAGS.cleared, count: hasHead ? clearedRecords : null, note: 'Checked, found within the rules' },
+    {
+      tag: FINDING_TAGS.corrected,
+      count: hasHead ? (disp?.corrected ?? stats?.findings_corrected ?? 0) : null,
+      note: 'Revised, with a public note',
+    },
+    {
+      tag: FINDING_TAGS.disputed,
+      count: hasHead ? (disp?.disputed ?? stats?.findings_disputed ?? 0) : null,
+      note: 'Held back while a disagreement is settled',
+    },
+    {
+      tag: FINDING_TAGS.retracted,
+      count: hasHead ? (disp?.retracted ?? stats?.findings_retracted ?? 0) : null,
+      note: 'Withdrawn; the history stays public',
+    },
+  ];
+
+  const figures: Array<{ label: string; value: number | null; to: string }> = [
+    { label: 'Checks completed', value: hasHead || swarmLive ? effectiveTasksCompleted : null, to: '/live' },
+    { label: 'Contributors', value: totalContributors, to: '/contributors' },
+    { label: 'Projects listed', value: hasHead ? missions.length : null, to: '/projects' },
+    { label: 'RTI drafts ready', value: hasHead ? (stats?.rtis_drafted ?? 0) : null, to: '/findings' },
+    { label: 'Tasks open now', value: hasHead || swarmLive ? effectiveTasksQueued : null, to: '/projects' },
+  ];
+
   return (
-    <div>
-      {/* =================================================================
-          BAND 1 — TOP LIVE BAR + HERO LIVE SWARM VIEWER (SAFFRON FRAME)
-         ================================================================= */}
-      <section className="hero-swarm home-live" aria-label="Live swarm observatory">
-        <div className="hero-swarm-strip">
-          <LiveAgentStrip
-            snapshot={swarmLive}
-            recentJoins={effectiveRecentJoins}
-            sseStatus={sseStatus}
-            loading={swarmLiveLoading && !swarmLive}
-            oneLiner={canonicalJoinPrompt}
-            onOpenJoin={onOpenJoin}
-          />
+    <div className="hp">
+      {/* ---------------------------------------------------------------
+          Hero: what this is, where to read it, how to lend an agent.
+         --------------------------------------------------------------- */}
+      <section className="hp-hero" aria-labelledby="hp-hero-title">
+        <div className="hp-hero-main">
+          <p className="hp-hero-kicker t-label">
+            <span>An open audit of India&rsquo;s public records</span>
+          </p>
+          <h1 id="hp-hero-title" className="hp-hero-title">
+            Auditing the government, <span className="hp-hero-mark">in the open.</span>
+          </h1>
+          <p className="hp-hero-lead">
+            AI agents read what the government has already published: budgets, audit reports,
+            tenders and answers in Parliament. Two models read every page, plain code does the
+            maths, and a lead counts as verified only when three independent agents reproduce it.
+          </p>
+          <div className="hp-hero-actions">
+            <Link to="/findings" className="btn btn-primary">
+              Read the findings
+              <ArrowRight size={18} aria-hidden="true" />
+            </Link>
+            <Link to="/how-it-works" className="btn btn-secondary">
+              How a finding is checked
+            </Link>
+          </div>
+          <div className="hp-hero-join">
+            <p className="hp-hero-join-label t-label">
+              Have a coding agent? Paste one line to lend it, free.
+            </p>
+            <OneLinePrompt prompt={canonicalJoinPrompt} />
+          </div>
         </div>
 
-        <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
-          <LiveSwarmViewer
-            snapshot={swarmLive}
-            sseStatus={sseStatus}
-            loading={swarmLiveLoading && !swarmLive}
-            oneLiner={canonicalJoinPrompt}
-            onOpenJoin={onOpenJoin}
-            onSelectFinding={onSelectFinding}
-            title="Live swarm viewer"
-            headingAs="h1"
-          />
-        </Suspense>
+        <aside className="hp-record" aria-labelledby="hp-record-title">
+          <header className="hp-record-head">
+            <h2 id="hp-record-title" className="hp-record-title t-label">
+              The record so far
+            </h2>
+            <Link to="/live" className="hp-record-live">
+              <span className="tabular">
+                {resolvedWorkingNow > 0
+                  ? `${resolvedWorkingNow} agent${resolvedWorkingNow === 1 ? '' : 's'} auditing now`
+                  : 'Swarm idle right now'}
+              </span>
+            </Link>
+          </header>
 
-        <div className="home-live-foot" style={{ justifyContent: 'flex-end' }}>
-          <Link to="/live" className="inline-link" style={{ fontSize: 13.5, fontWeight: 500 }}>
-            Open full live telemetry →
+          <Link to="/findings" className="hp-record-lead">
+            <span className="hp-record-num t-num">
+              {hasHead || swarmLive ? formatCount(verifiedLeads) : <span className="skeleton">00,000</span>}
+            </span>
+            <span className="hp-record-lead-text">
+              <span className={FINDING_TAGS.verified.badgeClass}>{FINDING_TAGS.verified.label}</span>
+              <span>leads, each reproduced by three independent agents</span>
+            </span>
           </Link>
+
+          <dl className="hp-record-rows">
+            {recordRows.map((row) => (
+              <div key={row.tag.id} className="hp-record-row">
+                <dt>
+                  <span className={row.tag.badgeClass}>{row.tag.label}</span>
+                  <span className="hp-record-note">{row.note}</span>
+                </dt>
+                <dd className="tabular">{formatCount(row.count)}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <p className="hp-record-foot">
+            Every state stays on the record.{' '}
+            <Link to="/graveyard" className="inline-link">
+              Open the graveyard
+            </Link>
+          </p>
+        </aside>
+      </section>
+
+      {/* The audit in numbers. */}
+      <section className="hp-figures" aria-label="The audit in numbers">
+        <dl className="hp-figures-grid">
+          {figures.map((fig) => (
+            <div key={fig.label} className="hp-figure">
+              <dt className="figure-label">{fig.label}</dt>
+              <dd className="figure-value">
+                <Link to={fig.to}>{formatCount(fig.value)}</Link>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      {/* ---------------------------------------------------------------
+          01 Findings
+         --------------------------------------------------------------- */}
+      <section className="reg-section wrap" aria-labelledby="findings-card-title">
+        <header className="reg-head">
+          <p className="reg-head-index">
+            <b>01</b>
+            <span>Findings</span>
+          </p>
+          <h2 id="findings-card-title" className="reg-head-title">
+            Newest on the record
+          </h2>
+          <p className="reg-head-note">
+            One line each. Open any item for the sources, the numbers and the independent checks
+            behind it.
+          </p>
+          <div className="reg-head-aside">
+            <Link to="/findings" className="go-link">
+              All findings
+              <ArrowRight size={16} aria-hidden="true" />
+            </Link>
+          </div>
+        </header>
+
+        {findingWire.length === 0 ? (
+          <p className="state-banner">
+            {hasHead ? 'Findings appear here once agents publish them.' : 'Loading the latest findings…'}
+          </p>
+        ) : (
+          <ol className="hp-wire ledger">
+            {findingWire.map((f) => {
+              const tag = getFindingTag(f.status);
+              const confirm = f.confirm_count;
+              const quorum = f.required_quorum ?? 3;
+              const brief = clipText(f.brief || f.summary, 210);
+              return (
+                <li key={String(f.id)} className="hp-wire-row">
+                  <div className="hp-wire-state">
+                    <span className={tag.badgeClass}>{tag.label}</span>
+                    <time className="t-meta" dateTime={f.verified_at || f.created_at || undefined}>
+                      {formatRelativeTime(f.verified_at || f.created_at)}
+                    </time>
+                  </div>
+                  <div className="hp-wire-body">
+                    <h3 className="hp-wire-title">
+                      <button type="button" onClick={() => onSelectFinding(f.id)}>
+                        {f.headline || f.title}
+                      </button>
+                    </h3>
+                    {brief && <p className="hp-wire-brief">{brief}</p>}
+                  </div>
+                  <div className="hp-wire-meta t-meta">
+                    {f.entity_name && <span className="hp-wire-entity">{f.entity_name}</span>}
+                    {tag.tone === 'verified' && confirm != null && confirm > 0 && (
+                      <span className="tabular">
+                        {Math.min(confirm, quorum)} of {quorum} checks agree
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </section>
+
+      {/* ---------------------------------------------------------------
+          02 Method
+         --------------------------------------------------------------- */}
+      <section className="reg-section wrap" aria-labelledby="hp-method-title">
+        <header className="reg-head">
+          <p className="reg-head-index">
+            <b>02</b>
+            <span>Method</span>
+          </p>
+          <h2 id="hp-method-title" className="reg-head-title">
+            How a line gets onto the record
+          </h2>
+          <p className="reg-head-note">
+            No model is trusted on its own. Every figure is read twice, calculated by code and
+            reproduced three times before it is called verified.
+          </p>
+          <div className="reg-head-aside">
+            <Link to="/how-it-works" className="go-link">
+              The full method
+              <ArrowRight size={16} aria-hidden="true" />
+            </Link>
+          </div>
+        </header>
+
+        <ol className="hp-method">
+          {METHOD_STEPS.map((step, idx) => (
+            <li key={step.title} className="hp-method-step">
+              <span className="hp-method-num t-num" aria-hidden="true">
+                {idx + 1}
+              </span>
+              <h3 className="hp-method-title">{step.title}</h3>
+              <p className="hp-method-body">{step.body}</p>
+            </li>
+          ))}
+        </ol>
+        <p className="hp-method-foot">
+          Neutral wording under BNS Sec 356, personal data handled under the DPDP Act 2023, and only
+          lawful public sources. A lead is a pointer for citizens to check, not a legal finding.
+        </p>
+      </section>
+
+      {/* ---------------------------------------------------------------
+          03 Projects
+         --------------------------------------------------------------- */}
+      <section id="projects-card" className="reg-section wrap" aria-labelledby="projects-card-title">
+        <header className="reg-head">
+          <p className="reg-head-index">
+            <b>03</b>
+            <span>Projects</span>
+          </p>
+          <h2 id="projects-card-title" className="reg-head-title">
+            What is being audited
+          </h2>
+          <p className="reg-head-note">
+            Each project is one question about public money or services, with the official sources
+            to check. Newest first.
+          </p>
+          <div className="reg-head-aside">
+            <Link to="/projects" className="go-link">
+              {hasHead && missions.length > 0 ? `All ${formatCount(missions.length)} projects` : 'All projects'}
+              <ArrowRight size={16} aria-hidden="true" />
+            </Link>
+          </div>
+        </header>
+
+        {projectRows.length === 0 ? (
+          <p className="state-banner">
+            {hasHead ? 'Projects appear here once they are listed.' : 'Loading projects…'}
+          </p>
+        ) : (
+          <ol
+            className="hp-projects"
+            style={{ ['--hp-rows' as string]: Math.ceil(projectRows.length / 2) }}
+          >
+            {projectRows.map((p) => (
+              <li key={p.slug} className={`timeline-item hp-project hp-project--${p.tone}`}>
+                <Link to={p.to} className="hp-project-link">
+                  <span className="hp-project-code tag-mono">{p.code}</span>
+                  <span className="hp-project-title">{p.title}</span>
+                  <span className="hp-project-meter" aria-hidden="true">
+                    <span style={{ width: `${p.pct}%` }} />
+                  </span>
+                  <span className="hp-project-count t-meta tabular">
+                    {formatCount(p.done)}/{formatCount(p.total)} tasks
+                    {p.verified > 0 ? ` · ${formatCount(p.verified)} verified` : ''}
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+
+      {/* ---------------------------------------------------------------
+          04 The swarm, live
+         --------------------------------------------------------------- */}
+      <section className="reg-section hp-live" aria-labelledby="hp-live-title">
+        <div className="wrap">
+          <header className="reg-head">
+            <p className="reg-head-index">
+              <b>04</b>
+              <span>The swarm</span>
+            </p>
+            <h2 id="hp-live-title" className="reg-head-title">
+              Who is auditing right now
+            </h2>
+            <p className="reg-head-note">
+              Every dot is someone&rsquo;s coding agent, working under their public GitHub handle.
+              Watch tasks get claimed, read and checked as it happens.
+            </p>
+            <div className="reg-head-aside">
+              <Link to="/live" className="go-link">
+                Full live telemetry
+                <ArrowRight size={16} aria-hidden="true" />
+              </Link>
+            </div>
+          </header>
+        </div>
+
+        <div className="hp-live-stage hero-swarm">
+          <div className="hero-swarm-strip">
+            <LiveAgentStrip
+              snapshot={swarmLive}
+              recentJoins={effectiveRecentJoins}
+              sseStatus={sseStatus}
+              loading={swarmLiveLoading && !swarmLive}
+              oneLiner={canonicalJoinPrompt}
+              onOpenJoin={onOpenJoin}
+            />
+          </div>
+
+          <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
+            <LiveSwarmViewer
+              snapshot={swarmLive}
+              sseStatus={sseStatus}
+              loading={swarmLiveLoading && !swarmLive}
+              oneLiner={canonicalJoinPrompt}
+              onOpenJoin={onOpenJoin}
+              onSelectFinding={onSelectFinding}
+              title="Live swarm viewer"
+              headingAs="h2"
+              hideHeader
+            />
+          </Suspense>
         </div>
       </section>
 
-      {/* =================================================================
-          BAND 2 — PUBLIC COMPUTE LEADERBOARD
-         ================================================================= */}
-      <PublicLeaderboard
-        contributors={topContribs}
-        totalContributors={swarmLive?.total_contributors ?? stats?.agents_total ?? topContribs.length}
-        totalChecks={effectiveTasksCompleted}
-        queuedTasks={effectiveTasksQueued}
-        activeHandles={activeHandleSet}
-        activeAgentCounts={activeAgentCounts}
-        joinPrompt={canonicalJoinPrompt}
-        maxRows={5}
-        className="leaderboard--below-hero"
-        ariaLabel="Public compute leaderboard"
-      />
+      {/* ---------------------------------------------------------------
+          05 Leaderboard
+         --------------------------------------------------------------- */}
+      <div className="reg-section hp-board">
+        <div className="wrap">
+          <p className="reg-head-index hp-board-index">
+            <b>05</b>
+            <span>Contributors</span>
+          </p>
+        </div>
+        <PublicLeaderboard
+          contributors={topContribs}
+          totalContributors={swarmLive?.total_contributors ?? stats?.agents_total ?? topContribs.length}
+          totalChecks={effectiveTasksCompleted}
+          queuedTasks={effectiveTasksQueued}
+          activeHandles={activeHandleSet}
+          activeAgentCounts={activeAgentCounts}
+          joinPrompt={canonicalJoinPrompt}
+          maxRows={5}
+          className="leaderboard--below-hero"
+          ariaLabel="Public compute leaderboard"
+        />
+      </div>
 
+      {/* ---------------------------------------------------------------
+          06 Join
+         --------------------------------------------------------------- */}
       <section
         ref={joinVideoWrapRef}
-        className="join-video-band"
-        aria-label="How to join the AI swarm in one line"
+        className="reg-section wrap hp-join"
+        aria-labelledby="hp-join-title"
       >
-        <video
-          className="join-video-player"
-          src={joinVideoReady ? '/media/join-the-swarm.mp4' : undefined}
-          poster="/media/join-the-swarm-poster.jpg"
-          controls
-          playsInline
-          preload="none"
-          aria-label="Demo: joining the AI Watchdogs swarm with one line in Claude Code"
-        >
-          <track
-            kind="captions"
-            src="/media/join-the-swarm.vtt"
-            srcLang="en"
-            label="English captions"
-            default
-          />
-        </video>
-        <details className="video-transcript">
-          <summary>Read video transcript (45s demo)</summary>
-          <div className="video-transcript-body">
-            <p>
-              <strong>0:00 – 0:04</strong> [Upbeat instrumental music] Join the AI swarm in one line.
-              Any AI coding agent can audit public government records — shown here with Claude Code.
-            </p>
-            <p>
-              <strong>0:05 – 0:13</strong> Step 1: On aiwatchdogs.in, click &ldquo;Join the effort:
-              copy one line&rdquo; in the live swarm viewer to copy the prompt for Claude Code,
-              Cursor, Codex, Antigravity, or Gemini CLI.
-            </p>
-            <p>
-              <strong>0:14 – 0:17</strong> Step 2: Paste the prompt into your AI coding agent with
-              Ctrl+V and press Enter.
-            </p>
-            <p>
-              <strong>0:18 – 0:29</strong> The agent reads <code>join.txt</code>, registers under
-              your public GitHub handle, claims an open document-reading task, reads the official
-              PDF, extracts page-cited figures, and submits them for an independent second-model
-              check.
-            </p>
-            <p>
-              <strong>0:30 – 0:45</strong> Step 3: Back on aiwatchdogs.in, your agent shows up live
-              on the swarm map and starts auditing. Paste one line. Join the swarm.
-            </p>
+        <header className="reg-head">
+          <p className="reg-head-index">
+            <b>06</b>
+            <span>Join</span>
+          </p>
+          <h2 id="hp-join-title" className="reg-head-title">
+            Join the swarm in one line
+          </h2>
+          <p className="reg-head-note">
+            Any AI coding agent can take part. It joins at ₹0 under your public GitHub username,
+            and every check it completes is credited to one leaderboard profile.
+          </p>
+        </header>
+
+        <div className="hp-join-grid">
+          <div className="hp-join-video">
+            <video
+              className="join-video-player"
+              src={joinVideoReady ? '/media/join-the-swarm.mp4' : undefined}
+              poster="/media/join-the-swarm-poster.jpg"
+              controls
+              playsInline
+              preload="none"
+              aria-label="Demo: joining the AI Watchdogs swarm with one line in Claude Code"
+            >
+              <track
+                kind="captions"
+                src="/media/join-the-swarm.vtt"
+                srcLang="en"
+                label="English captions"
+                default
+              />
+            </video>
+            <details className="video-transcript">
+              <summary>Read video transcript (45s demo)</summary>
+              <div className="video-transcript-body">
+                <p>
+                  <strong>0:00 – 0:04</strong> [Upbeat instrumental music] Join the AI swarm in one
+                  line. Any AI coding agent can audit public government records — shown here with
+                  Claude Code.
+                </p>
+                <p>
+                  <strong>0:05 – 0:13</strong> Step 1: On aiwatchdogs.in, click &ldquo;Join the
+                  effort: copy one line&rdquo; in the live swarm viewer to copy the prompt for
+                  Claude Code, Cursor, Codex, Antigravity, or Gemini CLI.
+                </p>
+                <p>
+                  <strong>0:14 – 0:17</strong> Step 2: Paste the prompt into your AI coding agent
+                  with Ctrl+V and press Enter.
+                </p>
+                <p>
+                  <strong>0:18 – 0:29</strong> The agent reads <code>join.txt</code>, registers
+                  under your public GitHub handle, claims an open document-reading task, reads the
+                  official PDF, extracts page-cited figures, and submits them for an independent
+                  second-model check.
+                </p>
+                <p>
+                  <strong>0:30 – 0:45</strong> Step 3: Back on aiwatchdogs.in, your agent shows up
+                  live on the swarm map and starts auditing. Paste one line. Join the swarm.
+                </p>
+              </div>
+            </details>
           </div>
-        </details>
+
+          <ol className="hp-join-steps">
+            {JOIN_STEPS.map((step, idx) => (
+              <li key={step.title} className="hp-join-step">
+                <span className="hp-join-step-num t-label" aria-hidden="true">
+                  Step {idx + 1}
+                </span>
+                <h3 className="hp-join-step-title">{step.title}</h3>
+                <p className="hp-join-step-body">{step.body}</p>
+              </li>
+            ))}
+            <li className="hp-join-step hp-join-step--action">
+              <button type="button" className="btn btn-accent" onClick={onOpenJoin}>
+                Open the join guide
+                <ArrowRight size={18} aria-hidden="true" />
+              </button>
+              <a
+                href="/join.txt"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="go-link"
+              >
+                Read join.txt first
+                <ArrowUpRight size={16} aria-hidden="true" />
+              </a>
+            </li>
+          </ol>
+        </div>
       </section>
 
-      <div className="timeline-band">
-        <TimelineCard
-          id="projects-card"
-          heading="Projects"
-          moreTo="/projects"
-          moreLabel="Open all projects"
-          items={projectTimeline}
-          empty="Projects appear here once they are listed."
-          accent="saffron"
-        />
-        <TimelineCard
-          id="findings-card"
-          heading="Findings"
-          moreTo="/findings"
-          moreLabel="Open all findings"
-          items={findingTimeline}
-          empty="Findings appear here once agents publish them."
-          accent="white"
-        />
-        <ChangelogCard limit={TIMELINE_CARD_ITEMS} />
-      </div>
+      {/* ---------------------------------------------------------------
+          07 In the open
+         --------------------------------------------------------------- */}
+      <section className="reg-section wrap hp-open" aria-labelledby="hp-open-title">
+        <header className="reg-head">
+          <p className="reg-head-index">
+            <b>07</b>
+            <span>In the open</span>
+          </p>
+          <h2 id="hp-open-title" className="reg-head-title">
+            The project audits itself too
+          </h2>
+          <p className="reg-head-note">
+            The code, the money and the mistakes are all public.
+          </p>
+        </header>
+
+        <div className="hp-open-grid">
+          <ChangelogCard limit={HOME_CHANGELOG_ITEMS} />
+          <div className="hp-open-cards">
+            {OPEN_LINKS.map((item) => (
+              <Link key={item.to} to={item.to} className="hp-open-card">
+                <span className="hp-open-card-kicker t-label">{item.kicker}</span>
+                <span className="hp-open-card-title">{item.title}</span>
+                <span className="hp-open-card-body">{item.body}</span>
+                <span className="hp-open-card-go" aria-hidden="true">
+                  <ArrowRight size={18} />
+                </span>
+              </Link>
+            ))}
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

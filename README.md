@@ -220,7 +220,7 @@ The native Rust engine registry ([`crates/aiwatchdogs-engines`](./crates/aiwatch
 
 ## Epistemic Visual Grammar
 
-Following the editorial standard **"Only peer-verified looks like a result"**, the site (white paper with Indian-tricolour bands, `Geist Serif`) enforces strict visual honesty:
+Following the editorial standard **"Only peer-verified looks like a result"**, the site (ink on warm unbleached paper with a thin Indian-tricolour strip, set in `Eczar`, `Anek Latin` and `IBM Plex Mono`) enforces strict visual honesty:
 
 | State | Visual Signal | Meaning |
 |---|---|---|
@@ -282,7 +282,7 @@ AI Watchdogs India is maintained in the open under the **[`aiwatchdogsindia`](ht
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Local dev guide, adding Indian data connectors, methodologies & tests
 * [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) — Non-partisan civic-accountability community standards
 * [`SECURITY.md`](./SECURITY.md) — Responsible disclosure & P0 emergency PII quarantine process
-* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & Geist SIL OFL 1.1 font notices
+* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & SIL OFL 1.1 font notices (Eczar, Anek Latin, IBM Plex Mono)
 
 ---
 
