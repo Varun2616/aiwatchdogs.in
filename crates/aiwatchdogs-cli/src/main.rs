@@ -4307,16 +4307,27 @@ async fn cmd_swarm_claim_with_cancel(
             Some(raw_delay.min(rem))
         }
     };
+    enum ClaimLoopExit {
+        Claimed,
+        WaitTimeout(ExitCode),
+        Disconnect {
+            code: ExitCode,
+            release_leases: bool,
+        },
+    }
+
     let max_skips = args.max_skip_retries.max(1);
     let mut consecutive_skips: usize = 0;
     let mut empty_polls: u32 = 0;
     let mut err_strikes: u32 = 0;
-    let mut disconnect_release_leases = false;
 
-    let exit_without_lease: Option<ExitCode> = loop {
+    let loop_exit: ClaimLoopExit = loop {
         if *cancel_rx.borrow() {
             eprintln!("[swarm-claim] interrupted; stopping cleanly.");
-            break Some(ExitCode::SUCCESS);
+            break ClaimLoopExit::Disconnect {
+                code: ExitCode::SUCCESS,
+                release_leases: false,
+            };
         }
         let lease_opt = match runner
             .claim_next_with_cancel(
@@ -4344,7 +4355,10 @@ async fn cmd_swarm_claim_with_cancel(
                     .unwrap_or_else(|| (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0));
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Rate limited while waiting for swarm task: {raw_body}");
-                    break Some(ExitCode::from(1));
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::from(1),
+                        release_leases: false,
+                    };
                 };
                 eprintln!(
                     "[swarm-claim] Hub busy/rate-limited ({raw_body}); retrying in {delay:.0}s"
@@ -4353,7 +4367,10 @@ async fn cmd_swarm_claim_with_cancel(
                     .await
                     .is_err()
                 {
-                    break Some(ExitCode::SUCCESS);
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::SUCCESS,
+                        release_leases: false,
+                    };
                 }
                 continue;
             }
@@ -4364,7 +4381,10 @@ async fn cmd_swarm_claim_with_cancel(
                 let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient Hub HTTP {status}: {detail}");
-                    break Some(ExitCode::from(1));
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::from(1),
+                        release_leases: false,
+                    };
                 };
                 eprintln!(
                     "[swarm-claim] transient Hub HTTP {status} ({detail}); retrying in {delay:.0}s"
@@ -4373,7 +4393,10 @@ async fn cmd_swarm_claim_with_cancel(
                     .await
                     .is_err()
                 {
-                    break Some(ExitCode::SUCCESS);
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::SUCCESS,
+                        release_leases: false,
+                    };
                 }
                 continue;
             }
@@ -4382,26 +4405,37 @@ async fn cmd_swarm_claim_with_cancel(
                 let raw_delay = (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0);
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
                     eprintln!("ERROR: Transient network error: {msg}");
-                    break Some(ExitCode::from(1));
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::from(1),
+                        release_leases: false,
+                    };
                 };
                 eprintln!("[swarm-claim] transient network error ({msg}); retrying in {delay:.0}s");
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
                     .is_err()
                 {
-                    break Some(ExitCode::SUCCESS);
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::SUCCESS,
+                        release_leases: false,
+                    };
                 }
                 continue;
             }
             Err(HubError::Stopped) => {
                 // Hub may have already committed POST /api/desk/next during cancellation;
                 // instruct disconnect to release any lease bound to this instance.
-                disconnect_release_leases = true;
-                break Some(ExitCode::from(130));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(130),
+                    release_leases: true,
+                };
             }
             Err(e) => {
                 eprintln!("ERROR: Failed claiming swarm task: {e}");
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: false,
+                };
             }
         };
 
@@ -4413,7 +4447,10 @@ async fn cmd_swarm_claim_with_cancel(
                 .filter(|s| !s.is_empty())
             {
                 eprintln!("ERROR: Targeted swarm task '{tid}' could not be claimed (HTTP 204).");
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: false,
+                };
             }
             let hint = runner.last_queue_hint().map(ToString::to_string);
             let det_ready = runner.last_det_ready();
@@ -4425,7 +4462,10 @@ async fn cmd_swarm_claim_with_cancel(
                 if det_ready == Some(0) {
                     eprintln!("Deterministic fallback queue is also empty (0 tasks); keep retrying `aiwatchdogs swarm-claim --wait`.");
                 }
-                break Some(ExitCode::SUCCESS);
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::SUCCESS,
+                    release_leases: false,
+                };
             }
             let base = runner.last_empty_retry_after().unwrap_or(15.0).max(5.0);
             let raw_delay = (base * 2.0_f64.powi(empty_polls.min(2) as i32)).min(60.0);
@@ -4439,7 +4479,10 @@ async fn cmd_swarm_claim_with_cancel(
                 if det_ready == Some(0) {
                     eprintln!("Deterministic fallback queue is also empty (0 tasks); keep retrying `aiwatchdogs swarm-claim --wait` instead of switching to `--provider rule-engine`.");
                 }
-                break Some(ExitCode::SUCCESS);
+                // Clean `--wait-timeout` exit: do NOT call POST /api/agents/disconnect so
+                // looping coding agents stay visible inside Hub's 90s IDLE_AGENT_WINDOW_SECONDS
+                // across consecutive shell turns.
+                break ClaimLoopExit::WaitTimeout(ExitCode::SUCCESS);
             };
             if empty_polls.is_multiple_of(5) {
                 if let Some(ref h) = hint {
@@ -4453,7 +4496,10 @@ async fn cmd_swarm_claim_with_cancel(
                 .await
                 .is_err()
             {
-                break Some(ExitCode::SUCCESS);
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::SUCCESS,
+                    release_leases: false,
+                };
             }
             continue;
         };
@@ -4467,9 +4513,11 @@ async fn cmd_swarm_claim_with_cancel(
             .to_string();
         if *cancel_rx.borrow() {
             runner.release_on_interrupt(&lease_id).await;
-            disconnect_release_leases = true;
             eprintln!("[swarm-claim] interrupted after claim; released lease {lease_id}.");
-            break Some(ExitCode::from(130));
+            break ClaimLoopExit::Disconnect {
+                code: ExitCode::from(130),
+                release_leases: true,
+            };
         }
 
         let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
@@ -4648,9 +4696,11 @@ async fn cmd_swarm_claim_with_cancel(
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
             runner.release_on_interrupt(&lease_id).await;
-            disconnect_release_leases = true;
             eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
-            break Some(ExitCode::from(130));
+            break ClaimLoopExit::Disconnect {
+                code: ExitCode::from(130),
+                release_leases: true,
+            };
         }
 
         if let Some((reason, note, is_local_error)) = skip_err {
@@ -4663,14 +4713,19 @@ async fn cmd_swarm_claim_with_cancel(
                 eprintln!(
                     "ERROR: Failed releasing lease {lease_id} after {raw_task_id} error ({reason}: {note}); disconnecting with release_leases=true and stopping."
                 );
-                disconnect_release_leases = true;
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: true,
+                };
             }
             if is_local_error {
                 eprintln!(
                     "ERROR: Local tooling/environment error on {raw_task_id} ({reason}: {note}); released lease {lease_id} and stopping instead of cycling through the queue."
                 );
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: false,
+                };
             }
             consecutive_skips += 1;
             eprintln!(
@@ -4678,25 +4733,35 @@ async fn cmd_swarm_claim_with_cancel(
             );
             if args.task_id.is_some() {
                 eprintln!("ERROR: Targeted swarm task '{raw_task_id}' failed ({reason}): {note}");
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: false,
+                };
             }
             if consecutive_skips >= max_skips {
                 if !args.wait {
                     eprintln!(
                         "ERROR: Could not load swarm document after {consecutive_skips} consecutive skipped tasks (latest {raw_task_id}: {reason}: {note})"
                     );
-                    break Some(ExitCode::from(1));
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::from(1),
+                        release_leases: false,
+                    };
                 }
                 let Some(delay) = clamp_wait_delay(15.0) else {
                     println!("No loadable swarm tasks found before wait timeout.");
-                    break Some(ExitCode::SUCCESS);
+                    // Clean `--wait-timeout` exit: keep looping worker visible inside Hub's 90s idle window.
+                    break ClaimLoopExit::WaitTimeout(ExitCode::SUCCESS);
                 };
                 consecutive_skips = 0;
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
                     .is_err()
                 {
-                    break Some(ExitCode::SUCCESS);
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::SUCCESS,
+                        release_leases: false,
+                    };
                 }
             }
             continue;
@@ -4752,9 +4817,11 @@ async fn cmd_swarm_claim_with_cancel(
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
             runner.release_on_interrupt(&lease_id).await;
-            disconnect_release_leases = true;
             eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
-            break Some(ExitCode::from(130));
+            break ClaimLoopExit::Disconnect {
+                code: ExitCode::from(130),
+                release_leases: true,
+            };
         }
 
         let bundle = build_coding_agent_swarm_bundle_with_meta(
@@ -4790,13 +4857,15 @@ async fn cmd_swarm_claim_with_cancel(
                     .await
                     .is_some();
                 if !released {
-                    disconnect_release_leases = true;
                     eprintln!(
                         "WARNING: Failed releasing lease {lease_id} after bundle write error; disconnecting with release_leases=true."
                     );
                 }
                 eprintln!("ERROR: {e}");
-                break Some(ExitCode::from(1));
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: !released,
+                };
             }
         };
 
@@ -4804,22 +4873,28 @@ async fn cmd_swarm_claim_with_cancel(
             let _ = fs::remove_file(&written_path);
             cleanup_rendered_pngs(&rendered_pngs);
             runner.release_on_interrupt(&lease_id).await;
-            disconnect_release_leases = true;
             eprintln!("[swarm-claim] interrupted; removed bundle and released lease {lease_id}.");
-            break Some(ExitCode::from(130));
+            break ClaimLoopExit::Disconnect {
+                code: ExitCode::from(130),
+                release_leases: true,
+            };
         }
 
         println!("Claimed swarm lease: {lease_id} (stage: {method})");
         println!("Swarm bundle:        {}", written_path.display());
-        break None;
+        break ClaimLoopExit::Claimed;
     };
-    if let Some(code) = exit_without_lease {
-        runner
-            .disconnect_best_effort(disconnect_release_leases)
-            .await;
-        return code;
+    match loop_exit {
+        ClaimLoopExit::Claimed => ExitCode::SUCCESS,
+        ClaimLoopExit::WaitTimeout(code) => code,
+        ClaimLoopExit::Disconnect {
+            code,
+            release_leases,
+        } => {
+            runner.disconnect_best_effort(release_leases).await;
+            code
+        }
     }
-    ExitCode::SUCCESS
 }
 
 async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
@@ -6586,5 +6661,260 @@ mod tests {
                 "stopped_reason={reason} must exit non-zero"
             );
         }
+    }
+
+    #[test]
+    fn swarm_claim_wait_timeout_keeps_worker_live_while_interrupt_disconnects() {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct WaitMockState {
+            claims: Arc<AtomicUsize>,
+            disconnects: Arc<parking_lot::Mutex<Vec<Value>>>,
+            return_missing_url_lease: Arc<AtomicBool>,
+            claim_entered: Arc<tokio::sync::Notify>,
+        }
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let state = WaitMockState {
+            claims: Arc::new(AtomicUsize::new(0)),
+            disconnects: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            return_missing_url_lease: Arc::new(AtomicBool::new(false)),
+            claim_entered: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(st): State<WaitMockState>| async move {
+                    let n = st.claims.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.claim_entered.notify_waiters();
+                    if st.return_missing_url_lease.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "lease_id": format!("lse-skip-{n}"),
+                                "lease_expires_at": "2026-12-31T00:00:00Z",
+                                "task": {
+                                    "id": format!("tsk-skip-{n}"),
+                                    "methodology_code": "R1",
+                                    "task_type": "ingest_parse",
+                                    "mission_slug": "wait-test",
+                                    "title": "Unreadable R1",
+                                    "payload": {}
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert("retry-after", HeaderValue::from_static("5"));
+                        hdrs.insert(
+                            "x-aiw-queue-hint",
+                            HeaderValue::from_static("All tasks in backoff; waiting."),
+                        );
+                        (StatusCode::NO_CONTENT, hdrs).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { (StatusCode::OK, axum::Json(json!({"status": "released"}))) }),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(
+                    |State(st): State<WaitMockState>, axum::Json(body): axum::Json<Value>| async move {
+                        st.disconnects.lock().push(body);
+                        axum::Json(json!({"status": "disconnected"}))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("wait_cfg.json");
+        let mut cfg = AgentConfig::new("wait_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_wait_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        // 1. Clean `--wait --wait-timeout 1` empty-queue timeout -> ExitCode::SUCCESS and 0 disconnect calls
+        state.claims.store(0, Ordering::SeqCst);
+        state.disconnects.lock().clear();
+        state
+            .return_missing_url_lease
+            .store(false, Ordering::SeqCst);
+        let (_tx1, rx1) = watch::channel(false);
+        let code1 = rt.block_on(cmd_swarm_claim_with_cancel(
+            SwarmClaimArgs {
+                stage: None,
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("wt-1.json")),
+                handle: Some("wait_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: Some("Claude Code".to_string()),
+                coding_agent_model: Some("claude-opus-5-5".to_string()),
+                instance_id: Some("inst-wt-1".to_string()),
+                render_scans: false,
+                wait: true,
+                wait_timeout: 1,
+                max_skip_retries: 3,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx1,
+        ));
+        assert_eq!(code1, ExitCode::SUCCESS);
+        assert!(
+            state.claims.load(Ordering::SeqCst) >= 2,
+            "wait loop should poll at least twice before timing out"
+        );
+        assert_eq!(
+            state.disconnects.lock().len(),
+            0,
+            "clean --wait-timeout exit MUST NOT call POST /api/agents/disconnect"
+        );
+
+        // 2. Clean `--wait --wait-timeout 1` consecutive-skips timeout -> ExitCode::SUCCESS and 0 disconnect calls
+        state.claims.store(0, Ordering::SeqCst);
+        state.disconnects.lock().clear();
+        state.return_missing_url_lease.store(true, Ordering::SeqCst);
+        let (_tx2, rx2) = watch::channel(false);
+        let code2 = rt.block_on(cmd_swarm_claim_with_cancel(
+            SwarmClaimArgs {
+                stage: Some("R1".to_string()),
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("wt-2.json")),
+                handle: Some("wait_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: Some("Claude Code".to_string()),
+                coding_agent_model: Some("claude-opus-5-5".to_string()),
+                instance_id: Some("inst-wt-2".to_string()),
+                render_scans: false,
+                wait: true,
+                wait_timeout: 1,
+                max_skip_retries: 2,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx2,
+        ));
+        assert_eq!(code2, ExitCode::SUCCESS);
+        assert_eq!(
+            state.disconnects.lock().len(),
+            0,
+            "clean --wait-timeout after consecutive skips MUST NOT call POST /api/agents/disconnect"
+        );
+
+        // 3. Ctrl+C / cancel interrupt during `--wait --wait-timeout 30` sleep -> MUST call disconnect once!
+        state.claims.store(0, Ordering::SeqCst);
+        state.disconnects.lock().clear();
+        state
+            .return_missing_url_lease
+            .store(false, Ordering::SeqCst);
+        let (tx3, rx3) = watch::channel(false);
+        let claim_notify = Arc::clone(&state.claim_entered);
+        let code3 = rt.block_on(async {
+            let cancel_task = tokio::spawn(async move {
+                claim_notify.notified().await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let _ = tx3.send(true);
+            });
+            let c = cmd_swarm_claim_with_cancel(
+                SwarmClaimArgs {
+                    stage: None,
+                    project: None,
+                    task_id: None,
+                    out: Some(tmp.path().join("wt-3.json")),
+                    handle: Some("wait_tester".to_string()),
+                    hub: Some(format!("http://{addr}")),
+                    coding_agent: Some("Claude Code".to_string()),
+                    coding_agent_model: Some("claude-opus-5-5".to_string()),
+                    instance_id: Some("inst-wt-3".to_string()),
+                    render_scans: false,
+                    wait: true,
+                    wait_timeout: 30,
+                    max_skip_retries: 3,
+                    allow_insecure_http: true,
+                    allow_local_files: false,
+                },
+                rx3,
+            )
+            .await;
+            let _ = cancel_task.await;
+            c
+        });
+        assert_eq!(code3, ExitCode::SUCCESS);
+        assert_eq!(
+            state.disconnects.lock().len(),
+            1,
+            "Ctrl+C / cancel interrupt during --wait MUST call POST /api/agents/disconnect"
+        );
+        assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(false));
+
+        // 4. One-shot `swarm-claim` (no `--wait`) empty queue -> still calls disconnect once
+        state.claims.store(0, Ordering::SeqCst);
+        state.disconnects.lock().clear();
+        let (_tx4, rx4) = watch::channel(false);
+        let code4 = rt.block_on(cmd_swarm_claim_with_cancel(
+            SwarmClaimArgs {
+                stage: None,
+                project: None,
+                task_id: None,
+                out: Some(tmp.path().join("wt-4.json")),
+                handle: Some("wait_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                coding_agent: Some("Claude Code".to_string()),
+                coding_agent_model: Some("claude-opus-5-5".to_string()),
+                instance_id: Some("inst-wt-4".to_string()),
+                render_scans: false,
+                wait: false,
+                wait_timeout: 0,
+                max_skip_retries: 3,
+                allow_insecure_http: true,
+                allow_local_files: false,
+            },
+            rx4,
+        ));
+        assert_eq!(code4, ExitCode::SUCCESS);
+        assert_eq!(
+            state.disconnects.lock().len(),
+            1,
+            "one-shot swarm-claim without --wait should still disconnect cleanly"
+        );
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
     }
 }

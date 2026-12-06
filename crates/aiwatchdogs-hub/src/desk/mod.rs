@@ -209,4 +209,144 @@ impl DeskService {
         }
         fallback.to_string()
     }
+
+    pub(crate) fn assign_auto_project_codes(
+        &self,
+        auto_rows: &[(String, Value)],
+    ) -> HashMap<String, String> {
+        fn parse_p_num(code: &str) -> Option<u32> {
+            let rest = code
+                .trim()
+                .strip_prefix('P')
+                .or_else(|| code.trim().strip_prefix('p'))?;
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rest.parse::<u32>().ok().filter(|&n| n > 0)
+        }
+
+        let codes_guard = self.project_codes.read();
+        let mut used_nums: HashSet<u32> = HashSet::new();
+        let mut max_manual: u32 = CANONICAL_PROJECT_CODES.len() as u32;
+        for &(_, code) in CANONICAL_PROJECT_CODES {
+            if let Some(n) = parse_p_num(code) {
+                used_nums.insert(n);
+                max_manual = max_manual.max(n);
+            }
+        }
+        for code in codes_guard.values() {
+            if let Some(n) = parse_p_num(code) {
+                used_nums.insert(n);
+                max_manual = max_manual.max(n);
+            }
+        }
+
+        let mut out: HashMap<String, String> = HashMap::new();
+        for (slug, scope) in auto_rows {
+            let canon = self.resolve_slug(slug);
+            if let Some(code) = codes_guard.get(&canon) {
+                out.insert(slug.clone(), code.clone());
+                continue;
+            }
+            if let Some(explicit) = scope
+                .get("project_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(n) = parse_p_num(explicit) {
+                    used_nums.insert(n);
+                }
+                out.insert(slug.clone(), explicit.to_string());
+            }
+        }
+        drop(codes_guard);
+
+        let mut next_num = max_manual + 1;
+        for (slug, _) in auto_rows {
+            if out.contains_key(slug) {
+                continue;
+            }
+            while used_nums.contains(&next_num) {
+                next_num += 1;
+            }
+            out.insert(slug.clone(), format!("P{next_num}"));
+            used_nums.insert(next_num);
+            next_num += 1;
+        }
+        out
+    }
+
+    pub(crate) fn resolve_project_code_with_scope(
+        &self,
+        slug: &str,
+        scope_json: &Value,
+        auto_code: Option<&str>,
+        fallback: &str,
+    ) -> String {
+        let canon = self.resolve_slug(slug);
+        if let Some(code) = self.project_codes.read().get(&canon) {
+            return code.clone();
+        }
+        if let Some(explicit) = scope_json
+            .get("project_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return explicit.to_string();
+        }
+        if let Some(ac) = auto_code.map(str::trim).filter(|s| !s.is_empty()) {
+            return ac.to_string();
+        }
+        fallback.to_string()
+    }
+
+    pub async fn resolve_project_code_for_mission_on_read(
+        &self,
+        read: &crate::db::DbRead<'_>,
+        slug: &str,
+        listing_source: &str,
+        scope_json: &Value,
+        fallback: &str,
+    ) -> String {
+        let canon = self.resolve_slug(slug);
+        if let Some(code) = self.project_codes.read().get(&canon) {
+            return code.clone();
+        }
+        if let Some(explicit) = scope_json
+            .get("project_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return explicit.to_string();
+        }
+        if listing_source.eq_ignore_ascii_case("auto") {
+            if let Ok(rows) = read
+                .query_all(
+                    "SELECT slug, project_scope_json FROM missions \
+                     WHERE status != 'archived' AND COALESCE(listing_source, 'manual') = 'auto' \
+                     ORDER BY priority ASC, created_at ASC, slug ASC",
+                    &[],
+                )
+                .await
+            {
+                let auto_rows: Vec<(String, Value)> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let s = r.get_str("slug");
+                        let sc =
+                            loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+                        (s, sc)
+                    })
+                    .collect();
+                let assigned = self.assign_auto_project_codes(&auto_rows);
+                if let Some(code) = assigned.get(slug).or_else(|| assigned.get(&canon)) {
+                    return code.clone();
+                }
+            }
+        }
+        fallback.to_string()
+    }
 }

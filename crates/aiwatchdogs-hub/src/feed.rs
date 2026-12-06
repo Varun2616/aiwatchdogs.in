@@ -256,7 +256,7 @@ pub async fn feed_entries(
         "SELECT t.id, t.title, t.mission_slug, t.completed_at, t.claimed_by_handle, m.title AS project \
          FROM tasks t JOIN missions m ON m.id = t.mission_id \
          WHERE t.status = 'completed' AND t.task_type != 'peer_verify' AND t.completed_at IS NOT NULL \
-         AND m.is_community_project = 1 AND m.status != 'archived' \
+         AND (m.is_community_project = 1 OR COALESCE(m.listing_source, 'manual') = 'auto') AND m.status != 'archived' \
          AND {HIDDEN_RELEASE_TASK_SQL} \
          AND NOT EXISTS (\
            SELECT 1 FROM findings fq WHERE fq.task_id = t.id \
@@ -288,7 +288,7 @@ pub async fn feed_entries(
     let (where_m, params_m) = build_scope("m.slug");
     let sql_missions = format!(
         "SELECT m.slug, m.title, m.created_at, m.jurisdiction FROM missions m \
-         WHERE m.is_community_project = 1 AND m.status != 'archived'{where_m} \
+         WHERE (m.is_community_project = 1 OR COALESCE(m.listing_source, 'manual') = 'auto') AND m.status != 'archived'{where_m} \
          ORDER BY m.created_at DESC LIMIT ?"
     );
     for r in read.query_all(&sql_missions, &params_m).await? {

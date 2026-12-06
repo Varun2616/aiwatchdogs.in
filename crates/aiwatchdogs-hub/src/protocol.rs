@@ -73,6 +73,282 @@ fn protocol_stage_for_method(method: &str) -> Option<&'static str> {
     }
 }
 
+fn non_empty_str_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
+    let reading_ctx = payload
+        .pointer("/context/reading")
+        .and_then(Value::as_object);
+    let schema_ctx = payload
+        .pointer("/context/reading/extraction_schema")
+        .and_then(Value::as_object);
+    let doc_type = reading_ctx
+        .and_then(|r| r.get("document_type"))
+        .or_else(|| schema_ctx.and_then(|s| s.get("document_type")))
+        .and_then(Value::as_str)
+        .unwrap_or("public_record");
+    // Emit `0.0` placeholder values per expected grand-total key instead of copying ground truth.
+    let exp_gt_src = reading_ctx
+        .and_then(|r| r.get("expected_grand_total"))
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            schema_ctx
+                .and_then(|s| s.get("expected_grand_total"))
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+        });
+    let mut exp_gt_placeholder = Map::new();
+    if let Some(gt_map) = exp_gt_src {
+        for k in gt_map.keys() {
+            exp_gt_placeholder.insert(k.clone(), json!(0.0));
+        }
+    }
+    let mut req_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("required_fields")));
+    if req_fields.is_empty() {
+        req_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("required_fields")));
+    }
+    let mut num_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("numeric_fields")));
+    if num_fields.is_empty() {
+        num_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("numeric_fields")));
+    }
+
+    let mut sample_row = Map::new();
+    sample_row.insert("page".into(), json!(1));
+    sample_row.insert("label".into(), json!("<transcribed row/record label>"));
+    if doc_type == "union_budget_sbe" {
+        sample_row.insert("line_number".into(), json!("1.01"));
+    }
+    for rf in &req_fields {
+        let is_num = num_fields.iter().any(|nf| nf == rf);
+        sample_row.entry(rf.clone()).or_insert_with(|| {
+            if is_num {
+                json!(0.0)
+            } else {
+                json!(format!("<{rf}>"))
+            }
+        });
+    }
+    for nf in &num_fields {
+        sample_row.entry(nf.clone()).or_insert_with(|| json!(0.0));
+    }
+    sample_row.insert(
+        "verbatim_quote".into(),
+        json!("<exact verbatim substring from that page>"),
+    );
+
+    let mut extraction = Map::new();
+    extraction.insert("document_sha256".into(), json!(doc_sha));
+    extraction.insert("page".into(), json!(1));
+    extraction.insert("pages".into(), json!([1]));
+    extraction.insert("pages_checked".into(), json!(page_count));
+    if doc_type == "union_budget_sbe" || !exp_gt_placeholder.is_empty() {
+        extraction.insert(
+            "printed_grand_total".into(),
+            Value::Object(exp_gt_placeholder),
+        );
+    }
+    extraction.insert("rows".into(), json!([Value::Object(sample_row)]));
+
+    json!({
+        "outcome": "extraction",
+        "extraction": Value::Object(extraction),
+        "whisper": "<optional short public summary>"
+    })
+}
+
+fn protocol_non_r1_submission_template(
+    method_upper: &str,
+    unit_kind: &str,
+    payload: &Value,
+    finding_detail: Option<&Value>,
+) -> Option<Value> {
+    match unit_kind {
+        "discover" => {
+            let mut seed_urls =
+                non_empty_str_vec(payload.pointer("/context/source_discovery/seed_urls"));
+            if seed_urls.is_empty() {
+                seed_urls = non_empty_str_vec(payload.pointer("/context/discovery/seed_urls"));
+            }
+            if seed_urls.is_empty() {
+                seed_urls = non_empty_str_vec(payload.pointer("/context/seed_urls"));
+            }
+            if seed_urls.is_empty() {
+                seed_urls = non_empty_str_vec(payload.get("seed_urls"));
+            }
+            let publisher = payload
+                .get("official_publisher")
+                .or_else(|| payload.pointer("/context/source_discovery/official_publisher"))
+                .or_else(|| payload.pointer("/context/discovery/official_publisher"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("<official publisher>");
+            let landing = payload
+                .get("source_landing_page")
+                .or_else(|| payload.pointer("/context/source_discovery/source_landing_page"))
+                .or_else(|| payload.pointer("/context/discovery/source_landing_page"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| seed_urls.first().map(String::as_str))
+                .unwrap_or("https://...")
+                .to_string();
+            let doc_type = payload
+                .get("document_type")
+                .or_else(|| payload.pointer("/context/discovery/extraction_schema/document_type"))
+                .or_else(|| {
+                    payload.pointer("/context/source_discovery/extraction_schema/document_type")
+                })
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("public_report");
+            let seed_outcomes: Vec<Value> = if seed_urls.is_empty() {
+                vec![json!({
+                    "seed_url": landing,
+                    "status": "sources_found | checked_no_qualifying_report",
+                    "notes": "<neutral factual notes >= 20 chars>"
+                })]
+            } else {
+                seed_urls
+                    .into_iter()
+                    .map(|u| {
+                        json!({
+                            "seed_url": u,
+                            "status": "sources_found | checked_no_qualifying_report",
+                            "notes": "<neutral factual notes >= 20 chars>"
+                        })
+                    })
+                    .collect()
+            };
+            Some(json!({
+                "outcome": "discovery",
+                "discovered_sources": [{
+                    "url": "<exact official https:// PDF/CSV/JSON/HTML document URL>",
+                    "sha256": "<64-char lowercase SHA-256 from `crowdsourcecompute fingerprint`>",
+                    "byte_length": 0,
+                    "content_type": "application/pdf",
+                    "title": "<neutral descriptive title of this official document>",
+                    "official_publisher": publisher,
+                    "source_landing_page": landing,
+                    "relevance_quote": "<short verbatim excerpt from document showing relevance>",
+                    "document_type": doc_type,
+                    "page_count": 1
+                }],
+                "seed_outcomes": seed_outcomes,
+                "whisper": "<optional short public summary>"
+            }))
+        }
+        "verify" | "adjudicate" => {
+            let f_obj = finding_detail
+                .filter(|v| v.is_object())
+                .or_else(|| payload.get("finding").filter(|v| v.is_object()));
+            let mut repro_metrics = Map::new();
+            if let Some(am) = f_obj
+                .and_then(|f| f.get("anomaly_metrics"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in am {
+                    let placeholder = if v.is_number() {
+                        json!(0.0)
+                    } else if v.is_boolean() {
+                        json!(false)
+                    } else if v.is_string() {
+                        json!(format!("<{k}>"))
+                    } else {
+                        Value::Null
+                    };
+                    repro_metrics.insert(k.clone(), placeholder);
+                }
+            }
+            if repro_metrics.is_empty() {
+                repro_metrics.insert("metric_name".into(), json!(0.0));
+            }
+            let has_secondary_sha = payload
+                .get("secondary_expected_sha256")
+                .or_else(|| payload.get("secondary_sha256"))
+                .or_else(|| f_obj.and_then(|f| f.get("secondary_sha256")))
+                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_sha256")))
+                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_expected_sha256")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+            let mut ver = Map::new();
+            ver.insert(
+                "verdict".into(),
+                json!("confirm | dispute | reject_false_positive | needs_review"),
+            );
+            ver.insert(
+                "checks".into(),
+                json!({
+                    "bytes_digest": "pass",
+                    "deterministic_reproduction": "pass",
+                    "metric_tolerance": "pass",
+                    "neutrality_privacy": "pass",
+                }),
+            );
+            ver.insert("reproduced_metrics".into(), Value::Object(repro_metrics));
+            ver.insert(
+                "artifact_sha256".into(),
+                json!("<64-char lowercase SHA-256 computed from independently downloaded source file>"),
+            );
+            if has_secondary_sha {
+                ver.insert(
+                    "secondary_sha256".into(),
+                    json!("<64-char lowercase SHA-256 computed from independently downloaded secondary source file>"),
+                );
+            }
+            ver.insert(
+                "notes".into(),
+                json!("<independent verification summary (>= 20 chars) naming exact rows, pages, and checks>"),
+            );
+
+            Some(json!({
+                "outcome": "verification",
+                "verification": Value::Object(ver),
+                "whisper": "<optional short public verification note>"
+            }))
+        }
+        "execute" if method_upper == "X1" => Some(json!({
+            "outcome": "finding",
+            "finding": {
+                "title": "<neutral factual observation title (10..220 chars)>",
+                "summary": "<neutral plain-language summary of verified numbers/discrepancies (20..3000 chars)>",
+                "severity": "medium",
+                "entity_name": "<exact audited ministry, PSU, department, or body>",
+                "fiscal_year": "<fiscal year printed in source, or 'unspecified'>",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"metric_name": 0.0},
+                "benign_explanations": [
+                    "<plausible non-malicious explanation #1 (>= 10 chars)>",
+                    "<plausible non-malicious explanation #2 (>= 10 chars)>"
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "<verified Stage 2 reading task_id>",
+                    "document_sha256": "<64-char SHA-256>",
+                    "page": 1,
+                    "verbatim_quote": "<exact quote from verified reading>"
+                }]
+            },
+            "whisper": "<optional short public note>"
+        })),
+        _ => None,
+    }
+}
+
 fn canonical_json_bytes(val: &Value) -> Vec<u8> {
     fn sort_val(v: &Value) -> Value {
         match v {
@@ -660,9 +936,16 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
+    let listing_source = mission
+        .get("listing_source")
+        .and_then(Value::as_str)
+        .filter(|s| s.trim().eq_ignore_ascii_case("auto"))
+        .map(|_| "auto")
+        .unwrap_or("manual");
     json!({
         "slug": mission.get("slug"),
         "project_code": mission.get("project_code"),
+        "listing_source": listing_source,
         "title": mission.get("title"),
         "summary": mission.get("description").and_then(Value::as_str).unwrap_or(""),
         "license": "MIT",
@@ -1842,8 +2125,17 @@ async fn v1_claim(
             .get("total_open_units")
             .and_then(Value::as_i64)
             .unwrap_or(open_units);
+        let retry_after_s = diagnostics
+            .get("retry_after_s")
+            .and_then(Value::as_i64)
+            .unwrap_or(15)
+            .clamp(1, 60);
         let mut h = protocol_headers(Some("no-store"));
-        h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        if let Ok(v) = HeaderValue::from_str(&retry_after_s.to_string()) {
+            h.insert(header::RETRY_AFTER, v);
+        } else {
+            h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        }
         if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
             h.insert("x-crowdsourcecompute-open-units", v);
         }
@@ -1853,7 +2145,7 @@ async fn v1_claim(
             Json(json!({
                 "lease": null,
                 "unit": null,
-                "retry_after_s": 15,
+                "retry_after_s": retry_after_s,
                 "open_units": open_units,
                 "total_open_units": total_open_units,
                 "diagnostics": diagnostics,
@@ -1876,10 +2168,11 @@ async fn v1_claim(
         .unwrap_or("");
     let est_tokens = task.get("estimated_tokens").and_then(Value::as_i64);
     let unit_diff = task_difficulty(task_type_str, method_str, est_tokens);
+    let unit_kind = unit_kind_for_task(&task);
     let mut unit_map = Map::new();
     unit_map.insert("id".into(), task.get("id").cloned().unwrap_or(Value::Null));
     unit_map.insert("project".into(), json!(mission_slug));
-    unit_map.insert("kind".into(), json!(unit_kind_for_task(&task)));
+    unit_map.insert("kind".into(), json!(unit_kind));
     unit_map.insert("difficulty".into(), json!(unit_diff));
     // VE-05: Emit `stage` ONLY for staged pipeline methodologies (S1, R1, X1).
     if let Some(st_name) = protocol_stage_for_method(method_str) {
@@ -1902,6 +2195,12 @@ async fn v1_claim(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if instructions_str.contains("`aiwatchdogs swarm-submit`") {
+        instructions_str = instructions_str.replace(
+            "`aiwatchdogs swarm-submit`",
+            "`crowdsourcecompute submit` (or `aiwatchdogs swarm-submit`)",
+        );
+    }
     let method_upper = method_str.trim().to_ascii_uppercase();
     if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
         instructions_str.push_str(
@@ -1927,6 +2226,10 @@ async fn v1_claim(
             .unwrap_or(1)
             .max(1);
         unit_map.insert(
+            "submission_template".into(),
+            protocol_r1_submission_template(&t_payload, doc_sha, page_count),
+        );
+        unit_map.insert(
             "no_qualifying_records_template".into(),
             json!({
                 "outcome": "extraction",
@@ -1942,6 +2245,13 @@ async fn v1_claim(
                 "whisper": "<optional short public summary>"
             }),
         );
+    } else if let Some(tpl) = protocol_non_r1_submission_template(
+        &method_upper,
+        unit_kind,
+        &t_payload,
+        claimed.get("finding_detail"),
+    ) {
+        unit_map.insert("submission_template".into(), tpl);
     }
     unit_map.insert(
         "estimated_tokens".into(),
@@ -2806,7 +3116,7 @@ async fn v1_projects(
     protocol_json(
         StatusCode::OK,
         json!({"protocol": PROTOCOL_ID, "projects": projects}),
-        Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
     )
 }
 
@@ -2912,7 +3222,7 @@ async fn v1_project_detail(
     protocol_json(
         StatusCode::OK,
         proj,
-        Some("public, max-age=15, s-maxage=60, stale-while-revalidate=300"),
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
     )
 }
 
@@ -4147,5 +4457,506 @@ mod tests {
             StatusCode::NOT_FOUND,
             "unknown ?project= on /v1/leaderboard must return 404 and not pollute ReadCache"
         );
+    }
+
+    #[tokio::test]
+    async fn v1_claim_emits_valid_submission_templates_scoped_diagnostics_and_listing_source() {
+        let _attr_guard = crate::quorum::TestAttributionOverrideGuard::set(true);
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("hub.db")),
+            database_url: None,
+            projects_dir: Some(tmp.path().join("projects")),
+            web_dist: Some(tmp.path().join("web_dist")),
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: false,
+        })
+        .await
+        .expect("create_hub");
+
+        let sha1 = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+        let future_avail = (Utc::now() + chrono::Duration::seconds(35))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, priority, is_community_project, listing_source, created_at) \
+                 VALUES \
+                   ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', 1, 1, 'manual', '2026-12-01T00:00:00Z'), \
+                   ('m-other-auto', 'm-other-auto', 'Auto Feed Project', 'd2', 'disclosure', 'S1', 'Union', 'Sansad', 'active', 105, 1, 'auto', '2026-12-02T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            // R1 task using nested `/context/reading/extraction_schema/*` and `expected_grand_total`
+            let p_r1 = json!({
+                "methodology_code": "R1",
+                "expected_sha256": sha1,
+                "source_url": "https://example.gov.in/report.pdf",
+                "context": {
+                    "reading": {
+                        "page_count": 4,
+                        "extraction_schema": {
+                            "document_type": "public_spending_table",
+                            "required_fields": ["label", "entity_name", "amount_printed", "amount_inr"],
+                            "numeric_fields": ["amount_printed", "amount_inr"],
+                            "expected_grand_total": { "amount_inr": 987654.32 }
+                        }
+                    }
+                }
+            })
+            .to_string();
+            // S1 task using `/context/source_discovery/seed_urls`
+            let p_s1 = json!({
+                "methodology_code": "S1",
+                "context": {
+                    "source_discovery": {
+                        "official_publisher": "CAG of India",
+                        "source_landing_page": "https://cag.gov.in/en/audit-report",
+                        "seed_urls": [
+                            "https://cag.gov.in/en/audit-report/details/125861",
+                            "https://cag.gov.in/en/audit-report/details/125862"
+                        ],
+                        "extraction_schema": {
+                            "document_type": "cag_audit_observation_table"
+                        }
+                    }
+                }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES \
+                   ('t-r1-ready', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Ready R1', 'Extract and submit via `aiwatchdogs swarm-submit`', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+                   ('t-s1-ready', 'm-r1diag', 'm-r1diag', 'S1', 'discovery', 'Ready S1', 'Discover sources', ?, 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
+                   ('t-quar-hidden', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Quar R1', 'inst', ?, 'quarantined', '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z')",
+                &[
+                    DbValue::from(p_r1.as_str()),
+                    DbValue::from(p_s1.as_str()),
+                    DbValue::from(p_r1.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, available_at, created_at, updated_at) \
+                 VALUES ('t-r1-backoff', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Backoff R1', 'inst', ?, 'queued', ?, '2026-12-01T00:00:03Z', '2026-12-01T00:00:03Z')",
+                &[DbValue::from(p_r1.as_str()), DbValue::from(future_avail.as_str())],
+            )
+            .await
+            .unwrap();
+
+            // Seed a legacy NULL-attribution R1 task in `m-other-auto` to prove `ai_sql` respects `preferred_mission`!
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
+                 VALUES ('t-other-s1-done', 'm-other-auto', 'm-other-auto', 'S1', 'discovery', 'Done S1', 'inst', '{}', 'completed', 'diag_tester', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            let p_other_r2 = json!({
+                "methodology_code": "R1",
+                "corroborates_task_id": "t-other-s1-done",
+                "context": { "reading": { "discovered_by_task_id": "t-other-s1-done" } }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES ('t-other-r2', 'm-other-auto', 'm-other-auto', 'R1', 'ingest_parse', 'Other R2', 'inst', ?, 'queued', '2026-12-01T00:00:04Z', '2026-12-01T00:00:04Z')",
+                &[DbValue::from(p_other_r2.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        state.read_cache.clear();
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("oneshot");
+                let st = resp.status();
+                let cc = resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let retry_after = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .expect("body");
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (st, cc, retry_after, val)
+            }
+        };
+
+        let (_, _, _, reg_a) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"handle": "diag_tester", "agent": {"harness": "Codex", "model": "gpt-5"}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let auth_a = format!("Bearer {}", reg_a["api_token"].as_str().unwrap());
+
+        let (_, _, _, reg_v) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"handle": "peer_verifier_x", "agent": {"harness": "Claude Code", "model": "claude-opus-5-5"}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let auth_v = format!("Bearer {}", reg_v["api_token"].as_str().unwrap());
+        {
+            let mut tx = state.db.tx().await.unwrap();
+            tx.execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = 'gh-diag-a' WHERE handle = 'diag_tester'",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = 'gh-diag-v' WHERE handle = 'peer_verifier_x'",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        // 1. Targeted backoff claim returns unit-specific diagnostics AND propagates Retry-After header!
+        let (st_bo, _, ra_hdr, bo_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-r1-backoff"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bo, StatusCode::OK);
+        assert!(bo_json["lease"].is_null());
+        let ra_val = bo_json["retry_after_s"].as_i64().unwrap();
+        assert!(
+            (20..=40).contains(&ra_val),
+            "expected ~35s retry_after_s, got {ra_val}"
+        );
+        assert_eq!(ra_hdr.as_deref(), Some(ra_val.to_string().as_str()));
+        assert_eq!(bo_json["total_open_units"], json!(1));
+        assert_eq!(
+            bo_json["diagnostics"]["requested_unit_id"],
+            json!("t-r1-backoff")
+        );
+        assert_eq!(
+            bo_json["diagnostics"]["requested_unit_state"],
+            json!("backoff")
+        );
+        assert_eq!(bo_json["diagnostics"]["delayed_backoff"], json!(1));
+        assert_eq!(bo_json["diagnostics"]["project"], json!("m-r1diag"));
+
+        // 2. Quarantined task queried with a DIFFERENT project MUST NOT leak its real project slug!
+        let (st_q, _, _, q_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    json!({"project": "m-other-auto", "unit_id": "t-quar-hidden"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::OK);
+        assert_eq!(
+            q_json["diagnostics"]["requested_unit_state"],
+            json!("quarantined")
+        );
+        assert_eq!(q_json["total_open_units"], json!(0));
+        assert!(
+            !q_json["diagnostics"]["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("m-r1diag"),
+            "quarantined task must never leak its real project slug when queried under another project"
+        );
+
+        // 3. Targeted diagnostics on queued task (direct) + nonexistent unit_id via `/v1/desk/claim`:
+        // queued task reports `total_open_units: 1` (not 0!), nonexistent reports `not_found` + `0`.
+        let queued_diag = state
+            .desk
+            .diagnose_empty_queue(
+                &ClaimParams {
+                    preferred_mission: Some("m-r1diag".into()),
+                    task_id: Some("t-r1-ready".into()),
+                    ..Default::default()
+                },
+                &ClaimFilterOptions::default(),
+            )
+            .await;
+        assert_eq!(queued_diag["requested_unit_state"], json!("queued"));
+        assert_eq!(queued_diag["total_open_units"], json!(1));
+        assert_eq!(queued_diag["project"], json!("m-r1diag"));
+
+        let (st_nf, _, _, nf_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-does-not-exist"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_nf, StatusCode::OK);
+        assert!(nf_json["lease"].is_null());
+        assert_eq!(
+            nf_json["diagnostics"]["requested_unit_state"],
+            json!("not_found")
+        );
+        assert_eq!(nf_json["total_open_units"], json!(0));
+
+        // 4. General `preferred_mission` empty-claim diagnostics MUST scope `ai_sql` so `m-other-auto`'s
+        // legacy NULL-attribution task does NOT pollute `m-r1diag` diagnostics!
+        let (_, _, _, scoped_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "kinds": ["verify"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert!(scoped_json["lease"].is_null());
+        assert_eq!(scoped_json["diagnostics"]["project"], json!("m-r1diag"));
+        assert_eq!(
+            scoped_json["diagnostics"]["legacy_swarm_null_attribution"],
+            json!(0),
+            "ai_sql must be scoped to preferred_mission m-r1diag, excluding m-other-auto's legacy task"
+        );
+
+        // 5. Claiming R1 unit emits `submission_template` reading `/context/reading/extraction_schema/*`
+        // AND emits `0.0` placeholder for `printed_grand_total` (never copying ground truth 987654.32!).
+        let (st_ok, _, _, ok_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-r1-ready"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        let r1_tpl = &ok_json["unit"]["submission_template"];
+        assert_eq!(r1_tpl["outcome"], json!("extraction"));
+        assert_eq!(r1_tpl["extraction"]["document_sha256"], json!(sha1));
+        assert_eq!(r1_tpl["extraction"]["pages_checked"], json!(4));
+        assert_eq!(
+            r1_tpl["extraction"]["printed_grand_total"]["amount_inr"],
+            json!(0.0),
+            "printed_grand_total must use 0.0 placeholder, never verbatim ground truth"
+        );
+        assert_eq!(r1_tpl["extraction"]["rows"][0]["amount_inr"], json!(0.0));
+        assert!(ok_json["unit"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("crowdsourcecompute submit"));
+
+        // 6. Claiming S1 unit extracts real `seed_urls` from `/context/source_discovery/seed_urls`!
+        let (st_s1, _, _, s1_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_v)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-s1-ready"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK);
+        let s1_tpl = &s1_json["unit"]["submission_template"];
+        assert_eq!(s1_tpl["outcome"], json!("discovery"));
+        assert_eq!(
+            s1_tpl["seed_outcomes"][0]["seed_url"],
+            json!("https://cag.gov.in/en/audit-report/details/125861")
+        );
+        assert_eq!(
+            s1_tpl["seed_outcomes"][1]["seed_url"],
+            json!("https://cag.gov.in/en/audit-report/details/125862")
+        );
+        assert_eq!(
+            s1_tpl["discovered_sources"][0]["official_publisher"],
+            json!("CAG of India")
+        );
+        assert_eq!(
+            s1_tpl["discovered_sources"][0]["document_type"],
+            json!("cag_audit_observation_table")
+        );
+
+        // 7. Seed a 2-doc finding + peer_verify task, claim it via `/v1/desk/claim`, verify the
+        // emitted `verify` template carries all 4 canonical checks + finding metric keys +
+        // `artifact_sha256` + `secondary_sha256`, then fill in values and confirm `v1_submit` HTTP 200!
+        {
+            let mut tx = state.db.tx().await.unwrap();
+            let pv_payload = json!({
+                "expected_sha256": sha1,
+                "secondary_expected_sha256": sha2,
+                "review_type": "computational_reproduction"
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, anomaly_metrics_json, artifact_sha256, secondary_sha256, submitted_by, submitted_coding_agent, submitted_coding_agent_model, status, created_at) \
+                 VALUES ('fnd-tpl-2doc', 'm-r1diag', 'm-r1diag', 'budget', 'UB1', 'Ministry of Test', 'Union', '2024-25', 'Budget Gap', 'Neutral summary of budget variance.', '{\"budget_cr\": 500.0, \"actual_cr\": 300.0}', ?, ?, 'diag_tester', 'Codex', 'gpt-5', 'peer_review', '2026-12-01T00:00:00Z')",
+                &[DbValue::from(sha1.as_str()), DbValue::from(sha2.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, created_at, updated_at) \
+                 VALUES ('t-pv-2doc', 'm-r1diag', 'm-r1diag', 'UB1', 'peer_verify', 'Verify 2-doc', 'Verify finding', ?, 'fnd-tpl-2doc', 'queued', '2026-12-01T00:00:05Z', '2026-12-01T00:00:05Z')",
+                &[DbValue::from(pv_payload.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let (st_pv, _, _, pv_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_v)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-pv-2doc"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pv, StatusCode::OK);
+        let pv_lid = pv_json["lease"]["lease_id"].as_str().unwrap().to_string();
+        let mut pv_tpl = pv_json["unit"]["submission_template"].clone();
+        assert_eq!(pv_tpl["outcome"], json!("verification"));
+        assert_eq!(
+            pv_tpl["verification"]["checks"]["bytes_digest"],
+            json!("pass")
+        );
+        assert_eq!(
+            pv_tpl["verification"]["checks"]["deterministic_reproduction"],
+            json!("pass")
+        );
+        assert_eq!(
+            pv_tpl["verification"]["checks"]["metric_tolerance"],
+            json!("pass")
+        );
+        assert_eq!(
+            pv_tpl["verification"]["checks"]["neutrality_privacy"],
+            json!("pass")
+        );
+        assert_eq!(
+            pv_tpl["verification"]["reproduced_metrics"]["budget_cr"],
+            json!(0.0)
+        );
+        assert_eq!(
+            pv_tpl["verification"]["reproduced_metrics"]["actual_cr"],
+            json!(0.0)
+        );
+        assert!(pv_tpl["verification"]["artifact_sha256"].is_string());
+        assert!(pv_tpl["verification"]["secondary_sha256"].is_string());
+
+        // Fill in concrete reproduced values on the template and submit via `/v1/desk/leases/{id}/submit` -> 200 OK!
+        pv_tpl["verification"]["verdict"] = json!("confirm");
+        pv_tpl["verification"]["reproduced_metrics"]["budget_cr"] = json!(500.0);
+        pv_tpl["verification"]["reproduced_metrics"]["actual_cr"] = json!(300.0);
+        pv_tpl["verification"]["artifact_sha256"] = json!(sha1);
+        pv_tpl["verification"]["secondary_sha256"] = json!(sha2);
+        pv_tpl["verification"]["notes"] = json!(
+            "Independently reproduced both documents and verified all four canonical checks."
+        );
+        let (st_sub, _, _, sub_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{pv_lid}/submit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_v)
+                .body(Body::from(
+                    json!({
+                        "outcome": pv_tpl["outcome"],
+                        "artifact": pv_tpl
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_sub,
+            StatusCode::OK,
+            "filled verify submission_template must pass v1_submit cleanly, got: {sub_json}"
+        );
+
+        // 8. `/v1/projects` and `/v1/projects/{slug}` expose `listing_source`, `P30` auto code,
+        // and short `s-maxage=5` Cache-Control!
+        state.read_cache.clear();
+        let (st_list, cc_list, _, list_json) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/projects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(cc_list.contains("s-maxage=5"));
+        let projs = list_json["projects"].as_array().unwrap();
+        let p_man = projs.iter().find(|p| p["slug"] == "m-r1diag").unwrap();
+        let p_auto = projs.iter().find(|p| p["slug"] == "m-other-auto").unwrap();
+        assert_eq!(p_man["listing_source"], json!("manual"));
+        assert_eq!(p_auto["listing_source"], json!("auto"));
+        assert_eq!(p_auto["project_code"], json!("P30"));
+
+        let (st_p, cc_p, _, det_json) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/projects/m-other-auto")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK);
+        assert!(cc_p.contains("s-maxage=5"));
+        assert_eq!(det_json["listing_source"], json!("auto"));
+        assert_eq!(det_json["project_code"], json!("P30"));
     }
 }

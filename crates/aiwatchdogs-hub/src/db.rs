@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 38;
+pub const LATEST_SCHEMA_VERSION: i64 = 39;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS missions (
     project_scope_json TEXT NOT NULL DEFAULT '{}',
     enlisted_pr_url TEXT NOT NULL DEFAULT '',
     is_community_project INTEGER NOT NULL DEFAULT 0,
+    listing_source TEXT NOT NULL DEFAULT 'manual',
     planned_tasks_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
@@ -648,6 +649,11 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ),
     (
         "missions",
+        "listing_source",
+        "TEXT NOT NULL DEFAULT 'manual'",
+    ),
+    (
+        "missions",
         "planned_tasks_json",
         "TEXT NOT NULL DEFAULT '[]'",
     ),
@@ -845,21 +851,29 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if current_ver == 37 {
-                    for stmt in V38_INDEX_STMTS {
-                        tx.execute(stmt, &[]).await?;
+                if current_ver == 37 || current_ver == 38 {
+                    let now_up = utc_now_iso();
+                    if current_ver == 37 {
+                        for stmt in V38_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                        apply_v38_live_swarm_remediation_migration(&mut tx, &now_up).await?;
                     }
-                    let now_v38 = utc_now_iso();
-                    apply_v38_live_swarm_remediation_migration(&mut tx, &now_v38).await?;
+                    tx.execute(
+                        "ALTER TABLE missions ADD COLUMN IF NOT EXISTS listing_source TEXT NOT NULL DEFAULT 'manual'",
+                        &[],
+                    )
+                    .await?;
+                    apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up).await?;
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
                             DbValue::from(
-                                "v38_live_swarm_attribution_backfill_indexes_and_backoff",
+                                "v39_clear_legacy_attributed_peer_verify_author_exclusions",
                             ),
-                            DbValue::from("rust-schema-v38"),
+                            DbValue::from("rust-schema-v39"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1006,14 +1020,30 @@ impl Database {
             let now_v38 = utc_now_iso();
             apply_v38_live_swarm_remediation_migration(&mut tx, &now_v38).await?;
         }
+        // v39 idempotent migration: remove legacy pre-v37 bare-handle author exclusions
+        // (`excluded_handles_json = '["<author>"]'`) from queued `peer_verify` tasks whose target
+        // finding has full `(submitted_coding_agent, submitted_coding_agent_model)` attribution
+        // so pairwise-distinct sibling AI agents under the same contributor handle can finish
+        // 3-of-3 quorum while preserving all voided-voter exclusions and unattributed-finding guards.
+        let already_v39 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 39 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v39 {
+            let now_v39 = utc_now_iso();
+            apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_v39).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v38_live_swarm_attribution_backfill_indexes_and_backoff"),
-                DbValue::from("rust-schema-v38"),
+                DbValue::from("v39_clear_legacy_attributed_peer_verify_author_exclusions"),
+                DbValue::from("rust-schema-v39"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2200,6 +2230,122 @@ async fn apply_v38_live_swarm_remediation_migration(
     Ok(())
 }
 
+/// Schema v39 migration: strip legacy pre-v37 bare-handle finding-author entries from
+/// `tasks.excluded_handles_json` on queued `peer_verify` tasks ONLY when:
+/// 1. The target finding has valid non-empty `(submitted_coding_agent, submitted_coding_agent_model)`
+///    attribution (so unattributed findings remain strictly handle-blocked), AND
+/// 2. That bare author handle does not have a bare-handle `peer_verifications` row on the finding
+///    (preserving reconciled voided-voter exclusions and `UNIQUE(finding_id, contributor_id)` safety).
+///
+/// All other handles in `excluded_handles_json` (such as voided voters) are preserved intact.
+async fn apply_v39_legacy_peer_verify_author_exclusion_cleanup(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    let pv_rows = tx
+        .query_all(
+            "SELECT t.id, t.target_finding_id, t.excluded_handles_json, \
+             f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model \
+             FROM tasks t \
+             JOIN findings f ON f.id = t.target_finding_id \
+             WHERE t.status = 'queued' \
+               AND t.task_type = 'peer_verify' \
+               AND COALESCE(TRIM(t.excluded_handles_json), '[]') != '[]' \
+               AND COALESCE(TRIM(f.submitted_coding_agent), '') != '' \
+               AND COALESCE(TRIM(f.submitted_coding_agent_model), '') != ''",
+            &[],
+        )
+        .await?;
+    if pv_rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut finding_ids: Vec<String> = Vec::new();
+    let mut seen_fids: HashSet<String> = HashSet::new();
+    for r in &pv_rows {
+        let fid = r.get_str("target_finding_id");
+        if !fid.trim().is_empty() && seen_fids.insert(fid.clone()) {
+            finding_ids.push(fid);
+        }
+    }
+
+    let mut bare_voter_handles: HashSet<(String, String)> = HashSet::new();
+    for chunk in finding_ids.chunks(200) {
+        let ph = sql_in_placeholders(chunk.len());
+        let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+        let sql = format!(
+            "SELECT finding_id, COALESCE(contributor_id, '') AS cid, COALESCE(verifier_handle, '') AS vh \
+             FROM peer_verifications WHERE finding_id IN ({ph})"
+        );
+        for vr in tx.query_all(&sql, &params).await? {
+            let fid = vr.get_str("finding_id");
+            let cid = vr.get_str("cid").trim().to_ascii_lowercase();
+            let vh = vr.get_str("vh").trim().to_ascii_lowercase();
+            if !cid.is_empty() && !cid.contains('|') {
+                bare_voter_handles.insert((fid.clone(), cid));
+            } else if cid.is_empty() && !vh.is_empty() {
+                bare_voter_handles.insert((fid, vh));
+            }
+        }
+    }
+
+    let mut updated_count = 0usize;
+    for r in pv_rows {
+        let tid = r.get_str("id");
+        let fid = r.get_str("target_finding_id");
+        let author_h = r.get_str("submitted_by").trim().to_ascii_lowercase();
+        let sub_ca = r.get_str("submitted_coding_agent");
+        let sub_cam = r.get_str("submitted_coding_agent_model");
+        if author_h.is_empty() || validate_backfill_attr_pair(&sub_ca, &sub_cam, "").is_none() {
+            continue;
+        }
+        if bare_voter_handles.contains(&(fid, author_h.clone())) {
+            continue;
+        }
+        let raw_excl = loads_json(
+            r.get_opt_str("excluded_handles_json").as_deref(),
+            serde_json::json!([]),
+        );
+        let Some(arr) = raw_excl.as_array() else {
+            continue;
+        };
+        let mut filtered: Vec<Value> = Vec::with_capacity(arr.len());
+        let mut removed = false;
+        for entry in arr {
+            let is_bare_author = entry.as_str().is_some_and(|s| {
+                let norm = s.trim().to_ascii_lowercase();
+                !norm.contains('|') && norm == author_h
+            });
+            if is_bare_author {
+                removed = true;
+            } else {
+                filtered.push(entry.clone());
+            }
+        }
+        if !removed {
+            continue;
+        }
+        tx.execute(
+            "UPDATE tasks SET excluded_handles_json = ?, updated_at = ? \
+             WHERE id = ? AND status = 'queued' AND task_type = 'peer_verify'",
+            &[
+                DbValue::from(dumps_json(&Value::Array(filtered))),
+                DbValue::from(now),
+                DbValue::from(tid.as_str()),
+            ],
+        )
+        .await?;
+        updated_count += 1;
+    }
+    if updated_count > 0 {
+        tracing::info!(
+            updated = updated_count,
+            "v39 migration cleared legacy bare-handle author exclusions on attributed peer_verify tasks"
+        );
+    }
+    Ok(())
+}
+
 /// Extract an immediate parent task reference from a `just-released` task payload JSON.
 pub fn extract_direct_release_parent_id(payload: &Value) -> Option<String> {
     for ptr in [
@@ -2763,7 +2909,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 38);
+        assert_eq!(LATEST_SCHEMA_VERSION, 39);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3341,5 +3487,132 @@ mod tests {
 
         // 6. Idempotent re-bootstrap succeeds cleanly
         db.bootstrap_schema().await.expect("idempotent v38");
+    }
+
+    #[tokio::test]
+    async fn v38_to_v39_migration_clears_only_bare_author_exclusion_on_attributed_peer_verify() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v38.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 39;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v39', 'v39-proj', 'V39 Test', 'desc', 'scheme', 'X1', 'Union of India', 'MoSJE', '2026-12-01T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, joined_at, last_heartbeat_at)
+                   VALUES
+                     ('agt-v39-p', 'piyushbodaa', 'Piyush', 'custom', 'custom', 'Antigravity', 'Gemini 4 Neon', 'hmac:v39p', '2026-12-01T00:00:00Z', '2026-12-06T00:00:00Z'),
+                     ('agt-v39-b', 'bare_author', 'Bare', 'custom', 'custom', 'Antigravity', 'Gemini 4 Neon', 'hmac:v39b', '2026-12-01T00:00:00Z', '2026-12-06T00:00:00Z');
+
+                 -- Finding 1: fully attributed, with legacy peer_verify excluding author + another voter,
+                 -- and a composite sibling peer_verification row (must strip bare author ONLY).
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at)
+                   VALUES ('fnd-v39-attr', 'mis-v39', 'v39-proj', 'scheme', 'X1', 'Maharashtra', 'Union of India', '2023-24', 'Attributed Lead', 'sum', 'piyushbodaa', 'agt-v39-p', 'Antigravity', 'Gemini 4 Neon', 'peer_review', '2026-12-02T10:49:47Z');
+                 INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, notes, created_at)
+                   VALUES ('pv-v39-comp', 'fnd-v39-attr', 'agt-v39-p', 'piyushbodaa|grokbuild|composer', 'piyushbodaa', 'Grok Build', 'Composer', 'confirm', '{}', 'ok', '2026-12-06T06:58:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, excluded_handles_json, status, created_at, updated_at)
+                   VALUES ('tsk-pv-v39-attr', 'mis-v39', 'v39-proj', 'X1', 'peer_verify', 'PV attr', 'inst', 'fnd-v39-attr', '[\"piyushbodaa\", \"vnaeumann\"]', 'queued', '2026-12-02T10:49:47Z', '2026-12-02T10:49:47Z');
+
+                 -- Finding 2: fully attributed, with reconciled voided voter (NOT author) -> MUST preserve!
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, excluded_handles_json, status, created_at, updated_at)
+                   VALUES ('tsk-pv-v39-voided', 'mis-v39', 'v39-proj', 'X1', 'peer_verify', 'PV voided', 'inst', 'fnd-v39-attr', '[\"voided_voter\"]', 'queued', '2026-12-02T10:49:47Z', '2026-12-02T10:49:47Z');
+
+                 -- Finding 3: unattributed finding (empty model) -> MUST preserve bare author exclusion!
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at)
+                   VALUES ('fnd-v39-unattr', 'mis-v39', 'v39-proj', 'scheme', 'X1', 'Kerala', 'Union of India', '2023-24', 'Unattributed Lead', 'sum', 'piyushbodaa', 'agt-v39-p', 'Antigravity', '', 'peer_review', '2026-12-02T10:49:47Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, excluded_handles_json, status, created_at, updated_at)
+                   VALUES ('tsk-pv-v39-unattr', 'mis-v39', 'v39-proj', 'X1', 'peer_verify', 'PV unattr', 'inst', 'fnd-v39-unattr', '[\"piyushbodaa\"]', 'queued', '2026-12-02T10:49:47Z', '2026-12-02T10:49:47Z');
+
+                 -- Finding 4: attributed finding where author also has a bare-handle peer_verifications row -> MUST preserve!
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at)
+                   VALUES ('fnd-v39-bare-pv', 'mis-v39', 'v39-proj', 'scheme', 'X1', 'Tamil Nadu', 'Union of India', '2023-24', 'Bare PV Lead', 'sum', 'bare_author', 'agt-v39-b', 'Antigravity', 'Gemini 4 Neon', 'peer_review', '2026-12-02T10:49:47Z');
+                 INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, notes, created_at)
+                   VALUES ('pv-v39-bare', 'fnd-v39-bare-pv', 'agt-v39-b', 'bare_author', 'bare_author', '', '', 'dispute', '{}', 'voided bare row', '2026-12-02T11:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, excluded_handles_json, status, created_at, updated_at)
+                   VALUES ('tsk-pv-v39-bare', 'mis-v39', 'v39-proj', 'X1', 'peer_verify', 'PV bare', 'inst', 'fnd-v39-bare-pv', '[\"bare_author\"]', 'queued', '2026-12-02T10:49:47Z', '2026-12-02T10:49:47Z');",
+            )
+            .expect("seed v38 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v38 -> v39");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+
+        let read = db.read().await;
+        let attr_excl = read
+            .query_opt(
+                "SELECT excluded_handles_json FROM tasks WHERE id = 'tsk-pv-v39-attr'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("excluded_handles_json");
+        assert_eq!(
+            attr_excl, "[\"vnaeumann\"]",
+            "v39 must remove ONLY bare finding author from attributed peer_verify exclusions"
+        );
+
+        let voided_excl = read
+            .query_opt(
+                "SELECT excluded_handles_json FROM tasks WHERE id = 'tsk-pv-v39-voided'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("excluded_handles_json");
+        assert_eq!(
+            voided_excl, "[\"voided_voter\"]",
+            "v39 must preserve non-author voided-voter exclusions"
+        );
+
+        let unattr_excl = read
+            .query_opt(
+                "SELECT excluded_handles_json FROM tasks WHERE id = 'tsk-pv-v39-unattr'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("excluded_handles_json");
+        assert_eq!(
+            unattr_excl, "[\"piyushbodaa\"]",
+            "v39 must preserve bare author exclusion when finding lacks full attribution"
+        );
+
+        let bare_excl = read
+            .query_opt(
+                "SELECT excluded_handles_json FROM tasks WHERE id = 'tsk-pv-v39-bare'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("excluded_handles_json");
+        assert_eq!(
+            bare_excl, "[\"bare_author\"]",
+            "v39 must preserve bare handle exclusion when a bare peer_verifications row exists"
+        );
+
+        let ls = read
+            .query_opt(
+                "SELECT listing_source FROM missions WHERE id = 'mis-v39'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("listing_source");
+        assert_eq!(
+            ls, "manual",
+            "v39 must ensure missions.listing_source defaults to 'manual'"
+        );
     }
 }

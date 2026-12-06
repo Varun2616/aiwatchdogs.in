@@ -13062,3 +13062,611 @@ async fn live_swarm_remediation_waiting_poll_heartbeat_and_sql_parity() {
     assert!(crate::db::translate_sql_for_postgres(TASK_NOT_QUARANTINED_SQL).is_some());
     assert!(crate::db::translate_sql_for_postgres(HIDDEN_RELEASE_TASK_SQL).is_some());
 }
+
+#[tokio::test]
+async fn r2_with_legacy_pre_ip_partial_harness_s1_unblocks_verified_peers_and_keeps_diagnostics_disjoint(
+) {
+    let _attr_guard = crate::quorum::TestAttributionOverrideGuard::set(true);
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "sewer-r2-regression",
+        "S1",
+        vec![sample_task(
+            "sw-s1-seed",
+            "S1 Seed",
+            10000,
+            json!({
+                "context": {
+                    "discovery": {
+                        "audit_question": "Locate official sewer death compensation replies on sansad.in.",
+                        "seed_urls": ["https://sansad.in/ls/questions/questions-and-answers"],
+                        "allowed_domains": ["sansad.in"]
+                    }
+                }
+            }),
+        )],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    // Register verified owner `piyushbodaa`, external verified `so309dnskn` (Claude Code),
+    // and unverified `cursor_ext` (Cursor / Composer).
+    let tok_p = register_test_agent(
+        &desk,
+        "piyushbodaa",
+        "Antigravity",
+        "Gemini 4 Neon",
+        "10.95.0.1",
+    )
+    .await;
+    let tok_ext_claude = register_test_agent(
+        &desk,
+        "so309dnskn",
+        "Claude Code",
+        "claude-sonnet-5-5",
+        "10.95.0.2",
+    )
+    .await;
+    let tok_cursor_unver =
+        register_test_agent(&desk, "cursor_ext", "Cursor", "Composer", "10.95.0.3").await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = 'gh-piyush' WHERE handle = 'piyushbodaa'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = 'gh-so309' WHERE handle = 'so309dnskn'",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Seed pre-Nov-28 dormant `cynathor` (Claude Code, empty model, github_verified=0, empty registered_ip_hash)
+        // AND pre-Nov-28 completely unattributed `rahz_legacy` (empty harness, empty model, github_verified=0, empty IP hash)
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+             VALUES \
+               ('agt-cynathor', 'cynathor', 'cynathor', 'rule-engine', 'deterministic-python-v1', 'Claude Code', '', 'hmac:cyn', 0, '', '', '2026-11-27T09:45:49Z', '2026-12-04T23:58:44Z'), \
+               ('agt-rahz', 'rahz_legacy', 'rahz_legacy', 'rule-engine', 'deterministic-python-v1', '', '', 'hmac:rahz', 0, '', '', '2026-11-27T19:42:29Z', '2026-11-27T20:07:32Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let mid = tx
+            .query_opt(
+                "SELECT id FROM missions WHERE slug = 'sewer-r2-regression'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        let pid = tx
+            .query_opt("SELECT id FROM agents WHERE handle = 'piyushbodaa'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        // Retire seed task
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE status = 'queued'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        // 1. S1 completed by `cynathor` (Claude Code / "", pre-IP-hash)
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, created_at, updated_at) \
+             VALUES ('prj-swdm-s1-ls-2021', ?, 'sewer-r2-regression', 'S1', 'anomaly_scan', 'S1 2021', 'inst', '{}', 'completed', 'agt-cynathor', 'cynathor', '2026-11-30T07:22:58Z', '2026-12-02T04:17:07Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+
+        // 2. R1 Pass 1 completed by `piyushbodaa` (Claude Code / Claude Fable 5.2) with no_qualifying_records=true
+        let r1_payload = json!({
+            "retrieval_url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/177/AS126.pdf?source=lsapps",
+            "expected_sha256": TEST_SHA,
+            "discovered_by_task_id": "prj-swdm-s1-ls-2021",
+            "context": {
+                "reading": {
+                    "dual_reading": true,
+                    "discovered_by_task_id": "prj-swdm-s1-ls-2021",
+                    "min_rows": 1
+                }
+            }
+        });
+        let r1_output = json!({
+            "extraction": {
+                "document_sha256": TEST_SHA,
+                "no_qualifying_records": true,
+                "rows": [],
+                "pages_checked": [1, 2, 3],
+                "evidence_page": 1,
+                "evidence_quote": "State-wise identified number of Manual Scavengers",
+                "no_qualifying_reason": "The PDF reports OTCA manual scavenging survey counts only and contains no sewer-death rows."
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, output_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
+             VALUES ('tsk-sw-r1-cyn-1', ?, 'sewer-r2-regression', 'R1', 'anomaly_scan', 'LS Q126', 'inst', ?, ?, 'completed', ?, 'piyushbodaa', 'Claude Code', 'Claude Fable 5.2', '2026-12-02T04:17:07Z', '2026-12-05T13:45:05Z')",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(dumps_json(&r1_payload)),
+                DbValue::from(dumps_json(&r1_output)),
+                DbValue::from(pid.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // 3. Spawned `-r2` queued with attempt_count = 0
+        let r2_payload = json!({
+            "hub_spawned": true,
+            "corroborates_task_id": "tsk-sw-r1-cyn-1",
+            "retrieval_url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/177/AS126.pdf?source=lsapps",
+            "expected_sha256": TEST_SHA,
+            "discovered_by_task_id": "prj-swdm-s1-ls-2021",
+            "context": {
+                "reading": {
+                    "dual_reading": true,
+                    "slot": 2,
+                    "second_model_for_task_id": "tsk-sw-r1-cyn-1",
+                    "discovered_by_task_id": "prj-swdm-s1-ls-2021",
+                    "min_rows": 1
+                }
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, attempt_count, created_at, updated_at) \
+             VALUES ('tsk-sw-r1-cyn-1-r2', ?, 'sewer-r2-regression', 'R1', 'ingest_parse', 'Second reading LS Q126', 'inst', ?, 'queued', 0, '2026-12-05T13:45:05Z', '2026-12-05T13:45:05Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(dumps_json(&r2_payload))],
+        )
+        .await
+        .unwrap();
+
+        // 4. Completely unattributed pre-IP S1 (`rahz_legacy`, "" / "", no IP hash) + R2 -> MUST stay blocked!
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, created_at, updated_at) \
+             VALUES ('prj-swdm-s1-rahz', ?, 'sewer-r2-regression', 'S1', 'anomaly_scan', 'S1 Rahz', 'inst', '{}', 'completed', 'agt-rahz', 'rahz_legacy', '2026-11-27T19:45:00Z', '2026-11-27T19:50:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        let rahz_r2_payload = json!({
+            "hub_spawned": true,
+            "corroborates_task_id": "tsk-sw-r1-cyn-1",
+            "discovered_by_task_id": "prj-swdm-s1-rahz",
+            "context": {
+                "reading": {
+                    "dual_reading": true,
+                    "slot": 2,
+                    "second_model_for_task_id": "tsk-sw-r1-cyn-1",
+                    "discovered_by_task_id": "prj-swdm-s1-rahz",
+                    "min_rows": 1
+                }
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, attempt_count, created_at, updated_at) \
+             VALUES ('tsk-sw-r1-rahz-r2', ?, 'sewer-r2-regression', 'R1', 'ingest_parse', 'Rahz R2', 'inst', ?, 'queued', 0, '2026-12-05T13:45:05Z', '2026-12-05T13:45:05Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(dumps_json(&rahz_r2_payload))],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // (a) External Claude Code (`so309dnskn`) MUST be blocked on `tsk-sw-r1-cyn-1-r2` (same harness!)
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_ext_claude.clone()),
+            mode: Some("investigate".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("claude-sonnet-5-5".into()),
+            instance_id: Some("inst-so309".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "Claude Code must stay blocked on both tasks"
+    );
+
+    // (b) Unverified `cursor_ext` (`Cursor / Composer`) MUST be blocked (cannot bypass missing-IP guard unverified)
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_cursor_unver.clone()),
+            mode: Some("investigate".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Cursor".into()),
+            coding_agent_model: Some("Composer".into()),
+            instance_id: Some("inst-cursor".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "unverified candidate must stay blocked against pre-IP unverified S1"
+    );
+
+    // (c) `piyushbodaa` (`Claude Code / Claude Opus 5.5`) MUST be blocked (same harness as R1-1 & S1)
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_p.clone()),
+            mode: Some("investigate".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("Claude Opus 5.5".into()),
+            instance_id: Some("inst-piyush-claude".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "same harness Claude Code under piyushbodaa must stay blocked"
+    );
+
+    // (d) `piyushbodaa` (`Antigravity / Gemini 4 Neon`, GitHub-verified) MUST claim `tsk-sw-r1-cyn-1-r2`
+    //     and settle it cleanly with `no_qualifying_records: true`!
+    let claimed_r2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_p.clone()),
+            mode: Some("investigate".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("Gemini 4 Neon".into()),
+            instance_id: Some("inst-piyush-agy".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("GitHub-verified Antigravity/Gemini 4 Neon must claim cynathor-S1 -r2 task");
+    assert_eq!(claimed_r2["task"]["id"], json!("tsk-sw-r1-cyn-1-r2"));
+
+    let sub_r2 = desk
+        .submit_task(
+            &json!({
+                "lease_id": claimed_r2["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": {
+                    "document_sha256": TEST_SHA,
+                    "no_qualifying_records": true,
+                    "rows": [],
+                    "pages_checked": 3,
+                    "evidence_page": 1,
+                    "evidence_quote": "State-wise identified number of Manual Scavengers",
+                    "no_qualifying_reason": "Independently confirmed this scan lists OTCA counts only with zero sewer-death entries."
+                }
+            }),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .expect("submitting agreeing no_qualifying_records -r2 must succeed");
+    assert_eq!(sub_r2["status"], json!("completed"));
+    assert_eq!(sub_r2["reading_disagreement"], json!(false));
+
+    // (e) Completely unattributed pre-IP `tsk-sw-r1-rahz-r2` MUST remain blocked for Antigravity too,
+    //     and diagnostics MUST classify it in `legacy_swarm_null_attribution` (not awaiting_independent_peer)!
+    let agy_params = ClaimParams {
+        token: Some(tok_p.clone()),
+        mode: Some("auto".into()),
+        document_reading: true,
+        swarm_tasks: true,
+        coding_agent: Some("Antigravity".into()),
+        coding_agent_model: Some("Gemini 4 Neon".into()),
+        instance_id: Some("inst-piyush-agy".into()),
+        ..Default::default()
+    };
+    assert!(
+        desk.claim_next_task(agy_params.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "completely unattributed pre-IP S1 task must stay fail-closed"
+    );
+    let diag = desk
+        .diagnose_empty_queue_with_ai_open(&agy_params, &ClaimFilterOptions::default(), Some(0))
+        .await;
+    assert_eq!(
+        diag["legacy_swarm_null_attribution"],
+        json!(1),
+        "completely unattributed pre-IP S1 must be counted in legacy_swarm_null_attribution: {diag}"
+    );
+    assert_eq!(
+        diag["awaiting_independent_peer"],
+        json!(0),
+        "must not misclassify completely unattributed pre-IP deadlock as awaiting_independent_peer: {diag}"
+    );
+}
+
+#[tokio::test]
+async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_source_and_run_full_pipeline(
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+
+    // 1. Seed a manual canonical project (`just-released` -> P28, priority 1) via catalog sync.
+    write_manifest(
+        &pdir,
+        "just-released",
+        "S1",
+        vec![sample_task(
+            "jr-s1-seed",
+            "Just Released Seed",
+            10000,
+            json!({
+                "context": {
+                    "discovery": {
+                        "audit_question": "Check latest CAG audit reports.",
+                        "seed_urls": ["https://cag.gov.in/en/audit-report"],
+                        "allowed_domains": ["cag.gov.in"]
+                    }
+                }
+            }),
+        )],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync 1");
+
+    // 2. Insert two auto-listed feed missions (`listing_source = 'auto'`, priority >= 100)
+    // plus an S1 root task on the first auto mission.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO missions (\
+                id, slug, title, description, pillar, methodology_code, jurisdiction, \
+                ministry_or_authority, status, priority, is_community_project, listing_source, created_at\
+             ) VALUES \
+               ('project-auto-cci', 'cci-orders-auto', 'CCI Orders Live Feed', 'Auto-listed CCI orders', 'competition', 'S1', 'Union of India', 'CCI', 'active', 101, 1, 'auto', '2026-12-06T00:00:01Z'), \
+               ('project-auto-tn', 'tn-gos-auto', 'Tamil Nadu GOs Live Feed', 'Auto-listed TN GOs', 'finance', 'S1', 'Tamil Nadu', 'Govt of TN', 'active', 102, 1, 'auto', '2026-12-06T00:00:02Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let s1_payload = json!({
+            "official_publisher": "Competition Commission of India",
+            "source_landing_page": "https://www.cci.gov.in/antitrust/orders/list",
+            "context": {
+                "source_discovery": {
+                    "audit_question": "Extract penalties and directives from CCI orders.",
+                    "seed_urls": ["https://www.cci.gov.in/antitrust/orders/list"],
+                    "allowed_domains": ["cci.gov.in"],
+                    "max_sources": 2,
+                    "extraction_schema": {
+                        "document_type": "cci_order_penalties",
+                        "required_fields": ["label", "entity_name", "amount_inr"],
+                        "numeric_fields": ["amount_inr"]
+                    }
+                }
+            }
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-auto-cci-s1', 'project-auto-cci', 'cci-orders-auto', 'S1', 'discovery', 'CCI Order #1', 'Discover order PDF', ?, 'queued', '2026-12-06T00:00:03Z', '2026-12-06T00:00:03Z')",
+            &[DbValue::from(s1_payload.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 3. Re-running catalog sync (even with a changed manual manifest AND a colliding slug attempt)
+    // MUST NEVER overwrite, hide, or archive `listing_source = 'auto'` missions!
+    write_manifest(
+        &pdir,
+        "cci-orders-auto",
+        "M5",
+        vec![sample_task("collide-t1", "Collision", 1000, json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync 2");
+    std::fs::remove_file(pdir.join("cci-orders-auto.json")).unwrap();
+    desk.sync_projects_from_dir(&pdir).await.expect("sync 3");
+
+    // 4. Verify `/api/missions`, `/api/missions/{slug}`, `/api/head`, and `/projects/{slug}.md`:
+    // - `just-released` keeps P28 & `listing_source == "manual"` first in priority order.
+    // - Auto-listed missions survive active, preserve their auto title, expose `listing_source == "auto"`,
+    //   and deterministically receive `P30` and `P31`!
+    let list = desk.list_missions().await.expect("list_missions");
+    let missions = list["missions"].as_array().unwrap();
+    assert_eq!(missions.len(), 3);
+    assert_eq!(missions[0]["slug"], json!("just-released"));
+    assert_eq!(missions[0]["project_code"], json!("P28"));
+    assert_eq!(missions[0]["listing_source"], json!("manual"));
+
+    assert_eq!(missions[1]["slug"], json!("cci-orders-auto"));
+    assert_eq!(missions[1]["title"], json!("CCI Orders Live Feed"));
+    assert_eq!(missions[1]["status"], json!("active"));
+    assert_eq!(missions[1]["listing_source"], json!("auto"));
+    assert_eq!(missions[1]["project_code"], json!("P30"));
+
+    assert_eq!(missions[2]["slug"], json!("tn-gos-auto"));
+    assert_eq!(missions[2]["status"], json!("active"));
+    assert_eq!(missions[2]["listing_source"], json!("auto"));
+    assert_eq!(missions[2]["project_code"], json!("P31"));
+
+    let detail = desk
+        .get_mission_detail("cci-orders-auto", Some(10), 0, Some(20), 0)
+        .await
+        .expect("detail");
+    assert_eq!(detail["listing_source"], json!("auto"));
+    assert_eq!(detail["project_code"], json!("P30"));
+
+    let head = desk.get_head().await.expect("head");
+    let head_cci = head["missions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "cci-orders-auto")
+        .expect("auto mission in /api/head");
+    assert_eq!(head_cci["listing_source"], json!("auto"));
+    assert_eq!(head_cci["project_code"], json!("P30"));
+
+    let md = crate::agent_access::render_project_detail_md(
+        &desk,
+        "https://aiwatchdogs.in",
+        "cci-orders-auto",
+    )
+    .await
+    .expect("project detail md");
+    assert!(
+        md.contains("# CCI Orders Live Feed (`P30` · `S1`)"),
+        "auto-listed markdown page must render P30 identically to manual projects, got:\n{md}"
+    );
+
+    // 5. Verify auto-listed S1 -> R1 -> R2 pipeline parity with `just-released`:
+    // S1 submission propagates `source_release_task_id = 'tsk-auto-cci-s1'` to spawned R1,
+    // and completing R1 spawns a second independent `-r2` reading!
+    let tok_s1 = register_test_agent(&desk, "auto_scout", "Codex", "gpt-5", "10.99.0.1").await;
+    let tok_r1 = register_test_agent(
+        &desk,
+        "auto_reader",
+        "Claude Code",
+        "claude-opus-5-5",
+        "10.99.0.2",
+    )
+    .await;
+    let claimed_s1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_s1.clone()),
+            mode: Some("auto".into()),
+            swarm_tasks: true,
+            preferred_mission: Some("cci-orders-auto".into()),
+            task_id: Some("tsk-auto-cci-s1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim auto S1");
+    let s1_lid = claimed_s1["lease_id"].as_str().unwrap().to_string();
+    let sub_s1 = desk
+        .submit_task(
+            &json!({
+                "lease_id": s1_lid,
+                "outcome": "source_discovery",
+                "discovery": {
+                    "discovered_sources": [{
+                        "url": "https://www.cci.gov.in/antitrust/orders/details/101/0.pdf",
+                        "sha256": TEST_SHA,
+                        "byte_length": 4096,
+                        "content_type": "application/pdf",
+                        "title": "CCI Final Order Case 101",
+                        "official_publisher": "Competition Commission of India",
+                        "source_landing_page": "https://www.cci.gov.in/antitrust/orders/list",
+                        "relevance_quote": "Penalty of Rs 50 crore imposed under Section 27",
+                        "document_type": "cci_order_penalties",
+                        "page_count": 5
+                    }],
+                    "seed_outcomes": [{
+                        "seed_url": "https://www.cci.gov.in/antitrust/orders/list",
+                        "status": "sources_found",
+                        "notes": "Located one qualifying CCI antitrust order PDF with printed penalty amounts."
+                    }]
+                }
+            }),
+            Some(&tok_s1),
+            None,
+        )
+        .await
+        .expect("submit auto S1");
+    let spawned_r1_ids = sub_s1["spawned_reading_task_ids"]
+        .as_array()
+        .expect("S1 must spawn paired R1 tasks");
+    assert!(!spawned_r1_ids.is_empty());
+    let spawned_r1 = spawned_r1_ids[0].as_str().unwrap().to_string();
+
+    {
+        let read = desk.db.read().await;
+        let rel_src = read
+            .query_opt(
+                "SELECT source_release_task_id FROM tasks WHERE id = ?",
+                &[DbValue::from(spawned_r1.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_opt_str("source_release_task_id");
+        assert_eq!(
+            rel_src.as_deref(),
+            Some("tsk-auto-cci-s1"),
+            "auto-listed mission S1 must propagate source_release_task_id to child R1 identically to just-released"
+        );
+    }
+
+    // Also verify a standalone R1 task on an auto-listed mission (without explicit dual_reading)
+    // spawns a second independent `-r2` reading identically to `just-released`!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let standalone_r1_payload = json!({
+            "expected_sha256": TEST_SHA,
+            "source_url": "https://www.cci.gov.in/antitrust/orders/details/202/0.pdf",
+            "context": {
+                "reading": {
+                    "page_count": 5,
+                    "document_type": "cci_order_penalties",
+                    "required_fields": ["label", "entity_name", "amount_inr"],
+                    "numeric_fields": ["amount_inr"]
+                }
+            }
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-auto-cci-direct-r1', 'project-auto-cci', 'cci-orders-auto', 'R1', 'ingest_parse', 'Direct R1', 'Extract order', ?, 'queued', '2026-12-06T00:00:05Z', '2026-12-06T00:00:05Z')",
+            &[DbValue::from(standalone_r1_payload.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let claimed_r1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_r1.clone()),
+            mode: Some("auto".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            preferred_mission: Some("cci-orders-auto".into()),
+            task_id: Some("tsk-auto-cci-direct-r1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim auto R1");
+    let r1_lid = claimed_r1["lease_id"].as_str().unwrap().to_string();
+    let sub_r1 = desk
+        .submit_task(
+            &json!({
+                "lease_id": r1_lid,
+                "outcome": "reading_extraction",
+                "extraction": {
+                    "document_sha256": TEST_SHA,
+                    "no_qualifying_records": true,
+                    "rows": [],
+                    "pages_checked": 5,
+                    "evidence_page": 1,
+                    "evidence_quote": "Case closed under Section 26(2) without penalty",
+                    "no_qualifying_reason": "Order closes proceedings under Section 26(2) with zero monetary penalties imposed."
+                }
+            }),
+            Some(&tok_r1),
+            None,
+        )
+        .await
+        .expect("submit auto R1");
+    assert_eq!(
+        sub_r1["spawned_second_reading_task_id"],
+        json!("tsk-auto-cci-direct-r1-r2"),
+        "auto-listed mission standalone R1 must spawn dual-model -r2 task identically to just-released: {sub_r1}"
+    );
+}

@@ -2379,12 +2379,23 @@ impl DeskService {
         })
     }
 
-    fn serialize_mission_summary_row(&self, r: &DbRow) -> Value {
+    fn serialize_mission_summary_row(&self, r: &DbRow, auto_project_code: Option<&str>) -> Value {
         let slug = r.get_str("slug");
         let method = r.get_str("methodology_code");
         let pillar = r.get_str("pillar");
         let authority = r.get_str("ministry_or_authority");
-        let pcode = self.resolve_project_code(&slug, &method);
+        let raw_scope = loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+        let listing_source = if r
+            .get_opt_str("listing_source")
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+        {
+            "auto"
+        } else {
+            "manual"
+        };
+        let pcode =
+            self.resolve_project_code_with_scope(&slug, &raw_scope, auto_project_code, &method);
         let total = r.get_i64("active_total_tasks").max(0) as usize;
         let done = r.get_i64("done_tasks").max(0) as usize;
         let queued = r.get_i64("queued_tasks").max(0) as usize;
@@ -2407,7 +2418,6 @@ impl DeskService {
         let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
         let raw_sources = loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
         let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
-        let raw_scope = loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
         let cleared_count = r.get_i64("cleared_count");
         let cleared_findings_count = r.get_i64("cleared_findings_count");
         let unevaluable_count = r.get_i64("unevaluable_count");
@@ -2415,6 +2425,7 @@ impl DeskService {
             "id": r.get_str("id"),
             "slug": slug,
             "project_code": pcode,
+            "listing_source": listing_source,
             "title": r.get_str("title"),
             "description": r.get_str("description"),
             "pillar": pillar,
@@ -2520,13 +2531,36 @@ impl DeskService {
     ) -> Result<Vec<Value>, HubError> {
         // HD-17: Apply TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL consistently with detail/tasks views.
         let sql = format!(
-            "{} ORDER BY m.priority ASC, m.created_at ASC",
+            "{} ORDER BY m.priority ASC, m.created_at ASC, m.slug ASC",
             Self::mission_summary_select_sql("m.status != 'archived'")
         );
         let rows = read.query_all(&sql, &[]).await?;
+        let auto_rows: Vec<(String, Value)> = rows
+            .iter()
+            .filter(|r| {
+                r.get_opt_str("listing_source")
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+            })
+            .map(|r| {
+                (
+                    r.get_str("slug"),
+                    loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({})),
+                )
+            })
+            .collect();
+        let auto_codes = if auto_rows.is_empty() {
+            HashMap::new()
+        } else {
+            self.assign_auto_project_codes(&auto_rows)
+        };
         Ok(rows
             .iter()
-            .map(|r| self.serialize_mission_summary_row(r))
+            .map(|r| {
+                let slug = r.get_str("slug");
+                let ac = auto_codes.get(&slug).map(String::as_str);
+                self.serialize_mission_summary_row(r, ac)
+            })
             .collect())
     }
 
@@ -2563,7 +2597,29 @@ impl DeskService {
             .query_opt(&single_sql, &[DbValue::from(canon.as_str())])
             .await?
             .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        let mission = self.serialize_mission_summary_row(&mission_row);
+        let row_ls = mission_row
+            .get_opt_str("listing_source")
+            .unwrap_or_else(|| "manual".to_string());
+        let row_scope = loads_json(
+            mission_row.get_opt_str("project_scope_json").as_deref(),
+            json!({}),
+        );
+        let resolved_auto_code = if row_ls.trim().eq_ignore_ascii_case("auto") {
+            Some(
+                self.resolve_project_code_for_mission_on_read(
+                    &read,
+                    &mission_row.get_str("slug"),
+                    &row_ls,
+                    &row_scope,
+                    &mission_row.get_str("methodology_code"),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let mission =
+            self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
         let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
         // D-8: Filter out quarantined findings and tasks bound to quarantined findings.
         let f_total = read
