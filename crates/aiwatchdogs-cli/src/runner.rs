@@ -8081,8 +8081,8 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.5.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.5.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.6.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.6.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
