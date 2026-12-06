@@ -1465,6 +1465,8 @@ export interface ProjectVisualSummary {
   innocent_but_locked_up?: VisualInnocentButLockedUp;
 }
 
+export type ProjectListingSource = 'manual' | 'auto';
+
 export interface MissionItem {
   id?: string | number;
   slug: string;
@@ -1479,6 +1481,8 @@ export interface MissionItem {
   is_demo_sample?: boolean;
   status: string;
   priority?: number;
+  /** Whether the project was manually listed or auto-enlisted from a live government feed (omitted defaults to 'manual'). */
+  listing_source?: ProjectListingSource;
   total_tasks: number;
   completed_tasks: number;
   claimed_tasks?: number;

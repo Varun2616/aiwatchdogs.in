@@ -28,6 +28,7 @@ import {
   copyToClipboard,
   formatSeconds,
   formatTokens,
+  isAutoListedMission,
   nextProjectCode,
   pillarLabel,
   projectCodeFor,
@@ -138,6 +139,36 @@ function webMcpFieldAttrs(toolparamdescription: string): Record<string, string> 
   return { toolparamdescription };
 }
 
+export type ListingSourceFilter = 'all' | 'manual' | 'auto';
+
+const SOURCE_FILTER_OPTIONS: ReadonlyArray<{
+  id: ListingSourceFilter;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: 'all',
+    label: 'All',
+    title: 'Show all audit projects',
+  },
+  {
+    id: 'manual',
+    label: 'Manually listed',
+    title: 'Show manually curated and community-submitted projects',
+  },
+  {
+    id: 'auto',
+    label: 'Auto-listed',
+    title: 'Show projects auto-enlisted from live Union and State government feeds',
+  },
+];
+
+export function parseListingSourceParam(search: string): ListingSourceFilter {
+  const raw = (new URLSearchParams(search).get('source') || '').trim().toLowerCase();
+  if (raw === 'manual' || raw === 'auto') return raw;
+  return 'all';
+}
+
 interface MissionsPageProps {
   slug?: string;
   onSelectFinding: (id: string | number) => void;
@@ -145,12 +176,15 @@ interface MissionsPageProps {
 }
 
 export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPageProps) {
-  const { navigate } = useRouter();
+  const { pathname, search, hash, navigate } = useRouter();
   const toast = useToast();
 
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
   const [resolvedForSlug, setResolvedForSlug] = useState<string | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<ListingSourceFilter>(() =>
+    parseListingSourceParam(search),
+  );
   const [pillarFilter, setPillarFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -161,8 +195,40 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   const [showAllFindings, setShowAllFindings] = useState(false);
   const [taskFilterRequest, setTaskFilterRequest] = useState<TaskFilterRequest | null>(null);
 
+  const prevSearchRef = useRef(search);
   const projectCopyTimerRef = useRef<number | null>(null);
   const taskCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (slug) return;
+    if (search !== prevSearchRef.current) {
+      prevSearchRef.current = search;
+      setSourceFilter(parseListingSourceParam(search));
+    }
+  }, [slug, search]);
+
+  const handleSelectSource = useCallback(
+    (nextSource: ListingSourceFilter) => {
+      setSourceFilter(nextSource);
+      if (slug) return;
+      const sp = new URLSearchParams(search);
+      if (nextSource === 'all') {
+        sp.delete('source');
+      } else {
+        sp.set('source', nextSource);
+      }
+      const nextQs = sp.toString();
+      const nextSearch = nextQs ? `?${nextQs}` : '';
+      if (nextSearch !== search) {
+        prevSearchRef.current = nextSearch;
+        navigate(`${pathname}${nextSearch}${hash || ''}`, {
+          replace: true,
+          preserveScroll: true,
+        });
+      }
+    },
+    [slug, search, pathname, hash, navigate],
+  );
 
   useEffect(() => {
     return () => {
@@ -906,17 +972,35 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   // PROJECTS INDEX VIEW (/projects)
   // =========================================================================
   const orderedMissions = sortProjectsDescending(missions);
-  const { active: activeMissions, proposals: proposalMissions } = splitActiveAndProposalProjects(orderedMissions);
+  const autoMissions = orderedMissions.filter(isAutoListedMission);
+  const manualMissions = orderedMissions.filter((m) => !isAutoListedMission(m));
+  const sourceCounts: Record<ListingSourceFilter, number> = {
+    all: orderedMissions.length,
+    manual: manualMissions.length,
+    auto: autoMissions.length,
+  };
+  const showSourceCounts = (!loading && !error) || orderedMissions.length > 0;
+  const sourceFilteredMissions =
+    sourceFilter === 'all'
+      ? orderedMissions
+      : sourceFilter === 'auto'
+        ? autoMissions
+        : manualMissions;
+  const { active: activeMissions, proposals: proposalMissions } =
+    splitActiveAndProposalProjects(sourceFilteredMissions);
   const nextCode = nextProjectCode(orderedMissions);
-  const pillars = ['all', ...Array.from(new Set(orderedMissions.map((m) => m.pillar)))];
+  const pillars = ['all', ...Array.from(new Set(sourceFilteredMissions.map((m) => m.pillar)))];
+  const effectivePillarFilter = pillars.includes(pillarFilter) ? pillarFilter : 'all';
   const visible =
-    pillarFilter === 'all'
+    effectivePillarFilter === 'all'
       ? activeMissions
-      : activeMissions.filter((m) => m.pillar === pillarFilter);
+      : activeMissions.filter((m) => m.pillar === effectivePillarFilter);
   const visibleProposals =
-    pillarFilter === 'all'
+    effectivePillarFilter === 'all'
       ? proposalMissions
-      : proposalMissions.filter((m) => m.pillar === pillarFilter);
+      : proposalMissions.filter((m) => m.pillar === effectivePillarFilter);
+  const showAutoEmptyState =
+    !loading && !error && sourceFilter === 'auto' && visible.length === 0 && visibleProposals.length === 0;
 
   return (
     <div>
@@ -946,13 +1030,74 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           </div>
         </div>
 
+        <div className="project-source-controls">
+          <div
+            className="segmented project-source-toggle"
+            role="tablist"
+            aria-label="Filter projects by listing source"
+          >
+            {SOURCE_FILTER_OPTIONS.map((opt, tabIdx) => {
+              const isSelected = sourceFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  id={`projects-source-tab-${opt.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls="projects-index-tabpanel"
+                  tabIndex={isSelected ? 0 : -1}
+                  title={opt.title}
+                  className={`segmented-btn${isSelected ? ' active' : ''}`}
+                  onClick={() => handleSelectSource(opt.id)}
+                  onKeyDown={(e) => {
+                    let nextIdx: number | null = null;
+                    if (e.key === 'ArrowRight') {
+                      nextIdx = (tabIdx + 1) % SOURCE_FILTER_OPTIONS.length;
+                    } else if (e.key === 'ArrowLeft') {
+                      nextIdx =
+                        (tabIdx - 1 + SOURCE_FILTER_OPTIONS.length) %
+                        SOURCE_FILTER_OPTIONS.length;
+                    } else if (e.key === 'Home') {
+                      nextIdx = 0;
+                    } else if (e.key === 'End') {
+                      nextIdx = SOURCE_FILTER_OPTIONS.length - 1;
+                    }
+                    if (nextIdx === null) return;
+                    e.preventDefault();
+                    handleSelectSource(SOURCE_FILTER_OPTIONS[nextIdx].id);
+                    const siblings =
+                      e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                        '[role="tab"]',
+                      );
+                    siblings?.[nextIdx]?.focus();
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  {showSourceCounts ? (
+                    <span className="project-source-count tabular">
+                      {sourceCounts[opt.id].toLocaleString('en-IN')}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          id="projects-index-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`projects-source-tab-${sourceFilter}`}
+        >
         {pillars.length > 2 && (
           <div className="filter-bar project-pillar-filter">
             {pillars.map((p) => (
               <button
                 key={p}
                 type="button"
-                className={`btn btn-xs ${pillarFilter === p ? 'btn-primary' : 'btn-ghost'}`}
+                aria-pressed={effectivePillarFilter === p}
+                className={`btn btn-xs ${effectivePillarFilter === p ? 'btn-primary' : 'btn-ghost'}`}
                 onClick={() => setPillarFilter(p)}
               >
                 {p === 'all' ? 'All areas' : pillarLabel(p)}
@@ -980,11 +1125,22 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           </div>
         )}
 
-        <div className="project-index-list">
-          <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
+        {showAutoEmptyState ? (
+          <div className="state-banner project-empty-state" role="status">
+            <p className="project-empty-state-title">No auto-listed projects yet</p>
+            <p className="project-empty-state-copy">
+              Live Union and State government feeds automatically enlist new audit projects here as
+              soon as the first feed scan populates auditable releases.
+            </p>
+          </div>
+        ) : sourceFilter !== 'auto' || (!loading && !error && visible.length > 0) ? (
+          <div className="project-index-list">
+            {sourceFilter !== 'auto' && (
+              <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
+            )}
 
-          {!loading && !error
-            ? visible.map((m) => {
+            {!loading && !error
+              ? visible.map((m) => {
                 const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
                 const claimed = m.claimed_tasks ?? 0;
                 const queued =
@@ -1080,7 +1236,8 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                 );
               })
             : null}
-        </div>
+          </div>
+        ) : null}
 
         {!loading && !error && visibleProposals.length > 0 && (
           <div id="proposals" style={{ marginTop: 36 }}>
@@ -1150,6 +1307,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
             </div>
           </div>
         )}
+        </div>
 
         <p className="project-dash-note">
           The copied line works in Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or any
