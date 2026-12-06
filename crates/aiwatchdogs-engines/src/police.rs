@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, unicode_nd_digit, validate_safe_http_url_opts,
+};
 use aiwatchdogs_projects::redos::is_unsafe_regex;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
@@ -73,7 +75,17 @@ pub fn parse_number(token: &str) -> Option<f64> {
         return Some(0.0);
     }
     if NUM_TOKEN_RE.is_match(token) {
-        let normalized = token.replace('\u{2212}', "-").replace(',', "");
+        // `\d` matches every Unicode decimal digit (e.g. Devanagari `३,७२०.१३` in bilingual
+        // budget documents) but `f64::from_str` takes ASCII only, so map them first. Otherwise
+        // the token would be dropped and every later figure on the line would shift a position.
+        let normalized: String = token
+            .chars()
+            .filter(|&c| c != ',')
+            .map(|c| match c {
+                '\u{2212}' => '-',
+                c => unicode_nd_digit(c).unwrap_or(c),
+            })
+            .collect();
         let val: f64 = normalized.parse().ok()?;
         return val.is_finite().then_some(val);
     }
@@ -841,6 +853,20 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unicode_digit_figures_keep_their_position() {
+        assert_eq!(parse_number("३,७२०.१३"), Some(3720.13));
+        assert_eq!(parse_number("\u{2212}२५"), Some(-25.0));
+        assert_eq!(parse_number("１２"), Some(12.0));
+        // A Devanagari figure mid-line must occupy its column, not vanish and shift the rest.
+        assert_eq!(
+            numbers_on_line("Modernisation 2658.59 ३७२०.१३ 2623.74 4069.24"),
+            vec![2658.59, 3720.13, 2623.74, 4069.24]
+        );
+        // Superscripts (Unicode `No`, not `Nd`) are still not figures.
+        assert_eq!(parse_number("12²"), None);
+    }
 
     #[test]
     fn parses_triple_dot_nil_token_crit06() {

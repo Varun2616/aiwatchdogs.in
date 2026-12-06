@@ -65,9 +65,10 @@ const UNICODE_ND_ZEROS: &[u32] = &[
     0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
 ];
 
-/// Map a non-ASCII Unicode `Nd` decimal digit to its ASCII `'0'..='9'` digit.
+/// Map any Unicode `Nd` decimal digit (ASCII, Devanagari `०-९`, fullwidth, ...) to its ASCII
+/// `'0'..='9'` digit; `None` for every other character.
 #[inline]
-pub(crate) fn unicode_nd_digit(ch: char) -> Option<char> {
+pub fn unicode_nd_digit(ch: char) -> Option<char> {
     let cp = ch as u32;
     if cp < 0x80 {
         return ch.is_ascii_digit().then_some(ch);
