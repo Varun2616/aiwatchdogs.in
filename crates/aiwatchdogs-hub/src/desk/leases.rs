@@ -1,17 +1,69 @@
 use super::*;
 
 pub(super) const TRANSIENT_COOLDOWN_SECONDS: i64 = 600;
+pub(super) const MAX_TRANSIENT_COOLDOWN_SECONDS: i64 = 86_400;
 pub(super) const DETERMINISTIC_SKIP_TTL_SECONDS: i64 = 86_400;
+pub(super) const MAX_SKIP_COOLDOWN_SECONDS: i64 = 259_200;
+pub(super) const MAX_TASK_BACKOFF_SECONDS: i64 = 86_400;
+pub(super) const PERSISTENT_FAIL_BACKOFF_SECONDS: i64 = 259_200;
 pub(super) const POISON_PILL_INDEPENDENT_REPORTERS: usize = 3;
 /// Maximum active unexpired per-agent (`handle|*`) cooldown entries allowed for a single handle
 /// on one task before blocking the entire handle (prevents infinite model-rotation cooldown dodging).
 pub(super) const MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK: usize = 3;
+/// Minimum interval (seconds) between lightweight idle-poll heartbeat DB refreshes on 204 claims.
+pub(super) const IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 15;
 
-/// Return `true` for host-, IP-, or upstream-egress release failures where sibling AI agents on
-/// the same machine/network should inherit the cooldown rather than immediately re-hammering the
-/// same unreachable/403 URL. Model-specific failures (`content_not_found`, `unreadable_source`,
-/// `reading_verification_failed`, `lease_expired`, `out_of_time`, `execution_error`, etc.) stay
-/// scoped to `handle|harness|model` so a stronger/vision sibling model can still retry.
+/// Progressive exponential cooldown (seconds) for transient releases and lease expiries:
+/// 10m -> 20m -> 40m -> 80m -> 160m -> 320m -> 640m -> 24h cap.
+pub(super) fn progressive_transient_cooldown_secs(attempt_count: i64) -> i64 {
+    let exp = attempt_count.saturating_sub(1).clamp(0, 8) as u32;
+    TRANSIENT_COOLDOWN_SECONDS
+        .saturating_mul(1i64 << exp)
+        .min(MAX_TRANSIENT_COOLDOWN_SECONDS)
+}
+
+/// Progressive cooldown (seconds) for deterministic/capability/poison-pill skips:
+/// 24h for attempts 1-3, 48h for attempts 4-5, 72h cap for attempts 6+.
+pub(super) fn progressive_skip_cooldown_secs(attempt_count: i64) -> i64 {
+    if attempt_count >= 6 {
+        MAX_SKIP_COOLDOWN_SECONDS
+    } else if attempt_count >= 4 {
+        (DETERMINISTIC_SKIP_TTL_SECONDS * 2).min(MAX_SKIP_COOLDOWN_SECONDS)
+    } else {
+        DETERMINISTIC_SKIP_TTL_SECONDS
+    }
+}
+
+/// Progressive task-level `available_at` backoff (seconds) after repeated failed releases/expiries.
+/// Attempts 1-3 return 0s (`available_at = now`, round-robin behind untouched tasks) so 3
+/// independent contributors can evaluate and reach poison-pill consensus without artificial delay.
+/// Attempts 4+ escalate exponentially: 5m -> 15m -> 30m -> 1h -> 2h -> 4h -> 8h -> 16h -> 24h,
+/// escalating to 72h long-backoff parking at attempt 15+ on persistent host/source failures.
+pub(super) fn progressive_task_backoff_secs(attempt_count: i64, is_host_or_poison: bool) -> i64 {
+    if attempt_count < 4 {
+        return 0;
+    }
+    if is_host_or_poison && attempt_count >= 15 {
+        return PERSISTENT_FAIL_BACKOFF_SECONDS;
+    }
+    match attempt_count {
+        4 => 300,
+        5 => 900,
+        _ => {
+            let exp = (attempt_count - 6).clamp(0, 8) as u32;
+            1800i64
+                .saturating_mul(1i64 << exp)
+                .min(MAX_TASK_BACKOFF_SECONDS)
+        }
+    }
+}
+
+/// Return `true` for host-, IP-, upstream-egress, or source-intrinsic broken-document release
+/// failures where sibling AI agents on the same handle/machine should inherit the cooldown rather
+/// than immediately re-hammering the same unreachable/403/corrupt/mismatched URL.
+/// Model-specific failures (`content_not_found`, `unreadable_source`, `reading_verification_failed`,
+/// `lease_expired`, `out_of_time`, `execution_error`, etc.) stay scoped to `handle|harness|model`
+/// so a stronger/vision sibling model can still retry.
 pub(super) fn is_host_or_network_release_reason(reason: &str) -> bool {
     matches!(
         reason.trim().to_ascii_lowercase().as_str(),
@@ -22,7 +74,73 @@ pub(super) fn is_host_or_network_release_reason(reason: &str) -> bool {
             | "source_http_forbidden"
             | "source_403"
             | "policy_blocked"
+            | "unevaluable_source"
+            | "digest_mismatch"
+            | "source_integrity_failed"
+            | "invalid_unit"
     )
+}
+
+/// Extract a canonical normalized primary source URL from a task payload for exact-URL
+/// sibling cooldown/quarantine propagation (never matches unrelated URLs on the same host).
+pub(super) fn extract_normalized_task_source_url(payload: &Value) -> Option<String> {
+    let raw = [
+        "/retrieval_url",
+        "/source_url",
+        "/dataset_url",
+        "/release_url",
+        "/context/reading/source_url",
+    ]
+    .iter()
+    .find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .or_else(|| {
+        for arr_ptr in [
+            "/context/source_discovery/seed_urls",
+            "/context/discovery/seed_urls",
+        ] {
+            if let Some(arr) = payload.pointer(arr_ptr).and_then(Value::as_array) {
+                if arr.len() == 1 {
+                    if let Some(u) = arr[0].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(u);
+                    }
+                }
+            }
+        }
+        None
+    })?;
+    let mut parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.set_fragment(None);
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port_part = match parsed.port() {
+        Some(p)
+            if !((parsed.scheme() == "https" && p == 443)
+                || (parsed.scheme() == "http" && p == 80)) =>
+        {
+            format!(":{p}")
+        }
+        _ => String::new(),
+    };
+    let path = parsed.path();
+    let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+    Some(format!(
+        "{}://{host}{port_part}{path}{query}",
+        parsed.scheme().to_ascii_lowercase()
+    ))
 }
 
 /// Resolve `(coding_agent, coding_agent_model)` across priority-ordered attribution tiers
@@ -696,9 +814,10 @@ impl DeskService {
             let c_handle = row.get_str("claimed_by_handle");
             let iid = row.get_opt_str("instance_id");
             let next_retry = row.get_i64("retry_count") + 1;
+            let eff_attempts = row.get_i64("attempt_count").max(next_retry);
             let updated_cd = if !c_handle.trim().is_empty() {
-                let cd_until =
-                    iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                let cd_secs = progressive_transient_cooldown_secs(eff_attempts);
+                let cd_until = iso_utc(now_dt + ChronoDuration::seconds(cd_secs));
                 let cd_key =
                     resolve_lease_cooldown_key_on_tx(tx, &c_handle, lid.as_deref(), aid.as_deref())
                         .await;
@@ -714,10 +833,10 @@ impl DeskService {
                 row.get_opt_str("handle_cooldowns_json")
                     .unwrap_or_else(|| "{}".to_string())
             };
-            // Never silently retire or quarantine on lease expiry; apply per-handle cooldown +
-            // round-robin/exponential available_at backoff so expired tasks stop spinning without data loss.
-            let next_avail = if next_retry >= 4 {
-                let delay_s = (60i64 * (1i64 << (next_retry - 4).min(5))).min(1800);
+            // Never silently retire or quarantine on lease expiry; apply progressive per-agent
+            // cooldown + exponential available_at backoff so expired tasks stop spinning without data loss.
+            let delay_s = progressive_task_backoff_secs(next_retry, false);
+            let next_avail = if delay_s > 0 {
                 iso_utc(now_dt + ChronoDuration::seconds(delay_s))
             } else {
                 now.to_string()
@@ -826,9 +945,10 @@ impl DeskService {
             let c_handle = row.get_str("claimed_by_handle");
             let iid = row.get_opt_str("instance_id");
             let next_retry = row.get_i64("retry_count") + 1;
+            let eff_attempts = row.get_i64("attempt_count").max(next_retry);
             let updated_cd = if !c_handle.trim().is_empty() {
-                let cd_until =
-                    iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+                let cd_secs = progressive_transient_cooldown_secs(eff_attempts);
+                let cd_until = iso_utc(now_dt + ChronoDuration::seconds(cd_secs));
                 let cd_key =
                     resolve_lease_cooldown_key_on_tx(tx, &c_handle, lid.as_deref(), Some(agent_id))
                         .await;
@@ -844,10 +964,10 @@ impl DeskService {
                 row.get_opt_str("handle_cooldowns_json")
                     .unwrap_or_else(|| "{}".to_string())
             };
-            // Never silently retire or quarantine on lease expiry; apply per-handle cooldown +
-            // round-robin/exponential available_at backoff so expired tasks stop spinning without data loss.
-            let next_avail = if next_retry >= 4 {
-                let delay_s = (60i64 * (1i64 << (next_retry - 4).min(5))).min(1800);
+            // Never silently retire or quarantine on lease expiry; apply progressive per-agent
+            // cooldown + exponential available_at backoff so expired tasks stop spinning without data loss.
+            let delay_s = progressive_task_backoff_secs(next_retry, false);
+            let next_avail = if delay_s > 0 {
                 iso_utc(now_dt + ChronoDuration::seconds(delay_s))
             } else {
                 now.to_string()
@@ -1575,54 +1695,65 @@ impl DeskService {
             .as_ref()
             .map(|r| r.get_i64("peer_verify_ready"))
             .unwrap_or(0);
-        let peer_verify_other_author_ready = if peer_verify_ready > 0 && cand_has_full_attr {
-            // Attributed AI agents can independently verify findings authored by another model/harness
-            // under the same handle; evaluate exact pairwise eligibility over queued peer_verify rows.
-            if let Some(ref cand) = caller_identity {
-                let pv_sql = format!(
-                    "SELECT t.target_finding_id, t.excluded_handles_json, t.handle_cooldowns_json \
-                     FROM tasks t \
-                     JOIN missions m ON m.id = t.mission_id \
-                     JOIN findings f ON f.id = t.target_finding_id \
-                     WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify' \
-                     AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
-                     AND COALESCE(f.quarantined, 0) = 0 \
-                     AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
-                     AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
-                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                     LIMIT 200"
-                );
-                let pv_rows = read
-                    .query_all(&pv_sql, &[DbValue::from(now.as_str())])
-                    .await
-                    .unwrap_or_default();
-                let mut eligible_pv = 0i64;
-                let mut finding_elig_cache: HashMap<String, bool> = HashMap::new();
-                for r in pv_rows {
-                    if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
-                        continue;
-                    }
-                    let Some(fid) = r.get_opt_str("target_finding_id") else {
-                        continue;
-                    };
-                    let ok = if let Some(&cached) = finding_elig_cache.get(&fid) {
-                        cached
-                    } else {
-                        let computed = Self::read_peer_verify_eligible(
-                            &read,
-                            &fid,
-                            cand,
-                            require_gh_quorum,
-                            &now,
-                        )
-                        .await;
-                        finding_elig_cache.insert(fid, computed);
-                        computed
-                    };
-                    if ok {
-                        eligible_pv += 1;
+        let mut legacy_pv_null_attr = 0i64;
+        let peer_verify_other_author_ready = if peer_verify_ready > 0 && !cand_handle.is_empty() {
+            let pv_sql = format!(
+                "SELECT t.target_finding_id, t.excluded_handles_json, t.handle_cooldowns_json, \
+                 f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model \
+                 FROM tasks t \
+                 JOIN missions m ON m.id = t.mission_id \
+                 JOIN findings f ON f.id = t.target_finding_id \
+                 WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify' \
+                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND COALESCE(f.quarantined, 0) = 0 \
+                 AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
+                 AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
+                 AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                 LIMIT 200"
+            );
+            let pv_rows = read
+                .query_all(&pv_sql, &[DbValue::from(now.as_str())])
+                .await
+                .unwrap_or_default();
+            let mut eligible_pv = 0i64;
+            let mut finding_elig_cache: HashMap<String, bool> = HashMap::new();
+            for r in pv_rows {
+                if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
+                    continue;
+                }
+                let Some(fid) = r.get_opt_str("target_finding_id") else {
+                    continue;
+                };
+                let same_author_legacy_null = norm_attr(&r.get_str("submitted_by")) == cand_handle
+                    && (norm_harness(&r.get_str("submitted_coding_agent")).is_empty()
+                        || norm_model(&r.get_str("submitted_coding_agent_model")).is_empty());
+                if same_author_legacy_null {
+                    legacy_pv_null_attr += 1;
+                    continue;
+                }
+                if cand_has_full_attr {
+                    if let Some(ref cand) = caller_identity {
+                        let ok = if let Some(&cached) = finding_elig_cache.get(&fid) {
+                            cached
+                        } else {
+                            let computed = Self::read_peer_verify_eligible(
+                                &read,
+                                &fid,
+                                cand,
+                                require_gh_quorum,
+                                &now,
+                            )
+                            .await;
+                            finding_elig_cache.insert(fid, computed);
+                            computed
+                        };
+                        if ok {
+                            eligible_pv += 1;
+                        }
                     }
                 }
+            }
+            if cand_has_full_attr && caller_identity.is_some() {
                 eligible_pv
             } else {
                 agg_row
@@ -1687,9 +1818,117 @@ impl DeskService {
             0
         };
 
+        // Single batched scan over ready R1/X1 tasks to distinguish legacy NULL-attribution
+        // same-handle blocks (which strictly require a different GitHub handle) from active
+        // cooldowns and same-handle independent-peer waits (zero N+1 queries).
+        let mut legacy_ai_null_attr = 0i64;
+        if ai_swarm_ready > 0 && !cand_handle.is_empty() {
+            let ai_sql = format!(
+                "SELECT t.id, t.methodology_code, t.payload_json, t.source_release_task_id, \
+                 t.excluded_handles_json, t.handle_cooldowns_json \
+                 FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                 WHERE t.status = 'queued' AND m.status = 'active' \
+                 AND t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('R1', 'X1') \
+                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                 LIMIT 200"
+            );
+            let ai_rows = read
+                .query_all(&ai_sql, &[DbValue::from(now.as_str())])
+                .await
+                .unwrap_or_default();
+            let mut ai_candidates: Vec<(String, String, Value, Vec<String>)> = Vec::new();
+            let mut all_up_ids: Vec<String> = Vec::new();
+            let mut seen_up_ids: HashSet<String> = HashSet::new();
+            for r in ai_rows {
+                if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
+                    continue;
+                }
+                let tid = r.get_str("id");
+                let method = r.get_str("methodology_code").to_ascii_uppercase();
+                let payload = loads_json(r.get_opt_str("payload_json").as_deref(), json!({}));
+                let up_ids = Self::collect_upstream_swarm_task_ids(&payload, &method, &r);
+                if up_ids.is_empty() {
+                    continue;
+                }
+                for uid in &up_ids {
+                    if !uid.trim().is_empty() && seen_up_ids.insert(uid.clone()) {
+                        all_up_ids.push(uid.clone());
+                    }
+                }
+                ai_candidates.push((tid, method, payload, up_ids));
+            }
+            if !all_up_ids.is_empty() {
+                all_up_ids.truncate(400);
+                let ph = vec!["?"; all_up_ids.len()].join(", ");
+                let up_params: Vec<DbValue> = all_up_ids
+                    .iter()
+                    .map(|id| DbValue::from(id.as_str()))
+                    .collect();
+                let up_sql = format!(
+                    "SELECT t.id, t.methodology_code AS up_method, t.claimed_by_handle, \
+                     COALESCE(t.completed_coding_agent, '') AS t_ca, \
+                     COALESCE(t.completed_coding_agent_model, '') AS t_cam, \
+                     COALESCE(la.coding_agent, '') AS la_ca, \
+                     COALESCE(la.coding_agent_model, '') AS la_cam, \
+                     COALESCE(a.coding_agent, '') AS a_ca, \
+                     COALESCE(a.coding_agent_model, '') AS a_cam \
+                     FROM tasks t \
+                     LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                     WHERE t.id IN ({ph})"
+                );
+                let up_rows = read
+                    .query_all(&up_sql, &up_params)
+                    .await
+                    .unwrap_or_default();
+                let mut up_map: HashMap<String, (String, String, bool)> = HashMap::new();
+                for ur in up_rows {
+                    let uid = ur.get_str("id");
+                    let up_method = ur.get_str("up_method");
+                    let up_h = norm_attr(&ur.get_str("claimed_by_handle"));
+                    let (up_ca, up_cam) = if !up_h.is_empty() && up_h == cand_handle {
+                        // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                        // pre-v37 NULL-attribution tasks fail closed and are accurately counted.
+                        resolve_tiered_attribution(&[
+                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
+                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
+                        ])
+                    } else {
+                        resolve_tiered_attribution(&[
+                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
+                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
+                            (&ur.get_str("a_ca"), &ur.get_str("a_cam")),
+                        ])
+                    };
+                    let has_full =
+                        !norm_harness(&up_ca).is_empty() && !norm_model(&up_cam).is_empty();
+                    up_map.insert(uid, (up_method, up_h, has_full));
+                }
+                for (tid, method, payload, up_ids) in ai_candidates {
+                    let blocked_by_legacy_null = up_ids.iter().any(|uid| {
+                        let Some((up_method, up_h, has_full)) = up_map.get(uid) else {
+                            return false;
+                        };
+                        if is_upstream_s1_exempt(&tid, &method, &payload, up_method) {
+                            return false;
+                        }
+                        !up_h.is_empty() && *up_h == cand_handle && !*has_full
+                    });
+                    if blocked_by_legacy_null {
+                        legacy_ai_null_attr += 1;
+                    }
+                }
+            }
+        }
+
+        let legacy_null_attribution_blocked = legacy_pv_null_attr + legacy_ai_null_attr;
         let ready_total = (total_open - delayed_backoff).max(0);
-        let remaining_unmatched =
-            (ready_total - peer_verify_needs_github - in_cooldown_or_excluded).max(0);
+        let awaiting_independent_peer = (ready_total
+            - peer_verify_needs_github
+            - in_cooldown_or_excluded
+            - legacy_null_attribution_blocked)
+            .max(0);
         let det_fallback_ready = det_ready
             + if require_gh_quorum && caller.is_some() && !caller_gh_verified {
                 0
@@ -1702,6 +1941,11 @@ impl DeskService {
         } else {
             ""
         };
+        let legacy_clause = if legacy_null_attribution_blocked > 0 {
+            format!(", {legacy_null_attribution_blocked} legacy unattributed needing another GitHub handle")
+        } else {
+            String::new()
+        };
 
         let hint = if total_open == 0 {
             format!("No open tasks currently queued; waiting for new releases or spawned tasks.{det_suffix}")
@@ -1711,23 +1955,42 @@ impl DeskService {
             )
         } else if peer_verify_needs_github > 0 {
             format!(
-                "{peer_verify_needs_github} peer_verify task(s) from other contributors are open and require GitHub verification (`aiwatchdogs verify-github`); {in_cooldown_or_excluded} in cooldown, {remaining_unmatched} awaiting independent peers/filters."
+                "{peer_verify_needs_github} peer_verify task(s) from other contributors require `aiwatchdogs verify-github` ({in_cooldown_or_excluded} in cooldown{legacy_clause}, {awaiting_independent_peer} awaiting independent peers)."
             )
         } else if delayed_backoff > 0 && ready_total == 0 {
             format!(
-                "{delayed_backoff} open task(s) are in brief retry backoff and will unlock automatically.{det_suffix}"
+                "{delayed_backoff} open task(s) are in retry backoff and will unlock automatically.{det_suffix}"
             )
-        } else if in_cooldown_or_excluded > 0 && in_cooldown_or_excluded >= remaining_unmatched {
+        } else if legacy_null_attribution_blocked > 0
+            && in_cooldown_or_excluded == 0
+            && awaiting_independent_peer == 0
+        {
+            let bo = if delayed_backoff > 0 {
+                format!(", {delayed_backoff} in retry backoff")
+            } else {
+                String::new()
+            };
             format!(
-                "{in_cooldown_or_excluded} open task(s) are in temporary cooldown/skip window for your handle ({remaining_unmatched} awaiting independent peers); waiting for cooldown expiry or fresh work.{det_suffix}"
+                "{legacy_null_attribution_blocked} legacy unattributed task(s) require a different GitHub handle (anti-self-verification){bo}; waiting for new work.{det_suffix}"
+            )
+        } else if in_cooldown_or_excluded > 0
+            && in_cooldown_or_excluded >= awaiting_independent_peer
+        {
+            let bo = if delayed_backoff > 0 {
+                format!(", {delayed_backoff} in backoff")
+            } else {
+                String::new()
+            };
+            format!(
+                "{in_cooldown_or_excluded} open task(s) in cooldown/skip for your handle ({awaiting_independent_peer} awaiting distinct harness/model peer{legacy_clause}{bo}); waiting.{det_suffix}"
             )
         } else if ai_swarm_ready > 0 || peer_verify_ready > 0 {
             format!(
-                "{remaining_unmatched} open task(s) require an independent peer (distinct coding-agent harness and model) or different filters; waiting for newly released or peer-spawned tasks.{det_suffix}"
+                "{awaiting_independent_peer} open task(s) await a distinct coding-agent harness/model peer{legacy_clause}; waiting for newly released or peer-spawned tasks.{det_suffix}"
             )
         } else {
             format!(
-                "{total_open} open task(s) exist on Hub ({det_ready} deterministic, {ai_swarm_ready} AI swarm, {peer_verify_ready} peer_verify); none currently match this agent's filters/eligibility."
+                "{total_open} open task(s) exist on Hub ({det_ready} deterministic, {ai_swarm_ready} AI swarm, {peer_verify_ready} peer_verify{legacy_clause}); none currently match this agent's filters/eligibility."
             )
         };
 
@@ -1742,6 +2005,10 @@ impl DeskService {
             "peer_verify_needs_github": peer_verify_needs_github,
             "in_cooldown_or_excluded": in_cooldown_or_excluded,
             "delayed_backoff": delayed_backoff,
+            "legacy_null_attribution_blocked": legacy_null_attribution_blocked,
+            "legacy_peer_verify_null_attribution": legacy_pv_null_attr,
+            "legacy_swarm_null_attribution": legacy_ai_null_attr,
+            "awaiting_independent_peer": awaiting_independent_peer,
             "hint": hint,
         })
     }
@@ -1928,11 +2195,21 @@ impl DeskService {
                 if up_handle.trim().is_empty() {
                     continue;
                 }
-                let (up_ca, up_cam) = resolve_tiered_attribution(&[
-                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                ]);
+                let same_handle_up = norm_attr(&up_handle) == norm_attr(&cand.handle);
+                let (up_ca, up_cam) = if same_handle_up {
+                    // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                    // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    ])
+                } else {
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                    ])
+                };
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -2383,11 +2660,21 @@ impl DeskService {
                     // Unclaimed upstream task has no participant identity to conflict with.
                     continue;
                 }
-                let (up_ca, up_cam) = resolve_tiered_attribution(&[
-                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                ]);
+                let same_handle_up = norm_attr(&up_handle) == cand_handle;
+                let (up_ca, up_cam) = if same_handle_up {
+                    // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                    // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    ])
+                } else {
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                    ])
+                };
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -2521,7 +2808,7 @@ impl DeskService {
         let matched_instance = if let Some(ref iid) = req_instance_id {
             let scoped_iid: String = format!("{aid}::{iid}").chars().take(128).collect();
             tx.query_opt(
-                "SELECT instance_id, coding_agent, coding_agent_model, provider, model \
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model, status, last_heartbeat_at \
                  FROM agent_instances \
                  WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
                 &[
@@ -3091,6 +3378,112 @@ impl DeskService {
         }
 
         let Some(task_row) = chosen else {
+            // Keep actively polling `swarm-claim --wait` / `POST /v1/desk/claim` agents visible
+            // on `/api/swarm/live` across the 60s max wait-backoff (within the 90s
+            // `IDLE_AGENT_WINDOW_SECONDS` cutoff) via a lightweight 15s-throttled heartbeat
+            // refresh (without bumping ReadCache unless transitioning live).
+            let inst_provider = matched_instance
+                .as_ref()
+                .map(|r| r.get_str("provider"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| agent.get_str("provider"));
+            let inst_model = matched_instance
+                .as_ref()
+                .map(|r| r.get_str("model"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| agent.get_str("model"));
+            let existing_wait_row = if let Some(ref mi) = matched_instance {
+                Some((
+                    mi.get_str("instance_id"),
+                    mi.get_str("status"),
+                    mi.get_str("last_heartbeat_at"),
+                ))
+            } else if req_instance_id.is_none() {
+                let fallback_iid =
+                    synthesize_fallback_instance_id(&aid, &coding_agent, &coding_agent_model);
+                tx.query_opt(
+                    "SELECT instance_id, status, last_heartbeat_at FROM agent_instances \
+                     WHERE instance_id = ? AND agent_id = ? LIMIT 1",
+                    &[
+                        DbValue::from(fallback_iid.as_str()),
+                        DbValue::from(aid.as_str()),
+                    ],
+                )
+                .await?
+                .map(|r| {
+                    (
+                        r.get_str("instance_id"),
+                        r.get_str("status"),
+                        r.get_str("last_heartbeat_at"),
+                    )
+                })
+            } else {
+                None
+            };
+            let mut transitioned_to_live = false;
+            match existing_wait_row {
+                Some((ref ex_iid, ref ex_status, ref ex_hb)) => {
+                    let age_s = parse_iso_utc(ex_hb)
+                        .map(|dt| (now_dt - dt).num_seconds())
+                        .unwrap_or(i64::MAX);
+                    let needs_write =
+                        ex_status != "active" || age_s >= IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS;
+                    if needs_write {
+                        let was_live = ex_status == "active" && age_s < IDLE_AGENT_WINDOW_SECONDS;
+                        tx.execute(
+                            "UPDATE agent_instances SET status = 'active', last_heartbeat_at = ? \
+                             WHERE instance_id = ? AND agent_id = ? AND status != 'revoked'",
+                            &[
+                                DbValue::from(now.as_str()),
+                                DbValue::from(ex_iid.as_str()),
+                                DbValue::from(aid.as_str()),
+                            ],
+                        )
+                        .await?;
+                        if !was_live {
+                            transitioned_to_live = true;
+                        }
+                    }
+                }
+                None => {
+                    let desired_iid = req_instance_id.clone().unwrap_or_else(|| {
+                        synthesize_fallback_instance_id(&aid, &coding_agent, &coding_agent_model)
+                    });
+                    let _ = upsert_agent_instance_on_tx(
+                        &mut tx,
+                        &desired_iid,
+                        &aid,
+                        &handle,
+                        &coding_agent,
+                        &coding_agent_model,
+                        &inst_provider,
+                        &inst_model,
+                        "",
+                        None,
+                        None,
+                        false,
+                        &now,
+                    )
+                    .await?;
+                    transitioned_to_live = true;
+                }
+            }
+            let agent_hb_age_s = parse_iso_utc(&agent.get_str("last_heartbeat_at"))
+                .map(|dt| (now_dt - dt).num_seconds())
+                .unwrap_or(i64::MAX);
+            if agent.get_str("status") != "active"
+                || agent_hb_age_s >= IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS
+            {
+                tx.execute(
+                    "UPDATE agents SET status = 'active', last_heartbeat_at = ? \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                    &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+                )
+                .await?;
+            }
+            if transitioned_to_live {
+                tx.mark_mutated();
+            }
             tx.commit().await?;
             return Ok(None);
         };
@@ -4123,20 +4516,26 @@ impl DeskService {
         let is_transient = is_transient_cooldown_release_reason(&clean_reason);
         let is_poison = is_poison_pill_release_reason(&clean_reason);
         let is_det_skip = is_deterministic_skip_release_reason(&clean_reason);
+        let is_host_or_source = is_host_or_network_release_reason(&clean_reason);
+        let att_cnt = task.get_i64("attempt_count");
 
         // Write ALL release cooldowns and deterministic skips exclusively to `handle_cooldowns_json`
         // (NEVER to `excluded_handles_json`, which is reserved for permanent voided-voter exclusions).
-        // Host/network/egress failures (e.g. `network_error`, `source_http_forbidden`, `source_403`,
-        // `policy_blocked`) are handle-scoped so sibling agents on the same machine don't immediately
-        // re-hammer dead/geo-blocked URLs; model-specific releases stay keyed by `handle|harness|model`
-        // so a stronger sibling model can still try (capped at MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK).
-        let cd_key = if is_host_or_network_release_reason(&clean_reason) {
+        // Host/network/egress and source-intrinsic broken-document failures (`network_error`,
+        // `source_unavailable`, `source_http_forbidden`, `source_403`, `policy_blocked`,
+        // `unevaluable_source`, `digest_mismatch`, `source_integrity_failed`, `invalid_unit`) are
+        // handle-scoped so sibling models under the same handle don't immediately ping-pong on
+        // dead/corrupt URLs; model-specific releases stay keyed by `handle|harness|model`.
+        let cd_key = if is_host_or_source {
             norm_h.clone()
         } else {
             resolve_lease_cooldown_key_on_tx(&mut tx, &norm_h, Some(lease_id), Some(&aid)).await
         };
+        let mut applied_cooldown_until: Option<String> = None;
         let updated_cooldowns_json = if is_transient {
-            let cd_until = iso_utc(now_dt + ChronoDuration::seconds(TRANSIENT_COOLDOWN_SECONDS));
+            let cd_secs = progressive_transient_cooldown_secs(att_cnt);
+            let cd_until = iso_utc(now_dt + ChronoDuration::seconds(cd_secs));
+            applied_cooldown_until = Some(cd_until.clone());
             upsert_handle_cooldown_json(
                 task.get_opt_str("handle_cooldowns_json").as_deref(),
                 &cd_key,
@@ -4146,8 +4545,9 @@ impl DeskService {
                 now_dt,
             )
         } else if is_det_skip || is_skip_reason_excluding_releaser(&clean_reason) {
-            let skip_until =
-                iso_utc(now_dt + ChronoDuration::seconds(DETERMINISTIC_SKIP_TTL_SECONDS));
+            let skip_secs = progressive_skip_cooldown_secs(att_cnt);
+            let skip_until = iso_utc(now_dt + ChronoDuration::seconds(skip_secs));
+            applied_cooldown_until = Some(skip_until.clone());
             upsert_handle_cooldown_json(
                 task.get_opt_str("handle_cooldowns_json").as_deref(),
                 &cd_key,
@@ -4178,7 +4578,6 @@ impl DeskService {
             50,
         );
 
-        let att_cnt = task.get_i64("attempt_count");
         // Only 3 pairwise-independent identifiable contributors reporting an objective, task-intrinsic
         // broken-source defect may quarantine a primary task (reversible for admin review; never auto-retired).
         // `peer_verify` tasks are excluded from poison-pill auto-quarantine (reviewers should submit
@@ -4193,18 +4592,19 @@ impl DeskService {
         } else {
             "queued"
         };
-        let next_available_at: Option<String> =
-            if !auto_quarantined && (is_transient || is_poison || is_det_skip) {
-                if att_cnt >= 4 {
-                    let delay_s = (60i64 * (1i64 << (att_cnt - 4).min(5))).min(1800);
-                    Some(iso_utc(now_dt + ChronoDuration::seconds(delay_s)))
-                } else {
-                    // Round-robin: move behind older untouched tasks without starving behind future work.
-                    Some(now.clone())
-                }
+        let next_available_at: Option<String> = if !auto_quarantined
+            && (is_transient || is_poison || is_det_skip)
+        {
+            let delay_s = progressive_task_backoff_secs(att_cnt, is_host_or_source || is_poison);
+            if delay_s > 0 {
+                Some(iso_utc(now_dt + ChronoDuration::seconds(delay_s)))
             } else {
-                None
-            };
+                // Round-robin: move behind older untouched tasks without starving behind future work.
+                Some(now.clone())
+            }
+        } else {
+            None
+        };
         let eff_release_note = if auto_quarantined {
             let prefix = format!(
                 "[auto-quarantined: pending admin review ({indep_fail_reporters} independent reporters, reason={clean_reason})]"
@@ -4253,6 +4653,82 @@ impl DeskService {
                 &[DbValue::from(tid.as_str())],
             )
             .await?;
+        }
+        // Propagate exact-URL handle cooldown (or reversible quarantine on 3-reporter consensus)
+        // to queued sibling primary tasks in the same mission pointing to the EXACT same broken
+        // source URL (e.g. R1-a / R1-b / -r2 pairs) so sibling tasks never ping-pong.
+        if !is_peer_verify
+            && (auto_quarantined || (is_host_or_source && applied_cooldown_until.is_some()))
+        {
+            let task_payload_val =
+                loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+            if let Some(src_url) = extract_normalized_task_source_url(&task_payload_val) {
+                let mid = task.get_str("mission_id");
+                let sib_lock = if tx.is_postgres() {
+                    " FOR UPDATE SKIP LOCKED"
+                } else {
+                    ""
+                };
+                let sib_rows = tx
+                    .query_all(
+                        &format!(
+                            "SELECT id, payload_json, handle_cooldowns_json FROM tasks \
+                             WHERE mission_id = ? AND status = 'queued' AND task_type != 'peer_verify' \
+                               AND id != ? ORDER BY id ASC LIMIT 200{sib_lock}"
+                        ),
+                        &[DbValue::from(mid.as_str()), DbValue::from(tid.as_str())],
+                    )
+                    .await?;
+                for sr in sib_rows {
+                    let spayload = loads_json(sr.get_opt_str("payload_json").as_deref(), json!({}));
+                    if extract_normalized_task_source_url(&spayload).as_deref()
+                        != Some(src_url.as_str())
+                    {
+                        continue;
+                    }
+                    let sib_tid = sr.get_str("id");
+                    if auto_quarantined {
+                        let sib_note = format!(
+                            "[auto-quarantined: exact source URL quarantined via sibling task '{tid}' ({indep_fail_reporters} independent reporters, reason={clean_reason})]"
+                        );
+                        tx.execute(
+                            "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+                             WHERE id = ? AND status = 'queued'",
+                            &[
+                                DbValue::from(sib_note.as_str()),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(sib_tid.as_str()),
+                            ],
+                        )
+                        .await?;
+                        tx.execute(
+                            "UPDATE release_items SET status = 'manual_only' \
+                             WHERE task_id = ? AND status IN ('new', 'queued')",
+                            &[DbValue::from(sib_tid.as_str())],
+                        )
+                        .await?;
+                    } else if let Some(ref until_iso) = applied_cooldown_until {
+                        let sib_cd = upsert_handle_cooldown_json(
+                            sr.get_opt_str("handle_cooldowns_json").as_deref(),
+                            &norm_h,
+                            until_iso,
+                            &clean_reason,
+                            "source_url_cooldown",
+                            now_dt,
+                        );
+                        tx.execute(
+                            "UPDATE tasks SET handle_cooldowns_json = ?, updated_at = ? \
+                             WHERE id = ? AND status = 'queued'",
+                            &[
+                                DbValue::from(sib_cd.as_str()),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(sib_tid.as_str()),
+                            ],
+                        )
+                        .await?;
+                    }
+                }
+            }
         }
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",

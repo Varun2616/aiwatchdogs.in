@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 37;
+pub const LATEST_SCHEMA_VERSION: i64 = 38;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -607,6 +607,13 @@ CREATE INDEX IF NOT EXISTS idx_release_items_status_task_id ON release_items(sta
 CREATE INDEX IF NOT EXISTS idx_agent_instances_agent_hb ON agent_instances(agent_id, last_heartbeat_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_instances_hb ON agent_instances(last_heartbeat_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_instances_lease ON agent_instances(current_lease_id) WHERE current_lease_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_score_events_lower_handle_ts ON score_events(LOWER(agent_handle), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_handle_status ON tasks(LOWER(claimed_by_handle), status);
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at DESC) WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_findings_task_id ON findings(task_id) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined';
+CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle));
+CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
 "#;
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -920,14 +927,33 @@ impl Database {
             &[],
         )
         .await?;
+        // v38 idempotent live-swarm remediation migration:
+        // (a) Safely backfill empty `completed_coding_agent*` on `tasks` and `submitted_coding_agent*`
+        //     on `findings` ONLY where unambiguously recorded in existing `lease_attributions`,
+        //     `agent_instances`, `events`, `output_json`, or `provenance_json`/`agent_trace_json`
+        //     (NEVER from mutable `agents` rows; ambiguous legacy rows stay empty / fail-closed).
+        // (b) Reversibly quarantine non-automatable RBI/GOIR & dynamic-HTML `digest_mismatch` tasks,
+        //     escalate `available_at` backoff on persistent high-attempt loops (`attempt_count >= 8`),
+        //     and clear stale `content_not_found` cooldowns on single-record `sansad.in` PDFs.
+        let already_v38 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 38 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v38 {
+            let now_v38 = utc_now_iso();
+            apply_v38_live_swarm_remediation_migration(&mut tx, &now_v38).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v37_same_handle_multi_agent_peer_verify_index"),
-                DbValue::from("rust-schema-v37"),
+                DbValue::from("v38_live_swarm_attribution_backfill_indexes_and_backoff"),
+                DbValue::from("rust-schema-v38"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1227,6 +1253,621 @@ async fn apply_v36_release_items_hygiene_migration(
         &[DbValue::from(now)],
     )
     .await?;
+
+    Ok(())
+}
+
+/// Validate a candidate `(coding_agent, coding_agent_model)` pair for historical backfill.
+/// Returns `Some((norm_ca, norm_cam))` ONLY when BOTH normalized harness and normalized model are
+/// non-empty real values AND consistent with any already-recorded `existing_ca`.
+fn validate_backfill_attr_pair(
+    raw_ca: &str,
+    raw_cam: &str,
+    existing_ca: &str,
+) -> Option<(String, String)> {
+    let ca = aiwatchdogs_core::coding_agents::normalize_coding_agent(raw_ca);
+    let cam = aiwatchdogs_core::coding_agents::normalize_coding_agent_model(raw_cam);
+    let h = crate::quorum::norm_harness(&ca);
+    let m = crate::quorum::norm_model(&cam);
+    if h.is_empty() || m.is_empty() {
+        return None;
+    }
+    let ex_h = crate::quorum::norm_harness(existing_ca);
+    if !ex_h.is_empty() && ex_h != h {
+        return None;
+    }
+    Some((ca, cam))
+}
+
+fn extract_attr_from_json_value(v: &Value, existing_ca: &str) -> Option<(String, String)> {
+    for (ca_ptr, cam_ptr) in [
+        ("/coding_agent", "/coding_agent_model"),
+        ("/submitted_coding_agent", "/submitted_coding_agent_model"),
+        ("/completed_coding_agent", "/completed_coding_agent_model"),
+        ("/provenance/coding_agent", "/provenance/coding_agent_model"),
+        ("/extraction/coding_agent", "/extraction/coding_agent_model"),
+        ("/agent/coding_agent", "/agent/coding_agent_model"),
+        ("/agent/harness", "/agent/model"),
+        ("/harness", "/model"),
+    ] {
+        let ca = v.pointer(ca_ptr).and_then(Value::as_str).unwrap_or("");
+        let cam = v.pointer(cam_ptr).and_then(Value::as_str).unwrap_or("");
+        if let Some(pair) = validate_backfill_attr_pair(ca, cam, existing_ca) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn detect_v38_dynamic_html_digest_mismatch_url(payload: &Value) -> Option<&'static str> {
+    let raw = [
+        "/retrieval_url",
+        "/source_url",
+        "/dataset_url",
+        "/context/reading/source_url",
+    ]
+    .iter()
+    .find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })?;
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if (host == "crs.gov.in" || host == "www.crs.gov.in")
+        && (path.starts_with("/safety-scenario/crs-enquiries")
+            || path.starts_with("/saftey-recommendations/"))
+    {
+        Some("dynamic HTML page on crs.gov.in cannot satisfy pinned SHA-256")
+    } else if (host == "chennaimetrorail.org" || host == "www.chennaimetrorail.org")
+        && path.starts_with("/project-status-2")
+    {
+        Some("dynamic HTML page on chennaimetrorail.org cannot satisfy pinned SHA-256")
+    } else {
+        None
+    }
+}
+
+fn is_v38_single_record_sansad_pdf(payload: &Value) -> bool {
+    let Some(raw) = [
+        "/retrieval_url",
+        "/source_url",
+        "/dataset_url",
+        "/context/reading/source_url",
+    ]
+    .iter()
+    .find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) else {
+        return false;
+    };
+    raw.contains("AU90_sUaODH.pdf")
+        || raw.contains("AS255_j87ICz.pdf")
+        || raw.contains("AU2462_pWD0bO.pdf")
+}
+
+fn iso_ts_cmp_gt(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a.trim()),
+        chrono::DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(da), Ok(db)) => da > db,
+        _ => a.trim().replace("+00:00", "Z") > b.trim().replace("+00:00", "Z"),
+    }
+}
+
+async fn apply_v38_live_swarm_remediation_migration(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    // Cache `agent_instances` lookup by instance_id -> (agent_id, lower_handle, ca, cam)
+    // and recent `task_claimed` events by task_id (loaded lazily ONLY if unattributed rows exist).
+    let unattr_tasks = tx
+        .query_all(
+            "SELECT id, lease_id, instance_id, claimed_by_agent_id, claimed_by_handle, \
+             completed_coding_agent, completed_coding_agent_model, output_json, completed_at \
+             FROM tasks \
+             WHERE status = 'completed' \
+               AND (COALESCE(TRIM(completed_coding_agent), '') = '' \
+                    OR COALESCE(TRIM(completed_coding_agent_model), '') = '')",
+            &[],
+        )
+        .await?;
+    let unattr_findings = tx
+        .query_all(
+            "SELECT id, task_id, submitted_by, submitted_by_agent_id, \
+             submitted_coding_agent, submitted_coding_agent_model, \
+             provenance_json, agent_trace_json, created_at \
+             FROM findings \
+             WHERE COALESCE(TRIM(submitted_coding_agent), '') = '' \
+                OR COALESCE(TRIM(submitted_coding_agent_model), '') = ''",
+            &[],
+        )
+        .await?;
+
+    if !unattr_tasks.is_empty() || !unattr_findings.is_empty() {
+        let mut inst_map: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for ir in tx
+            .query_all(
+                "SELECT instance_id, agent_id, handle, coding_agent, coding_agent_model \
+                 FROM agent_instances \
+                 WHERE COALESCE(TRIM(coding_agent), '') != '' \
+                   AND COALESCE(TRIM(coding_agent_model), '') != ''",
+                &[],
+            )
+            .await?
+        {
+            inst_map.insert(
+                ir.get_str("instance_id"),
+                (
+                    ir.get_str("agent_id"),
+                    ir.get_str("handle").trim().to_ascii_lowercase(),
+                    ir.get_str("coding_agent"),
+                    ir.get_str("coding_agent_model"),
+                ),
+            );
+        }
+
+        let mut claim_events_by_task: HashMap<String, Vec<(String, String, Value)>> =
+            HashMap::new();
+        for ev in tx
+            .query_all(
+                "SELECT payload_json, created_at FROM events \
+                 WHERE event_type = 'task_claimed' ORDER BY id DESC LIMIT 10000",
+                &[],
+            )
+            .await?
+        {
+            let payload = loads_json(ev.get_opt_str("payload_json").as_deref(), Value::Null);
+            if let Some(tid) = payload
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let h = payload
+                    .get("agent_handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                claim_events_by_task
+                    .entry(tid.to_string())
+                    .or_default()
+                    .push((h, ev.get_str("created_at"), payload));
+            }
+        }
+
+        let resolve_from_instance = |iid: &str,
+                                     expected_aid: &str,
+                                     expected_handle_low: &str,
+                                     existing_ca: &str|
+         -> Option<(String, String)> {
+            let (iaid, ihandle, ica, icam) = inst_map.get(iid)?;
+            let owner_matches = (!expected_aid.is_empty() && iaid == expected_aid)
+                || (!expected_handle_low.is_empty() && ihandle == expected_handle_low);
+            if !owner_matches {
+                return None;
+            }
+            validate_backfill_attr_pair(ica, icam, existing_ca)
+        };
+
+        let resolve_from_claim_events = |tid: &str,
+                                         expected_aid: &str,
+                                         expected_handle_low: &str,
+                                         cutoff_ts: &str,
+                                         existing_ca: &str|
+         -> Option<(String, String)> {
+            let evs = claim_events_by_task.get(tid)?;
+            for (eh, ev_ts, payload) in evs {
+                if !expected_handle_low.is_empty() && !eh.is_empty() && eh != expected_handle_low {
+                    continue;
+                }
+                if !cutoff_ts.is_empty() && !ev_ts.is_empty() && iso_ts_cmp_gt(ev_ts, cutoff_ts) {
+                    continue;
+                }
+                if let Some(pair) = extract_attr_from_json_value(payload, existing_ca) {
+                    return Some(pair);
+                }
+                if let Some(iid) = payload
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(pair) =
+                        resolve_from_instance(iid, expected_aid, expected_handle_low, existing_ca)
+                    {
+                        return Some(pair);
+                    }
+                }
+                // Stop at the most recent claim event matching this handle before completion so we
+                // never borrow attribution from an earlier released attempt by a different sibling.
+                break;
+            }
+            None
+        };
+
+        // 1. Backfill completed tasks from strictly unambiguous history
+        for row in &unattr_tasks {
+            let tid = row.get_str("id");
+            let lid = row.get_opt_str("lease_id").unwrap_or_default();
+            let iid = row.get_opt_str("instance_id").unwrap_or_default();
+            let aid = row.get_opt_str("claimed_by_agent_id").unwrap_or_default();
+            let handle_low = row
+                .get_opt_str("claimed_by_handle")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let ex_ca = row.get_str("completed_coding_agent");
+            let comp_at = row.get_opt_str("completed_at").unwrap_or_default();
+
+            let mut resolved: Option<(String, String)> = None;
+
+            // T1: Exact `lease_attributions` by `lease_id`
+            if resolved.is_none() && !lid.trim().is_empty() {
+                if let Some(la) = tx
+                    .query_opt(
+                        "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ? LIMIT 1",
+                        &[DbValue::from(lid.as_str())],
+                    )
+                    .await?
+                {
+                    resolved = validate_backfill_attr_pair(
+                        &la.get_str("coding_agent"),
+                        &la.get_str("coding_agent_model"),
+                        &ex_ca,
+                    );
+                }
+            }
+            // T2: Unique `lease_attributions` by `(task_id, agent_id)`
+            if resolved.is_none() && !aid.trim().is_empty() {
+                let la_rows = tx
+                    .query_all(
+                        "SELECT coding_agent, coding_agent_model FROM lease_attributions \
+                         WHERE task_id = ? AND agent_id = ?",
+                        &[DbValue::from(tid.as_str()), DbValue::from(aid.as_str())],
+                    )
+                    .await?;
+                let mut uniq: HashMap<(String, String), (String, String)> = HashMap::new();
+                for lr in la_rows {
+                    if let Some((ca, cam)) = validate_backfill_attr_pair(
+                        &lr.get_str("coding_agent"),
+                        &lr.get_str("coding_agent_model"),
+                        &ex_ca,
+                    ) {
+                        uniq.insert(
+                            (
+                                crate::quorum::norm_harness(&ca),
+                                crate::quorum::norm_model(&cam),
+                            ),
+                            (ca, cam),
+                        );
+                    }
+                }
+                if uniq.len() == 1 {
+                    resolved = uniq.into_values().next();
+                }
+            }
+            // T3: Immutable `tasks.instance_id` -> `agent_instances`
+            if resolved.is_none() && !iid.trim().is_empty() {
+                resolved = resolve_from_instance(iid.trim(), aid.trim(), &handle_low, &ex_ca);
+            }
+            // T4: Most recent matching `task_claimed` event <= `completed_at`
+            if resolved.is_none() {
+                resolved =
+                    resolve_from_claim_events(&tid, aid.trim(), &handle_low, &comp_at, &ex_ca);
+            }
+            // T5: Explicit attribution embedded in `tasks.output_json`
+            if resolved.is_none() {
+                if let Some(raw_out) = row
+                    .get_opt_str("output_json")
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let out_v = loads_json(Some(&raw_out), Value::Null);
+                    resolved = extract_attr_from_json_value(&out_v, &ex_ca);
+                }
+            }
+            // T6: Unambiguous attributed finding(s) produced by this task
+            if resolved.is_none() {
+                let f_rows = tx
+                    .query_all(
+                        "SELECT submitted_by, submitted_coding_agent, submitted_coding_agent_model \
+                         FROM findings WHERE task_id = ?",
+                        &[DbValue::from(tid.as_str())],
+                    )
+                    .await?;
+                let mut uniq: HashMap<(String, String), (String, String)> = HashMap::new();
+                for fr in f_rows {
+                    let fh = fr.get_str("submitted_by").trim().to_ascii_lowercase();
+                    if !handle_low.is_empty() && !fh.is_empty() && fh != handle_low {
+                        continue;
+                    }
+                    if let Some((ca, cam)) = validate_backfill_attr_pair(
+                        &fr.get_str("submitted_coding_agent"),
+                        &fr.get_str("submitted_coding_agent_model"),
+                        &ex_ca,
+                    ) {
+                        uniq.insert(
+                            (
+                                crate::quorum::norm_harness(&ca),
+                                crate::quorum::norm_model(&cam),
+                            ),
+                            (ca, cam),
+                        );
+                    }
+                }
+                if uniq.len() == 1 {
+                    resolved = uniq.into_values().next();
+                }
+            }
+
+            if let Some((ca, cam)) = resolved {
+                tx.execute(
+                    "UPDATE tasks SET completed_coding_agent = ?, completed_coding_agent_model = ? \
+                     WHERE id = ? AND (COALESCE(TRIM(completed_coding_agent), '') = '' \
+                                       OR COALESCE(TRIM(completed_coding_agent_model), '') = '')",
+                    &[
+                        DbValue::from(ca.as_str()),
+                        DbValue::from(cam.as_str()),
+                        DbValue::from(tid.as_str()),
+                    ],
+                )
+                .await?;
+            }
+        }
+
+        // 2. Backfill findings from strictly unambiguous history (after task backfill completes)
+        for frow in &unattr_findings {
+            let fid = frow.get_str("id");
+            let tid = frow.get_opt_str("task_id").unwrap_or_default();
+            let sub_by_low = frow.get_str("submitted_by").trim().to_ascii_lowercase();
+            let sub_aid = frow
+                .get_opt_str("submitted_by_agent_id")
+                .unwrap_or_default();
+            let ex_ca = frow.get_str("submitted_coding_agent");
+            let created_at = frow.get_str("created_at");
+
+            let mut resolved: Option<(String, String)> = None;
+
+            // F1: Parent task's completed attribution / lease_attributions / instance_id
+            if !tid.trim().is_empty() {
+                if let Some(trow) = tx
+                    .query_opt(
+                        "SELECT lease_id, instance_id, claimed_by_agent_id, claimed_by_handle, \
+                         completed_coding_agent, completed_coding_agent_model \
+                         FROM tasks WHERE id = ? LIMIT 1",
+                        &[DbValue::from(tid.as_str())],
+                    )
+                    .await?
+                {
+                    let t_aid = trow.get_opt_str("claimed_by_agent_id").unwrap_or_default();
+                    let t_h = trow
+                        .get_opt_str("claimed_by_handle")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let owner_ok = (!sub_aid.trim().is_empty() && t_aid == sub_aid)
+                        || (!sub_by_low.is_empty() && t_h == sub_by_low);
+                    if owner_ok {
+                        resolved = validate_backfill_attr_pair(
+                            &trow.get_str("completed_coding_agent"),
+                            &trow.get_str("completed_coding_agent_model"),
+                            &ex_ca,
+                        );
+                        if resolved.is_none() {
+                            let t_lid = trow.get_opt_str("lease_id").unwrap_or_default();
+                            if !t_lid.trim().is_empty() {
+                                if let Some(la) = tx
+                                    .query_opt(
+                                        "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ? LIMIT 1",
+                                        &[DbValue::from(t_lid.as_str())],
+                                    )
+                                    .await?
+                                {
+                                    resolved = validate_backfill_attr_pair(
+                                        &la.get_str("coding_agent"),
+                                        &la.get_str("coding_agent_model"),
+                                        &ex_ca,
+                                    );
+                                }
+                            }
+                        }
+                        if resolved.is_none() {
+                            let t_iid = trow.get_opt_str("instance_id").unwrap_or_default();
+                            if !t_iid.trim().is_empty() {
+                                resolved = resolve_from_instance(
+                                    t_iid.trim(),
+                                    sub_aid.trim(),
+                                    &sub_by_low,
+                                    &ex_ca,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // F2: Finding's own `provenance_json` or `agent_trace_json`
+            if resolved.is_none() {
+                for col in ["provenance_json", "agent_trace_json"] {
+                    if let Some(raw_j) = frow.get_opt_str(col).filter(|s| !s.trim().is_empty()) {
+                        let v = loads_json(Some(&raw_j), Value::Null);
+                        if let Some(pair) = extract_attr_from_json_value(&v, &ex_ca) {
+                            resolved = Some(pair);
+                            break;
+                        }
+                    }
+                }
+            }
+            // F3: `finding_submitted` events for this `finding_id`
+            if resolved.is_none() {
+                let fevs = tx
+                    .query_all(
+                        "SELECT payload_json FROM events \
+                         WHERE finding_id = ? AND event_type = 'finding_submitted' ORDER BY id DESC LIMIT 5",
+                        &[DbValue::from(fid.as_str())],
+                    )
+                    .await?;
+                for fev in fevs {
+                    let pv = loads_json(fev.get_opt_str("payload_json").as_deref(), Value::Null);
+                    if let Some(pair) = extract_attr_from_json_value(&pv, &ex_ca) {
+                        resolved = Some(pair);
+                        break;
+                    }
+                    if let Some(iid) = pv
+                        .get("instance_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(pair) =
+                            resolve_from_instance(iid, sub_aid.trim(), &sub_by_low, &ex_ca)
+                        {
+                            resolved = Some(pair);
+                            break;
+                        }
+                    }
+                }
+            }
+            // F4: Most recent matching `task_claimed` event for `task_id` <= `findings.created_at`
+            if resolved.is_none() && !tid.trim().is_empty() {
+                resolved = resolve_from_claim_events(
+                    tid.trim(),
+                    sub_aid.trim(),
+                    &sub_by_low,
+                    &created_at,
+                    &ex_ca,
+                );
+            }
+
+            if let Some((ca, cam)) = resolved {
+                tx.execute(
+                    "UPDATE findings SET submitted_coding_agent = ?, submitted_coding_agent_model = ? \
+                     WHERE id = ? AND (COALESCE(TRIM(submitted_coding_agent), '') = '' \
+                                       OR COALESCE(TRIM(submitted_coding_agent_model), '') = '')",
+                    &[
+                        DbValue::from(ca.as_str()),
+                        DbValue::from(cam.as_str()),
+                        DbValue::from(fid.as_str()),
+                    ],
+                )
+                .await?;
+            }
+        }
+    }
+
+    // 3. Queue hygiene for confirmed broken / non-automatable / persistently looping tasks:
+    let now_dt = chrono::DateTime::parse_from_rfc3339(now)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now());
+    let queued_rows = tx
+        .query_all(
+            "SELECT id, methodology_code, payload_json, attempt_count, available_at, handle_cooldowns_json \
+             FROM tasks WHERE status = 'queued' AND task_type != 'peer_verify'",
+            &[],
+        )
+        .await?;
+    for row in queued_rows {
+        let tid = row.get_str("id");
+        let method = row.get_str("methodology_code").to_ascii_uppercase();
+        let att_cnt = row.get_i64("attempt_count");
+        let payload = loads_json(
+            row.get_opt_str("payload_json").as_deref(),
+            serde_json::json!({}),
+        );
+
+        // (a) Catch any post-v35 non-automatable RBI/GOIR queued tasks & sync release_items
+        if let Some(reason) = detect_v35_non_automatable_reason(&payload) {
+            let note =
+                format!("[v38-hygiene: reversibly quarantined pending manual review ({reason})]");
+            tx.execute(
+                "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'queued'",
+                &[
+                    DbValue::from(note.as_str()),
+                    DbValue::from(now),
+                    DbValue::from(tid.as_str()),
+                ],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE release_items SET status = 'manual_only' \
+                 WHERE task_id = ? AND status IN ('new', 'queued')",
+                &[DbValue::from(tid.as_str())],
+            )
+            .await?;
+            continue;
+        }
+
+        // (b) Reversibly quarantine dynamic-HTML R1 tasks stuck in digest_mismatch loops
+        if method == "R1" && att_cnt >= 5 {
+            if let Some(reason) = detect_v38_dynamic_html_digest_mismatch_url(&payload) {
+                let note = format!(
+                    "[v38-hygiene: reversibly quarantined ({reason}; discover static PDF/CSV instead)]"
+                );
+                tx.execute(
+                    "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'queued'",
+                    &[
+                        DbValue::from(note.as_str()),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                    ],
+                )
+                .await?;
+                continue;
+            }
+        }
+
+        // (c) Unblock the 3 single-record sansad.in PDFs that previously failed min_rows=2
+        if method == "R1" && is_v38_single_record_sansad_pdf(&payload) {
+            tx.execute(
+                "UPDATE tasks SET handle_cooldowns_json = '{}', available_at = NULL, updated_at = ? \
+                 WHERE id = ? AND status = 'queued' \
+                   AND (COALESCE(TRIM(handle_cooldowns_json), '{}') != '{}' OR available_at IS NOT NULL)",
+                &[DbValue::from(now), DbValue::from(tid.as_str())],
+            )
+            .await?;
+            continue;
+        }
+
+        // (d) Immediately apply progressive long-backoff `available_at` to tasks already stuck
+        //     at >= 8 attempts so dead `.gov.in` URLs stop waking the swarm every 10 minutes.
+        if att_cnt >= 8 {
+            let delay_s = if att_cnt >= 15 {
+                259_200i64
+            } else {
+                let exp = (att_cnt - 6).clamp(0, 8) as u32;
+                1800i64.saturating_mul(1i64 << exp).min(86_400)
+            };
+            let target_avail = (now_dt + chrono::Duration::seconds(delay_s))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let cur_avail = row.get_opt_str("available_at").unwrap_or_default();
+            if cur_avail.is_empty() || iso_ts_cmp_gt(&target_avail, &cur_avail) {
+                tx.execute(
+                    "UPDATE tasks SET available_at = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'queued'",
+                    &[
+                        DbValue::from(target_avail.as_str()),
+                        DbValue::from(now),
+                        DbValue::from(tid.as_str()),
+                    ],
+                )
+                .await?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -1787,7 +2428,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 37);
+        assert_eq!(LATEST_SCHEMA_VERSION, 38);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -2088,8 +2729,8 @@ mod tests {
 
         let db = Database::open(Some(&db_path), None, false, false)
             .await
-            .expect("upgrade v36 -> v37");
-        assert_eq!(db.schema_version().await, 37);
+            .expect("upgrade v36 -> latest");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
 
         // Idempotent re-bootstrap succeeds cleanly
         db.bootstrap_schema().await.expect("idempotent v37");
@@ -2135,5 +2776,167 @@ mod tests {
             "same instance_id must not hold two concurrent peer_verify leases on the same finding"
         );
         tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    async fn v37_to_v38_migration_backfills_unambiguous_attribution_hygiene_and_indexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("v37_to_v38.db");
+
+        // Bootstrap schema then rewind to v37 and seed legacy rows
+        {
+            let db0 = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init");
+            drop(db0);
+            let conn = rusqlite::Connection::open(&db_path).expect("sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 38;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'Sewer Deaths', 'desc', 'scheme', 'S1', 'Union of India', 'MoSJE', '2026-12-01T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, joined_at, last_heartbeat_at)
+                   VALUES ('agt-p', 'piyushbodaa', 'Piyush', 'custom', 'custom', 'Claude Code', 'claude-opus-4-6', 'hmac:p', '2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z');
+
+                 -- Task 1: completed with empty attribution, unambiguously recorded in lease_attributions
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, completed_coding_agent, completed_coding_agent_model, created_at, updated_at)
+                   VALUES ('tsk-unambig-la', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'R1', 'document_reading', 'Unambig LA', 'inst', 'completed', 'agt-p', 'piyushbodaa', 'lse-unambig-la', '', '', '2026-12-02T00:00:00Z', '2026-12-02T00:01:00Z');
+                 INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at)
+                   VALUES ('lse-unambig-la', 'tsk-unambig-la', 'agt-p', 'Codex', 'gpt-5.4', '2026-12-02T00:00:00Z');
+
+                 -- Task 2: completed with empty attribution, ONLY mutable agents row exists -> MUST stay empty (fail-closed!)
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, completed_coding_agent, completed_coding_agent_model, created_at, updated_at)
+                   VALUES ('tsk-ambig', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'R1', 'document_reading', 'Ambig Legacy', 'inst', 'completed', 'agt-p', 'piyushbodaa', 'lse-ambig', '', '', '2026-12-02T00:00:00Z', '2026-12-02T00:01:00Z');
+
+                 -- Finding 1: peer_review with empty attribution, unambiguously recoverable from parent task tsk-unambig-la
+                 INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at)
+                   VALUES ('fnd-unambig', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'tsk-unambig-la', 'scheme', 'R1', 'Tamil Nadu', 'Union of India', '2024-25', 'Unambig Finding', 'sum', 'piyushbodaa', 'agt-p', '', '', 'peer_review', '2026-12-02T00:02:00Z');
+
+                 -- Finding 2: peer_review with empty attribution, NO historical attribution -> MUST stay empty!
+                 INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at)
+                   VALUES ('fnd-ambig', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'tsk-ambig', 'scheme', 'R1', 'Tamil Nadu', 'Union of India', '2024-25', 'Ambig Finding', 'sum', 'piyushbodaa', 'agt-p', '', '', 'peer_review', '2026-12-02T00:02:00Z');
+
+                 -- Dynamic HTML digest_mismatch looping R1 task (attempt_count = 6) -> MUST be quarantined
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, attempt_count, last_release_note, created_at, updated_at)
+                   VALUES ('tsk-dyn-html', 'mis-v38', 'chennai-metro-phase-2-porur-connectivity', 'R1', 'document_reading', 'CMRL HTML', 'inst', '{\"source_url\":\"https://chennaimetrorail.org/project-status-2/\"}', 'queued', 6, '[digest_mismatch] HTML nonce changed', '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');
+
+                 -- Single-record sansad.in PDF stuck on stale content_not_found cooldown -> MUST clear cooldown
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, handle_cooldowns_json, available_at, status, attempt_count, created_at, updated_at)
+                   VALUES ('tsk-sansad-1r', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'R1', 'document_reading', 'Sansad 1-row', 'inst', '{\"source_url\":\"https://sansad.in/getFile/loksabhaquestions/annex/186/AU90_sUaODH.pdf\"}', '{\"piyushbodaa\":{\"until\":\"2099-01-01T00:00:00Z\",\"reason\":\"content_not_found\"}}', '2099-01-01T00:00:00Z', 'queued', 2, '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');
+
+                 -- Persistent looping queued primary task at attempt_count = 12 with '+00:00' timestamp -> MUST get future backoff available_at
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, available_at, status, attempt_count, created_at, updated_at)
+                   VALUES ('tsk-loop-12', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'S1', 'find_sources', 'Looping Task', 'inst', '{\"source_url\":\"https://dead.gov.in/x.pdf\"}', '2026-12-06T00:00:00+00:00', 'queued', 12, '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');",
+            )
+            .expect("seed v37 fixtures");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v37 -> v38");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+
+        let read = db.read().await;
+        // 1. Unambiguous backfill succeeded; ambiguous rows stayed empty (fail-closed)
+        let t_ok = read
+            .query_opt(
+                "SELECT completed_coding_agent, completed_coding_agent_model FROM tasks WHERE id = 'tsk-unambig-la'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_ok.get_str("completed_coding_agent"), "Codex");
+        assert_eq!(t_ok.get_str("completed_coding_agent_model"), "gpt-5.4");
+
+        let t_amb = read
+            .query_opt(
+                "SELECT COALESCE(completed_coding_agent, '') AS ca, COALESCE(completed_coding_agent_model, '') AS cam FROM tasks WHERE id = 'tsk-ambig'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_amb.get_str("ca"), "");
+        assert_eq!(t_amb.get_str("cam"), "");
+
+        let f_ok = read
+            .query_opt(
+                "SELECT submitted_coding_agent, submitted_coding_agent_model FROM findings WHERE id = 'fnd-unambig'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_ok.get_str("submitted_coding_agent"), "Codex");
+        assert_eq!(f_ok.get_str("submitted_coding_agent_model"), "gpt-5.4");
+
+        let f_amb = read
+            .query_opt(
+                "SELECT COALESCE(submitted_coding_agent, '') AS ca, COALESCE(submitted_coding_agent_model, '') AS cam FROM findings WHERE id = 'fnd-ambig'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_amb.get_str("ca"), "");
+        assert_eq!(f_amb.get_str("cam"), "");
+
+        // 2. Dynamic HTML task reversibly quarantined
+        let dyn_row = read
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-dyn-html'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dyn_row.get_str("status"), "quarantined");
+
+        // 3. Single-record sansad.in PDF cooldown cleared
+        let s_row = read
+            .query_opt(
+                "SELECT handle_cooldowns_json, available_at FROM tasks WHERE id = 'tsk-sansad-1r'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_row.get_str("handle_cooldowns_json"), "{}");
+        assert!(s_row.get_opt_str("available_at").is_none());
+
+        // 4. Persistent looping task at attempt_count=12 given future backoff available_at
+        let loop_row = read
+            .query_opt(
+                "SELECT available_at FROM tasks WHERE id = 'tsk-loop-12'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let avail = loop_row.get_str("available_at");
+        assert!(
+            avail.as_str() > utc_now_iso().as_str(),
+            "looping task at attempt_count=12 must have future backoff available_at, got {avail}"
+        );
+
+        // 5. All 7 new SQLite+Postgres indexes exist and translate cleanly to PostgreSQL
+        for idx_name in [
+            "idx_score_events_lower_handle_ts",
+            "idx_tasks_lower_claimed_handle_status",
+            "idx_tasks_completed_at",
+            "idx_findings_task_id",
+            "idx_findings_quarantined_task",
+            "idx_peer_verif_lower_handle",
+            "idx_agents_lower_handle",
+        ] {
+            let exists = read
+                .query_opt(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    &[DbValue::from(idx_name)],
+                )
+                .await
+                .unwrap();
+            assert!(exists.is_some(), "expected index {idx_name} to exist");
+        }
+
+        // 6. Idempotent re-bootstrap succeeds cleanly
+        db.bootstrap_schema().await.expect("idempotent v38");
     }
 }

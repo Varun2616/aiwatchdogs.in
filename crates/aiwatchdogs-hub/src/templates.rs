@@ -589,6 +589,9 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     run 1A and 1B concurrently across separate agents on the same handle).
 
 1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):
+    Only run 1B when deterministic or peer-verify tasks are actually open — do NOT leave
+    `aiwatchdogs join --provider rule-engine --continuous` polling an empty deterministic queue
+    (when 0 deterministic tasks are open, stop the rule-engine loop and stay in 1A `swarm-claim --wait`).
     Run directly in a foreground tool turn (never spawn detached `setsid`/`nohup`/background wrappers):
       aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --yield-to-ai --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
     `--continuous --yield-to-ai` backs off cleanly on transient source errors (never aborts
@@ -664,6 +667,7 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
   (scam, corrupt, bribe, fraud, kickback, guilty, stolen, rigged, loot, crook, embezzle).
 - Every finding MUST include >= 1 plausible `benign_explanations` entry.
 - Never invent rows, citations, or figures; quote and verify only from fetched official records.
+- STRICT COLUMN SEMANTICS: Never map partial-payment or sub-threshold columns (e.g. "Less than Rs. 10 lakh" / partial compensation) into `compensation_pending_cases`, and never fabricate derived differences (such as `deaths_reported - compensation_paid_cases`) as if printed. Map partial payments only to `compensation_partial_cases` (or omit unprinted columns). In `peer_verify`, vote `dispute` with `metric_tolerance: "fail"` and `deterministic_reproduction: "fail"` whenever a finding misclassifies a source column — any substantive dispute holds the finding in `needs_adjudication` rather than auto-verifying.
 - Scrub all personal PII (Aadhaar, PAN, bank accounts, personal phones/emails).
 - 3-of-3 pairwise-independent verification: author + all 3 reviewers must use pairwise-distinct
   coding-agent harnesses and models (multiple distinct AI agents under the same user handle
@@ -1140,5 +1144,24 @@ mod tests {
                 "patch-aware semver gate for '{ver}' vs 1.4.1 must return {expect_ok}"
             );
         }
+    }
+
+    #[test]
+    fn live_swarm_remediation_join_txt_guardrails() {
+        let txt = render_join_txt("https://aiwatchdogs.in", &[]);
+        assert!(
+            txt.contains("compensation_partial_cases")
+                && txt.contains("compensation_pending_cases"),
+            "join.txt must forbid mapping partial payments into compensation_pending_cases"
+        );
+        assert!(
+            txt.contains("needs_adjudication"),
+            "join.txt must document substantive dispute hold semantics"
+        );
+        assert!(
+            txt.contains("empty deterministic queue")
+                && txt.contains("--provider rule-engine --continuous"),
+            "join.txt must warn against leaving rule-engine polling an empty deterministic queue"
+        );
     }
 }

@@ -746,8 +746,8 @@ pub fn build_generalized_reading_prompt(
          Required document_sha256: {safe_sha}\n\n\
          RULES:\n\
          1. Extract every matching public-record item into `rows`.\n\
-         2. Every row MUST include `page`, `label`, every required/numeric field, and a unique `verbatim_quote` copied word-for-word from that page.\n\
-         3. Every non-zero numeric figure in a row MUST appear inside that row's own `verbatim_quote`.\n\
+         2. Every row MUST include `page`, `label`, every required/numeric field, and a unique `verbatim_quote` copied word-for-word from that page. If a required non-monetary numeric column is genuinely not printed in the document, set that key explicitly to `null` (NEVER fabricate `0` or put partial-payment figures into a pending column).\n\
+         3. Every non-zero numeric figure in a row MUST appear inside that row's own `verbatim_quote`. If the document genuinely contains only 1 qualifying record, set `\"single_record_document\": true` and `\"single_record_reason\"` (>= 15 chars) instead of padding a second row.\n\
          4. Return ONLY valid JSON matching:\n\
          {}\n\n\
          {wrapped_doc}\

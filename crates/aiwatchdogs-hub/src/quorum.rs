@@ -125,6 +125,28 @@ pub fn is_known_verdict(verdict: &str) -> bool {
     v == "confirm" || KNOWN_DISPUTE_VERDICTS.contains(&v.as_str())
 }
 
+/// Return `true` when a counted independent dispute vote raises a substantive factual,
+/// cryptographic, metric, or neutrality objection that MUST block silent 3-1
+/// auto-verification (and auto-RTI drafting) until explicit editorial adjudication.
+///
+/// Only a soft `needs_review` vote with zero failed canonical checks remains eligible
+/// for 3-of-4 peer tie-breaking.
+pub fn is_substantive_dispute(verdict: &str, checks: &HashMap<String, String>) -> bool {
+    let v = verdict.trim().to_lowercase();
+    if !KNOWN_DISPUTE_VERDICTS.contains(&v.as_str()) {
+        return false;
+    }
+    if matches!(
+        v.as_str(),
+        "dispute" | "reject_false_positive" | "flag_pii_or_legal"
+    ) {
+        return true;
+    }
+    CANONICAL_CHECKS
+        .iter()
+        .any(|k| checks.get(*k).map(String::as_str) == Some("fail"))
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_REQUIRE_ATTRIBUTION_OVERRIDE: std::cell::Cell<Option<bool>> =
@@ -561,6 +583,8 @@ pub struct PeerVoteInput {
 pub struct QuorumEvaluation {
     pub qualified_confirms: usize,
     pub dispute_count: usize,
+    pub substantive_dispute_count: usize,
+    pub has_substantive_dispute: bool,
     pub effective_votes: usize,
     pub raw_vote_count: usize,
     pub consensus: f64,
@@ -568,6 +592,18 @@ pub struct QuorumEvaluation {
     pub has_pii_or_legal_flag: bool,
     pub all_fp: bool,
     pub voter_handles: HashSet<String>,
+}
+
+impl QuorumEvaluation {
+    /// Return `true` iff this finding satisfies automatic peer-quorum verification:
+    /// at least `required_quorum` pairwise-independent confirms, >= 75% consensus,
+    /// and NO unresolved substantive dispute (`dispute`, `reject_false_positive`,
+    /// `flag_pii_or_legal`, or any failed canonical check).
+    pub fn qualifies_for_auto_verification(&self, required_quorum: usize) -> bool {
+        self.qualified_confirms >= required_quorum
+            && self.meets_consensus
+            && !self.has_substantive_dispute
+    }
 }
 
 /// Compute pairwise-independent quorum counts over `peer_verifications` ordered `created_at ASC, id ASC`.
@@ -586,6 +622,7 @@ pub fn evaluate_pairwise_quorum(
     let mut accepted_participants: Vec<ParticipantIdentity> = Vec::new();
     let mut qualified_confirms = 0usize;
     let mut dispute_count = 0usize;
+    let mut substantive_dispute_count = 0usize;
     let mut has_pii_or_legal_flag = false;
     let mut raw_vote_count = 0usize;
     let mut counted_verdicts: Vec<String> = Vec::new();
@@ -663,6 +700,10 @@ pub fn evaluate_pairwise_quorum(
                 continue;
             }
             accepted_participants.push(cand);
+            let v_checks = normalize_checks(Some(&v.checks), false).unwrap_or_default();
+            if is_substantive_dispute(&v_verdict, &v_checks) {
+                substantive_dispute_count += 1;
+            }
             if v_verdict == "flag_pii_or_legal" {
                 has_pii_or_legal_flag = true;
             }
@@ -686,6 +727,8 @@ pub fn evaluate_pairwise_quorum(
     QuorumEvaluation {
         qualified_confirms,
         dispute_count,
+        substantive_dispute_count,
+        has_substantive_dispute: substantive_dispute_count > 0,
         effective_votes,
         raw_vote_count,
         consensus,
@@ -1252,5 +1295,181 @@ mod tests {
             norm_harness("Claude Code")
         );
         assert_eq!(norm_model("gpt-5.4+"), norm_model("gpt-5.4"));
+    }
+
+    #[test]
+    fn substantive_dispute_blocks_3_of_4_auto_verification_while_soft_needs_review_allows_tiebreak()
+    {
+        let pass_checks = json!({
+            "bytes_digest": "pass",
+            "deterministic_reproduction": "pass",
+            "metric_tolerance": "pass",
+            "neutrality_privacy": "pass",
+        });
+        let fail_metric_checks = json!({
+            "bytes_digest": "pass",
+            "deterministic_reproduction": "fail",
+            "metric_tolerance": "fail",
+            "neutrality_privacy": "pass",
+        });
+        let pass_map = normalize_checks(Some(&pass_checks), true).unwrap();
+        let fail_map = normalize_checks(Some(&fail_metric_checks), true).unwrap();
+        assert!(is_substantive_dispute("dispute", &pass_map));
+        assert!(is_substantive_dispute("dispute", &fail_map));
+        assert!(is_substantive_dispute("reject_false_positive", &pass_map));
+        assert!(is_substantive_dispute("flag_pii_or_legal", &pass_map));
+        assert!(is_substantive_dispute("needs_review", &fail_map));
+        assert!(!is_substantive_dispute("needs_review", &pass_map));
+        assert!(!is_substantive_dispute("confirm", &pass_map));
+
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: "author_a".into(),
+            coding_agent: "Grok Build".into(),
+            coding_agent_model: "grok-4".into(),
+            github_verified: true,
+            github_user_id: "100".into(),
+            registered_ip_hash: "ip_a".into(),
+        };
+        let mk_vote =
+            |idx: usize, h: &str, ca: &str, cm: &str, verdict: &str, checks: Value| PeerVoteInput {
+                contributor_id: format!("c-{idx}"),
+                verifier_handle: h.into(),
+                coding_agent: ca.into(),
+                coding_agent_model: cm.into(),
+                github_verified: true,
+                github_user_id: format!("20{idx}"),
+                registered_ip_hash: format!("ip_{idx}"),
+                verdict: verdict.into(),
+                checks,
+                reproduced_metrics: json!({"cases": 23}),
+                notes: "review note".into(),
+            };
+
+        // 1 substantive dispute + 3 independent confirms (3-1 = 75%) MUST NOT auto-verify!
+        let disputed_3_1 = vec![
+            mk_vote(
+                1,
+                "rev1",
+                "Codex",
+                "gpt-5.4",
+                "dispute",
+                fail_metric_checks.clone(),
+            ),
+            mk_vote(
+                2,
+                "rev2",
+                "Claude Code",
+                "claude-opus-4-6",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                3,
+                "rev3",
+                "Muse Code",
+                "muse-1",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                4,
+                "rev4",
+                "Antigravity",
+                "gemini-3.1-pro",
+                "confirm",
+                pass_checks.clone(),
+            ),
+        ];
+        let eval_disp =
+            evaluate_pairwise_quorum(&author, &disputed_3_1, true, Some(true), Some(true));
+        assert_eq!(eval_disp.qualified_confirms, 3);
+        assert_eq!(eval_disp.dispute_count, 1);
+        assert_eq!(eval_disp.substantive_dispute_count, 1);
+        assert!(eval_disp.has_substantive_dispute);
+        assert!(eval_disp.meets_consensus);
+        assert!(!eval_disp.qualifies_for_auto_verification(3));
+
+        // 1 soft `needs_review` (all checks pass) + 3 independent confirms CAN still auto-verify 3-of-4.
+        let soft_3_1 = vec![
+            mk_vote(
+                1,
+                "rev1",
+                "Codex",
+                "gpt-5.4",
+                "needs_review",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                2,
+                "rev2",
+                "Claude Code",
+                "claude-opus-4-6",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                3,
+                "rev3",
+                "Muse Code",
+                "muse-1",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                4,
+                "rev4",
+                "Antigravity",
+                "gemini-3.1-pro",
+                "confirm",
+                pass_checks.clone(),
+            ),
+        ];
+        let eval_soft = evaluate_pairwise_quorum(&author, &soft_3_1, true, Some(true), Some(true));
+        assert_eq!(eval_soft.qualified_confirms, 3);
+        assert_eq!(eval_soft.dispute_count, 1);
+        assert_eq!(eval_soft.substantive_dispute_count, 0);
+        assert!(!eval_soft.has_substantive_dispute);
+        assert!(eval_soft.qualifies_for_auto_verification(3));
+
+        // Soft `needs_review` with a FAILED check IS substantive and blocks auto-verify!
+        let failed_nr_3_1 = vec![
+            mk_vote(
+                1,
+                "rev1",
+                "Codex",
+                "gpt-5.4",
+                "needs_review",
+                fail_metric_checks,
+            ),
+            mk_vote(
+                2,
+                "rev2",
+                "Claude Code",
+                "claude-opus-4-6",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                3,
+                "rev3",
+                "Muse Code",
+                "muse-1",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                4,
+                "rev4",
+                "Antigravity",
+                "gemini-3.1-pro",
+                "confirm",
+                pass_checks,
+            ),
+        ];
+        let eval_fnr =
+            evaluate_pairwise_quorum(&author, &failed_nr_3_1, true, Some(true), Some(true));
+        assert!(eval_fnr.has_substantive_dispute);
+        assert!(!eval_fnr.qualifies_for_auto_verification(3));
     }
 }

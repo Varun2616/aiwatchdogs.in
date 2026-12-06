@@ -1338,21 +1338,21 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
                 "lease_id": pv3["lease_id"].as_str().unwrap(),
                 "outcome": "verification",
                 "verification": {
-                    "verdict": "dispute",
+                    "verdict": "needs_review",
                     "confidence": 0.9,
-                    "notes": "Split vote to trigger adjudication.",
-                    "checks": {"bytes_digest": true, "deterministic_reproduction": false, "metric_tolerance": false, "neutrality_privacy": true}
+                    "notes": "Soft review split to trigger tie-breaker adjudication.",
+                    "checks": {"bytes_digest": true, "deterministic_reproduction": true, "metric_tolerance": true, "neutrality_privacy": true}
                 }
             }),
             Some(&tok_v3),
             None,
         )
         .await
-        .expect("dispute split");
+        .expect("needs_review split");
     assert_eq!(
         split_res["finding_status"],
         json!("needs_adjudication"),
-        "D-25: 2-confirm/1-dispute split must queue adjudication: {split_res}"
+        "D-25: 2-confirm/1-needs_review split must queue adjudication: {split_res}"
     );
 
     // 4th independent reviewer claims the spawned adjudication slot and confirms (3-of-4 = 75% >= 2/3 -> verified!)
@@ -1896,6 +1896,14 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
             "reproduced_metrics": {"q4_share_pct": 48.0}
         })
     };
+    let soft_review_verif = |notes: &str| {
+        json!({
+            "verdict": "needs_review",
+            "confidence": 0.85,
+            "notes": notes,
+            "checks": {"bytes_digest": true, "deterministic_reproduction": true, "metric_tolerance": true, "neutrality_privacy": true}
+        })
+    };
     let dispute_verif = |notes: &str| {
         json!({
             "verdict": "dispute",
@@ -1954,7 +1962,7 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
         .await
         .unwrap()
         .unwrap();
-    let r_split = desk.submit_task(&json!({"lease_id": pv2["lease_id"], "outcome": "verification", "verification": dispute_verif("Dispute 1")}), Some(&tok_v2), None).await.unwrap();
+    let r_split = desk.submit_task(&json!({"lease_id": pv2["lease_id"], "outcome": "verification", "verification": soft_review_verif("Soft review 1")}), Some(&tok_v2), None).await.unwrap();
     assert_eq!(r_split["finding_status"], json!("needs_adjudication"));
 
     // pv4 (adjudication) completes BEFORE pv3 with confirm -> MUST stay needs_adjudication, pv3 stays queued!
@@ -2172,7 +2180,7 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
         .await
         .unwrap()
         .unwrap();
-    let s3_adj = desk.submit_task(&json!({"lease_id": s3_p4["lease_id"], "outcome": "verification", "verification": dispute_verif("Real split dispute")}), Some(&tok_v4), None).await.unwrap();
+    let s3_adj = desk.submit_task(&json!({"lease_id": s3_p4["lease_id"], "outcome": "verification", "verification": soft_review_verif("Soft split review")}), Some(&tok_v4), None).await.unwrap();
     assert_eq!(s3_adj["finding_status"], json!("needs_adjudication"));
 
     // Adjudicator pv5 submits an excluded unsupported-engine note -> MUST stay needs_adjudication AND spawn replacement adjudication pv6!
@@ -10864,13 +10872,23 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
 
     // R1-b MUST block same harness (Claude Code / different model), same model (Cursor / Claude Fable 5.2),
     // AND S1 discoverer (Antigravity / Gemini 4 Neon)
-    for (ca, cm, label) in [
+    for (idx, (ca, cm, label)) in [
         ("Claude Code", "Claude Opus 5", "same harness as R1-a"),
         ("Cursor", "Claude Fable 5.2", "same model as R1-a"),
         ("Antigravity", "Gemini 4 Neon", "S1 discoverer"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let blocked = desk
-            .claim_next_task(claim_as("su-pipe", ca, cm, "inst-blk", true, None))
+            .claim_next_task(claim_as(
+                "su-pipe",
+                ca,
+                cm,
+                &format!("inst-blk-{idx}"),
+                true,
+                None,
+            ))
             .await
             .unwrap();
         assert!(
@@ -11917,4 +11935,1130 @@ async fn verifier_hardening_immutable_instance_tiered_attr_and_cooldown_caps() {
         .unwrap()
         .expect("external user must still be able to claim task capped for vh_piyush");
     assert_eq!(ext_cap["task"]["id"], json!("prj-vh-cap"));
+}
+
+#[tokio::test]
+async fn live_swarm_remediation_substantive_dispute_blocks_3_of_4_auto_verify_and_audit_demotes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "disp-guard",
+        "M5",
+        vec![
+            sample_task("dg-1", "Sewer Comp Disputed First", 10000, json!({})),
+            sample_task("dg-2", "Sewer Comp Disputed Third", 10000, json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let tok_a = register_test_agent(&desk, "dg_author", "Grok Build", "grok-4", "10.90.0.1").await;
+    let tok_v1 = register_test_agent(&desk, "dg_v1", "Codex", "gpt-5.4", "10.90.0.2").await;
+    let tok_v2 = register_test_agent(
+        &desk,
+        "dg_v2",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.90.0.3",
+    )
+    .await;
+    let tok_v3 = register_test_agent(&desk, "dg_v3", "Muse Code", "muse-1", "10.90.0.4").await;
+    let tok_v4 =
+        register_test_agent(&desk, "dg_v4", "Antigravity", "gemini-3.1-pro", "10.90.0.5").await;
+
+    let make_finding = |title: &str| {
+        json!({
+            "title": title,
+            "summary": "23 partial payment cases were mapped into compensation_pending_cases.",
+            "severity": "high",
+            "confidence": 0.9,
+            "monetary_exposure_inr": 0.0,
+            "anomaly_metrics": {"compensation_pending_cases": 23.0},
+            "benign_explanations": ["Partial payment column semantics differ from unpaid cases."],
+            "citations": [{"source_url": "https://sansad.in/doc.pdf", "sha256": TEST_SHA, "excerpt": "23"}]
+        })
+    };
+    let confirm_verif = || {
+        json!({
+            "verdict": "confirm",
+            "confidence": 0.95,
+            "artifact_sha256": TEST_SHA,
+            "checks": {"bytes_digest": true, "deterministic_reproduction": true, "metric_tolerance": true, "neutrality_privacy": true},
+            "reproduced_metrics": {"compensation_pending_cases": 23.0}
+        })
+    };
+    let substantive_dispute = || {
+        json!({
+            "verdict": "dispute",
+            "confidence": 0.98,
+            "notes": "Table column is partial payment (< Rs 10 lakh), NOT unpaid/pending cases.",
+            "checks": {"bytes_digest": true, "deterministic_reproduction": false, "metric_tolerance": false, "neutrality_privacy": true}
+        })
+    };
+
+    // Case 1 (exact fnd-eba22951cc90 sequence): Peer 1 disputes substantively, then Peers 2, 3, 4 confirm (3-1).
+    let c1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some(project_task_id("dg-1")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let f1 = desk
+        .submit_task(
+            &json!({"lease_id": c1["lease_id"], "outcome": "finding", "finding": make_finding("Case 1 Dispute First")}),
+            Some(&tok_a),
+            None,
+        )
+        .await
+        .unwrap()["finding_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (idx, (tok, verif)) in [
+        (&tok_v1, substantive_dispute()),
+        (&tok_v2, confirm_verif()),
+        (&tok_v3, confirm_verif()),
+        (&tok_v4, confirm_verif()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pv = desk
+            .claim_next_task(ClaimParams {
+                token: Some(tok.clone()),
+                mode: Some("verify".into()),
+                preferred_mission: Some("disp-guard".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("slot {idx} must be claimable"));
+        let res = desk
+            .submit_task(
+                &json!({"lease_id": pv["lease_id"], "outcome": "verification", "verification": verif}),
+                Some(tok),
+                None,
+            )
+            .await
+            .unwrap();
+        if idx == 3 {
+            assert_eq!(
+                res["finding_status"],
+                json!("needs_adjudication"),
+                "3-1 with substantive dispute MUST NOT auto-verify: {res}"
+            );
+            assert_eq!(res["requires_editorial_resolution"], json!(true));
+            assert_eq!(res["substantive_dispute_count"], json!(1));
+            assert!(
+                res["rti_draft_id"].is_null(),
+                "MUST NOT auto-draft RTI: {res}"
+            );
+        }
+    }
+
+    let detail1 = desk.get_finding_detail(&f1).await.unwrap();
+    assert_eq!(detail1["status"], json!("needs_adjudication"));
+    {
+        let read = desk.db.read().await;
+        let rti_cnt = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM rti_drafts WHERE finding_id = ?",
+                &[DbValue::from(f1.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(
+            rti_cnt, 0,
+            "no RTI draft may exist for substantively disputed finding"
+        );
+        let open_pv = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
+                &[DbValue::from(f1.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(
+            open_pv, 0,
+            "remaining peer_verify slots must be cancelled once held for editorial adjudication"
+        );
+        let held_ev = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM events WHERE finding_id = ? AND event_type = 'substantive_dispute_held'",
+                &[DbValue::from(f1.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(
+            held_ev, 1,
+            "substantive_dispute_held event must be persisted"
+        );
+    }
+
+    // Explicit editorial adjudication CAN still verify (`editorially_verified`) or retract cleanly.
+    let ed_ok = desk
+        .record_editorial_correction(
+            &f1,
+            EditorialCorrectionParams {
+                correction_type: "editorial_verification".into(),
+                new_status: "verified".into(),
+                editorial_status: "editorially_verified".into(),
+                summary: "Editorial adjudication resolved dispute.".into(),
+                details: "Manual verification confirmed figures.".into(),
+                source_evidence_url: Some("https://sansad.in/doc.pdf".into()),
+                secondary_evidence_url: None,
+                evidence_urls: None,
+                reviewed_by: "editor".into(),
+                rti_editorial_notice: None,
+                clear_quarantine: false,
+                updated_title: None,
+                updated_summary: None,
+                updated_anomaly_metrics: None,
+                updated_monetary_exposure_inr: None,
+            },
+        )
+        .await
+        .expect("explicit editorial_status='editorially_verified' must succeed");
+    assert_eq!(ed_ok["new_status"], json!("verified"));
+
+    // Case 2: 2 confirms -> 1 substantive dispute -> 1 confirm also holds in `needs_adjudication`,
+    // AND simulating a legacy pre-fix verified finding + draft RTI is demoted by `audit_verified_findings_quorum(true)`.
+    let c2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some(project_task_id("dg-2")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let f2 = desk
+        .submit_task(
+            &json!({"lease_id": c2["lease_id"], "outcome": "finding", "finding": make_finding("Case 2 Dispute Third")}),
+            Some(&tok_a),
+            None,
+        )
+        .await
+        .unwrap()["finding_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (tok, verif) in [
+        (&tok_v2, confirm_verif()),
+        (&tok_v3, confirm_verif()),
+        (&tok_v1, substantive_dispute()),
+        (&tok_v4, confirm_verif()),
+    ] {
+        let pv = desk
+            .claim_next_task(ClaimParams {
+                token: Some(tok.clone()),
+                mode: Some("verify".into()),
+                preferred_mission: Some("disp-guard".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let res = desk
+            .submit_task(
+                &json!({"lease_id": pv["lease_id"], "outcome": "verification", "verification": verif}),
+                Some(tok),
+                None,
+            )
+            .await
+            .unwrap();
+        if tok == &tok_v4 {
+            assert_eq!(res["finding_status"], json!("needs_adjudication"));
+            assert_eq!(res["requires_editorial_resolution"], json!(true));
+        }
+    }
+
+    // Force-simulate a legacy pre-fix auto-verified finding with an active RTI draft and run quorum audit
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET status = 'verified', verified_at = '2026-12-05T00:00:00Z' WHERE id = ?",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, fee_note, central_portal_warning, statutory_sections_json, subject, body_text, word_count, requested_records_json, status, created_at, updated_at) \
+             VALUES ('rti-legacy-31', ?, 1, 'MoSJE', 'CPIO', 'https://rtionline.gov.in', 'union', 'online', 'Rs 10', '', '[]', 'Subj', 'Body', 10, '[]', 'draft', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let audit = desk.audit_verified_findings_quorum(true).await.unwrap();
+    assert_eq!(
+        audit["noncompliant_count"],
+        json!(1),
+        "audit must flag legacy 3-1 disputed finding: {audit}"
+    );
+    assert_eq!(
+        desk.get_finding_detail(&f2).await.unwrap()["status"],
+        json!("needs_adjudication")
+    );
+    {
+        let read = desk.db.read().await;
+        let rti_st = read
+            .query_opt(
+                "SELECT status FROM rti_drafts WHERE id = 'rti-legacy-31'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        assert_eq!(
+            rti_st, "editorial_hold",
+            "audit reopen must place draft RTI on editorial_hold"
+        );
+        let spawned = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
+                &[DbValue::from(f2.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(spawned, 0, "audit reopen on substantive 3-1 dispute must hold for editorial resolution without spawning endless peer slots");
+    }
+}
+
+#[tokio::test]
+async fn live_swarm_remediation_progressive_backoff_unevaluable_handle_scope_and_url_propagation() {
+    // 1. Progressive cooldown & task backoff math
+    assert_eq!(super::leases::progressive_transient_cooldown_secs(1), 600);
+    assert_eq!(super::leases::progressive_transient_cooldown_secs(2), 1_200);
+    assert_eq!(super::leases::progressive_transient_cooldown_secs(3), 2_400);
+    assert_eq!(
+        super::leases::progressive_transient_cooldown_secs(10),
+        86_400
+    );
+    assert_eq!(super::leases::progressive_skip_cooldown_secs(1), 86_400);
+    assert_eq!(super::leases::progressive_skip_cooldown_secs(4), 172_800);
+    assert_eq!(super::leases::progressive_skip_cooldown_secs(6), 259_200);
+    assert_eq!(super::leases::progressive_task_backoff_secs(1, true), 0);
+    assert_eq!(super::leases::progressive_task_backoff_secs(3, true), 0);
+    assert_eq!(super::leases::progressive_task_backoff_secs(4, true), 300);
+    assert_eq!(
+        super::leases::progressive_task_backoff_secs(12, true),
+        86_400
+    );
+    assert_eq!(
+        super::leases::progressive_task_backoff_secs(15, true),
+        259_200
+    );
+
+    // 2. `unevaluable_source` stops same-handle sibling ping-pong AND exact-URL sibling cooldown/quarantine propagates
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "bo-proj",
+        "M1",
+        vec![sample_task("bo-seed", "Seed", 10000, json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'bo-proj'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        for (raw_id, title, url) in [
+            (
+                "bo-uneval",
+                "Unevaluable Scanned PDF",
+                "https://example.gov.in/scanned-only.pdf",
+            ),
+            (
+                "bo-url-a",
+                "Dead URL Task A",
+                "https://dead-host.gov.in/report.pdf#page=1",
+            ),
+            (
+                "bo-url-b",
+                "Dead URL Task B",
+                "https://dead-host.gov.in/report.pdf",
+            ),
+            (
+                "bo-url-other",
+                "Healthy Other URL",
+                "https://healthy.gov.in/other.pdf",
+            ),
+        ] {
+            let p = json!({
+                "source_url": url,
+                "expected_sha256": TEST_SHA,
+                "context": {"reading": {"source_url": url, "min_rows": 1}}
+            });
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES (?, ?, 'bo-proj', 'R1', 'document_reading', ?, 'inst', ?, 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+                &[
+                    DbValue::from(project_task_id(raw_id)),
+                    DbValue::from(mid.as_str()),
+                    DbValue::from(title),
+                    DbValue::from(dumps_json(&p)),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let tok_u = register_test_agent(
+        &desk,
+        "bo_user",
+        "Antigravity",
+        "gemini-3.1-pro",
+        "10.91.0.1",
+    )
+    .await;
+    let tok_e1 = register_test_agent(
+        &desk,
+        "bo_ext1",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.91.0.2",
+    )
+    .await;
+    let tok_e2 = register_test_agent(&desk, "bo_ext2", "Codex", "gpt-5.4", "10.91.0.3").await;
+    let tok_e3 = register_test_agent(&desk, "bo_ext3", "Cursor", "sonnet-4", "10.91.0.4").await;
+
+    // Antigravity releases bo-uneval with `unevaluable_source` -> Hermes under SAME handle MUST be blocked!
+    let c_un = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_u.clone()),
+            task_id: Some(project_task_id("bo-uneval")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-bo-ag".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.release_task(
+        c_un["lease_id"].as_str().unwrap(),
+        "unevaluable_source",
+        Some("Scanned image PDF without text layer"),
+        Some(&tok_u),
+    )
+    .await
+    .unwrap();
+
+    let sib_un = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_u.clone()),
+            task_id: Some(project_task_id("bo-uneval")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Hermes Agent".into()),
+            coding_agent_model: Some("gpt-5.4".into()),
+            instance_id: Some("inst-bo-hermes".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        sib_un.is_err(),
+        "unevaluable_source must scope cooldown to whole handle so sibling models don't ping-pong: {sib_un:?}"
+    );
+
+    // Exact-URL sibling cooldown propagation: releasing bo-url-a with network_error also cools down bo-url-b for bo_user,
+    // while leaving bo-url-other untouched!
+    let c_ua = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_u.clone()),
+            task_id: Some(project_task_id("bo-url-a")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-bo-ag".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.release_task(
+        c_ua["lease_id"].as_str().unwrap(),
+        "network_error",
+        Some("TLS handshake timeout"),
+        Some(&tok_u),
+    )
+    .await
+    .unwrap();
+
+    let sib_url = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_u.clone()),
+            task_id: Some(project_task_id("bo-url-b")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-bo-ag".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        sib_url.is_err(),
+        "exact-URL sibling bo-url-b must inherit handle cooldown after bo-url-a network_error: {sib_url:?}"
+    );
+    let healthy = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_u.clone()),
+            task_id: Some(project_task_id("bo-url-other")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-bo-ag".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        healthy.is_some(),
+        "unrelated URL task bo-url-other must stay claimable"
+    );
+
+    // 3 independent IPs releasing bo-url-a with `content_not_found` auto-quarantines BOTH bo-url-a and exact-URL sibling bo-url-b!
+    for (idx, tok) in [&tok_e1, &tok_e2, &tok_e3].into_iter().enumerate() {
+        let cl = desk
+            .claim_next_task(ClaimParams {
+                token: Some(tok.clone()),
+                task_id: Some(project_task_id("bo-url-a")),
+                document_reading: true,
+                swarm_tasks: true,
+                instance_id: Some(format!("inst-e-{idx}")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let rel = desk
+            .release_task(
+                cl["lease_id"].as_str().unwrap(),
+                "content_not_found",
+                Some("HTTP 404 Not Found"),
+                Some(tok),
+            )
+            .await
+            .unwrap();
+        if idx == 2 {
+            assert_eq!(rel["status"], json!("quarantined"));
+            assert_eq!(rel["auto_quarantined"], json!(true));
+        }
+    }
+    {
+        let read = desk.db.read().await;
+        let st_b = read
+            .query_opt(
+                "SELECT status FROM tasks WHERE id = ?",
+                &[DbValue::from(project_task_id("bo-url-b"))],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        assert_eq!(
+            st_b, "quarantined",
+            "exact-URL sibling bo-url-b must be quarantined alongside bo-url-a"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_swarm_remediation_legacy_null_attribution_diagnostics_and_single_record_r1() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "diag-legacy",
+        "M1",
+        vec![sample_task("dl-seed", "Seed Task", 10000, json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'diag-legacy'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        let p_sr = json!({
+            "source_url": "https://sansad.in/getFile/AU90_sUaODH.pdf",
+            "expected_sha256": TEST_SHA,
+            "context": {
+                "reading": {
+                    "extraction_schema": {
+                        "document_type": "sewer_death_compensation_table",
+                        "required_fields": ["label", "entity_name", "deaths_reported"],
+                        "numeric_fields": ["deaths_reported"],
+                        "min_rows": 2
+                    }
+                }
+            }
+        });
+        let p_mp = json!({
+            "source_url": "https://sansad.in/getFile/multi.pdf",
+            "expected_sha256": TEST_SHA,
+            "context": {
+                "reading": {
+                    "extraction_schema": {
+                        "document_type": "sewer_death_compensation_table",
+                        "required_fields": ["label", "entity_name", "deaths_reported"],
+                        "numeric_fields": ["deaths_reported"],
+                        "min_rows": 2
+                    }
+                }
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) VALUES \
+             (?, ?, 'diag-legacy', 'R1', 'document_reading', 'Single Record Sansad PDF', 'inst', ?, 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'), \
+             (?, ?, 'diag-legacy', 'R1', 'document_reading', 'Multi-page PDF', 'inst', ?, 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[
+                DbValue::from(project_task_id("dl-single-rec")),
+                DbValue::from(mid.as_str()),
+                DbValue::from(dumps_json(&p_sr)),
+                DbValue::from(project_task_id("dl-multi-page")),
+                DbValue::from(mid.as_str()),
+                DbValue::from(dumps_json(&p_mp)),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let tok_p = register_test_agent(
+        &desk,
+        "legacy_owner",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.92.0.1",
+    )
+    .await;
+
+    // 1. Structural-only R1 1-row allowance: 1-page / single_record_document accepts 1 row even when min_rows=2,
+    // while multi-page without single_record_document still enforces min_rows=2!
+    let c_sr = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_p.clone()),
+            task_id: Some(project_task_id("dl-single-rec")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("claude-opus-4-6".into()),
+            instance_id: Some("inst-dl-cc".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let single_row_ext = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 1,
+        "pages_checked": [1],
+        "single_record_document": true,
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    let sr_sub = desk
+        .submit_task(
+            &json!({"lease_id": c_sr["lease_id"], "outcome": "reading_extraction", "extraction": single_row_ext}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .expect("single-page single_record_document with 1 row must be accepted when min_rows=2 and no expected_grand_total");
+    assert_eq!(sr_sub["status"], json!("completed"));
+
+    let c_mp = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_p.clone()),
+            task_id: Some(project_task_id("dl-multi-page")),
+            document_reading: true,
+            swarm_tasks: true,
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("claude-opus-4-6".into()),
+            instance_id: Some("inst-dl-cc".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let multi_page_1row = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [1, 2, 3, 4, 5],
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    let mp_err = desk
+        .submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_1row}),
+            Some(&tok_p),
+            None,
+        )
+        .await;
+    assert!(
+        mp_err.is_err(),
+        "multi-page document without single_record_document must still reject 1 row when min_rows=2"
+    );
+    // Multi-page PDF checking only 1 page (`pages_checked: [5]`) MUST NOT bypass `min_rows = 2`!
+    let multi_page_1page_checked = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [5],
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 5,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_1page_checked}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "page_count: 5 with pages_checked: [5] and 1 row MUST fail min_rows=2"
+    );
+
+    // `single_record_document: true` WITHOUT >= 15-char factual reason MUST fail `min_rows = 2`!
+    let multi_page_no_reason = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [1, 2, 3, 4, 5],
+        "single_record_document": true,
+        "single_record_reason": "too short",
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_no_reason}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "single_record_document=true without >=15-char reason MUST fail min_rows=2"
+    );
+
+    // `single_record_document: true` WITH >= 15-char reason BUT non-empty `printed_grand_total` MUST fail!
+    let multi_page_with_gt = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [1, 2, 3, 4, 5],
+        "single_record_document": true,
+        "single_record_reason": "Annexure contains only one printed state row across pages 1-5.",
+        "printed_grand_total": {"deaths_reported": 99.0},
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_with_gt}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "single_record_document=true with printed_grand_total MUST fail min_rows=2"
+    );
+
+    // Cleanly release dl-multi-page then retire it so we can test pure legacy-NULL diagnostics
+    desk.release_task(
+        c_mp["lease_id"].as_str().unwrap(),
+        "interrupted",
+        None,
+        Some(&tok_p),
+    )
+    .await
+    .unwrap();
+
+    // 2. Seed BOTH:
+    //   (a) a legacy NULL-attribution finding + queued peer_verify task authored by `legacy_owner`, AND
+    //   (b) a legacy pre-v37 NULL-attribution completed R1-a task (`completed_coding_agent = ''`,
+    //       no `lease_attributions`) + queued paired R1-b (`-r2`) task under `legacy_owner`, while
+    //       the mutable `agents` row holds non-empty `Claude Code / claude-opus-4-6`.
+    // Both MUST fail closed for same-handle distinct-harness `Codex / gpt-5.4` AND be accurately
+    // counted in `legacy_peer_verify_null_attribution == 1` and `legacy_swarm_null_attribution == 1`!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE status = 'queued'",
+            &[],
+        )
+        .await
+        .unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'diag-legacy'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        let aid = tx
+            .query_opt("SELECT id FROM agents WHERE handle = 'legacy_owner'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, entity_name, jurisdiction, fiscal_year, title, summary, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, created_at) \
+             VALUES ('fnd-leg-null', ?, 'diag-legacy', 'scheme', 'M1', 'Tamil Nadu', 'Union of India', '2024-25', 'Legacy Null Finding', 'sum', 'legacy_owner', ?, '', '', 'peer_review', '2026-12-02T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at) \
+             VALUES ('tsk-pv-leg-null', ?, 'diag-legacy', 'M1', 'peer_verify', 'Verify legacy', 'inst', 'fnd-leg-null', 'queued', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        // Legacy pre-v37 completed R1-a task with empty `completed_coding_agent*` and NO `lease_attributions`,
+        // paired with queued R1-b (`tsk-r1-leg-r2`). Even though mutable `agents` has `Claude Code / claude-opus-4-6`,
+        // same-handle upstream checks MUST NOT fall back to mutable `agents`!
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
+             VALUES ('tsk-r1-leg-r1', ?, 'diag-legacy', 'R1', 'document_reading', 'Legacy R1-a', 'inst', '{\"source_url\":\"https://sansad.in/getFile/leg.pdf\"}', 'completed', ?, 'legacy_owner', '', '', '2026-12-02T00:00:00Z', '2026-12-02T00:01:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        let r2_payload = json!({
+            "source_url": "https://sansad.in/getFile/leg.pdf",
+            "second_model_for_task_id": "tsk-r1-leg-r1",
+            "context": {"reading": {"second_model_for_task_id": "tsk-r1-leg-r1", "min_rows": 1}}
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-r1-leg-r2', ?, 'diag-legacy', 'R1', 'document_reading', 'Legacy R1-b', 'inst', ?, 'queued', '2026-12-02T00:01:00Z', '2026-12-02T00:01:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(dumps_json(&r2_payload))],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let claim_params = ClaimParams {
+        token: Some(tok_p.clone()),
+        mode: Some("auto".into()),
+        document_reading: true,
+        swarm_tasks: true,
+        coding_agent: Some("Codex".into()),
+        coding_agent_model: Some("gpt-5.4".into()),
+        instance_id: Some("inst-dl-codex".into()),
+        ..Default::default()
+    };
+    assert!(
+        desk.claim_next_task(claim_params.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "both legacy NULL-attribution peer_verify AND same-handle legacy NULL-attribution R1 -r2 MUST fail closed even when mutable `agents` row is non-empty"
+    );
+    let diag = desk
+        .diagnose_empty_queue_with_ai_open(&claim_params, &ClaimFilterOptions::default(), Some(0))
+        .await;
+    assert_eq!(
+        diag["legacy_null_attribution_blocked"],
+        json!(2),
+        "diag={diag}"
+    );
+    assert_eq!(
+        diag["legacy_peer_verify_null_attribution"],
+        json!(1),
+        "diag={diag}"
+    );
+    assert_eq!(
+        diag["legacy_swarm_null_attribution"],
+        json!(1),
+        "same-handle pre-v37 NULL-attribution R1-a must be counted in legacy_swarm_null_attribution without falling back to mutable agents: diag={diag}"
+    );
+    assert_eq!(diag["awaiting_independent_peer"], json!(0), "diag={diag}");
+    assert!(
+        diag["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("different GitHub handle"),
+        "hint must clearly explain legacy NULL-attribution tasks require another GitHub handle: {diag}"
+    );
+}
+
+#[tokio::test]
+async fn live_swarm_remediation_waiting_poll_heartbeat_and_sql_parity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "hb-sql-proj",
+        "M1",
+        vec![
+            sample_task("hs-1", "Task 1", 10000, json!({})),
+            sample_task("hs-2", "Task 2", 10000, json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let tok = register_test_agent(
+        &desk,
+        "hb_poller",
+        "Antigravity",
+        "gemini-3.1-pro",
+        "10.93.0.1",
+    )
+    .await;
+
+    // Complete hs-1 and retire hs-2 so queue is empty for waiting-poll test
+    let cl1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            task_id: Some(project_task_id("hs-1")),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-hb-wait".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.submit_task(
+        &json!({"lease_id": cl1["lease_id"], "outcome": "cleared", "notes": "All checks cleared."}),
+        Some(&tok),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE id = ?",
+            &[DbValue::from(project_task_id("hs-2"))],
+        )
+        .await
+        .unwrap();
+        // Age the instance heartbeat to 60s ago (< IDLE_AGENT_WINDOW_SECONDS = 90s):
+        // waiting `swarm-claim --wait` agents polling at the 60s max backoff MUST NOT flicker off!
+        let within_backoff_ts = iso_utc(Utc::now() - ChronoDuration::seconds(60));
+        tx.execute(
+            "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-hb-wait'",
+            &[DbValue::from(within_backoff_ts.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let live_within_60s = desk.get_live().await.unwrap();
+    assert_eq!(
+        live_within_60s["working_now"],
+        json!(1),
+        "waiting agent at 60s max backoff MUST stay visible inside 90s IDLE_AGENT_WINDOW_SECONDS: {live_within_60s}"
+    );
+
+    // Age to 105s ago (> IDLE_AGENT_WINDOW_SECONDS = 90s, < LIVE_AGENT_WINDOW_SECONDS = 120s) -> drops!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let old_ts = iso_utc(Utc::now() - ChronoDuration::seconds(105));
+        tx.execute(
+            "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-hb-wait'",
+            &[DbValue::from(old_ts.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let live_stale = desk.get_live().await.unwrap();
+    assert_eq!(
+        live_stale["working_now"],
+        json!(0),
+        "aged idle instance without polling must drop after 90s"
+    );
+
+    // 1. Authenticated empty-claim poll refreshes heartbeat & restores live visibility (status='recent')
+    let gen_before_wake = desk.db.write_generation();
+    let poll1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-hb-wait".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(poll1.is_none());
+    assert!(
+        desk.db.write_generation() > gen_before_wake,
+        "transitioning stale -> live must bump ReadCache generation"
+    );
+    let live_after = desk.get_live().await.unwrap();
+    assert_eq!(
+        live_after["working_now"],
+        json!(1),
+        "polling agent must reappear in live swarm: {live_after}"
+    );
+    assert_eq!(live_after["agents"][0]["status"], json!("recent"));
+
+    // 2. Immediate second empty poll within 15s throttle MUST NOT bump ReadCache generation!
+    let gen_steady = desk.db.write_generation();
+    let poll2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            coding_agent: Some("Antigravity".into()),
+            coding_agent_model: Some("gemini-3.1-pro".into()),
+            instance_id: Some("inst-hb-wait".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(poll2.is_none());
+    assert_eq!(
+        desk.db.write_generation(),
+        gen_steady,
+        "steady-state throttled empty polls must not thrash ReadCache"
+    );
+
+    // 3. Rewritten SQL parity: archived missions, quarantined findings/tasks, hidden non_english release items,
+    // and head/contributors window metrics all match exact expected values!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'hb-sql-proj'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        // Add queued task, quarantined task, hidden non_english release task, and archived mission
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) VALUES \
+             ('tsk-visible-q', ?, 'hb-sql-proj', 'M1', 'anomaly_scan', 'Visible Q', 'inst', 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'), \
+             ('tsk-quar-q', ?, 'hb-sql-proj', 'M1', 'anomaly_scan', 'Quar Q', 'inst', 'quarantined', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z'), \
+             ('tsk-hidden-rel', ?, 'hb-sql-proj', 'M1', 'anomaly_scan', 'Hidden Rel', 'inst', 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(mid.as_str()), DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, status, task_id, first_seen_at) \
+             VALUES ('rel-non-en', 'cag-feed', 'cag', 'Hindi Report', 'https://cag.gov.in/hi.pdf', 'CAG', 'non_english', 'tsk-hidden-rel', '2026-12-05T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES ('mis-arch', 'archived-proj', 'Archived', 'desc', 'budget', 'M1', 'Union of India', 'MoF', 'archived', '2026-12-05T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+             VALUES ('tsk-arch-q', 'mis-arch', 'archived-proj', 'M1', 'anomaly_scan', 'Arch Q', 'inst', 'queued', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let missions = desk.list_missions().await.unwrap();
+    assert_eq!(
+        missions["total"],
+        json!(1),
+        "archived mission must be excluded"
+    );
+    let m0 = &missions["missions"][0];
+    assert_eq!(m0["completed_tasks"], json!(1), "only hs-1 completed");
+    assert_eq!(
+        m0["queued_tasks"],
+        json!(1),
+        "only tsk-visible-q queued (quarantined/retired/non_english excluded)"
+    );
+    assert_eq!(m0["total_tasks"], json!(2));
+
+    let detail = desk
+        .get_mission_detail("hb-sql-proj", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["completed_tasks"], json!(1));
+    assert_eq!(detail["queued_tasks"], json!(1));
+
+    let head = desk.get_head().await.unwrap();
+    assert_eq!(head["stats"]["tasks_completed"], json!(1));
+    assert_eq!(head["stats"]["tasks_queued"], json!(1));
+    let top0 = &head["top_contributors"][0];
+    assert_eq!(top0["handle"], json!("hb_poller"));
+    assert_eq!(top0["checks_10m"], json!(1));
+    assert_eq!(top0["checks_today"], json!(1));
+    assert!(top0["score_today"].as_i64().unwrap_or(0) > 0);
+
+    let contribs = desk.list_contributors("today").await.unwrap();
+    assert_eq!(contribs["contributors"][0]["checks_today"], json!(1));
+    assert!(
+        contribs["contributors"][0]["score_today"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // Verify Postgres translation on our refactored SQL constants
+    assert!(crate::db::translate_sql_for_postgres(TASK_NOT_QUARANTINED_SQL).is_some());
+    assert!(crate::db::translate_sql_for_postgres(HIDDEN_RELEASE_TASK_SQL).is_some());
 }

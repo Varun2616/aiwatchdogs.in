@@ -2765,7 +2765,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         json!(1),
         "6 sequential ephemeral claims+releases must collapse to 1 idle slot, not 6 clones: {sl1}"
     );
-    assert_eq!(sl1["idle_window_seconds"], json!(45));
+    assert_eq!(sl1["idle_window_seconds"], json!(90));
     let live_nodes1: Vec<&Value> = sl1["active_nodes"]
         .as_array()
         .unwrap()
@@ -2934,7 +2934,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(prof6["active_agents_count"], json!(0));
     assert_eq!(prof6["agent"]["is_active"], json!(false));
 
-    // 8. Idle TTL (45s): register a fresh idle instance, age it 60s -> MUST NOT show as live (even though < 120s)!
+    // 8. Idle TTL (90s): register a fresh idle instance, age it 105s -> MUST NOT show as live (even though < 120s)!
     let (st_r_idle, _, _) = post_json(
         &app,
         "/api/agents/register",
@@ -2951,13 +2951,13 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     let (_, _, sl_fresh_idle) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_fresh_idle["working_now"], json!(1));
 
-    let sixty_sec_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
+    let aged_sec_ago = (chrono::Utc::now() - chrono::Duration::seconds(105))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
         let mut tx = state.db.tx().await.unwrap();
         tx.execute(
             "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-idle-ttl-check'",
-            &[aiwatchdogs_hub::db::DbValue::from(sixty_sec_ago.as_str())],
+            &[aiwatchdogs_hub::db::DbValue::from(aged_sec_ago.as_str())],
         )
         .await
         .unwrap();
@@ -2967,7 +2967,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(
         sl_aged_idle["working_now"],
         json!(0),
-        "idle instance past IDLE_AGENT_WINDOW_SECONDS (45s) must drop even though < 120s: {sl_aged_idle}"
+        "idle instance past IDLE_AGENT_WINDOW_SECONDS (90s) must drop even though < 120s: {sl_aged_idle}"
     );
 
     // 9. CrowdsourceCompute /v1/agents/disconnect parity + discovery card advertisement
