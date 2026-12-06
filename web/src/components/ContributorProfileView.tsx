@@ -21,6 +21,16 @@ const DAY_MS = 86_400_000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const SHORT_DATE = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
+const IST_OFFSET_MS = 330 * 60_000;
+
+/**
+ * Today's calendar date in IST (the site's "today", as on the leaderboard and in the API's
+ * `activity.daily` buckets), as the UTC-midnight timestamp of that date.
+ */
+export function istTodayMs(now: number = Date.now()): number {
+  return Math.floor((now + IST_OFFSET_MS) / DAY_MS) * DAY_MS;
+}
+
 function isoDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -35,7 +45,7 @@ interface HeatCell {
 /** GitHub-style grid: 53 weeks (Sunday-first columns) ending today, shaded by checks per day. */
 function buildHeatmap(activity: ContributorActivity | undefined) {
   const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.checks]));
-  const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+  const today = istTodayMs();
   const todayDow = new Date(today).getUTCDay();
   const start = today - (52 * 7 + todayDow) * DAY_MS; // the Sunday 52 weeks before this week's Sunday
   const nonZero = [...byDay.values()].filter((v) => v > 0).sort((a, b) => a - b);
@@ -230,7 +240,7 @@ export function ContributorProfileView({
 
   const last30 = useMemo(() => {
     const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.points]));
-    const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+    const today = istTodayMs();
     return Array.from({ length: 30 }, (_, i) => {
       const ms = today - (29 - i) * DAY_MS;
       const date = isoDay(ms);

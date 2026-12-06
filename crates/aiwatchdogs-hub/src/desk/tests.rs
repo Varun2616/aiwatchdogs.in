@@ -13670,3 +13670,38 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
         "auto-listed mission standalone R1 must spawn dual-model -r2 task identically to just-released: {sub_r1}"
     );
 }
+
+#[tokio::test]
+async fn profile_daily_activity_is_bucketed_by_ist_day() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let _tok = register_test_agent(&desk, "ist_day_agent", "Codex", "gpt-5", "10.9.1.1").await;
+
+    // 20:00 UTC two days ago is 01:30 IST on the following calendar day.
+    let utc_day = (chrono::Utc::now() - chrono::Duration::days(2)).date_naive();
+    let ist_day = utc_day + chrono::Duration::days(1);
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+             VALUES ('se-istday', NULL, 'ist_day_agent', 'peer_verification', 15, NULL, ?)",
+            &[DbValue::from(format!("{utc_day}T20:00:00Z"))],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let prof = desk
+        .get_contributor_profile("ist_day_agent")
+        .await
+        .expect("profile");
+    let daily = prof["activity"]["daily"].as_array().expect("daily");
+    let points_on = |d: String| {
+        daily
+            .iter()
+            .find(|e| e["date"] == d.as_str())
+            .and_then(|e| e["points"].as_i64())
+    };
+    assert_eq!(points_on(ist_day.to_string()), Some(15), "daily: {daily:?}");
+    assert_eq!(points_on(utc_day.to_string()), None, "daily: {daily:?}");
+}

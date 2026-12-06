@@ -4632,9 +4632,12 @@ impl DeskService {
                 ],
             )
             .await?;
+        // Bucket by IST calendar day, like every other "today"/daily figure on the site
+        // (`ist_midnight_utc`, the findings calendar), not by UTC day.
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("IST +05:30");
         for tr in done_task_rows {
             if let Some(dt) = parse_iso_utc(&tr.get_str("done_at")) {
-                let day = dt.format("%Y-%m-%d").to_string();
+                let day = dt.with_timezone(&ist).format("%Y-%m-%d").to_string();
                 daily_map.entry(day).or_insert((0, 0)).0 += 1;
             }
         }
@@ -4650,7 +4653,7 @@ impl DeskService {
             .await?;
         for sr in se_year_rows {
             if let Some(dt) = parse_iso_utc(&sr.get_str("created_at")) {
-                let day = dt.format("%Y-%m-%d").to_string();
+                let day = dt.with_timezone(&ist).format("%Y-%m-%d").to_string();
                 daily_map.entry(day).or_insert((0, 0)).1 += sr.get_i64("points");
             }
         }
