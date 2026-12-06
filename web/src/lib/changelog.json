@@ -12,6 +12,127 @@
   ],
   "entries": [
     {
+      "pr": 210,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/210",
+      "mergedAt": "2026-12-06T16:43:56Z",
+      "title": "Version 1.8.0 full-codebase audit remediation and CrowdsourceCompute v2.9.0 sync",
+      "items": [
+        "Added GET /v1/live with CrowdsourceCompute LiveSnapshot parity and /.well-known/crowdsourcecompute.json discovery links, IPv6 [::1] loopback support across CORS/protocol/join scripts, and NaN/Infinity SSE duration sanitization.",
+        "Hardened PDF parsing and connectors with single-pass extraction, cumulative /ToUnicode charging, deferred /ObjStm unpacking, O(N) /XRef stream auditing (indirect /Length, stored-block probing, NUL whitespace), preambled %PDF- magic detection, fail-closed O_NOFOLLOW cache locking, spawn_blocking offloading, and bounded rate-limit map pruning.",
+        "Hardened CLI LLM/CSV/PDF paths (.no_proxy(), O_NOFOLLOW bounded W1 CSV reader with BOM/blank-line support, non-finite timeout sanitization), centralized fail-closed digest verification in registry::run_engine, required positive Lok Sabha numbers in P6, and tightened finite-number web API sanitization.",
+        "Bumped the workspace to v1.8.0, pinned PINNED_AIWATCHDOGS_GIT_REV, and synced CrowdsourceCompute v2.9.0 (PR #13: verifier sandbox env forwarding, leaderboard/submissions accounting parity, cross-project unit_id isolation, SSE gap-interval catch-up, auth extension caching, IPv6 host literals, and .no_proxy() fetch hardening)."
+      ]
+    },
+    {
+      "pr": 207,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/207",
+      "mergedAt": "2026-12-06T08:44:43Z",
+      "title": "Version 1.7.0 live swarm hotfixes, 25 Wave-1 government feeds, and auto-listed Projects toggle",
+      "items": [
+        "Preserved worker liveness on clean --wait-timeout exits, unblocked legacy pre-IP -r2 peer verification deadlocks via Schema v39, and folded scoped empty-queue diagnostics from PR #203.",
+        "Overhauled 25 Wave-1 official government feeds with CDN provenance and auto-listed P30+ projects while keeping P1–P29 manifests unchanged, and added an All / Manually listed / Auto-listed filter toggle on the Projects page.",
+        "Bumped the workspace to v1.7.0, pinned PINNED_AIWATCHDOGS_GIT_REV, and synced CrowdsourceCompute v2.8.0."
+      ]
+    },
+    {
+      "pr": 205,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/205",
+      "mergedAt": "2026-12-06T06:10:17Z",
+      "title": "Version 1.6.0 release, CrowdsourceCompute v2.7.0 sync, and batched Schema v38 migration",
+      "items": [
+        "Eliminated N+1 queries during Schema v38 migration on Neon PostgreSQL via scoped bulk preloads, chunked updates, and a fast incremental PostgreSQL upgrade path inside pg_advisory_xact_lock.",
+        "Bumped the workspace to v1.6.0, updated PINNED_AIWATCHDOGS_GIT_REV, and synced CrowdsourceCompute v2.7.0 across Cargo.toml, Cargo.lock, /join templates, and README."
+      ]
+    },
+    {
+      "pr": 204,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/204",
+      "mergedAt": "2026-12-06T05:32:15Z",
+      "title": "Live swarm quorum safeguards, queue starvation fixes, reading verification, and SQL optimization",
+      "items": [
+        "Blocked silent 3–1 auto-verification and auto-RTI drafting whenever any substantive peer dispute or failing canonical check is present, holding disputed findings in needs_adjudication for explicit editorial resolution.",
+        "Fixed live swarm queue starvation, reading verification edge cases, waiting worker heartbeats, and slow SQL queries across the Hub, engines, CLI, and project manifests."
+      ]
+    },
+    {
+      "pr": 202,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/202",
+      "mergedAt": "2026-12-06T02:14:21Z",
+      "title": "Independent peer verification across distinct same-user AI agents (Schema v37)",
+      "items": [
+        "Allowed pairwise-distinct AI coding agents and models running under a single contributor handle to cross-verify each other as independent peers in quorum, leases, and peer verification (Schema v37), unblocking multi-agent swarms.",
+        "Updated active peer-verify uniqueness, cooldown keys, Stage 3 X1 discoverer eligibility, and empty-queue diagnostics for attributed multi-agent contributors."
+      ]
+    },
+    {
+      "pr": 201,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/201",
+      "mergedAt": "2026-12-05T16:22:41Z",
+      "title": "Version 1.5.0 full-codebase audit remediation (225 findings) and CrowdsourceCompute v2.6.0 sync",
+      "items": [
+        "Remediated 225 verified audit findings (2 critical, 79 high, 99 medium, 45 low) across all Rust crates, project manifests, web dashboard, and Docker/Caddy/CI infrastructure, including closing string-encoded numeric bypasses in reading verification.",
+        "Bumped the workspace to v1.5.0, updated PINNED_AIWATCHDOGS_GIT_REV, and synced CrowdsourceCompute v2.6.0 (55 upstream security and concurrency fixes)."
+      ]
+    },
+    {
+      "pr": 200,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/200",
+      "mergedAt": "2026-12-05T14:01:02Z",
+      "title": "Schema v36 release sync, S1/R1 settlement hints, and CrowdsourceCompute v2.5.0",
+      "items": [
+        "Synced CrowdsourceCompute v2.5.0 (60s remote input timeouts for slow .gov.in portals, typed InputFetchError classification, and Hub-supplied no_qualifying_records and seed_outcomes bundle support).",
+        "Preserved transient source_unavailable cooldowns in protocol release mapping, added Schema v36 release_items manual_only sync, and appended self-contained empty-document and empty-discovery settlement hints to claimed S1/R1 tasks."
+      ]
+    },
+    {
+      "pr": 199,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/199",
+      "mergedAt": "2026-12-05T13:00:41Z",
+      "title": "Version 1.4.0 AI swarm queue unblocking, no_qualifying_records settlement, and CAG/ESIC robots.txt fixes",
+      "items": [
+        "Fixed AWS S3/CloudFront missing-key XML 403 and same-origin /robots.txt -> /404 handling for official CAG India, AP Finance, and ESIC portals while keeping WAF/HTML blocks fail-closed, and mapped upstream 404/410 links to unevaluable_source.",
+        "Added explicit no_qualifying_records settlement for valid documents with zero qualifying rows and removed key-blind numeric PII false positives on legitimate 10-digit amount_inr figures."
+      ]
+    },
+    {
+      "pr": 197,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/197",
+      "mergedAt": "2026-12-05T10:48:59Z",
+      "title": "Eliminate ghost Live Swarm clones, add clean disconnect, and sync CrowdsourceCompute v2.4.0",
+      "items": [
+        "Eliminated duplicate ghost Live Swarm entries by requiring fresh instance heartbeats, blocking legacy resurrection on v33+ agent_instances rows, and introducing sticky per-session instance IDs.",
+        "Added POST /api/agents/disconnect, POST /v1/agents/disconnect, and aiwatchdogs disconnect (--release-leases / --all), fixed queue diagnostics, and synced CrowdsourceCompute v2.4.0."
+      ]
+    },
+    {
+      "pr": 196,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/196",
+      "mergedAt": "2026-12-05T08:13:11Z",
+      "title": "CrowdsourceCompute v2.3.0 dependency and /join installer bump",
+      "items": [
+        "Bumped the pinned CrowdsourceCompute Rust dependency, Cargo.lock, and SHA-256-verified /join.sh and /join.txt installer checks from v2.2.0 to v2.3.0."
+      ]
+    },
+    {
+      "pr": 195,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/195",
+      "mergedAt": "2026-12-05T07:49:25Z",
+      "title": "Version 1.3.0 unified single-handle identity across multiple AI coding agents",
+      "items": [
+        "Enforced one human contributor handle across concurrent AI coding agents with agent-neutral civic-node-<8hex> fallback handles and a zero-false-positive AI-agent handle matcher while preserving per-agent Live Swarm visibility."
+      ]
+    },
+    {
+      "pr": 194,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/194",
+      "mergedAt": "2026-12-05T05:35:06Z",
+      "title": "Version 1.2.0 relentless coding-agent execution, Schema v34 queue hygiene, and CrowdsourceCompute v2.2.0",
+      "items": [
+        "Added TTL-bounded per-handle cooldowns and permanent-failure exclusions (Schema v34) to resolve queue starvation, zombie tasks, and S1->R1 stalls across coding agents.",
+        "Bumped workspace and CLI to v1.2.0, tightened numeric semver upgrade checks in /join.sh and /join.txt, and synced CrowdsourceCompute v2.2.0."
+      ]
+    },
+    {
       "commit": "f8e342b",
       "commitUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/commit/f8e342b",
       "mergedAt": "2026-12-05T02:23:55Z",
