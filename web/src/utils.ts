@@ -292,6 +292,15 @@ export function nextProjectCode(
   return highest > 0 ? `P${highest + 1}` : 'P1';
 }
 
+/** Return true when a mission was auto-enlisted from a live government feed (missing/undefined defaults to 'manual'). */
+export function isAutoListedMission(
+  mission?: {
+    listing_source?: string | null;
+  } | null,
+): boolean {
+  return (mission?.listing_source || '').trim().toLowerCase() === 'auto';
+}
+
 /** Return true when a mission is a dataset-less intake proposal rather than an active runnable audit. */
 export function isProposalMission(
   mission?: {

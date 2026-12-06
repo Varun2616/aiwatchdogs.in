@@ -4763,6 +4763,90 @@
   flex-wrap: wrap;
 }
 
+.project-source-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.segmented.project-source-toggle {
+  gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.segmented.project-source-toggle::-webkit-scrollbar {
+  display: none;
+}
+
+.segmented.project-source-toggle .segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.segmented.project-source-toggle .segmented-btn:hover:not(.active) {
+  color: var(--ink);
+}
+
+.segmented.project-source-toggle .segmented-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.project-source-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: var(--r-999);
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-3);
+}
+
+.segmented.project-source-toggle .segmented-btn.active .project-source-count {
+  background: var(--x-ffffff-a12);
+  border-color: transparent;
+  color: var(--paper);
+}
+
+.project-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 20px;
+}
+
+.project-empty-state-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.project-empty-state-copy {
+  margin: 0;
+  max-width: 56ch;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
 .project-index-list {
   display: flex;
   flex-direction: column;
@@ -5174,6 +5258,16 @@
   }
 
   /* Touch-friendly >=44px filter pills & tabs */
+  .project-source-controls {
+    margin-bottom: 12px;
+  }
+
+  .segmented.project-source-toggle .segmented-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
   .project-pillar-filter {
     padding: 10px 12px;
     gap: 8px;
@@ -5339,6 +5433,10 @@
   .project-dash .lb-head h1 {
     font-size: clamp(25px, 6.8vw, 30px);
     line-height: 1.12;
+  }
+
+  .project-empty-state {
+    margin-top: 14px;
   }
 
   .project-index-list {

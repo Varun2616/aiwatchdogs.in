@@ -30,6 +30,7 @@ import type {
   ModelUsageSummary,
   PaginatedFindings,
   PeerVerification,
+  ProjectListingSource,
   ProjectTaskKindFilter,
   ProjectTaskPage,
   ProjectTaskStatusFilter,
@@ -814,6 +815,10 @@ export function normalizeRung(raw: Record<string, unknown>): MissionRung {
   };
 }
 
+function normalizeListingSource(val: unknown): ProjectListingSource {
+  return typeof val === 'string' && val.trim().toLowerCase() === 'auto' ? 'auto' : 'manual';
+}
+
 export function normalizeMission(raw: Record<string, unknown>): MissionItem {
   const monetaryInr = optNum(raw.monetary_audited_inr) ?? 0;
   const monetaryCr =
@@ -843,6 +848,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     is_demo_sample: Boolean(raw.is_demo_sample),
     status: String(raw.status || 'active'),
     priority: Number(raw.priority ?? 1),
+    listing_source: normalizeListingSource(raw.listing_source),
     total_tasks: Number(raw.total_tasks ?? 0),
     completed_tasks: Number(raw.completed_tasks ?? 0),
     claimed_tasks: optNum(raw.claimed_tasks) ?? undefined,
@@ -1347,6 +1353,7 @@ export const api = {
       const m = raw.mission as Record<string, unknown>;
       return normalizeMission({
         ...m,
+        listing_source: raw.listing_source ?? m.listing_source,
         project_scope: raw.project_scope ?? m.project_scope ?? raw.scope_meta ?? m.scope_meta,
         project_sources: raw.project_sources ?? m.project_sources,
         enlisted_pr_url: raw.enlisted_pr_url ?? m.enlisted_pr_url,
