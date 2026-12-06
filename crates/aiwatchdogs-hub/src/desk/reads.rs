@@ -5971,7 +5971,7 @@ mod tests {
         let (db, _desk) = make_desk().await;
         let now_dt = Utc::now();
         let now_iso = iso_utc(now_dt);
-        let stale_hb = iso_utc(now_dt - ChronoDuration::seconds(60)); // > 45s idle_cutoff, < 120s active_cutoff
+        let stale_hb = iso_utc(now_dt - ChronoDuration::seconds(105)); // > 90s idle_cutoff, < 120s active_cutoff
         let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
         let lease_exp = iso_utc(now_dt + ChronoDuration::seconds(600));
 

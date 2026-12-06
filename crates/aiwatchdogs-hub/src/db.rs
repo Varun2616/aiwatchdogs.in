@@ -1357,6 +1357,16 @@ fn is_v38_single_record_sansad_pdf(payload: &Value) -> bool {
         || raw.contains("AU2462_pWD0bO.pdf")
 }
 
+fn iso_ts_cmp_gt(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a.trim()),
+        chrono::DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(da), Ok(db)) => da > db,
+        _ => a.trim().replace("+00:00", "Z") > b.trim().replace("+00:00", "Z"),
+    }
+}
+
 async fn apply_v38_live_swarm_remediation_migration(
     tx: &mut DbTx<'_>,
     now: &str,
@@ -1464,7 +1474,7 @@ async fn apply_v38_live_swarm_remediation_migration(
                 if !expected_handle_low.is_empty() && !eh.is_empty() && eh != expected_handle_low {
                     continue;
                 }
-                if !cutoff_ts.is_empty() && !ev_ts.is_empty() && ev_ts.as_str() > cutoff_ts {
+                if !cutoff_ts.is_empty() && !ev_ts.is_empty() && iso_ts_cmp_gt(ev_ts, cutoff_ts) {
                     continue;
                 }
                 if let Some(pair) = extract_attr_from_json_value(payload, existing_ca) {
@@ -1844,7 +1854,7 @@ async fn apply_v38_live_swarm_remediation_migration(
             let target_avail = (now_dt + chrono::Duration::seconds(delay_s))
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let cur_avail = row.get_opt_str("available_at").unwrap_or_default();
-            if cur_avail.is_empty() || cur_avail < target_avail {
+            if cur_avail.is_empty() || iso_ts_cmp_gt(&target_avail, &cur_avail) {
                 tx.execute(
                     "UPDATE tasks SET available_at = ?, updated_at = ? \
                      WHERE id = ? AND status = 'queued'",
@@ -2813,9 +2823,9 @@ mod tests {
                  INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, handle_cooldowns_json, available_at, status, attempt_count, created_at, updated_at)
                    VALUES ('tsk-sansad-1r', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'R1', 'document_reading', 'Sansad 1-row', 'inst', '{\"source_url\":\"https://sansad.in/getFile/loksabhaquestions/annex/186/AU90_sUaODH.pdf\"}', '{\"piyushbodaa\":{\"until\":\"2099-01-01T00:00:00Z\",\"reason\":\"content_not_found\"}}', '2099-01-01T00:00:00Z', 'queued', 2, '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');
 
-                 -- Persistent looping queued primary task at attempt_count = 12 -> MUST get future backoff available_at
+                 -- Persistent looping queued primary task at attempt_count = 12 with '+00:00' timestamp -> MUST get future backoff available_at
                  INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, available_at, status, attempt_count, created_at, updated_at)
-                   VALUES ('tsk-loop-12', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'S1', 'find_sources', 'Looping Task', 'inst', '{\"source_url\":\"https://dead.gov.in/x.pdf\"}', '2020-01-01T00:00:00Z', 'queued', 12, '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');",
+                   VALUES ('tsk-loop-12', 'mis-v38', 'sewer-deaths-vs-manual-scavenging-count', 'S1', 'find_sources', 'Looping Task', 'inst', '{\"source_url\":\"https://dead.gov.in/x.pdf\"}', '2026-12-06T00:00:00+00:00', 'queued', 12, '2026-12-02T00:00:00Z', '2026-12-05T00:00:00Z');",
             )
             .expect("seed v37 fixtures");
         }

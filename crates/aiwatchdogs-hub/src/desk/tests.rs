@@ -12641,6 +12641,83 @@ async fn live_swarm_remediation_legacy_null_attribution_diagnostics_and_single_r
         mp_err.is_err(),
         "multi-page document without single_record_document must still reject 1 row when min_rows=2"
     );
+    // Multi-page PDF checking only 1 page (`pages_checked: [5]`) MUST NOT bypass `min_rows = 2`!
+    let multi_page_1page_checked = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [5],
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 5,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_1page_checked}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "page_count: 5 with pages_checked: [5] and 1 row MUST fail min_rows=2"
+    );
+
+    // `single_record_document: true` WITHOUT >= 15-char factual reason MUST fail `min_rows = 2`!
+    let multi_page_no_reason = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [1, 2, 3, 4, 5],
+        "single_record_document": true,
+        "single_record_reason": "too short",
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_no_reason}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "single_record_document=true without >=15-char reason MUST fail min_rows=2"
+    );
+
+    // `single_record_document: true` WITH >= 15-char reason BUT non-empty `printed_grand_total` MUST fail!
+    let multi_page_with_gt = json!({
+        "document_sha256": TEST_SHA,
+        "page_count": 5,
+        "pages_checked": [1, 2, 3, 4, 5],
+        "single_record_document": true,
+        "single_record_reason": "Annexure contains only one printed state row across pages 1-5.",
+        "printed_grand_total": {"deaths_reported": 99.0},
+        "rows": [{
+            "label": "Tamil Nadu 2024",
+            "entity_name": "Tamil Nadu",
+            "deaths_reported": 12.0,
+            "page": 1,
+            "verbatim_quote": "Tamil Nadu 12"
+        }]
+    });
+    assert!(
+        desk.submit_task(
+            &json!({"lease_id": c_mp["lease_id"], "outcome": "reading_extraction", "extraction": multi_page_with_gt}),
+            Some(&tok_p),
+            None,
+        )
+        .await
+        .is_err(),
+        "single_record_document=true with printed_grand_total MUST fail min_rows=2"
+    );
+
     // Cleanly release dl-multi-page then retire it so we can test pure legacy-NULL diagnostics
     desk.release_task(
         c_mp["lease_id"].as_str().unwrap(),
@@ -12651,9 +12728,13 @@ async fn live_swarm_remediation_legacy_null_attribution_diagnostics_and_single_r
     .await
     .unwrap();
 
-    // 2. Seed a legacy NULL-attribution finding + queued peer_verify task authored by `legacy_owner`
-    // and clear `agents` attribution? No — keep caller fully attributed (distinct harness/model) and ensure
-    // anti-self-verification STILL blocks claiming AND diagnostics explicitly report `legacy_null_attribution_blocked == 1`!
+    // 2. Seed BOTH:
+    //   (a) a legacy NULL-attribution finding + queued peer_verify task authored by `legacy_owner`, AND
+    //   (b) a legacy pre-v37 NULL-attribution completed R1-a task (`completed_coding_agent = ''`,
+    //       no `lease_attributions`) + queued paired R1-b (`-r2`) task under `legacy_owner`, while
+    //       the mutable `agents` row holds non-empty `Claude Code / claude-opus-4-6`.
+    // Both MUST fail closed for same-handle distinct-harness `Codex / gpt-5.4` AND be accurately
+    // counted in `legacy_peer_verify_null_attribution == 1` and `legacy_swarm_null_attribution == 1`!
     {
         let mut tx = desk.db.tx().await.unwrap();
         tx.execute(
@@ -12688,12 +12769,36 @@ async fn live_swarm_remediation_legacy_null_attribution_diagnostics_and_single_r
         )
         .await
         .unwrap();
+        // Legacy pre-v37 completed R1-a task with empty `completed_coding_agent*` and NO `lease_attributions`,
+        // paired with queued R1-b (`tsk-r1-leg-r2`). Even though mutable `agents` has `Claude Code / claude-opus-4-6`,
+        // same-handle upstream checks MUST NOT fall back to mutable `agents`!
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
+             VALUES ('tsk-r1-leg-r1', ?, 'diag-legacy', 'R1', 'document_reading', 'Legacy R1-a', 'inst', '{\"source_url\":\"https://sansad.in/getFile/leg.pdf\"}', 'completed', ?, 'legacy_owner', '', '', '2026-12-02T00:00:00Z', '2026-12-02T00:01:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        let r2_payload = json!({
+            "source_url": "https://sansad.in/getFile/leg.pdf",
+            "second_model_for_task_id": "tsk-r1-leg-r1",
+            "context": {"reading": {"second_model_for_task_id": "tsk-r1-leg-r1", "min_rows": 1}}
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-r1-leg-r2', ?, 'diag-legacy', 'R1', 'document_reading', 'Legacy R1-b', 'inst', ?, 'queued', '2026-12-02T00:01:00Z', '2026-12-02T00:01:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(dumps_json(&r2_payload))],
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
 
     let claim_params = ClaimParams {
         token: Some(tok_p.clone()),
-        mode: Some("verify".into()),
+        mode: Some("auto".into()),
+        document_reading: true,
+        swarm_tasks: true,
         coding_agent: Some("Codex".into()),
         coding_agent_model: Some("gpt-5.4".into()),
         instance_id: Some("inst-dl-codex".into()),
@@ -12704,20 +12809,25 @@ async fn live_swarm_remediation_legacy_null_attribution_diagnostics_and_single_r
             .await
             .unwrap()
             .is_none(),
-        "legacy NULL-attribution finding MUST still fail closed for same-handle distinct harness"
+        "both legacy NULL-attribution peer_verify AND same-handle legacy NULL-attribution R1 -r2 MUST fail closed even when mutable `agents` row is non-empty"
     );
     let diag = desk
         .diagnose_empty_queue_with_ai_open(&claim_params, &ClaimFilterOptions::default(), Some(0))
         .await;
     assert_eq!(
         diag["legacy_null_attribution_blocked"],
-        json!(1),
+        json!(2),
         "diag={diag}"
     );
     assert_eq!(
         diag["legacy_peer_verify_null_attribution"],
         json!(1),
         "diag={diag}"
+    );
+    assert_eq!(
+        diag["legacy_swarm_null_attribution"],
+        json!(1),
+        "same-handle pre-v37 NULL-attribution R1-a must be counted in legacy_swarm_null_attribution without falling back to mutable agents: diag={diag}"
     );
     assert_eq!(diag["awaiting_independent_peer"], json!(0), "diag={diag}");
     assert!(
@@ -12781,8 +12891,29 @@ async fn live_swarm_remediation_waiting_poll_heartbeat_and_sql_parity() {
         )
         .await
         .unwrap();
-        // Age the instance heartbeat to 60s ago (> IDLE_AGENT_WINDOW_SECONDS = 45s) so it drops from live swarm
-        let old_ts = iso_utc(Utc::now() - ChronoDuration::seconds(60));
+        // Age the instance heartbeat to 60s ago (< IDLE_AGENT_WINDOW_SECONDS = 90s):
+        // waiting `swarm-claim --wait` agents polling at the 60s max backoff MUST NOT flicker off!
+        let within_backoff_ts = iso_utc(Utc::now() - ChronoDuration::seconds(60));
+        tx.execute(
+            "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-hb-wait'",
+            &[DbValue::from(within_backoff_ts.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let live_within_60s = desk.get_live().await.unwrap();
+    assert_eq!(
+        live_within_60s["working_now"],
+        json!(1),
+        "waiting agent at 60s max backoff MUST stay visible inside 90s IDLE_AGENT_WINDOW_SECONDS: {live_within_60s}"
+    );
+
+    // Age to 105s ago (> IDLE_AGENT_WINDOW_SECONDS = 90s, < LIVE_AGENT_WINDOW_SECONDS = 120s) -> drops!
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let old_ts = iso_utc(Utc::now() - ChronoDuration::seconds(105));
         tx.execute(
             "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = 'inst-hb-wait'",
             &[DbValue::from(old_ts.as_str())],
@@ -12796,7 +12927,7 @@ async fn live_swarm_remediation_waiting_poll_heartbeat_and_sql_parity() {
     assert_eq!(
         live_stale["working_now"],
         json!(0),
-        "aged idle instance without polling must drop after 45s"
+        "aged idle instance without polling must drop after 90s"
     );
 
     // 1. Authenticated empty-claim poll refreshes heartbeat & restores live visibility (status='recent')

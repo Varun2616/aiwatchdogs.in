@@ -1887,11 +1887,20 @@ impl DeskService {
                     let uid = ur.get_str("id");
                     let up_method = ur.get_str("up_method");
                     let up_h = norm_attr(&ur.get_str("claimed_by_handle"));
-                    let (up_ca, up_cam) = resolve_tiered_attribution(&[
-                        (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
-                        (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
-                        (&ur.get_str("a_ca"), &ur.get_str("a_cam")),
-                    ]);
+                    let (up_ca, up_cam) = if !up_h.is_empty() && up_h == cand_handle {
+                        // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                        // pre-v37 NULL-attribution tasks fail closed and are accurately counted.
+                        resolve_tiered_attribution(&[
+                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
+                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
+                        ])
+                    } else {
+                        resolve_tiered_attribution(&[
+                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
+                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
+                            (&ur.get_str("a_ca"), &ur.get_str("a_cam")),
+                        ])
+                    };
                     let has_full =
                         !norm_harness(&up_ca).is_empty() && !norm_model(&up_cam).is_empty();
                     up_map.insert(uid, (up_method, up_h, has_full));
@@ -2186,11 +2195,21 @@ impl DeskService {
                 if up_handle.trim().is_empty() {
                     continue;
                 }
-                let (up_ca, up_cam) = resolve_tiered_attribution(&[
-                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                ]);
+                let same_handle_up = norm_attr(&up_handle) == norm_attr(&cand.handle);
+                let (up_ca, up_cam) = if same_handle_up {
+                    // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                    // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    ])
+                } else {
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                    ])
+                };
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -2641,11 +2660,21 @@ impl DeskService {
                     // Unclaimed upstream task has no participant identity to conflict with.
                     continue;
                 }
-                let (up_ca, up_cam) = resolve_tiered_attribution(&[
-                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                ]);
+                let same_handle_up = norm_attr(&up_handle) == cand_handle;
+                let (up_ca, up_cam) = if same_handle_up {
+                    // Same-handle upstream task: NEVER fall back to mutable `agents` row so
+                    // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    ])
+                } else {
+                    resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                    ])
+                };
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -3350,8 +3379,9 @@ impl DeskService {
 
         let Some(task_row) = chosen else {
             // Keep actively polling `swarm-claim --wait` / `POST /v1/desk/claim` agents visible
-            // on `/api/swarm/live` past the 45s `IDLE_AGENT_WINDOW_SECONDS` cutoff via a lightweight,
-            // 15s-throttled heartbeat refresh (without bumping ReadCache unless transitioning live).
+            // on `/api/swarm/live` across the 60s max wait-backoff (within the 90s
+            // `IDLE_AGENT_WINDOW_SECONDS` cutoff) via a lightweight 15s-throttled heartbeat
+            // refresh (without bumping ReadCache unless transitioning live).
             let inst_provider = matched_instance
                 .as_ref()
                 .map(|r| r.get_str("provider"))

@@ -3137,30 +3137,56 @@ impl DeskService {
 
         // Structural completeness guard for R1 tasks without local pinned page_texts:
         // require non-empty extracted rows/records/sections meeting min_rows (>= 1).
-        // Align with reading_verifier.rs: allow 1 row on single-page or explicitly flagged
-        // `single_record_document: true` documents that do not declare `expected_grand_total`.
+        // Mirror `reading_verifier.rs` exactly: allow 1 row ONLY when no grand total or
+        // multi-row golden exists AND either the document itself has 1 page (`max_page`/`page_count`
+        // == 1 — never `pages_checked`, which can be a 1-page slice of a multi-page PDF) OR
+        // `single_record_document: true` is paired with a factual reason/notes (>= 15 chars).
         let raw_min_rows = reading_ctx
             .get("min_rows")
             .or_else(|| reading_ctx.pointer("/extraction_schema/min_rows"))
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1) as usize;
+        let has_printed_grand_total = ext_obj
+            .get("printed_grand_total")
+            .or_else(|| ext_obj.get("grand_total"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
         let has_expected_grand_total = reading_ctx
             .get("expected_grand_total")
             .or_else(|| reading_ctx.pointer("/extraction_schema/expected_grand_total"))
             .and_then(Value::as_object)
             .is_some_and(|m| !m.is_empty());
-        let is_single_record_doc = ext_obj
+        let has_multi_row_golden = reading_ctx
+            .get("golden_expected")
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("rows"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() >= 2);
+        let has_gt_or_multi_golden =
+            has_printed_grand_total || has_expected_grand_total || has_multi_row_golden;
+        let single_record_declared = ext_obj
             .get("single_record_document")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            || ext_obj.get("page_count").and_then(Value::as_u64) == Some(1)
-            || ext_obj.get("pages_checked").and_then(Value::as_u64) == Some(1)
-            || ext_obj
-                .get("pages_checked")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.len() == 1);
-        let min_rows = if raw_min_rows > 1 && !has_expected_grand_total && is_single_record_doc {
+            && ext_obj
+                .get("single_record_reason")
+                .or_else(|| ext_obj.get("reason"))
+                .or_else(|| ext_obj.get("notes"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().chars().count() >= 15);
+        let ctx_max_page = reading_ctx
+            .get("max_page")
+            .or_else(|| reading_ctx.get("page_count"))
+            .or_else(|| task_payload.get("page_count"))
+            .and_then(Value::as_u64);
+        let ext_page_count = ext_obj.get("page_count").and_then(Value::as_u64);
+        let is_single_page_doc =
+            ctx_max_page == Some(1) || (ctx_max_page.is_none() && ext_page_count == Some(1));
+        let min_rows = if raw_min_rows > 1
+            && !has_gt_or_multi_golden
+            && (is_single_page_doc || single_record_declared)
+        {
             1
         } else {
             raw_min_rows
