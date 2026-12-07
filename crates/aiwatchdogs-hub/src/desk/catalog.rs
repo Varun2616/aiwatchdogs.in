@@ -59,7 +59,12 @@ impl DeskService {
                 return Err(HubError::internal(err));
             }
         };
-        let fp_int = i64::from_str_radix(&fp_hex[..fp_hex.len().min(7)], 16).unwrap_or(0);
+        // VB-M59: Safe UTF-8 slice via `.get(..7)` so corrupted non-ASCII `_catalog_index.json` never panics.
+        let fp_prefix = fp_hex
+            .get(..7)
+            .or_else(|| fp_hex.is_ascii().then_some(fp_hex.as_str()))
+            .unwrap_or("");
+        let fp_int = i64::from_str_radix(fp_prefix, 16).unwrap_or(0);
 
         // Fast-path: in read-only mode OR when Neon/SQLite already synced the exact same
         // on-disk manifest fingerprint, hydrate only lightweight headers (~18 MB RSS, ~50ms).
@@ -139,6 +144,53 @@ impl DeskService {
             }));
         }
 
+        // VB-M30: On PostgreSQL, acquire the non-blocking advisory lock BEFORE calling
+        // `try_load_projects` (68+ MiB) so lock-busy concurrent cold starts never waste RAM/CPU.
+        let now = utc_now_iso();
+        let mut pg_tx: Option<DbTx<'_>> = if self.db.is_postgres() {
+            let mut tx = self.db.tx().await?;
+            let locked = tx
+                .query_opt(
+                    "SELECT pg_try_advisory_xact_lock(?) AS locked",
+                    &[DbValue::Int(PG_PROJECT_SYNC_ADVISORY_LOCK_KEY)],
+                )
+                .await?
+                .map(|r| r.get_bool("locked"))
+                .unwrap_or(true);
+            if !locked {
+                // Hydrate lightweight aliases/codes from headers without reading full manifests.
+                let mut new_aliases = HashMap::new();
+                let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
+                    .iter()
+                    .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
+                    .collect();
+                for h in &headers {
+                    if let Some(ref code) = h.project_code {
+                        new_codes.insert(h.slug.clone(), code.clone());
+                    }
+                    for old in &h.formerly {
+                        new_aliases.insert(old.clone(), h.slug.clone());
+                    }
+                }
+                *self.slug_aliases.write() = new_aliases;
+                *self.project_codes.write() = new_codes;
+                let mut ch = self.catalog_health.write();
+                ch.attempted = true;
+                ch.synced = headers.len();
+                ch.invalid = 0;
+                ch.ok = !headers.is_empty();
+                ch.last_error = None;
+                return Ok(json!({
+                    "synced": headers.len(),
+                    "invalid": 0,
+                    "skipped_lock_busy": true,
+                }));
+            }
+            Some(tx)
+        } else {
+            None
+        };
+
         let loaded = match try_load_projects(projects_dir) {
             Ok(l) => l,
             Err(err) => {
@@ -165,19 +217,28 @@ impl DeskService {
             return Err(HubError::internal(msg));
         }
         if loaded.valid.is_empty() {
-            let existing_active = self
-                .db
-                .read()
-                .await
-                .query_opt(
+            let existing_active = if let Some(ref mut tx) = pg_tx {
+                tx.query_opt(
                     "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                     &[],
                 )
-                .await
-                .ok()
-                .flatten()
+                .await?
                 .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
+                .unwrap_or(0)
+            } else {
+                self.db
+                    .read()
+                    .await
+                    .query_opt(
+                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
+                        &[],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0)
+            };
             if existing_active > 0 {
                 let msg = format!(
                     "Refusing to archive {existing_active} active community project(s): '{}' yielded 0 valid manifests.",
@@ -197,81 +258,49 @@ impl DeskService {
         let invalid_mission_ids: HashSet<String> =
             loaded.invalid_present_mission_ids().into_iter().collect();
 
-        // F046: Rebuild active in-memory slug aliases and project codes (pruning removed/archived entries).
-        // Also pre-collect all task IDs across valid manifests so task transfers between manifests
-        // (F061) never falsely retire a task when the source manifest runs before the destination.
+        // F046 + VB-M30: Stage new slug aliases and project codes (seeded with CANONICAL_PROJECT_CODES)
+        // in local maps and swap them into `self` ONLY AFTER `tx.commit().await?` succeeds.
         let mut all_manifest_task_ids: HashSet<String> = HashSet::new();
-        {
-            let mut new_aliases = HashMap::new();
-            let mut new_codes = HashMap::new();
-            for pf in &loaded.valid {
-                let slug = pf.slug().to_string();
-                let status_low = pf
-                    .data
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active")
-                    .trim()
-                    .to_ascii_lowercase();
-                if status_low != "archived" {
-                    if let Some(code) = pf.project_code().or_else(|| {
-                        aiwatchdogs_projects::canonical_project_code(&slug).map(ToString::to_string)
-                    }) {
-                        new_codes.insert(slug.clone(), code);
-                    }
-                    for old in former_slugs(&pf.data) {
-                        new_aliases.insert(old, slug.clone());
-                    }
+        let mut staged_aliases: HashMap<String, String> = HashMap::new();
+        let mut staged_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
+            .iter()
+            .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
+            .collect();
+        for pf in &loaded.valid {
+            let slug = pf.slug().to_string();
+            let status_low = pf
+                .data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                .trim()
+                .to_ascii_lowercase();
+            if status_low != "archived" {
+                if let Some(code) = pf.project_code().or_else(|| {
+                    aiwatchdogs_projects::canonical_project_code(&slug).map(ToString::to_string)
+                }) {
+                    staged_codes.insert(slug.clone(), code);
                 }
-                if let Some(arr) = pf.data.get("tasks").and_then(Value::as_array) {
-                    for t in arr {
-                        if let Some(raw_tid) = t.get("id").and_then(Value::as_str) {
-                            all_manifest_task_ids.insert(project_task_id(raw_tid));
-                        }
+                for old in former_slugs(&pf.data) {
+                    staged_aliases.insert(old, slug.clone());
+                }
+            }
+            if let Some(arr) = pf.data.get("tasks").and_then(Value::as_array) {
+                for t in arr {
+                    if let Some(raw_tid) = t.get("id").and_then(Value::as_str) {
+                        all_manifest_task_ids.insert(project_task_id(raw_tid));
                     }
                 }
             }
-            *self.slug_aliases.write() = new_aliases;
-            *self.project_codes.write() = new_codes;
         }
 
-        let now = utc_now_iso();
-        let mut tx = self.db.tx().await?;
-        if tx.is_postgres() {
-            // Non-blocking advisory lock so concurrent Vercel cold-start instances don't stall.
-            let locked = tx
-                .query_opt(
-                    "SELECT pg_try_advisory_xact_lock(?) AS locked",
-                    &[DbValue::Int(PG_PROJECT_SYNC_ADVISORY_LOCK_KEY)],
-                )
-                .await?
-                .map(|r| r.get_bool("locked"))
-                .unwrap_or(true);
-            if !locked {
-                // HD-19: Initialize catalog_health on lock-busy cold start so health diagnostics
-                // don't stay permanently `{attempted: false, ok: false}` on this instance.
-                let mut ch = self.catalog_health.write();
-                ch.attempted = true;
-                ch.synced = loaded.valid.len();
-                ch.invalid = loaded.invalid.len();
-                ch.ok = !loaded.valid.is_empty();
-                ch.last_error = if loaded.invalid.is_empty() {
-                    None
-                } else {
-                    Some(format!(
-                        "{} invalid project manifest(s) skipped during concurrent sync.",
-                        loaded.invalid.len()
-                    ))
-                };
-                return Ok(json!({
-                    "synced": loaded.valid.len(),
-                    "invalid": loaded.invalid.len(),
-                    "skipped_lock_busy": true,
-                }));
-            }
-        }
+        let mut tx = match pg_tx {
+            Some(tx) => tx,
+            None => self.db.tx().await?,
+        };
 
         let mut synced_mission_ids: HashSet<String> = HashSet::new();
+        let mut touched_mission_ids: HashSet<String> = HashSet::new();
         let mut total_tasks_upserted = 0usize;
 
         for pf in &loaded.valid {
@@ -377,13 +406,13 @@ impl DeskService {
                 .unwrap_or("");
 
             // Handle slug renames cleanly, including chained renames (`a -> b -> c`) where
-            // `missions.id` stayed `project-a` while `missions.slug` became `b` (HD-19).
+            // `missions.id` stayed `project-a` while `missions.slug` became `b` (HD-19, VB-I09).
             for old_slug in former_slugs(&pf.data) {
                 let old_mid = project_mission_id(&old_slug);
                 if old_mid != mid || old_slug != slug {
                     let old_row = tx
                         .query_opt(
-                            "SELECT id FROM missions WHERE (id = ? OR slug = ?) AND COALESCE(listing_source, 'manual') != 'auto' LIMIT 1",
+                            "SELECT id, slug FROM missions WHERE (id = ? OR slug = ?) AND COALESCE(listing_source, 'manual') != 'auto' LIMIT 1",
                             &[
                                 DbValue::from(old_mid.as_str()),
                                 DbValue::from(old_slug.as_str()),
@@ -399,7 +428,8 @@ impl DeskService {
                     if let Some(found_old) = old_row {
                         if new_exists.is_none() {
                             let adopted_id = found_old.get_str("id");
-                            // Rename slug in place before upsert, updating tasks.mission_slug and findings.mission_slug
+                            let prev_db_slug = found_old.get_str("slug");
+                            // Rename slug in place before upsert, updating tasks, findings, whispers, and orphaned public_sources
                             tx.execute(
                                 "UPDATE missions SET slug = ? WHERE id = ?",
                                 &[
@@ -424,75 +454,134 @@ impl DeskService {
                                 ],
                             )
                             .await?;
+                            // VB-I09: Keep whispers.mission_slug in sync and prune orphaned old public_sources FK-safely.
+                            for stale_slug in [prev_db_slug.as_str(), old_slug.as_str()] {
+                                if !stale_slug.is_empty() && stale_slug != slug {
+                                    tx.execute(
+                                        "UPDATE whispers SET mission_slug = ? WHERE mission_slug = ?",
+                                        &[
+                                            DbValue::from(slug.as_str()),
+                                            DbValue::from(stale_slug),
+                                        ],
+                                    )
+                                    .await?;
+                                    let old_src_prefix =
+                                        format!("{}-src-%", escape_like(stale_slug));
+                                    tx.execute(
+                                        "UPDATE evidence_artifacts SET source_id = NULL \
+                                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
+                                        &[DbValue::from(old_src_prefix.as_str())],
+                                    )
+                                    .await?;
+                                    tx.execute(
+                                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
+                                        &[DbValue::from(old_src_prefix.as_str())],
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            tx.execute(
-                "INSERT INTO missions (\
-                    id, slug, title, description, pillar, methodology_code, jurisdiction, \
-                    ministry_or_authority, statutory_anchors_json, status, priority, \
-                    financial_quantity_type, posted_by_name, posted_by_handle, posted_by_url, \
-                    project_sources_json, project_scope_json, enlisted_pr_url, is_community_project, \
-                    listing_source, planned_tasks_json, created_at\
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'manual', ?, ?) \
-                 ON CONFLICT(slug) DO UPDATE SET \
-                    title = excluded.title, \
-                    description = excluded.description, \
-                    pillar = excluded.pillar, \
-                    methodology_code = excluded.methodology_code, \
-                    jurisdiction = excluded.jurisdiction, \
-                    ministry_or_authority = excluded.ministry_or_authority, \
-                    statutory_anchors_json = excluded.statutory_anchors_json, \
-                    status = excluded.status, \
-                    priority = excluded.priority, \
-                    financial_quantity_type = CASE WHEN excluded.financial_quantity_type != '' THEN excluded.financial_quantity_type ELSE missions.financial_quantity_type END, \
-                    posted_by_name = excluded.posted_by_name, \
-                    posted_by_handle = excluded.posted_by_handle, \
-                    posted_by_url = excluded.posted_by_url, \
-                    project_sources_json = excluded.project_sources_json, \
-                    project_scope_json = excluded.project_scope_json, \
-                    enlisted_pr_url = excluded.enlisted_pr_url, \
-                    is_community_project = 1, \
-                    listing_source = 'manual', \
-                    planned_tasks_json = excluded.planned_tasks_json \
-                 WHERE COALESCE(missions.listing_source, 'manual') != 'auto'",
-                &[
-                    DbValue::from(mid.as_str()),
-                    DbValue::from(slug.as_str()),
-                    DbValue::from(title),
-                    DbValue::from(summary),
-                    DbValue::from(pillar),
-                    DbValue::from(method),
-                    DbValue::from(jurisdiction),
-                    DbValue::from(authority),
-                    DbValue::from(dumps_json(&statutory_anchors)),
-                    DbValue::from(status_val),
-                    DbValue::Int(priority),
-                    DbValue::from(qty_type),
-                    DbValue::from(pb_name),
-                    DbValue::from(pb_handle),
-                    DbValue::from(pb_url),
-                    DbValue::from(dumps_json(&sources)),
-                    DbValue::from(dumps_json(&scope_obj)),
-                    DbValue::from(enlisted_pr_url),
-                    DbValue::from(dumps_json(&planned_tasks)),
-                    DbValue::from(now.as_str()),
-                ],
-            )
-            .await?;
-
-            // Resolve actual mission_id (in case of adopted rename)
-            let actual_mid = tx
+            // VB-M30: Avoid PK(id) collision if a previously renamed mission already owns `mid` under a different slug.
+            let mut insert_mid = mid.clone();
+            if tx
                 .query_opt(
-                    "SELECT id FROM missions WHERE slug = ?",
-                    &[DbValue::from(slug.as_str())],
+                    "SELECT id FROM missions WHERE id = ? AND slug != ? LIMIT 1",
+                    &[
+                        DbValue::from(insert_mid.as_str()),
+                        DbValue::from(slug.as_str()),
+                    ],
                 )
                 .await?
+                .is_some()
+            {
+                let suffix = &compute_sha256(format!("{slug}|{now}").as_bytes())[..8];
+                insert_mid = format!("{mid}-{suffix}");
+            }
+
+            let mission_affected = tx
+                .execute(
+                    "INSERT INTO missions (\
+                        id, slug, title, description, pillar, methodology_code, jurisdiction, \
+                        ministry_or_authority, statutory_anchors_json, status, priority, \
+                        financial_quantity_type, posted_by_name, posted_by_handle, posted_by_url, \
+                        project_sources_json, project_scope_json, enlisted_pr_url, is_community_project, \
+                        listing_source, planned_tasks_json, created_at\
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'manual', ?, ?) \
+                     ON CONFLICT(slug) DO UPDATE SET \
+                        title = excluded.title, \
+                        description = excluded.description, \
+                        pillar = excluded.pillar, \
+                        methodology_code = excluded.methodology_code, \
+                        jurisdiction = excluded.jurisdiction, \
+                        ministry_or_authority = excluded.ministry_or_authority, \
+                        statutory_anchors_json = excluded.statutory_anchors_json, \
+                        status = excluded.status, \
+                        priority = excluded.priority, \
+                        financial_quantity_type = CASE WHEN excluded.financial_quantity_type != '' THEN excluded.financial_quantity_type ELSE missions.financial_quantity_type END, \
+                        posted_by_name = excluded.posted_by_name, \
+                        posted_by_handle = excluded.posted_by_handle, \
+                        posted_by_url = excluded.posted_by_url, \
+                        project_sources_json = excluded.project_sources_json, \
+                        project_scope_json = excluded.project_scope_json, \
+                        enlisted_pr_url = excluded.enlisted_pr_url, \
+                        is_community_project = 1, \
+                        listing_source = 'manual', \
+                        planned_tasks_json = excluded.planned_tasks_json \
+                     WHERE COALESCE(missions.listing_source, 'manual') != 'auto'",
+                    &[
+                        DbValue::from(insert_mid.as_str()),
+                        DbValue::from(slug.as_str()),
+                        DbValue::from(title),
+                        DbValue::from(summary),
+                        DbValue::from(pillar),
+                        DbValue::from(method),
+                        DbValue::from(jurisdiction),
+                        DbValue::from(authority),
+                        DbValue::from(dumps_json(&statutory_anchors)),
+                        DbValue::from(status_val),
+                        DbValue::Int(priority),
+                        DbValue::from(qty_type),
+                        DbValue::from(pb_name),
+                        DbValue::from(pb_handle),
+                        DbValue::from(pb_url),
+                        DbValue::from(dumps_json(&sources)),
+                        DbValue::from(dumps_json(&scope_obj)),
+                        DbValue::from(enlisted_pr_url),
+                        DbValue::from(dumps_json(&planned_tasks)),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?;
+
+            // Resolve actual mission_id & guard against concurrent auto-listed mission creation (VB-M30)
+            let resolved_mission_row = tx
+                .query_opt(
+                    "SELECT id, COALESCE(listing_source, 'manual') AS listing_source FROM missions WHERE slug = ? LIMIT 1",
+                    &[DbValue::from(slug.as_str())],
+                )
+                .await?;
+            if let Some(ref rmr) = resolved_mission_row {
+                if rmr.get_str("listing_source").eq_ignore_ascii_case("auto")
+                    || mission_affected == 0
+                {
+                    let auto_id = rmr.get_str("id");
+                    synced_mission_ids.insert(auto_id);
+                    tracing::warn!(
+                        slug = %slug,
+                        "Skipping manual catalog task/source sync for concurrently created auto-listed mission"
+                    );
+                    continue;
+                }
+            }
+            let actual_mid = resolved_mission_row
                 .map(|r| r.get_str("id"))
-                .unwrap_or_else(|| mid.clone());
+                .unwrap_or_else(|| insert_mid.clone());
             synced_mission_ids.insert(actual_mid.clone());
+            touched_mission_ids.insert(actual_mid.clone());
 
             // D-59 + HD-07: Upsert manifest official sources into `public_sources` with
             // position-independent `slug` & `ON CONFLICT(id) DO UPDATE`, then prune removed sources
@@ -562,9 +651,15 @@ impl DeskService {
                     .await?;
                 }
             }
-            // Prune removed manifest sources belonging to this project slug.
+            // Prune removed manifest sources belonging to this project slug FK-safely (VB-M28).
             let src_slug_prefix = format!("{}-src-%", escape_like(&slug));
             if kept_src_ids.is_empty() {
+                tx.execute(
+                    "UPDATE evidence_artifacts SET source_id = NULL \
+                     WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
+                    &[DbValue::from(src_slug_prefix.as_str())],
+                )
+                .await?;
                 tx.execute(
                     "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
                     &[DbValue::from(src_slug_prefix.as_str())],
@@ -578,6 +673,14 @@ impl DeskService {
                 }
                 tx.execute(
                     &format!(
+                        "UPDATE evidence_artifacts SET source_id = NULL \
+                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph}))"
+                    ),
+                    &del_params,
+                )
+                .await?;
+                tx.execute(
+                    &format!(
                         "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph})"
                     ),
                     &del_params,
@@ -585,9 +688,22 @@ impl DeskService {
                 .await?;
             }
 
-            // Collect completed UB1 stage-aware keys so priority updates preserve completed work
+            let manifest_tasks = pf
+                .data
+                .get("tasks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            // Collect completed UB1 stage-aware keys whenever the mission OR any task uses UB1 (VB-M31).
+            let has_ub1_task = method.eq_ignore_ascii_case("UB1")
+                || manifest_tasks.iter().any(|t| {
+                    t.get("methodology_code")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("UB1"))
+                });
             let mut completed_ub_keys: HashSet<(String, String, String, String)> = HashSet::new();
-            if method == "UB1" {
+            if has_ub1_task {
                 let comp_rows = tx
                     .query_all(
                         "SELECT payload_json FROM tasks WHERE mission_id = ? AND status = 'completed' AND task_type != 'peer_verify'",
@@ -618,13 +734,6 @@ impl DeskService {
                 existing_by_id.insert(row.get_str("id"), row);
             }
 
-            let manifest_tasks = pf
-                .data
-                .get("tasks")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-
             // F061: Also look up any manifest tasks that currently belong to a DIFFERENT mission in DB
             // (cross-mission task transfers) so they follow the full update/retired/claimed/completed rules!
             let candidate_other_ids: Vec<String> = manifest_tasks
@@ -644,6 +753,10 @@ impl DeskService {
                      FROM tasks WHERE id IN ({ph})"
                 );
                 for row in tx.query_all(&sql, &qparams).await? {
+                    let prev_mid = row.get_str("mission_id");
+                    if !prev_mid.is_empty() && prev_mid != actual_mid {
+                        touched_mission_ids.insert(prev_mid);
+                    }
                     existing_by_id.insert(row.get_str("id"), row);
                 }
             }
@@ -656,7 +769,16 @@ impl DeskService {
                     continue;
                 };
                 let full_tid = project_task_id(raw_tid);
-                manifest_task_ids.insert(full_tid.clone());
+                // VB-M29: Deduplicate task IDs within a manifest so PostgreSQL batch
+                // `INSERT ... ON CONFLICT (id) DO UPDATE` never aborts with SQLSTATE 21000.
+                if !manifest_task_ids.insert(full_tid.clone()) {
+                    tracing::warn!(
+                        mission_slug = %slug,
+                        task_id = %full_tid,
+                        "Skipping duplicate task ID within manifest"
+                    );
+                    continue;
+                }
                 let t_title = t.get("title").and_then(Value::as_str).unwrap_or(raw_tid);
                 let t_instr = t.get("instructions").and_then(Value::as_str).unwrap_or("");
                 let t_method = t
@@ -686,14 +808,23 @@ impl DeskService {
                     .unwrap_or("");
                 let mut t_payload = t.get("payload").cloned().unwrap_or_else(|| json!({}));
 
-                // UB1 stage-aware filtering of completed lines
-                if t_method == "UB1" && !completed_ub_keys.is_empty() {
+                // UB1 stage-aware filtering of completed lines (VB-M31): when no uncompleted lines
+                // remain, omit new tasks AND retire existing queued/claimed tasks instead of
+                // overwriting them with the unfiltered payload!
+                if t_method.eq_ignore_ascii_case("UB1") && !completed_ub_keys.is_empty() {
                     let (filtered_payload, has_remaining) =
                         filter_completed_ub_payload(&t_payload, &completed_ub_keys);
                     if !has_remaining {
-                        if !existing_by_id.contains_key(&full_tid) {
-                            continue;
+                        if let Some(ex) = existing_by_id.get(&full_tid) {
+                            let ex_status = ex.get_str("status");
+                            if matches!(ex_status.as_str(), "queued" | "claimed") {
+                                manifest_task_ids.remove(&full_tid);
+                                all_manifest_task_ids.remove(&full_tid);
+                            }
+                        } else {
+                            manifest_task_ids.remove(&full_tid);
                         }
+                        continue;
                     } else {
                         t_payload = filtered_payload;
                     }
@@ -1070,15 +1201,20 @@ impl DeskService {
                     }
                 }
             }
+        }
 
-            // Refresh mission task counters
+        // VB-M30: Refresh mission task counters AFTER all manifests finish so cross-mission task
+        // transfers never leave stale double-counted totals on the source mission.
+        let mut sorted_touched: Vec<String> = touched_mission_ids.into_iter().collect();
+        sorted_touched.sort();
+        for refresh_mid in &sorted_touched {
             let counts = tx
                 .query_opt(
                     "SELECT \
                         COUNT(*) AS total_c, \
                         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done_c \
                      FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status NOT IN ('retired', 'quarantined')",
-                    &[DbValue::from(actual_mid.as_str())],
+                    &[DbValue::from(refresh_mid.as_str())],
                 )
                 .await?;
             let total_c = counts.as_ref().map(|r| r.get_i64("total_c")).unwrap_or(0);
@@ -1088,28 +1224,48 @@ impl DeskService {
                 &[
                     DbValue::Int(total_c),
                     DbValue::Int(done_c),
-                    DbValue::from(actual_mid.as_str()),
+                    DbValue::from(refresh_mid.as_str()),
                 ],
             )
             .await?;
         }
 
         // Archive manual community projects whose files were truly removed from disk —
-        // NEVER archiving auto-listed feed projects or projects whose file failed validation!
+        // NEVER archiving auto-listed feed projects or renamed projects whose file failed validation (VB-M30)!
         let existing_community = tx
             .query_all(
-                "SELECT id FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
+                "SELECT id, slug FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                 &[],
             )
             .await?;
         for row in existing_community {
             let mid = row.get_str("id");
-            if !synced_mission_ids.contains(&mid) && !invalid_mission_ids.contains(&mid) {
+            let mslug = row.get_str("slug");
+            let slug_mid = project_mission_id(&mslug);
+            if !synced_mission_ids.contains(&mid)
+                && !invalid_mission_ids.contains(&mid)
+                && !invalid_mission_ids.contains(&slug_mid)
+            {
                 tx.execute(
                     "UPDATE missions SET status = 'archived' WHERE id = ? AND COALESCE(listing_source, 'manual') != 'auto'",
                     &[DbValue::from(mid.as_str())],
                 )
                 .await?;
+                // VB-I09 + VB-M28: Prune orphaned public_sources for archived missions FK-safely.
+                if !mslug.is_empty() {
+                    let arch_prefix = format!("{}-src-%", escape_like(&mslug));
+                    tx.execute(
+                        "UPDATE evidence_artifacts SET source_id = NULL \
+                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
+                        &[DbValue::from(arch_prefix.as_str())],
+                    )
+                    .await?;
+                    tx.execute(
+                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
+                        &[DbValue::from(arch_prefix.as_str())],
+                    )
+                    .await?;
+                }
             }
         }
 
@@ -1127,6 +1283,9 @@ impl DeskService {
         }
 
         tx.commit().await?;
+        // VB-M30: Swap in-memory slug aliases and project codes ONLY AFTER DB transaction commits!
+        *self.slug_aliases.write() = staged_aliases;
+        *self.project_codes.write() = staged_codes;
         {
             let mut ch = self.catalog_health.write();
             ch.attempted = true;

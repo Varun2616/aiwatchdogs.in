@@ -61,6 +61,55 @@ pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; d
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
 
+pub const VERIFIED_FINDING_STATUSES: &[&str] = &[
+    "verified",
+    "rti_filed",
+    "corrected",
+    "official_response_logged",
+];
+
+pub const PUBLISHED_FINDING_STATUSES: &[&str] = &[
+    "verified",
+    "rti_filed",
+    "corrected",
+    "official_response_logged",
+    "cleared",
+    "resolved_explained",
+];
+
+pub const EDITORIAL_HOLD_FINDING_STATUSES: &[&str] =
+    &["under_review", "under_editorial_review", "editorial_review"];
+
+pub const EDITORIAL_HOLD_STATUSES: &[&str] = &["under_review", "retracted", "quarantined"];
+
+pub const GRAVEYARD_FINDING_STATUSES: &[&str] = &[
+    "retracted_false_positive",
+    "retracted",
+    "disputed",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+];
+
+pub const PEER_VERIFY_BLOCKED_FINDING_STATUSES: &[&str] = &[
+    "quarantined",
+    "retracted",
+    "retracted_false_positive",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+    "disputed",
+    "cleared",
+    "resolved_explained",
+];
+
+pub(crate) const VERIFIED_FINDING_STATUSES_SQL: &str =
+    "('verified', 'rti_filed', 'corrected', 'official_response_logged')";
+
+pub(crate) const PEER_VERIFY_BLOCKED_STATUSES_SQL: &str = "('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'editorial_review', 'disputed', 'cleared', 'resolved_explained')";
+
+pub const MAX_CONCURRENT_LEDGER_CSV_EXPORTS: usize = 4;
+
 pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND NOT EXISTS (SELECT 1 FROM findings fq WHERE fq.task_id = t.id AND (fq.quarantined = 1 OR fq.status = 'quarantined')) AND (t.target_finding_id IS NULL OR NOT EXISTS (SELECT 1 FROM findings fq2 WHERE fq2.id = t.target_finding_id AND (fq2.quarantined = 1 OR fq2.status = 'quarantined'))))";
 
 pub const HIDDEN_RELEASE_TASK_SQL: &str = "(NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ri.task_id = t.id) AND (t.source_release_task_id IS NULL OR NOT EXISTS (SELECT 1 FROM release_items ri2 WHERE ri2.status = 'non_english' AND ri2.task_id IS NOT NULL AND ri2.task_id = t.source_release_task_id)))";
@@ -159,6 +208,8 @@ pub struct EditorialCorrectionParams {
     pub updated_monetary_exposure_inr: Option<f64>,
 }
 
+type AutoProjectCodesCache = Arc<RwLock<Option<(u64, HashMap<String, String>)>>>;
+
 #[derive(Clone)]
 pub struct DeskService {
     pub db: Database,
@@ -166,8 +217,10 @@ pub struct DeskService {
     pub projects_dir: PathBuf,
     slug_aliases: Arc<RwLock<HashMap<String, String>>>,
     project_codes: Arc<RwLock<HashMap<String, String>>>,
+    auto_project_codes_cache: AutoProjectCodesCache,
     catalog_health: Arc<RwLock<CatalogHealth>>,
     single_node_limiter: Arc<crate::InMemoryRateLimiter>,
+    ledger_csv_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl DeskService {
@@ -182,8 +235,12 @@ impl DeskService {
             projects_dir,
             slug_aliases: Arc::new(RwLock::new(HashMap::new())),
             project_codes: Arc::new(RwLock::new(codes)),
+            auto_project_codes_cache: Arc::new(RwLock::new(None)),
             catalog_health: Arc::new(RwLock::new(CatalogHealth::default())),
             single_node_limiter: Arc::new(crate::InMemoryRateLimiter::new()),
+            ledger_csv_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_LEDGER_CSV_EXPORTS,
+            )),
         }
     }
 
@@ -325,7 +382,15 @@ impl DeskService {
             return explicit.to_string();
         }
         if listing_source.eq_ignore_ascii_case("auto") {
-            if let Ok(rows) = read
+            let cur_gen = self.db.write_generation();
+            if let Some((cached_gen, ref cached_map)) = *self.auto_project_codes_cache.read() {
+                if cached_gen == cur_gen {
+                    if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
+                        return code.clone();
+                    }
+                }
+            }
+            match read
                 .query_all(
                     "SELECT slug, project_scope_json FROM missions \
                      WHERE status != 'archived' AND COALESCE(listing_source, 'manual') = 'auto' \
@@ -334,18 +399,31 @@ impl DeskService {
                 )
                 .await
             {
-                let auto_rows: Vec<(String, Value)> = rows
-                    .into_iter()
-                    .map(|r| {
-                        let s = r.get_str("slug");
-                        let sc =
-                            loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
-                        (s, sc)
-                    })
-                    .collect();
-                let assigned = self.assign_auto_project_codes(&auto_rows);
-                if let Some(code) = assigned.get(slug).or_else(|| assigned.get(&canon)) {
-                    return code.clone();
+                Ok(rows) => {
+                    let auto_rows: Vec<(String, Value)> = rows
+                        .into_iter()
+                        .map(|r| {
+                            let s = r.get_str("slug");
+                            let sc = loads_json(
+                                r.get_opt_str("project_scope_json").as_deref(),
+                                json!({}),
+                            );
+                            (s, sc)
+                        })
+                        .collect();
+                    let assigned = self.assign_auto_project_codes(&auto_rows);
+                    let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
+                    *self.auto_project_codes_cache.write() = Some((cur_gen, assigned));
+                    if let Some(code) = resolved {
+                        return code;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        slug = %slug,
+                        error = %e,
+                        "Failed to load auto missions while resolving project code; using fallback"
+                    );
                 }
             }
         }

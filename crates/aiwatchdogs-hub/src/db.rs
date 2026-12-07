@@ -1,5 +1,5 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v33
+//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v43
 //! idempotent bootstrap and migrations.
 
 #[cfg(test)]
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 42;
+pub const LATEST_SCHEMA_VERSION: i64 = 43;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS agents (
 
 CREATE TABLE IF NOT EXISTS evidence_artifacts (
     id TEXT PRIMARY KEY,
-    source_id TEXT REFERENCES public_sources(id),
+    source_id TEXT REFERENCES public_sources(id) ON DELETE SET NULL,
     mission_id TEXT REFERENCES missions(id),
     title TEXT NOT NULL,
     canonical_url TEXT NOT NULL,
@@ -387,7 +387,7 @@ CREATE TABLE IF NOT EXISTS rti_drafts (
 
 CREATE TABLE IF NOT EXISTS rti_draft_versions (
     id TEXT PRIMARY KEY,
-    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id),
+    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id) ON DELETE CASCADE,
     finding_id TEXT NOT NULL REFERENCES findings(id),
     version INTEGER NOT NULL,
     public_authority TEXT NOT NULL,
@@ -427,7 +427,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     bucket_key TEXT PRIMARY KEY,
-    window_start INTEGER NOT NULL,
+    window_start BIGINT NOT NULL,
     count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
@@ -629,6 +629,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v42 ON tasks(status, compl
 CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle);
 CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_keyset ON treasury_ledger(entry_date DESC, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_score_events_ref_id ON score_events(ref_id) WHERE ref_id IS NOT NULL;
 "#;
 
 const V38_INDEX_STMTS: &[&str] = &[
@@ -661,6 +663,11 @@ const V42_INDEX_STMTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle)",
     "CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id)",
+];
+
+const V43_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_ledger_keyset ON treasury_ledger(entry_date DESC, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_score_events_ref_id ON score_events(ref_id) WHERE ref_id IS NOT NULL",
 ];
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -799,7 +806,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Database Handle (backed by crowdsourcecompute::db::Database + Schema v33)
+// Database Handle (backed by crowdsourcecompute::db::Database + Schema v43)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -816,7 +823,7 @@ impl Deref for Database {
 impl Database {
     /// Open either PostgreSQL (when `database_url` or `DATABASE_URL`/`POSTGRES_URL` is configured)
     /// or SQLite WAL (when local/dev or explicit `db_path` is supplied), then idempotently
-    /// bootstrap Schema v33 when writable.
+    /// bootstrap Schema v43 when writable and not already up to date.
     pub async fn open(
         db_path: Option<&Path>,
         database_url: Option<&str>,
@@ -833,12 +840,10 @@ impl Database {
         .await?;
         let db = Self(inner);
         if !read_only {
-            if db.is_postgres() {
-                if db.schema_version().await < LATEST_SCHEMA_VERSION {
-                    db.bootstrap_schema().await?;
-                }
-            } else {
+            if db.schema_version().await < LATEST_SCHEMA_VERSION {
                 db.bootstrap_schema().await?;
+            }
+            if !db.is_postgres() {
                 db.enforce_sqlite_sidecar_permissions()?;
             }
         }
@@ -850,7 +855,7 @@ impl Database {
         Self::open(Some(Path::new(":memory:")), None, false, false).await
     }
 
-    /// Idempotently bootstrap all Schema v33 tables, missing columns on upgraded DBs, and indexes.
+    /// Idempotently bootstrap all Schema v43 tables, missing columns on upgraded DBs, and indexes.
     pub async fn bootstrap_schema(&self) -> Result<(), DbError> {
         if self.is_read_only() {
             return Ok(());
@@ -889,7 +894,7 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if (37..=41).contains(&current_ver) {
+                if (37..=42).contains(&current_ver) {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -927,16 +932,22 @@ impl Database {
                             tx.execute(stmt, &[]).await?;
                         }
                     }
-                    for stmt in V42_INDEX_STMTS {
+                    if current_ver < 42 {
+                        for stmt in V42_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                    }
+                    for stmt in V43_INDEX_STMTS {
                         tx.execute(stmt, &[]).await?;
                     }
+                    apply_v43_audit_hardening_migration(&mut tx).await?;
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v42_sqlite_head_complete_covering_indexes"),
-                            DbValue::from("rust-schema-v42"),
+                            DbValue::from("v43_audit_hardening_indexes_and_bigint_rate_limit"),
+                            DbValue::from("rust-schema-v43"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1115,8 +1126,7 @@ impl Database {
         if !already_v40 {
             apply_v40_timestamp_normalization_migration(&mut tx).await?;
         }
-        // v42 covering index cleanup + bounded SQLite ANALYZE so freshly created v41/v42
-        // covering indexes populate sqlite_stat1 immediately (sub-200ms on 2.5 GB SQLite).
+        // v42 covering index cleanup
         let already_v42 = tx
             .query_opt(
                 "SELECT 1 AS ok FROM schema_migrations WHERE version >= 42 LIMIT 1",
@@ -1130,6 +1140,19 @@ impl Database {
                 &[],
             )
             .await?;
+        }
+        // v43 audit hardening: composite treasury keyset index, score_events(ref_id) partial index,
+        // safe case-insensitive unique index on agents(LOWER(handle)) when duplicate-free,
+        // PostgreSQL BIGINT upgrade on rate_limit_buckets.window_start, and bounded SQLite ANALYZE.
+        let already_v43 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 43 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v43 {
+            apply_v43_audit_hardening_migration(&mut tx).await?;
             if !tx.is_postgres() {
                 let _ = tx.query_opt("PRAGMA analysis_limit = 400", &[]).await?;
                 tx.execute("ANALYZE", &[]).await?;
@@ -1141,8 +1164,8 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v42_sqlite_head_complete_covering_indexes"),
-                DbValue::from("rust-schema-v42"),
+                DbValue::from("v43_audit_hardening_indexes_and_bigint_rate_limit"),
+                DbValue::from("rust-schema-v43"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2575,6 +2598,39 @@ async fn apply_v40_timestamp_normalization_migration(tx: &mut DbTx<'_>) -> Resul
     Ok(())
 }
 
+/// Schema v43 audit hardening migration:
+/// - Upgrades `rate_limit_buckets.window_start` to `BIGINT` on PostgreSQL (Y2038 safety, VB-I08).
+/// - Creates `UNIQUE INDEX uq_agents_lower_handle ON agents(LOWER(handle))` if no case-variant
+///   duplicates exist in legacy data (VB-M11), logging a warning without failing startup if found.
+async fn apply_v43_audit_hardening_migration(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    if tx.is_postgres() {
+        tx.execute(
+            "ALTER TABLE rate_limit_buckets ALTER COLUMN window_start TYPE BIGINT",
+            &[],
+        )
+        .await?;
+    }
+    let has_case_dups = tx
+        .query_opt(
+            "SELECT 1 AS dup FROM agents GROUP BY LOWER(handle) HAVING COUNT(*) > 1 LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some();
+    if has_case_dups {
+        tracing::warn!(
+            "Skipping uq_agents_lower_handle creation because case-variant duplicate handles already exist in agents"
+        );
+    } else {
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_lower_handle ON agents(LOWER(handle))",
+            &[],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {
     if tx.is_postgres() {
         let rows = tx
@@ -3027,7 +3083,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 42);
+        assert_eq!(LATEST_SCHEMA_VERSION, 43);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3821,6 +3877,9 @@ mod tests {
             "idx_peer_verif_lower_handle_confirm_v42",
             "idx_findings_recent_order_v42",
             "idx_tasks_cov_v42",
+            "idx_ledger_keyset",
+            "idx_score_events_ref_id",
+            "uq_agents_lower_handle",
         ] {
             assert!(
                 idx_names.contains(expected),
