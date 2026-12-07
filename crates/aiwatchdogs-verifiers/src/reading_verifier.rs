@@ -3415,7 +3415,7 @@ pub fn verify_document_extraction(
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction_sanitized(&clean_sub, page_texts, context);
-        if !res.accepted || (opts.required_fields.is_empty() && opts.numeric_fields.is_empty()) {
+        if !res.accepted {
             return res;
         }
         let mut extra_errors = Vec::new();
@@ -3439,6 +3439,20 @@ pub fn verify_document_extraction(
             .iter()
             .filter_map(|(&p, nt)| (nt.chars().count() >= 20).then_some(p))
             .collect();
+        let mut sbe_page_scale_mults: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+        let mut sbe_page_header_scale_mults: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+        for &p in &sbe_text_backed {
+            if let Some(raw) = page_texts.get(&p) {
+                sbe_page_scale_mults.insert(p, extract_scale_multipliers_in_text(raw));
+                sbe_page_header_scale_mults
+                    .insert(p, extract_table_header_scale_multipliers_in_text(raw));
+            }
+        }
+        let mut sbe_doc_header_scales: BTreeSet<u64> = BTreeSet::new();
+        for s in sbe_page_header_scale_mults.values() {
+            sbe_doc_header_scales.extend(s.iter().copied());
+        }
+        let sbe_has_text_layer = !sbe_text_backed.is_empty();
         if let Some(rows) = clean_sub.get("rows").and_then(Value::as_array) {
             for (idx, row_val) in rows.iter().enumerate() {
                 let Some(row) = row_val.as_object() else {
@@ -3456,6 +3470,87 @@ pub fn verify_document_extraction(
                     .map(String::as_str)
                     .unwrap_or("");
                 let has_page_text = sbe_text_backed.contains(&r_page);
+
+                // Ground `rows[*].unit` scale against page/document scale multipliers on the SBE
+                // path before exempting `req == "unit"` from plain-text string grounding (`VB2-AWD-M22`).
+                if sbe_has_text_layer {
+                    if let Some(raw_unit) = row
+                        .get("unit")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(u_mult) = try_unit_to_inr_multiplier(raw_unit) {
+                            let mult_bits = u_mult.to_bits();
+                            if has_page_text {
+                                let quote_scales = extract_scale_multipliers_in_text(row_quote);
+                                if !quote_scales.is_empty() {
+                                    let ok = if u_mult > 1.0 {
+                                        quote_scales.contains(&mult_bits)
+                                    } else {
+                                        has_unscaled_currency_figure(row_quote)
+                                    };
+                                    if !ok {
+                                        extra_errors.push(format!(
+                                            "rows[{idx}].unit ({raw_unit:?}) conflicts with the currency scale printed in verbatim_quote on page {r_page}."
+                                        ));
+                                    }
+                                } else if u_mult > 1.0 {
+                                    let p_scales = sbe_page_scale_mults.get(&r_page);
+                                    let ok = if let Some(ps) = p_scales.filter(|s| !s.is_empty()) {
+                                        ps.contains(&mult_bits)
+                                    } else {
+                                        let prev_ok = r_page
+                                            .checked_sub(1)
+                                            .and_then(|prev| sbe_page_header_scale_mults.get(&prev))
+                                            .is_some_and(|s| s.contains(&mult_bits));
+                                        let doc_ok = sbe_doc_header_scales.len() == 1
+                                            && sbe_doc_header_scales.contains(&mult_bits);
+                                        prev_ok || doc_ok
+                                    };
+                                    if !ok {
+                                        extra_errors.push(format!(
+                                            "rows[{idx}].unit ({raw_unit:?}) scale is not grounded in page {r_page} text."
+                                        ));
+                                    }
+                                } else {
+                                    let page_has_scaled_header = sbe_page_header_scale_mults
+                                        .get(&r_page)
+                                        .is_some_and(|s| !s.is_empty());
+                                    let inherited_scaled_header = sbe_page_scale_mults
+                                        .get(&r_page)
+                                        .is_none_or(|s| s.is_empty())
+                                        && (r_page
+                                            .checked_sub(1)
+                                            .and_then(|prev| sbe_page_header_scale_mults.get(&prev))
+                                            .is_some_and(|s| !s.is_empty())
+                                            || sbe_doc_header_scales.len() == 1);
+                                    if page_has_scaled_header || inherited_scaled_header {
+                                        let page_raw = page_texts
+                                            .get(&r_page)
+                                            .map(String::as_str)
+                                            .unwrap_or("");
+                                        if !has_unscaled_currency_figure(row_quote)
+                                            && !has_unscaled_currency_figure(page_raw)
+                                        {
+                                            extra_errors.push(format!(
+                                                "rows[{idx}].unit ({raw_unit:?}) conflicts with scaled table header on page {r_page}."
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if u_mult > 1.0
+                                && !sbe_doc_header_scales.is_empty()
+                                && !sbe_doc_header_scales.contains(&mult_bits)
+                            {
+                                extra_errors.push(format!(
+                                    "rows[{idx}].unit ({raw_unit:?}) scale conflicts with document header scale(s) on unverified page {r_page}."
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 for req in &opts.required_fields {
                     let missing = match row.get(req) {
                         None | Some(Value::Null) => true,
@@ -4367,6 +4462,34 @@ pub fn verify_document_extraction(
                                         "rows[{idx}].unit ({raw_unit_str:?}) scale is not grounded in page {r_page} text."
                                     ));
                                 }
+                            } else {
+                                // `u_mult == 1.0` (`unit: "rupees"` / `"Rs."` / `"INR"`) with no
+                                // explicit scale in `verbatim_quote` (`VB2-AWD-H19`): reject when
+                                // the page/table header declares a scaled unit (e.g. `(In ₹ Crores)`)
+                                // unless an unscaled currency figure actually appears on the page.
+                                let page_has_scaled_header = page_header_scale_mults
+                                    .get(&r_page)
+                                    .is_some_and(|s| !s.is_empty());
+                                let inherited_scaled_header =
+                                    page_scale_mults.get(&r_page).is_none_or(|s| s.is_empty())
+                                        && (r_page
+                                            .checked_sub(1)
+                                            .and_then(|prev| page_header_scale_mults.get(&prev))
+                                            .is_some_and(|s| !s.is_empty())
+                                            || doc_header_scales.len() == 1);
+                                if page_has_scaled_header || inherited_scaled_header {
+                                    let page_raw =
+                                        page_texts.get(&r_page).map(String::as_str).unwrap_or("");
+                                    if !has_unscaled_currency_figure(quote)
+                                        && !has_unscaled_currency_figure(page_raw)
+                                    {
+                                        unit_scale_grounded = false;
+                                        grounded_failed += 1;
+                                        errors.push(format!(
+                                            "rows[{idx}].unit ({raw_unit_str:?}) conflicts with scaled table header on page {r_page}."
+                                        ));
+                                    }
+                                }
                             }
                         } else if u_mult > 1.0
                             && !doc_header_scales.is_empty()
@@ -4742,9 +4865,11 @@ pub fn verify_document_extraction(
     }
 
     // Never sum mixed-unit raw columns (amount_inr is already unit-normalized)
+    let mut mixed_unit_cols: BTreeSet<String> = BTreeSet::new();
     for (col_k, mults) in &seen_col_unit_mults {
         if mults.len() > 1 {
             column_sums.remove(col_k);
+            mixed_unit_cols.insert(col_k.clone());
         }
     }
 
@@ -4763,6 +4888,12 @@ pub fn verify_document_extraction(
         }
         let mut gt_mismatches = Vec::new();
         for (col, expected_tot) in &target_gt {
+            if mixed_unit_cols.contains(col) {
+                gt_mismatches.push(format!(
+                    "{col}: cannot verify printed_grand_total={expected_tot:.2} across mixed-unit rows"
+                ));
+                continue;
+            }
             let obs_tot = *column_sums.get(col).unwrap_or(&0.0);
             if !within_tol(
                 obs_tot,
@@ -6930,6 +7061,195 @@ mod tests {
             )
             .accepted,
             "out-of-bounds pages[1] must be rejected"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h19_m21_m22_rupees_header_mixed_gt_and_sbe_unit_scale() {
+        // VB2-AWD-H19: unit="rupees" with unscaled row quote under a `(In ₹ Crores)` page header
+        // must be rejected (preventing 10^7x deflation as deterministic_verified).
+        let mut crore_hdr_pages = BTreeMap::new();
+        crore_hdr_pages.insert(
+            1,
+            "Statement of Budget Estimates (In ₹ Crores)\nRoad Construction 500.00 450.00\n"
+                .to_string(),
+        );
+        let deflated_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Road Construction",
+                "amount_printed": 500.0,
+                "unit": "rupees",
+                "amount_inr": 500.0,
+                "verbatim_quote": "Road Construction 500.00 450.00"
+            }]
+        });
+        let res_deflated = verify_document_extraction(
+            &deflated_sub,
+            &crore_hdr_pages,
+            &json!({"document_type": "audit_report", "expected_sha256": SHA_A}),
+        );
+        assert!(
+            !res_deflated.accepted,
+            "VB2-AWD-H19 must reject unit=rupees under (In ₹ Crores) header: {:?}",
+            res_deflated.errors
+        );
+
+        // Legitimate crore row on the same page passes
+        let valid_crore_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Road Construction",
+                "amount_printed": 500.0,
+                "unit": "crore",
+                "amount_inr": 5_000_000_000.0,
+                "verbatim_quote": "Road Construction 500.00 450.00"
+            }]
+        });
+        assert!(
+            verify_document_extraction(
+                &valid_crore_sub,
+                &crore_hdr_pages,
+                &json!({"document_type": "audit_report", "expected_sha256": SHA_A})
+            )
+            .accepted
+        );
+
+        // When page explicitly carries an unscaled currency figure alongside scaled header, unit=rupees passes
+        let mut mixed_fig_pages = BTreeMap::new();
+        mixed_fig_pages.insert(
+            1,
+            "Budget Summary (In ₹ Crores)\nScheme Outlay 50.00\nStatutory Penalty Rs. 50,000 paid by contractor\n".to_string(),
+        );
+        let rupee_fine_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Statutory Penalty",
+                "amount_printed": 50_000.0,
+                "unit": "rupees",
+                "amount_inr": 50_000.0,
+                "verbatim_quote": "Statutory Penalty Rs. 50,000 paid by contractor"
+            }]
+        });
+        assert!(
+            verify_document_extraction(
+                &rupee_fine_sub,
+                &mixed_fig_pages,
+                &json!({"document_type": "audit_report", "expected_sha256": SHA_A})
+            )
+            .accepted
+        );
+
+        // VB2-AWD-M21: mixed-unit rows must fail vertical_grand_total even when printed_grand_total[col] == 0.0
+        let mut mixed_unit_pages = BTreeMap::new();
+        mixed_unit_pages.insert(
+            1,
+            "Audit Table\nItem A: Rs 5 crore\nItem B: Rs 20 lakh\n".to_string(),
+        );
+        let mixed_gt_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "printed_grand_total": {"amount_printed": 0.0},
+            "rows": [
+                {
+                    "page": 1,
+                    "label": "Item A",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "amount_inr": 50_000_000.0,
+                    "verbatim_quote": "Item A: Rs 5 crore"
+                },
+                {
+                    "page": 1,
+                    "label": "Item B",
+                    "amount_printed": 20.0,
+                    "unit": "lakh",
+                    "amount_inr": 2_000_000.0,
+                    "verbatim_quote": "Item B: Rs 20 lakh"
+                }
+            ]
+        });
+        let res_mixed = verify_document_extraction(
+            &mixed_gt_sub,
+            &mixed_unit_pages,
+            &json!({"document_type": "audit_report", "expected_sha256": SHA_A}),
+        );
+        assert!(
+            !res_mixed.accepted,
+            "VB2-AWD-M21 mixed-unit column with printed_grand_total=0.0 must fail"
+        );
+        assert_eq!(res_mixed.checks["vertical_grand_total"], json!("fail"));
+
+        // VB2-AWD-M22: union_budget_sbe path must validate `rows[*].unit` against page scale headers
+        let mut sbe_pages = BTreeMap::new();
+        sbe_pages.insert(
+            1,
+            "Demand No. 51 Ministry of Home Affairs\nStatement of Budget Estimates (In ₹ Crores)\nMajor Head | Budget Estimate | Revised Estimate | Actual\nMajor Head 2055 Police 100.00 120.00 110.00\nGrand Total 100.00 120.00 110.00\n".to_string(),
+        );
+        let sbe_bad_unit = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget Estimate", "Revised Estimate", "Actual"],
+            "printed_grand_total": {"be": 100.0, "re": 120.0, "actual": 110.0},
+            "rows": [{
+                "page": 1,
+                "label": "Major Head 2055 Police",
+                "be": 100.0,
+                "re": 120.0,
+                "actual": 110.0,
+                "unit": "billion",
+                "verbatim_quote": "Major Head 2055 Police 100.00 120.00 110.00"
+            }]
+        });
+        let res_sbe_bad = verify_document_extraction(
+            &sbe_bad_unit,
+            &sbe_pages,
+            &json!({
+                "document_type": "union_budget_sbe",
+                "expected_sha256": SHA_A,
+                "required_fields": ["label", "unit"]
+            }),
+        );
+        assert!(
+            !res_sbe_bad.accepted,
+            "VB2-AWD-M22 must reject ungrounded unit='billion' on (In ₹ Crores) SBE page"
+        );
+        let mut sbe_rupees = sbe_bad_unit.clone();
+        sbe_rupees["rows"][0]["unit"] = json!("rupees");
+        assert!(
+            !verify_document_extraction(
+                &sbe_rupees,
+                &sbe_pages,
+                &json!({
+                    "document_type": "union_budget_sbe",
+                    "expected_sha256": SHA_A,
+                    "required_fields": ["label", "unit"]
+                })
+            )
+            .accepted,
+            "VB2-AWD-M22 must reject unit='rupees' on (In ₹ Crores) SBE page"
+        );
+        let mut sbe_ok = sbe_bad_unit;
+        sbe_ok["rows"][0]["unit"] = json!("crore");
+        let res_sbe_ok = verify_document_extraction(
+            &sbe_ok,
+            &sbe_pages,
+            &json!({
+                "document_type": "union_budget_sbe",
+                "expected_sha256": SHA_A,
+                "required_fields": ["label", "unit"]
+            }),
+        );
+        assert!(
+            res_sbe_ok.accepted,
+            "valid unit='crore' on (In ₹ Crores) SBE page must pass: {:?}",
+            res_sbe_ok.errors
         );
     }
 }

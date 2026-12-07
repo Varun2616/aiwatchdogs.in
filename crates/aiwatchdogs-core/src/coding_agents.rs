@@ -221,16 +221,27 @@ pub fn normalize_coding_agent(raw: &str) -> String {
         return canon.to_string();
     }
 
-    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, false);
-    if !redaction_token_re().is_match(&cleaned) {
-        cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
-    } else {
-        cleaned = cleaned.trim().to_string();
+    let mut out = trimmed.clone();
+    for _ in 0..16 {
+        let mut cleaned = scrub_and_clean_preserving_redactions(&out, false);
+        if !redaction_token_re().is_match(&cleaned) {
+            cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
+        } else {
+            cleaned = cleaned.trim().to_string();
+        }
+        let mut next = truncate_preserving_redaction_tokens(&cleaned, 40);
+        if !redaction_token_re().is_match(&next) {
+            next = next.trim_matches([' ', '-', '_', '.']).to_string();
+        } else {
+            next = next.trim().to_string();
+        }
+        if next == out {
+            break;
+        }
+        out = next;
     }
-
-    let mut out = truncate_preserving_redaction_tokens(&cleaned, 40);
-    if !redaction_token_re().is_match(&out) {
-        out = out.trim_matches([' ', '-', '_', '.']).to_string();
+    if crate::safety::contains_pii(&out) {
+        return String::new();
     }
 
     let post_key = canonical_key(&out);
@@ -260,16 +271,27 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
         return String::new();
     }
 
-    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, true);
-    if !redaction_token_re().is_match(&cleaned) {
-        cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
-    } else {
-        cleaned = cleaned.trim().to_string();
+    let mut out = trimmed.clone();
+    for _ in 0..16 {
+        let mut cleaned = scrub_and_clean_preserving_redactions(&out, true);
+        if !redaction_token_re().is_match(&cleaned) {
+            cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
+        } else {
+            cleaned = cleaned.trim().to_string();
+        }
+        let mut next = truncate_preserving_redaction_tokens(&cleaned, 60);
+        if !redaction_token_re().is_match(&next) {
+            next = next.trim_matches([' ', '-', '.']).to_string();
+        } else {
+            next = next.trim().to_string();
+        }
+        if next == out {
+            break;
+        }
+        out = next;
     }
-
-    let mut out = truncate_preserving_redaction_tokens(&cleaned, 60);
-    if !redaction_token_re().is_match(&out) {
-        out = out.trim_matches([' ', '-', '.']).to_string();
+    if crate::safety::contains_pii(&out) {
+        return String::new();
     }
 
     let post_key = canonical_key(&out);
@@ -673,5 +695,40 @@ mod tests {
         // Huge input must complete cleanly and stay bounded
         let huge = format!("{}CustomAgent", " ".repeat(100_000));
         let _ = normalize_coding_agent(&huge);
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h15_post_truncation_pii_scrubbed_and_idempotent() {
+        for raw in [
+            "my-custom-agent-v1-build-refx-98765432101",
+            "my-agent-prefix-padded-to-30x-ABCDE1234FX",
+            "my-agent-prefix-padded-to-28x-2345678901249",
+        ] {
+            let a = normalize_coding_agent(raw);
+            assert!(
+                !crate::safety::contains_pii(&a),
+                "VB2-AWD-H15 normalize_coding_agent leaked PII: {raw:?} -> {a:?}"
+            );
+            assert!(a.chars().count() <= 40, "exceeded 40 chars: {a:?}");
+            assert_eq!(normalize_coding_agent(&a), a, "agent not idempotent: {a:?}");
+        }
+
+        for raw in [
+            "my-custom-model-v1-build-reference-pad-padding-xx-98765432101",
+            "my-custom-model-v1-build-reference-pad-padding-xx-ABCDE1234FX",
+            "my-custom-model-v1-build-reference-pad-padding-x-2345678901249",
+        ] {
+            let m = normalize_coding_agent_model(raw);
+            assert!(
+                !crate::safety::contains_pii(&m),
+                "VB2-AWD-H15 normalize_coding_agent_model leaked PII: {raw:?} -> {m:?}"
+            );
+            assert!(m.chars().count() <= 60, "exceeded 60 chars: {m:?}");
+            assert_eq!(
+                normalize_coding_agent_model(&m),
+                m,
+                "model not idempotent: {m:?}"
+            );
+        }
     }
 }

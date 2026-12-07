@@ -2423,4 +2423,91 @@ mod tests {
             Some("http://testserver/static/data.csv")
         );
     }
+
+    #[test]
+    fn wave2_vb2_awd_h16_and_h17_nested_pii_keys_and_source_discovery_blocked() {
+        // VB2-AWD-H16: camelCase, invisible, fullwidth, and NUL sensitive ancestor keys must
+        // propagate DPDP PII sensitivity to nested generic wrapper keys.
+        let pii_payloads = [
+            json!({"bankAccount": {"id": 12345678901u64}}),
+            json!({"beneficiaryAadhaar": {"id": 234567890124u64}}),
+            json!({"userUpi": {"label": "alice@custombank"}}),
+            json!({"userPan": {"val": "abcde1234f"}}),
+            json!({"aa\u{200b}dhaar": {"id": 234567890124u64}}),
+            json!({"bank\0Account": {"id": 12345678901u64}}),
+            json!({"\u{ff41}\u{ff41}dhaar": {"id": 234567890124u64}}),
+            json!({"bankAccount": {"subAccount": {"id": 12345678901u64}}}),
+        ];
+        for ctx_extra in pii_payloads {
+            let mut p = make_valid_project("nested-pii-test", "M5", "active");
+            p["tasks"][0]["payload"]["context"] = ctx_extra.clone();
+            let errs = validate_project(&p, Some("nested-pii-test"));
+            assert!(
+                errs.iter().any(|e| e.contains("Remove personal data")),
+                "VB2-AWD-H16 missed nested PII in {ctx_extra}: {errs:?}"
+            );
+        }
+
+        // Benign explicit measure suffix in camelCase under sensitive container still passes
+        let mut p_ok = make_valid_project("nested-measure-ok", "M5", "active");
+        p_ok["tasks"][0]["payload"]["context"] =
+            json!({"bankAccount": {"balanceInr": 234567890124u64}});
+        let ok_errs = validate_project(&p_ok, Some("nested-measure-ok"));
+        assert!(
+            !ok_errs.iter().any(|e| e.contains("Remove personal data")),
+            "VB2-AWD-H16 false positive on explicit measure: {ok_errs:?}"
+        );
+
+        // VB2-AWD-H17: payload.context.source_discovery rejected in community manifests,
+        // recognized by is_hub_spawned_task, and non-HTTPS URLs in URL_LIKE_CTX_KEYS rejected.
+        let mut p_s1 = make_valid_project("s1-source-disc-test", "S1", "active");
+        p_s1["tasks"][0]["payload"] = json!({
+            "context": {
+                "discovery": {
+                    "audit_question": "Locate official CAG audit PDFs for state procurement.",
+                    "seed_urls": ["https://cag.gov.in/en/audit-report"],
+                    "allowed_domains": ["cag.gov.in"]
+                },
+                "source_discovery": {
+                    "seed_urls": ["http://127.0.0.1:8080/internal"],
+                    "source_landing_page": "http://169.254.169.254/latest/meta-data/",
+                    "hub_spawned": true
+                }
+            }
+        });
+        let s1_errs = validate_project(&p_s1, Some("s1-source-disc-test"));
+        assert!(
+            s1_errs.iter().any(|e| e.contains("source_discovery")),
+            "VB2-AWD-H17 must reject context.source_discovery: {s1_errs:?}"
+        );
+        assert!(
+            s1_errs.iter().any(|e| e.contains("hub_spawned")),
+            "VB2-AWD-H17 must reject hub_spawned inside context.source_discovery: {s1_errs:?}"
+        );
+        assert!(
+            s1_errs
+                .iter()
+                .any(|e| e.contains("must be a public https:// link")),
+            "VB2-AWD-H17 scan_context_blobs must reject non-HTTPS URL-like keys: {s1_errs:?}"
+        );
+        assert!(is_hub_spawned_task(
+            "prj-s1-test",
+            &p_s1["tasks"][0]["payload"]
+        ));
+
+        // Arbitrary nested non-HTTPS URL in URL_LIKE_CTX_KEYS also rejected by scan_context_blobs
+        let mut p_url = make_valid_project("ctx-url-test", "M5", "active");
+        p_url["tasks"][0]["payload"]["context"] = json!({
+            "custom_ref": {
+                "portal_url": "http://127.0.0.1/admin"
+            }
+        });
+        let url_errs = validate_project(&p_url, Some("ctx-url-test"));
+        assert!(
+            url_errs
+                .iter()
+                .any(|e| e.contains("portal_url must be a public https:// link")),
+            "VB2-AWD-H17 scan_context_blobs must reject non-HTTPS portal_url: {url_errs:?}"
+        );
+    }
 }

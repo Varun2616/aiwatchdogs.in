@@ -1768,6 +1768,7 @@ fn load_config_raw_with_options(
     path: &Path,
     tighten_perms: bool,
 ) -> Result<Option<AgentConfig>, ConfigError> {
+    verify_no_unsafe_ancestor_symlinks(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -2756,6 +2757,11 @@ fn csc_candidate_hub_keys(hub_url: &str, target_origin: &str) -> Vec<String> {
 
 fn csc_token_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
     if let Some(home) = home_dir_live() {
         let primary = env::var("XDG_CONFIG_HOME")
             .ok()
@@ -2765,7 +2771,21 @@ fn csc_token_dirs() -> Vec<PathBuf> {
             .unwrap_or_else(|| home.join(".config"))
             .join("crowdsourcecompute")
             .join("tokens");
-        dirs.push(primary);
+        push_unique(primary);
+    }
+    #[cfg(unix)]
+    {
+        // Match `crowdsourcecompute 33e11bc` fallback token paths (`VB2-AWD-M48`):
+        // 1. `$XDG_RUNTIME_DIR/crowdsourcecompute-tokens` (when absolute)
+        if let Ok(xdg_rt) = env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg_rt.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    push_unique(p.join("crowdsourcecompute-tokens"));
+                }
+            }
+        }
     }
     #[cfg(test)]
     let base_tmp = TEST_TEMP_ROOT_OVERRIDE
@@ -2773,7 +2793,15 @@ fn csc_token_dirs() -> Vec<PathBuf> {
         .unwrap_or_else(env::temp_dir);
     #[cfg(not(test))]
     let base_tmp = env::temp_dir();
-    dirs.push(base_tmp.join("crowdsourcecompute-tokens"));
+    #[cfg(unix)]
+    {
+        // 2. `<temp_dir>/crowdsourcecompute-tokens-{uid}`
+        if let Some(uid) = current_process_uid() {
+            push_unique(base_tmp.join(format!("crowdsourcecompute-tokens-{uid}")));
+        }
+    }
+    // 3. Legacy `<temp_dir>/crowdsourcecompute-tokens`
+    push_unique(base_tmp.join("crowdsourcecompute-tokens"));
     dirs
 }
 
@@ -2807,12 +2835,12 @@ fn is_safe_csc_token_dir(dir: &Path) -> bool {
             return false;
         }
         let mode = fd_meta.permissions().mode();
-        let is_tmp_dir = clean
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "crowdsourcecompute-tokens");
-        if is_tmp_dir {
-            // Shared `/tmp/crowdsourcecompute-tokens` must be strictly private (`0700`).
+        let is_fallback_private_dir = clean.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "crowdsourcecompute-tokens" || n.starts_with("crowdsourcecompute-tokens-")
+        });
+        if is_fallback_private_dir {
+            // Shared `/tmp/crowdsourcecompute-tokens*` and `$XDG_RUNTIME_DIR/crowdsourcecompute-tokens`
+            // fallback directories must be strictly private (`0700`) (`VB2-AWD-M48`).
             if mode & 0o077 != 0 {
                 return false;
             }
@@ -3342,6 +3370,7 @@ fn prune_and_sum_reservations(
 }
 
 fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigError> {
+    verify_no_unsafe_ancestor_symlinks(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -5328,5 +5357,72 @@ mod tests {
                 .join("..")
                 .join("other")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_m48_and_l21_csc_token_dirs_and_ancestor_symlink_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tmp");
+        let rt_dir = tmp.path().join("xdg_runtime");
+        fs::create_dir_all(&rt_dir).expect("mkdir rt");
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).expect("chmod rt");
+        let rt_str = rt_dir.to_string_lossy().to_string();
+
+        let tmp_override = tmp.path().join("tmp_root");
+        fs::create_dir_all(&tmp_override).expect("mkdir tmp");
+        let _tmp_guard = TestTempRootGuard::set(&tmp_override);
+        let _env = crate::test_env::EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(&rt_str))]);
+
+        let uid = current_process_uid().expect("uid");
+        let dirs = csc_token_dirs();
+        let expected_rt = rt_dir.join("crowdsourcecompute-tokens");
+        let expected_uid = tmp_override.join(format!("crowdsourcecompute-tokens-{uid}"));
+        let expected_legacy = tmp_override.join("crowdsourcecompute-tokens");
+        assert!(
+            dirs.contains(&expected_rt),
+            "VB2-AWD-M48 missing XDG_RUNTIME_DIR token dir: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&expected_uid),
+            "VB2-AWD-M48 missing temp_dir uid token dir: {dirs:?}"
+        );
+        assert!(dirs.contains(&expected_legacy));
+
+        // Loose permissions (0755) on uid fallback dir must be rejected; 0700 accepted
+        fs::create_dir_all(&expected_uid).expect("mkdir uid dir");
+        fs::set_permissions(&expected_uid, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(
+            !is_safe_csc_token_dir(&expected_uid),
+            "VB2-AWD-M48 must reject 0755 crowdsourcecompute-tokens-{{uid}}"
+        );
+        fs::set_permissions(&expected_uid, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        assert!(is_safe_csc_token_dir(&expected_uid));
+
+        // VB2-AWD-L21: load_config_raw_with_options & read_ledger_dict_strict must reject symlinked ancestor dir
+        let real_dir = tmp.path().join("real_cfg_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        let cfg_file = real_dir.join("agent.json");
+        fs::write(&cfg_file, "{}").expect("write cfg");
+        fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let ledger_file = real_dir.join("spend_ledger.json");
+        fs::write(&ledger_file, r#"{"daily":{}}"#).expect("write ledger");
+
+        let link_dir = tmp.path().join("link_cfg_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let err_cfg = load_config_raw_with_options(&link_dir.join("agent.json"), true)
+            .expect_err("VB2-AWD-L21 load_config_raw_with_options must reject symlink ancestor");
+        assert!(matches!(err_cfg, ConfigError::Permission(_)), "{err_cfg:?}");
+        // Target file permissions must NOT have been mutated through symlinked parent
+        assert_eq!(
+            fs::metadata(&cfg_file).expect("meta").permissions().mode() & 0o777,
+            0o644
+        );
+
+        let err_led = read_ledger_dict_strict(&link_dir.join("spend_ledger.json"))
+            .expect_err("VB2-AWD-L21 read_ledger_dict_strict must reject symlink ancestor");
+        assert!(matches!(err_led, ConfigError::Permission(_)), "{err_led:?}");
     }
 }

@@ -393,6 +393,29 @@ pub fn scrub_local_path_pairs_in_value(val: Value, replacements: &[(String, Stri
     }
 }
 
+fn sanitize_protocol_release_notes(
+    reason: &str,
+    notes: &str,
+    local_replacements: &[(String, String)],
+) -> String {
+    // VB2-AWD-L22: Scrub local filesystem path prefixes BEFORE `sanitize_whisper` truncation so
+    // paths straddling `MAX_WHISPER_CHARS` cannot evade prefix matching and URL replacements never
+    // expand the final note past `MAX_WHISPER_CHARS`.
+    let path_scrubbed = if !local_replacements.is_empty() {
+        scrub_local_path_pairs_in_value(Value::String(notes.to_string()), local_replacements)
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        notes.to_string()
+    };
+    sanitize_whisper(
+        Some(&path_scrubbed),
+        &format!("Released by deterministic executor ({reason})."),
+        MAX_WHISPER_CHARS,
+    )
+}
+
 /// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts.
 pub fn scrub_local_paths_in_value(
     val: Value,
@@ -1237,19 +1260,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             Value::Object(out)
         }
         Some(ProtocolCapture::Release { reason, notes }) => {
-            let safe_notes = sanitize_whisper(
-                Some(&notes),
-                &format!("Released by deterministic executor ({reason})."),
-                MAX_WHISPER_CHARS,
-            );
-            let scrubbed_notes = if !local_replacements.is_empty() {
-                scrub_local_path_pairs_in_value(Value::String(safe_notes), &local_replacements)
-                    .as_str()
-                    .unwrap_or("Released by deterministic executor.")
-                    .to_string()
-            } else {
-                safe_notes
-            };
+            let scrubbed_notes =
+                sanitize_protocol_release_notes(&reason, &notes, &local_replacements);
             json!({
                 "release_reason": map_protocol_release_reason(&reason),
                 "notes": scrubbed_notes,
@@ -1831,6 +1843,44 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
         assert!(
             !serialized.contains(&inputs.to_string_lossy().to_string()),
             "CSC_INPUTS_DIR path must be scrubbed from output: {serialized}"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_l22_release_notes_scrub_local_paths_before_whisper_truncation() {
+        // 1. Local path straddling char 480 must be scrubbed cleanly instead of leaking a truncated prefix
+        let local_prefix = "/tmp/aiw-staged-secret-dir/inputs/primary-source.pdf";
+        let repl_url = "https://data.gov.in/official/very/long/canonical/path/document-2025.pdf";
+        let pad = "x".repeat(MAX_WHISPER_CHARS - 20);
+        let raw_straddle = format!("{pad} failed reading {local_prefix}");
+        let out_straddle = sanitize_protocol_release_notes(
+            "parse_error",
+            &raw_straddle,
+            &[(local_prefix.to_string(), repl_url.to_string())],
+        );
+        assert!(
+            !out_straddle.contains("aiw-staged-secret-dir"),
+            "VB2-AWD-L22 leaked truncated local path: {out_straddle}"
+        );
+        assert!(
+            out_straddle.chars().count() <= MAX_WHISPER_CHARS,
+            "VB2-AWD-L22 exceeded MAX_WHISPER_CHARS ({}): {out_straddle}",
+            out_straddle.chars().count()
+        );
+
+        // 2. Expanding a short local path to a long canonical URL must stay <= MAX_WHISPER_CHARS
+        let short_local = "/tmp/a";
+        let raw_expand = format!("{} {short_local}", "y".repeat(MAX_WHISPER_CHARS - 10));
+        let out_expand = sanitize_protocol_release_notes(
+            "parse_error",
+            &raw_expand,
+            &[(short_local.to_string(), repl_url.to_string())],
+        );
+        assert!(!out_expand.contains(short_local));
+        assert!(
+            out_expand.chars().count() <= MAX_WHISPER_CHARS,
+            "VB2-AWD-L22 expanded past MAX_WHISPER_CHARS ({}): {out_expand}",
+            out_expand.chars().count()
         );
     }
 }

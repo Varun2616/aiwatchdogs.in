@@ -786,6 +786,18 @@ pub fn is_expired_iso(expires_at: Option<&str>) -> bool {
     true
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
+fn pid_is_alive_via_kill_probe(pid: u32, expires_at: Option<&str>) -> bool {
+    if is_expired_iso(expires_at) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("kill");
+    cmd.args(["-0", &pid.to_string()]);
+    crate::identity::run_command_with_timeout(cmd, Duration::from_secs(2), false)
+        .is_some_and(|(status, _, _)| status.success())
+}
+
 /// Pure-Rust `#![forbid(unsafe_code)]` local process liveness check guarding against
 /// zombies (`/proc/<pid>/stat` state `Z`/`X`/`x`), PID reuse (`starttime` mismatch),
 /// missing `start_time` / expiry on Linux and non-Linux hosts, and cross-UID PID reuse.
@@ -838,13 +850,7 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let _ = expected_start_time;
-        if is_expired_iso(expires_at) {
-            return false;
-        }
-        let mut cmd = std::process::Command::new("kill");
-        cmd.args(["-0", &pid.to_string()]);
-        crate::identity::run_command_with_timeout(&mut cmd, Duration::from_secs(2), false)
-            .is_some_and(|out| out.returncode == 0)
+        pid_is_alive_via_kill_probe(pid, expires_at)
     }
 
     #[cfg(not(unix))]
@@ -6654,29 +6660,24 @@ impl AgentRunner {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let source_locator_str = finding
-            .get("source_locator")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
 
-        // VB-M86: Include all rendered prose and metadata fields in PII & neutrality checks.
-        let pii_probe = json!({
-            "title": title,
-            "summary": summary,
-            "plain_brief": plain_brief,
-            "plain_detail": plain_detail,
-            "entity_name": entity_name,
-            "artifact_title": artifact_title,
-            "jurisdiction": jurisdiction,
-            "suggested_authority": suggested_authority,
-            "fiscal_year": fiscal_year_str,
-            "source_locator": source_locator_str,
-            "benign_explanations": benign,
-            "anomaly_metrics": finding.get("anomaly_metrics").cloned().unwrap_or(Value::Null),
-            "citations": finding.get("citations").cloned().unwrap_or(Value::Null),
-            "editorial_interpretation": finding.get("editorial_interpretation").cloned().unwrap_or(Value::Null),
-        });
+        // VB-M86 & VB2-AWD-M49: Include all rendered prose, metadata, and structured Hub-enforced
+        // JSON fields (`source_locator`, `source_url`, `provenance`, `agent_trace`, `anomaly_metrics`,
+        // `citations`, `editorial_interpretation`, `fiscal_year`, `rule_triggered`, `dataset_path`)
+        // in BOTH DPDP PII and BNS Sec 356 neutrality checks.
+        let pii_probe = build_peer_verify_safety_probe(
+            &finding,
+            &title,
+            &summary,
+            &plain_brief,
+            &plain_detail,
+            &entity_name,
+            &artifact_title,
+            &jurisdiction,
+            &suggested_authority,
+            &fiscal_year_str,
+            &benign,
+        );
         let (_, pii_hits) = scrub_pii_in_value_with_tags(&pii_probe);
         let extra_lint_fields = [
             ("entity_name", entity_name.as_str()),
@@ -6685,8 +6686,10 @@ impl AgentRunner {
             ("artifact_title", artifact_title.as_str()),
             ("jurisdiction", jurisdiction.as_str()),
             ("suggested_authority", suggested_authority.as_str()),
+            ("fiscal_year", fiscal_year_str.as_str()),
         ];
         let lint_res = lint_lead_neutrality(&title, &summary, &benign, Some(&extra_lint_fields));
+        let structured_forbidden_count = count_forbidden_terms_in_value(&pii_probe, 0);
 
         let mut editorial_lint_ok = true;
         let mut editorial_violations: Vec<String> = Vec::new();
@@ -6709,12 +6712,16 @@ impl AgentRunner {
             }
         }
 
-        let neutrality_privacy_state =
-            if lint_res.passed && editorial_lint_ok && !benign.is_empty() && pii_hits.is_empty() {
-                CHECK_PASS
-            } else {
-                CHECK_FAIL
-            };
+        let neutrality_privacy_state = if lint_res.passed
+            && editorial_lint_ok
+            && structured_forbidden_count == 0
+            && !benign.is_empty()
+            && pii_hits.is_empty()
+        {
+            CHECK_PASS
+        } else {
+            CHECK_FAIL
+        };
 
         let mut notes_parts: Vec<String> = Vec::new();
         if neutrality_privacy_state == CHECK_FAIL {
@@ -6736,6 +6743,11 @@ impl AgentRunner {
                 let vcount = editorial_violations.len().max(1);
                 notes_parts.push(format!(
                     "Editorial neutrality lint failed ({vcount} violation(s) in editorial_interpretation)"
+                ));
+            }
+            if structured_forbidden_count > 0 && lint_res.passed && editorial_lint_ok {
+                notes_parts.push(format!(
+                    "Neutrality lint failed ({structured_forbidden_count} violation(s) in structured finding fields)"
                 ));
             }
             if benign.is_empty() {
@@ -8382,6 +8394,63 @@ fn sort_leads_for_submission(leads: &mut [AuditLead]) {
             .then_with(|| a.rule_triggered.cmp(&b.rule_triggered))
             .then_with(|| a.source_locator.cmp(&b.source_locator))
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_peer_verify_safety_probe(
+    finding: &Map<String, Value>,
+    title: &str,
+    summary: &str,
+    plain_brief: &str,
+    plain_detail: &str,
+    entity_name: &str,
+    artifact_title: &str,
+    jurisdiction: &str,
+    suggested_authority: &str,
+    fiscal_year: &str,
+    benign: &[String],
+) -> Value {
+    json!({
+        "title": title,
+        "summary": summary,
+        "plain_brief": plain_brief,
+        "plain_detail": plain_detail,
+        "entity_name": entity_name,
+        "artifact_title": artifact_title,
+        "jurisdiction": jurisdiction,
+        "suggested_authority": suggested_authority,
+        "fiscal_year": fiscal_year,
+        "source_locator": finding.get("source_locator").cloned().unwrap_or(Value::Null),
+        "source_url": finding.get("source_url").cloned().unwrap_or(Value::Null),
+        "provenance": finding.get("provenance").cloned().unwrap_or(Value::Null),
+        "agent_trace": finding.get("agent_trace").cloned().unwrap_or(Value::Null),
+        "rule_triggered": finding.get("rule_triggered").cloned().unwrap_or(Value::Null),
+        "dataset_path": finding.get("dataset_path").cloned().unwrap_or(Value::Null),
+        "benign_explanations": benign,
+        "anomaly_metrics": finding.get("anomaly_metrics").cloned().unwrap_or(Value::Null),
+        "citations": finding.get("citations").cloned().unwrap_or(Value::Null),
+        "editorial_interpretation": finding.get("editorial_interpretation").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn count_forbidden_terms_in_value(val: &Value, depth: usize) -> usize {
+    if depth > 32 {
+        return 1;
+    }
+    match val {
+        Value::String(s) => scan_forbidden_terms(s).len(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|item| count_forbidden_terms_in_value(item, depth + 1))
+            .sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                scan_forbidden_terms(k).len() + count_forbidden_terms_in_value(v, depth + 1)
+            })
+            .sum(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -11450,5 +11519,68 @@ mod tests {
         sort_leads_for_submission(&mut leads);
         let ordered: Vec<&str> = leads.iter().map(|l| l.entity_name.as_str()).collect();
         assert_eq!(ordered, vec!["CritEnt", "Alpha", "Beta", "InfEnt", "Zebra"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_c04_pid_is_alive_via_kill_probe_compiles_and_works() {
+        let my_pid = std::process::id();
+        assert!(
+            pid_is_alive_via_kill_probe(my_pid, Some("2099-01-01T00:00:00Z")),
+            "VB2-AWD-C04 kill -0 probe must report current process alive with unexpired lease"
+        );
+        assert!(
+            !pid_is_alive_via_kill_probe(my_pid, None),
+            "VB2-AWD-C04 missing expiry timestamp must fail safe (dead)"
+        );
+        assert!(
+            !pid_is_alive_via_kill_probe(my_pid, Some("2000-01-01T00:00:00Z")),
+            "VB2-AWD-C04 expired lease must report dead immediately"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_m49_peer_verify_safety_probe_catches_structured_pii_and_bns() {
+        let finding = json!({
+            "title": "Routine procurement variance observation",
+            "summary": "Public records show a variance in unit pricing.",
+            "entity_name": "Public Works Division",
+            "fiscal_year": "2024-25",
+            "source_locator": {
+                "table": "Annex A",
+                "contact_phone": "9876543210"
+            },
+            "provenance": {
+                "notes": "Officials committed fraud and took kickbacks."
+            },
+            "source_url": "https://data.gov.in/report.pdf",
+            "agent_trace": {"email": "citizen@example.org"},
+            "anomaly_metrics": {"variance_note": "alleged scam"},
+            "citations": [{"excerpt": "Bribe recorded"}],
+            "benign_explanations": ["Emergency purchase"],
+        });
+        let probe = build_peer_verify_safety_probe(
+            finding.as_object().expect("finding object"),
+            "Routine procurement variance observation",
+            "Public records show a variance in unit pricing.",
+            "",
+            "",
+            "Public Works Division",
+            "",
+            "Union of India",
+            "Ministry of Works",
+            "2024-25",
+            &["Emergency purchase".to_string()],
+        );
+        let (_, pii_hits) = scrub_pii_in_value_with_tags(&probe);
+        assert!(
+            pii_hits.iter().any(|t| t == "phone") && pii_hits.iter().any(|t| t == "email"),
+            "VB2-AWD-M49 must detect PII inside structured source_locator & agent_trace: {pii_hits:?}"
+        );
+        let bns_hits = count_forbidden_terms_in_value(&probe, 0);
+        assert!(
+            bns_hits >= 3,
+            "VB2-AWD-M49 must detect forbidden BNS terms in provenance/anomaly_metrics/citations, got {bns_hits}"
+        );
     }
 }

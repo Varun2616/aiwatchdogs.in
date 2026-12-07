@@ -977,7 +977,14 @@ where
                 }
                 text_opt
             }
-            Err(err @ (ProviderError::Transient { .. } | ProviderError::Timeout(_))) => {
+            Err(
+                err @ (ProviderError::Transient { .. }
+                | ProviderError::Timeout(_)
+                | ProviderError::HttpStatus {
+                    status: 429 | 500..=599,
+                    ..
+                }),
+            ) => {
                 if err.was_potentially_billed() && is_paid_provider(provider_cfg) {
                     let fallback_cost =
                         calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
@@ -1188,6 +1195,22 @@ fn move_private_png_atomically(
     out_dir: &Path,
     final_png: &Path,
 ) -> Result<(), String> {
+    // VB2-AWD-L18: Validate regular non-symlink source and MAX_RENDERED_PNG_BYTES BEFORE both
+    // the same-filesystem `fs::rename` fast path and the cross-device fallback.
+    let src_sym_meta = fs::symlink_metadata(tmp_png).map_err(|e| {
+        format!(
+            "failed stating rendered temp PNG {}: {e}",
+            tmp_png.display()
+        )
+    })?;
+    if src_sym_meta.file_type().is_symlink() || !src_sym_meta.file_type().is_file() {
+        return Err("rendered temp PNG is a symlink or not a regular file".to_string());
+    }
+    if src_sym_meta.len() > MAX_RENDERED_PNG_BYTES {
+        return Err(format!(
+            "rendered PNG exceeds maximum allowed size ({MAX_RENDERED_PNG_BYTES} bytes)"
+        ));
+    }
     if let Ok(meta) = fs::symlink_metadata(final_png) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(format!(
@@ -1921,8 +1944,6 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         "allow_single_record",
         "rows_per_page",
         "max_records",
-        "golden_expected",
-        "min_golden_accuracy",
     ];
     let mut public_reading_ctx = Map::new();
     for (k, v) in reading_ctx {
@@ -3672,5 +3693,77 @@ mod tests {
             !fenced.contains("user@gov.in") && !fenced.contains("secret12"),
             "VB-L66: retry feedback must redact short quoted fragments and PII: {fenced}"
         );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h40_and_l18_strips_golden_expected_and_enforces_png_cap_before_rename() {
+        // VB2-AWD-H40: golden_expected and min_golden_accuracy must NEVER appear in coding-agent reading bundles
+        let task = json!({
+            "id": "tsk-r1-golden",
+            "title": "Read Budget Table",
+            "methodology_code": "R1",
+            "payload": {
+                "retrieval_url": "https://indiabudget.gov.in/sbe.pdf",
+                "expected_sha256": "a".repeat(64),
+                "context": {
+                    "reading": {
+                        "document_type": "audit_report",
+                        "required_fields": ["label", "amount_printed"],
+                        "golden_expected": {"rows": [{"label": "Secret Answer", "amount_printed": 42.0}]},
+                        "min_golden_accuracy": 0.9
+                    }
+                }
+            }
+        });
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1usize,
+            "Statement of Expenditure\nScheme Alpha 42.00 crore\n".to_string(),
+        );
+        let bundle =
+            build_coding_agent_reading_bundle(&task, &pages, "lse-r1-golden", &BTreeMap::new());
+        let rctx = bundle["reading_context"]
+            .as_object()
+            .expect("reading_context");
+        assert!(
+            !rctx.contains_key("golden_expected"),
+            "VB2-AWD-H40: golden_expected leaked into reading bundle: {rctx:?}"
+        );
+        assert!(
+            !rctx.contains_key("min_golden_accuracy"),
+            "VB2-AWD-H40: min_golden_accuracy leaked into reading bundle: {rctx:?}"
+        );
+        assert!(
+            !bundle.to_string().contains("Secret Answer"),
+            "VB2-AWD-H40: golden answer content leaked into bundle"
+        );
+
+        // VB2-AWD-L18: move_private_png_atomically rejects oversized temp PNG and symlink on same-FS rename path
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let big_png = tmp.path().join("big.png");
+        let f = fs::File::create(&big_png).expect("create big");
+        f.set_len(MAX_RENDERED_PNG_BYTES + 1).expect("set_len");
+        drop(f);
+        let dst_big = tmp.path().join("out_big.png");
+        let err_big = move_private_png_atomically(&big_png, tmp.path(), &dst_big)
+            .expect_err("VB2-AWD-L18 must reject >64 MiB PNG before same-FS rename");
+        assert!(
+            err_big.contains("exceeds maximum allowed size"),
+            "{err_big}"
+        );
+        assert!(!dst_big.exists());
+
+        #[cfg(unix)]
+        {
+            let real_src = tmp.path().join("real.png");
+            fs::write(&real_src, b"\x89PNG").expect("write real");
+            let sym_src = tmp.path().join("sym.png");
+            std::os::unix::fs::symlink(&real_src, &sym_src).expect("symlink");
+            let dst_sym = tmp.path().join("out_sym.png");
+            let err_sym = move_private_png_atomically(&sym_src, tmp.path(), &dst_sym)
+                .expect_err("VB2-AWD-L18 must reject symlink temp PNG before same-FS rename");
+            assert!(err_sym.contains("symlink"), "{err_sym}");
+            assert!(!dst_sym.exists());
+        }
     }
 }

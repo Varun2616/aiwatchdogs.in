@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::safety::{
-    scan_forbidden_terms, scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
+    is_classified_sensitive_key, normalize_sensitive_key, scan_forbidden_terms,
+    scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
 };
 use aiwatchdogs_core::usage::{DEFAULT_WORK_TYPE, MAX_TOKENS, WORK_TYPES};
 use chrono::NaiveDate;
@@ -117,6 +118,7 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "max_pdf_chars",
     "_archive_member",
     "_extract_html_text",
+    "source_discovery",
 ];
 
 /// Canonical sequential public project codes (`P1`..`P29`).
@@ -836,7 +838,7 @@ pub fn is_hub_spawned_task(task_id: &str, payload: &Value) -> bool {
         if map_has_hub_spawned_marker(ctx) {
             return true;
         }
-        for sub_key in ["reading", "cross_check", "discovery"] {
+        for sub_key in ["reading", "cross_check", "discovery", "source_discovery"] {
             if let Some(sub) = ctx.get(sub_key).and_then(Value::as_object) {
                 if map_has_hub_spawned_marker(sub) {
                     return true;
@@ -1341,11 +1343,6 @@ impl ScalarKey {
     }
 }
 
-const SENSITIVE_ANCESTOR_HINTS: &[&str] = &[
-    "aadhaar", "aadhar", "uidai", "phone", "mobile", "bank", "account", "acct", "pan", "passport",
-    "epic", "voter", "driving", "licence", "license", "dl", "card", "upi", "vpa",
-];
-
 const EXPLICIT_MEASURE_SUFFIXES: &[&str] = &[
     "_inr",
     "_rupees",
@@ -1378,35 +1375,12 @@ const EXPLICIT_MEASURE_SUFFIXES: &[&str] = &[
     "_bytes",
 ];
 
-fn normalize_key_for_pii_hint(k: &str) -> String {
-    let mut out = String::with_capacity(k.len());
-    let mut prev_sep = true;
-    for ch in k.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    out
-}
-
 fn is_sensitive_ancestor_key(k: &str) -> bool {
-    let norm = normalize_key_for_pii_hint(k);
-    if norm.is_empty() || EXPLICIT_MEASURE_SUFFIXES.iter().any(|s| norm.ends_with(s)) {
-        return false;
-    }
-    norm.split('_')
-        .any(|tok| SENSITIVE_ANCESTOR_HINTS.contains(&tok))
+    is_classified_sensitive_key(k)
 }
 
 fn is_explicit_measure_key(k: &str) -> bool {
-    let norm = normalize_key_for_pii_hint(k);
+    let norm = normalize_sensitive_key(k);
     !norm.is_empty() && EXPLICIT_MEASURE_SUFFIXES.iter().any(|s| norm.ends_with(s))
 }
 
@@ -4976,7 +4950,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             forbidden_present.join(", ")
                         ));
                     }
-                    for sub_key in ["reading", "cross_check", "discovery"] {
+                    for sub_key in ["reading", "cross_check", "discovery", "source_discovery"] {
                         if let Some(sub_obj) = ctx.get(sub_key).and_then(Value::as_object) {
                             let mut sub_lineage: Vec<&str> = FORBIDDEN_HUB_LINEAGE_KEYS
                                 .iter()
@@ -5602,14 +5576,39 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         }
                     }
                     if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
-                        let is_validated_https = match cv {
-                            Value::String(_) => caches.is_https_val(Some(cv)),
-                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
-                            Value::Null => true,
-                            _ => false,
-                        };
-                        if is_validated_https {
-                            continue;
+                        match cv {
+                            Value::Null => continue,
+                            Value::String(s) if s.trim().is_empty() => continue,
+                            Value::String(_) if caches.is_https_val(Some(cv)) => continue,
+                            Value::String(_) => {
+                                errors.push(format!(
+                                    "{child_prefix} must be a public https:// link."
+                                ));
+                            }
+                            Value::Array(arr) => {
+                                let mut all_valid = true;
+                                for (idx, it) in arr.iter().enumerate() {
+                                    if it.is_null()
+                                        || it.as_str().is_some_and(|s| s.trim().is_empty())
+                                    {
+                                        continue;
+                                    }
+                                    if !caches.is_https_val(Some(it)) {
+                                        all_valid = false;
+                                        errors.push(format!(
+                                            "{child_prefix}[{idx}] must be a public https:// link."
+                                        ));
+                                    }
+                                }
+                                if all_valid {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                errors.push(format!(
+                                    "{child_prefix} must be a public https:// link."
+                                ));
+                            }
                         }
                     }
                     // Verbatim official printed Union Budget head names under
