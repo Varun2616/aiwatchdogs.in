@@ -49,7 +49,13 @@ const SETTLED_FINDING_STATUSES: &[&str] = &[
     "cleared",
     "resolved_explained",
 ];
-const SETTLED_EDITORIAL_STATUSES: &[&str] = &["restored", "retracted", "quarantined"];
+const SETTLED_EDITORIAL_STATUSES: &[&str] = &[
+    "editorially_verified",
+    "restored",
+    "retracted",
+    "quarantined",
+];
+const SQL_IN_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Error)]
 pub enum ReconcileError {
@@ -613,6 +619,20 @@ fn row_to_peer_vote_input(row: &DbRow) -> PeerVoteInput {
     }
 }
 
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn build_reconcile_votes_query(
     handle_filter: Option<&str>,
     finding_id_filter: Option<&str>,
@@ -628,11 +648,17 @@ fn build_reconcile_votes_query(
     let mut clauses = vec!["COALESCE(pv.stale, 0) = 0".to_string()];
     let mut params: Vec<DbValue> = Vec::new();
     if let Some(ref hdl) = clean_handle {
+        // Match exact contributor_id, composite `handle|harness|model` contributor_id prefix,
+        // or exact verifier_handle.
+        let prefix_pattern = format!("{}|%", escape_sql_like(hdl));
         clauses.push(
-            "(LOWER(TRIM(COALESCE(pv.contributor_id, ''))) = ? OR LOWER(TRIM(COALESCE(pv.verifier_handle, ''))) = ?)"
+            "(LOWER(TRIM(COALESCE(pv.contributor_id, ''))) = ? \
+             OR LOWER(TRIM(COALESCE(pv.contributor_id, ''))) LIKE ? ESCAPE '\\' \
+             OR LOWER(TRIM(COALESCE(pv.verifier_handle, ''))) = ?)"
                 .to_string(),
         );
         params.push(DbValue::from(hdl.as_str()));
+        params.push(DbValue::from(prefix_pattern));
         params.push(DbValue::from(hdl.as_str()));
     }
     if let Some(ref fid) = clean_fid {
@@ -1207,8 +1233,17 @@ async fn run_reconcile_body(
                  fa.registered_ip_hash AS author_ip_hash \
                  FROM findings f \
                  LEFT JOIN agents fa \
-                   ON fa.id = f.submitted_by_agent_id \
-                   OR (f.submitted_by_agent_id IS NULL AND LOWER(TRIM(fa.handle)) = LOWER(TRIM(f.submitted_by))) \
+                   ON fa.id = COALESCE( \
+                     (SELECT a1.id FROM agents a1 \
+                      WHERE TRIM(COALESCE(f.submitted_by_agent_id, '')) != '' \
+                        AND a1.id = f.submitted_by_agent_id \
+                      LIMIT 1), \
+                     (SELECT a2.id FROM agents a2 \
+                      WHERE TRIM(COALESCE(f.submitted_by, '')) != '' \
+                        AND LOWER(TRIM(a2.handle)) = LOWER(TRIM(f.submitted_by)) \
+                      ORDER BY a2.github_verified DESC, a2.id ASC \
+                      LIMIT 1) \
+                   ) \
                  WHERE f.id = ?",
                 &[DbValue::from(fid.as_str())],
             )
@@ -1246,7 +1281,18 @@ async fn run_reconcile_body(
                  pv.notes, pv.created_at, \
                  pva.github_verified, pva.github_user_id, pva.registered_ip_hash \
                  FROM peer_verifications pv \
-                 LEFT JOIN agents pva ON pva.id = pv.verifier_node_id \
+                 LEFT JOIN agents pva \
+                   ON pva.id = COALESCE( \
+                     (SELECT a1.id FROM agents a1 \
+                      WHERE TRIM(COALESCE(pv.verifier_node_id, '')) != '' \
+                        AND a1.id = pv.verifier_node_id \
+                      LIMIT 1), \
+                     (SELECT a2.id FROM agents a2 \
+                      WHERE TRIM(COALESCE(pv.verifier_handle, '')) != '' \
+                        AND LOWER(TRIM(a2.handle)) = LOWER(TRIM(pv.verifier_handle)) \
+                      ORDER BY a2.github_verified DESC, a2.id ASC \
+                      LIMIT 1) \
+                   ) \
                  WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
                  ORDER BY pv.created_at ASC, pv.id ASC",
                 &[DbValue::from(fid.as_str())],
@@ -1267,19 +1313,21 @@ async fn run_reconcile_body(
         }
 
         let removed_ids: Vec<String> = removed_votes.iter().map(|v| v.get_str("id")).collect();
-        let ph = vec!["?"; removed_ids.len()].join(",");
-        let removed_params: Vec<DbValue> = removed_ids
-            .iter()
-            .map(|id| DbValue::from(id.as_str()))
-            .collect();
 
-        // Compute exact score deductions from actual score_events rows keyed by agent_id!
-        let se_sql = format!(
-            "SELECT se.id, se.agent_id, se.agent_handle, se.points, se.ref_id \
-             FROM score_events se \
-             WHERE se.event_type = 'peer_verification' AND se.ref_id IN ({ph})"
-        );
-        let se_rows = conn.query_all(&se_sql, &removed_params).await?;
+        // Compute exact score deductions from actual score_events rows keyed by agent_id,
+        // chunking IN lists to stay safely below SQLite's bind-variable limit!
+        let mut se_rows: Vec<DbRow> = Vec::new();
+        for chunk in removed_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let chunk_params: Vec<DbValue> =
+                chunk.iter().map(|id| DbValue::from(id.as_str())).collect();
+            let se_sql = format!(
+                "SELECT se.id, se.agent_id, se.agent_handle, se.points, se.ref_id \
+                 FROM score_events se \
+                 WHERE se.event_type = 'peer_verification' AND se.ref_id IN ({ph})"
+            );
+            se_rows.extend(conn.query_all(&se_sql, &chunk_params).await?);
+        }
 
         let vote_by_id: HashMap<String, &DbRow> =
             removed_votes.iter().map(|v| (v.get_str("id"), v)).collect();
@@ -1416,7 +1464,7 @@ async fn run_reconcile_body(
                 } else {
                     old_editorial.clone()
                 };
-                if qc >= required && qres.meets_consensus {
+                if qres.qualifies_for_auto_verification(required) {
                     let ns = if matches!(
                         old_status.as_str(),
                         "rti_filed" | "corrected" | "official_response_logged"
@@ -1440,6 +1488,8 @@ async fn run_reconcile_body(
                     let is_split = dc > 0 && qc > 0;
                     let can_reach_with_tiebreak = dc > 0 && meets_consensus_threshold(required, dc);
                     let target_votes_for_split = required.saturating_add(dc);
+                    let substantive_dispute_held =
+                        qres.has_substantive_dispute && qc >= required && qres.meets_consensus;
                     let tiebreak_reachable = is_split
                         && can_reach_with_tiebreak
                         && qres.effective_votes < target_votes_for_split;
@@ -1447,11 +1497,30 @@ async fn run_reconcile_body(
                     let keep_open_initial_dispute =
                         qc == 0 && can_reach_with_tiebreak && qres.effective_votes < required;
                     let unreachable_dispute = dc > 0
+                        && !substantive_dispute_held
                         && !tiebreak_reachable
                         && !keep_open_for_fp
                         && !keep_open_initial_dispute;
 
-                    if tiebreak_reachable {
+                    if substantive_dispute_held {
+                        if matches!(
+                            old_status.as_str(),
+                            "rti_filed" | "corrected" | "official_response_logged"
+                        ) {
+                            (old_status.clone(), ne, old_quarantined, 0usize, true, None)
+                        } else {
+                            (
+                                "needs_adjudication".to_string(),
+                                ne,
+                                old_quarantined,
+                                0usize,
+                                true,
+                                Some(
+                                    "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting.",
+                                ),
+                            )
+                        }
+                    } else if tiebreak_reachable {
                         let needed_votes =
                             target_votes_for_split.saturating_sub(qres.effective_votes);
                         let deficit = needed_votes.saturating_sub(open_pv);
@@ -1533,17 +1602,20 @@ async fn run_reconcile_body(
         }));
 
         if apply {
-            if !removed_ids.is_empty() {
+            for chunk in removed_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let chunk_params: Vec<DbValue> =
+                    chunk.iter().map(|id| DbValue::from(id.as_str())).collect();
                 conn.execute(
                     &format!("DELETE FROM peer_verifications WHERE id IN ({ph})"),
-                    &removed_params,
+                    &chunk_params,
                 )
                 .await?;
                 conn.execute(
                     &format!(
                         "DELETE FROM score_events WHERE event_type = 'peer_verification' AND ref_id IN ({ph})"
                     ),
-                    &removed_params,
+                    &chunk_params,
                 )
                 .await?;
             }
@@ -2019,66 +2091,80 @@ async fn run_reconcile_body(
     }))
 }
 
-fn build_legacy_version_query(
+async fn fetch_legacy_version_rows(
+    conn: &mut ReconcileConn<'_, '_>,
     finding_id_filter: Option<&str>,
     extra_virtual_ids: &[String],
-) -> (String, Vec<DbValue>) {
+) -> Result<Vec<DbRow>, ReconcileError> {
     let clean_fid = finding_id_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
     if let Some(ref fid) = clean_fid {
-        if extra_virtual_ids.iter().any(|x| x == fid) {
-            return (
-                "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                        status, editorial_status, quarantined \
-                 FROM findings \
-                 WHERE id = ? \
-                 ORDER BY created_at ASC, id ASC"
-                    .to_string(),
-                vec![DbValue::from(fid.as_str())],
-            );
-        }
-        return (
+        let sql = if extra_virtual_ids.iter().any(|x| x == fid) {
             "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                    status, editorial_status, quarantined \
+                    status, editorial_status, quarantined, created_at \
+             FROM findings \
+             WHERE id = ? \
+             ORDER BY created_at ASC, id ASC"
+        } else {
+            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                    status, editorial_status, quarantined, created_at \
              FROM findings \
              WHERE status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 AND id = ? \
              ORDER BY created_at ASC, id ASC"
-                .to_string(),
-            vec![DbValue::from(fid.as_str())],
-        );
+        };
+        return conn.query_all(sql, &[DbValue::from(fid.as_str())]).await;
     }
+
+    let mut rows = conn
+        .query_all(
+            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                    status, editorial_status, quarantined, created_at \
+             FROM findings \
+             WHERE status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 \
+             ORDER BY created_at ASC, id ASC",
+            &[],
+        )
+        .await?;
 
     if !extra_virtual_ids.is_empty() {
-        let ph = vec!["?"; extra_virtual_ids.len()].join(", ");
-        let params: Vec<DbValue> = extra_virtual_ids
+        let mut seen: BTreeSet<String> = rows.iter().map(|r| r.get_str("id")).collect();
+        let missing: Vec<&str> = extra_virtual_ids
             .iter()
-            .map(|id| DbValue::from(id.as_str()))
+            .map(String::as_str)
+            .filter(|id| !seen.contains(*id))
             .collect();
-        return (
-            format!(
-                "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                        status, editorial_status, quarantined \
-                 FROM findings \
-                 WHERE (status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0) \
-                    OR id IN ({ph}) \
-                 ORDER BY created_at ASC, id ASC"
-            ),
-            params,
-        );
+        for chunk in missing.chunks(SQL_IN_CHUNK_SIZE) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|id| DbValue::from(*id)).collect();
+            let extra_rows = conn
+                .query_all(
+                    &format!(
+                        "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                                status, editorial_status, quarantined, created_at \
+                         FROM findings \
+                         WHERE id IN ({ph}) \
+                         ORDER BY created_at ASC, id ASC"
+                    ),
+                    &params,
+                )
+                .await?;
+            for r in extra_rows {
+                if seen.insert(r.get_str("id")) {
+                    rows.push(r);
+                }
+            }
+        }
+        rows.sort_by(|a, b| {
+            a.get_str("created_at")
+                .cmp(&b.get_str("created_at"))
+                .then_with(|| a.get_str("id").cmp(&b.get_str("id")))
+        });
     }
 
-    (
-        "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
-                status, editorial_status, quarantined \
-         FROM findings \
-         WHERE status IN ('peer_review', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 \
-         ORDER BY created_at ASC, id ASC"
-            .to_string(),
-        Vec::new(),
-    )
+    Ok(rows)
 }
 
 fn current_engine_rulesets_map() -> HashMap<String, String> {
@@ -2131,7 +2217,6 @@ pub async fn reconcile_legacy_version_findings(
     finding_id_filter: Option<&str>,
 ) -> Result<Value, ReconcileError> {
     let current_rulesets = current_engine_rulesets_map();
-    let (sql, params) = build_legacy_version_query(finding_id_filter, &[]);
 
     if apply {
         let mut tx = db
@@ -2141,8 +2226,8 @@ pub async fn reconcile_legacy_version_findings(
         let report = run_legacy_version_reconcile_body(
             ReconcileConn::Tx(&mut tx),
             true,
-            &sql,
-            &params,
+            finding_id_filter,
+            &[],
             &current_rulesets,
             None,
         )
@@ -2156,8 +2241,8 @@ pub async fn reconcile_legacy_version_findings(
         run_legacy_version_reconcile_body(
             ReconcileConn::Read(&reader),
             false,
-            &sql,
-            &params,
+            finding_id_filter,
+            &[],
             &current_rulesets,
             None,
         )
@@ -2168,12 +2253,12 @@ pub async fn reconcile_legacy_version_findings(
 async fn run_legacy_version_reconcile_body(
     mut conn: ReconcileConn<'_, '_>,
     apply: bool,
-    select_sql: &str,
-    select_params: &[DbValue],
+    finding_id_filter: Option<&str>,
+    extra_virtual_ids: &[String],
     current_rulesets: &HashMap<String, String>,
     virtual_overrides: Option<&HashMap<String, (String, String, bool)>>,
 ) -> Result<Value, ReconcileError> {
-    let rows = conn.query_all(select_sql, select_params).await?;
+    let rows = fetch_legacy_version_rows(&mut conn, finding_id_filter, extra_virtual_ids).await?;
     let now = utc_now_iso();
 
     struct LegacyCandidate {
@@ -2578,13 +2663,11 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
                 })
                 .map(|(fid, _)| fid.clone())
                 .collect();
-            let (leg_sql, leg_params) =
-                build_legacy_version_query(opts.finding_id_filter.as_deref(), &extra_ids);
             let legacy = run_legacy_version_reconcile_body(
                 ReconcileConn::Read(&reader),
                 false,
-                &leg_sql,
-                &leg_params,
+                opts.finding_id_filter.as_deref(),
+                &extra_ids,
                 &current_rulesets,
                 Some(&vmap),
             )
@@ -2626,14 +2709,12 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
                 })
                 .map(|(fid, _)| fid.clone())
                 .collect();
-            let (leg_sql, leg_params) =
-                build_legacy_version_query(opts.finding_id_filter.as_deref(), &extra_ids);
             Some(
                 run_legacy_version_reconcile_body(
                     ReconcileConn::Read(&reader),
                     false,
-                    &leg_sql,
-                    &leg_params,
+                    opts.finding_id_filter.as_deref(),
+                    &extra_ids,
                     &current_rulesets,
                     Some(&vmap),
                 )
@@ -2687,13 +2768,11 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
     )
     .await?;
     if opts.requeue_legacy_versions {
-        let (leg_sql, leg_params) =
-            build_legacy_version_query(opts.finding_id_filter.as_deref(), &[]);
         let legacy = run_legacy_version_reconcile_body(
             ReconcileConn::Tx(&mut tx),
             true,
-            &leg_sql,
-            &leg_params,
+            opts.finding_id_filter.as_deref(),
+            &[],
             &current_rulesets,
             None,
         )
