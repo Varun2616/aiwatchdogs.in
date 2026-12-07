@@ -1012,8 +1012,8 @@ impl DeskService {
                 )
                 .await?;
             }
-        } else if is_graveyard_finding_status(eff_status)
-            || eff_status == "peer_review"
+        } else if !is_verified_finding_status(eff_status)
+            || is_graveyard_finding_status(eff_status)
             || matches!(eff_ed, "retracted" | "under_review")
         {
             tx.execute(

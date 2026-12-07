@@ -34,11 +34,12 @@ impl DeskService {
         }
         *self.slug_aliases.write() = new_aliases;
         *self.project_codes.write() = new_codes;
+        *self.auto_project_codes_cache.write() = None;
         headers.len()
     }
 
     pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
-        const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v1";
+        const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v2";
 
         if !projects_dir.is_dir() {
             let msg = format!(
@@ -123,6 +124,7 @@ impl DeskService {
                 }
                 *self.slug_aliases.write() = new_aliases;
                 *self.project_codes.write() = new_codes;
+                *self.auto_project_codes_cache.write() = None;
             }
             {
                 let mut ch = self.catalog_health.write();
@@ -174,6 +176,7 @@ impl DeskService {
                 }
                 *self.slug_aliases.write() = new_aliases;
                 *self.project_codes.write() = new_codes;
+                *self.auto_project_codes_cache.write() = None;
                 let mut ch = self.catalog_health.write();
                 ch.attempted = true;
                 ch.synced = headers.len();
@@ -721,9 +724,9 @@ impl DeskService {
             // Bulk-load existing tasks for this mission in ONE query (eliminates N+1 SELECTs on Neon PG).
             let existing_rows = tx
                 .query_all(
-                    "SELECT id, mission_id, status, title, instructions, methodology_code, task_type, \
+                    "SELECT id, mission_id, mission_slug, status, title, instructions, methodology_code, task_type, \
                             dataset_key, financial_quantity_type, work_type, estimated_tokens, \
-                            estimate_basis, payload_json, pending_sync_json \
+                            estimate_basis, payload_json, pending_sync_json, source_release_task_id \
                      FROM tasks WHERE mission_id = ?",
                     &[DbValue::from(actual_mid.as_str())],
                 )
@@ -747,9 +750,9 @@ impl DeskService {
                 let qparams: Vec<DbValue> =
                     chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
                 let sql = format!(
-                    "SELECT id, mission_id, status, title, instructions, methodology_code, task_type, \
+                    "SELECT id, mission_id, mission_slug, status, title, instructions, methodology_code, task_type, \
                             dataset_key, financial_quantity_type, work_type, estimated_tokens, \
-                            estimate_basis, payload_json, pending_sync_json \
+                            estimate_basis, payload_json, pending_sync_json, source_release_task_id \
                      FROM tasks WHERE id IN ({ph})"
                 );
                 for row in tx.query_all(&sql, &qparams).await? {
@@ -808,10 +811,18 @@ impl DeskService {
                     .unwrap_or("");
                 let mut t_payload = t.get("payload").cloned().unwrap_or_else(|| json!({}));
 
-                // UB1 stage-aware filtering of completed lines (VB-M31): when no uncompleted lines
-                // remain, omit new tasks AND retire existing queued/claimed tasks instead of
-                // overwriting them with the unfiltered payload!
-                if t_method.eq_ignore_ascii_case("UB1") && !completed_ub_keys.is_empty() {
+                let existing_is_completed = existing_by_id
+                    .get(&full_tid)
+                    .is_some_and(|ex| ex.get_str("status") == "completed");
+
+                // UB1 stage-aware filtering of completed lines (VB-M31): applies ONLY to non-completed
+                // tasks so already-completed UB1 tasks stay registered in `manifest_task_ids` and keep
+                // their audited line set, while queued/claimed/new tasks with no uncompleted lines
+                // remaining are omitted/retired instead of re-auditing completed lines.
+                if !existing_is_completed
+                    && t_method.eq_ignore_ascii_case("UB1")
+                    && !completed_ub_keys.is_empty()
+                {
                     let (filtered_payload, has_remaining) =
                         filter_completed_ub_payload(&t_payload, &completed_ub_keys);
                     if !has_remaining {
@@ -836,14 +847,46 @@ impl DeskService {
                     let ex_status = ex.get_str("status");
                     let ex_mid = ex.get_str("mission_id");
                     if ex_status == "completed" {
-                        // Update mission metadata on rename/transfer without touching completed state/output
-                        if ex_mid != actual_mid {
+                        // VB2-AWD-C02: Sync updated manifest metadata & payload definition onto
+                        // already-completed manifest tasks (e.g. corrected `cohort_dedup_key` or
+                        // cleared `affected_candidates_count: null`) while strictly preserving
+                        // execution/completion state (`status`, `output_json`, `completed_at`,
+                        // `claimed_by_*`, `monetary_audited_inr`, `completed_coding_agent*`, usage).
+                        // For stage-filtered UB1 tasks, preserve existing `payload_json` if the
+                        // manifest's budget-line set differs from the audited line set.
+                        let ex_payload_str = ex.get_str("payload_json");
+                        let sync_completed_payload = if t_method.eq_ignore_ascii_case("UB1") {
+                            let ex_pj = loads_json(Some(&ex_payload_str), json!({}));
+                            ub_line_keys(&ex_pj) == ub_line_keys(&t_payload)
+                        } else {
+                            true
+                        };
+                        let next_payload_str = if sync_completed_payload {
+                            payload_str.as_str()
+                        } else {
+                            ex_payload_str.as_str()
+                        };
+                        let completed_meta_changed = ex_mid != actual_mid
+                            || ex.get_str("mission_slug") != slug
+                            || ex.get_str("title") != t_title
+                            || ex.get_str("dataset_key") != dataset_key
+                            || ex.get_str("financial_quantity_type") != fq_type
+                            || ex.get_str("work_type") != work_type
+                            || ex_payload_str != next_payload_str;
+                        if completed_meta_changed {
                             tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? \
+                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, \
+                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
+                                 payload_json = ?, updated_at = ? \
                                  WHERE id = ? AND status = 'completed'",
                                 &[
                                     DbValue::from(actual_mid.as_str()),
                                     DbValue::from(slug.as_str()),
+                                    DbValue::from(t_title),
+                                    DbValue::from(dataset_key),
+                                    DbValue::from(fq_type),
+                                    DbValue::from(work_type),
+                                    DbValue::from(next_payload_str),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(full_tid.as_str()),
                                 ],
@@ -1139,12 +1182,18 @@ impl DeskService {
                 tx.execute(&sql, &params).await?;
             }
 
-            // Retire removed manifest tasks (ONLY non-hub-spawned primary tasks).
+            // Retire removed manifest tasks (ONLY non-hub-spawned manifest-defined primary tasks).
+            // VB2-AWD-C02: Retire removed manifest tasks even when `status = 'completed'`, retracting
+            // orphaned findings & holding live RTI drafts while preserving contributor score history.
             // D-78: If a removed task is currently 'claimed', schedule pending retirement in
-            // pending_sync_json so lease release/expiry/revoke retires it instead of re-queueing!
-            for (qid, qrow) in &existing_by_id {
+            // pending_sync_json so lease release/expiry/revoke retires it instead of re-queueing.
+            let mut sorted_existing_ids: Vec<&String> = existing_by_id.keys().collect();
+            sorted_existing_ids.sort();
+            let finding_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+            for qid in sorted_existing_ids {
+                let qrow = &existing_by_id[qid];
                 let qstatus = qrow.get_str("status");
-                if !matches!(qstatus.as_str(), "queued" | "claimed")
+                if !matches!(qstatus.as_str(), "queued" | "claimed" | "completed")
                     || qrow.get_str("task_type") == "peer_verify"
                 {
                     continue;
@@ -1152,12 +1201,57 @@ impl DeskService {
                 if manifest_task_ids.contains(qid) || all_manifest_task_ids.contains(qid) {
                     continue;
                 }
+                if qrow
+                    .get_opt_str("source_release_task_id")
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    continue;
+                }
                 let qpayload = loads_json(qrow.get_opt_str("payload_json").as_deref(), json!({}));
                 if is_hub_spawned_task(qid, &qpayload) {
                     continue;
                 }
                 let pending_retire = dumps_json(&json!({"action": "retire"}));
-                if qstatus == "claimed" {
+                if qstatus == "completed" {
+                    // Canonical lock order: findings (ORDER BY id ASC) -> tasks.
+                    let orphaned_findings = tx
+                        .query_all(
+                            &format!(
+                                "SELECT id FROM findings \
+                                 WHERE task_id = ? \
+                                   AND status NOT IN ('retracted', 'retracted_false_positive', 'quarantined') \
+                                   AND COALESCE(editorial_status, 'none') NOT IN ('retracted', 'quarantined') \
+                                 ORDER BY id ASC{finding_lock}"
+                            ),
+                            &[DbValue::from(qid.as_str())],
+                        )
+                        .await?;
+                    for frow in orphaned_findings {
+                        let fid = frow.get_str("id");
+                        tx.execute(
+                            "UPDATE findings SET status = 'retracted', editorial_status = 'retracted' \
+                             WHERE id = ?",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?;
+                        Self::cancel_remaining_peer_verify_tasks(&mut tx, &fid, "", &now).await?;
+                        tx.execute(
+                            "UPDATE rti_drafts SET status = 'editorial_hold', \
+                             editorial_notice = 'Parent manifest task was retired during catalog reconciliation.', \
+                             version = version + 1, updated_at = ? \
+                             WHERE finding_id = ? AND status = 'draft'",
+                            &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
+                        )
+                        .await?;
+                    }
+                    tx.execute(
+                        "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
+                         WHERE id = ? AND status = 'completed'",
+                        &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                    )
+                    .await?;
+                } else if qstatus == "claimed" {
                     let deferred = tx
                         .execute(
                             "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
@@ -1170,10 +1264,41 @@ impl DeskService {
                         )
                         .await?;
                     if deferred == 0 {
-                        // Released/requeued concurrently -> retire immediately only if queued (never touch completed/quarantined)
+                        // Released/requeued or completed concurrently -> retire if queued/completed
+                        let orphaned_findings = tx
+                            .query_all(
+                                &format!(
+                                    "SELECT id FROM findings \
+                                     WHERE task_id = ? \
+                                       AND status NOT IN ('retracted', 'retracted_false_positive', 'quarantined') \
+                                       AND COALESCE(editorial_status, 'none') NOT IN ('retracted', 'quarantined') \
+                                     ORDER BY id ASC{finding_lock}"
+                                ),
+                                &[DbValue::from(qid.as_str())],
+                            )
+                            .await?;
+                        for frow in orphaned_findings {
+                            let fid = frow.get_str("id");
+                            tx.execute(
+                                "UPDATE findings SET status = 'retracted', editorial_status = 'retracted' \
+                                 WHERE id = ?",
+                                &[DbValue::from(fid.as_str())],
+                            )
+                            .await?;
+                            Self::cancel_remaining_peer_verify_tasks(&mut tx, &fid, "", &now)
+                                .await?;
+                            tx.execute(
+                                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                                 editorial_notice = 'Parent manifest task was retired during catalog reconciliation.', \
+                                 version = version + 1, updated_at = ? \
+                                 WHERE finding_id = ? AND status = 'draft'",
+                                &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
+                            )
+                            .await?;
+                        }
                         tx.execute(
                             "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status = 'queued'",
+                             WHERE id = ? AND status IN ('queued', 'completed')",
                             &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
                         )
                         .await?;
@@ -1187,7 +1312,7 @@ impl DeskService {
                         )
                         .await?;
                     if retired_now == 0 {
-                        // Concurrently claimed -> defer retirement via pending_sync_json; never touch completed!
+                        // Concurrently claimed -> defer retirement via pending_sync_json
                         tx.execute(
                             "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
                              WHERE id = ? AND status = 'claimed'",
@@ -1203,8 +1328,8 @@ impl DeskService {
             }
         }
 
-        // VB-M30: Refresh mission task counters AFTER all manifests finish so cross-mission task
-        // transfers never leave stale double-counted totals on the source mission.
+        // VB-M30 + VB2-AWD-C02: Refresh mission task & verified-finding counters AFTER all
+        // manifests finish so cross-mission transfers and retired completed tasks stay exact.
         let mut sorted_touched: Vec<String> = touched_mission_ids.into_iter().collect();
         sorted_touched.sort();
         for refresh_mid in &sorted_touched {
@@ -1219,11 +1344,25 @@ impl DeskService {
                 .await?;
             let total_c = counts.as_ref().map(|r| r.get_i64("total_c")).unwrap_or(0);
             let done_c = counts.as_ref().map(|r| r.get_i64("done_c")).unwrap_or(0);
+            let ver_c = tx
+                .query_opt(
+                    &format!(
+                        "SELECT COUNT(*) AS c FROM findings WHERE mission_id = ? \
+                         AND status IN {VERIFIED_FINDING_STATUSES_SQL} \
+                         AND COALESCE(quarantined, 0) = 0 \
+                         AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review')"
+                    ),
+                    &[DbValue::from(refresh_mid.as_str())],
+                )
+                .await?
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
             tx.execute(
-                "UPDATE missions SET total_tasks = ?, completed_tasks = ? WHERE id = ?",
+                "UPDATE missions SET total_tasks = ?, completed_tasks = ?, verified_findings_count = ? WHERE id = ?",
                 &[
                     DbValue::Int(total_c),
                     DbValue::Int(done_c),
+                    DbValue::Int(ver_c),
                     DbValue::from(refresh_mid.as_str()),
                 ],
             )
@@ -1286,6 +1425,7 @@ impl DeskService {
         // VB-M30: Swap in-memory slug aliases and project codes ONLY AFTER DB transaction commits!
         *self.slug_aliases.write() = staged_aliases;
         *self.project_codes.write() = staged_codes;
+        *self.auto_project_codes_cache.write() = None;
         {
             let mut ch = self.catalog_health.write();
             ch.attempted = true;

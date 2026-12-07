@@ -9656,6 +9656,12 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         vec![
             sample_task("af09-claimed", "Claimed v1", 10_000, json!({})),
             sample_task("af09-completed", "Completed v1", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v1",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v1", 10_000, json!({})),
         ],
     );
@@ -9691,6 +9697,26 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
     )
     .await
     .expect("complete task");
+    let c_done_kept = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af09-completed-kept".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.submit_task(
+        &json!({
+            "lease_id": c_done_kept["lease_id"].as_str().unwrap(),
+            "outcome": "cleared",
+            "summary": "All public figures reconciled cleanly."
+        }),
+        Some(&tok_a),
+        None,
+    )
+    .await
+    .expect("complete kept task");
     let c_cl = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
@@ -9713,13 +9739,23 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         tx.commit().await.unwrap();
     }
 
-    // Update titles for claimed & quarantined, remove completed from manifest -> sync must preserve all statuses
+    // Update titles for claimed, kept-completed & quarantined, and remove af09-completed from manifest:
+    // - claimed stays 'claimed' with deferred pending_sync_json
+    // - kept completed stays 'completed' while syncing updated manifest metadata
+    // - removed completed manifest task is retired (VB2-AWD-C02) while preserving completion attribution
+    // - quarantined stays 'quarantined'
     write_manifest(
         &pdir,
         "af09-proj",
         "M5",
         vec![
             sample_task("af09-claimed", "Claimed v2", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v2",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v2", 10_000, json!({})),
         ],
     );
@@ -9745,13 +9781,30 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
 
     let r_done = read
         .query_opt(
-            "SELECT status FROM tasks WHERE id = ?",
+            "SELECT status, completed_at, claimed_by_handle FROM tasks WHERE id = ?",
             &[DbValue::from(project_task_id("af09-completed"))],
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r_done.get_str("status"), "completed");
+    assert_eq!(r_done.get_str("status"), "retired");
+    assert!(r_done.get_opt_str("completed_at").is_some());
+    assert_eq!(
+        r_done.get_opt_str("claimed_by_handle").as_deref(),
+        Some("af09_a")
+    );
+
+    let r_done_kept = read
+        .query_opt(
+            "SELECT status, title, completed_at FROM tasks WHERE id = ?",
+            &[DbValue::from(project_task_id("af09-completed-kept"))],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_done_kept.get_str("status"), "completed");
+    assert_eq!(r_done_kept.get_str("title"), "Completed Kept v2");
+    assert!(r_done_kept.get_opt_str("completed_at").is_some());
 
     let r_quar = read
         .query_opt(

@@ -707,6 +707,11 @@ pub fn check_reproduced_metrics_consistency(
 }
 
 pub(super) fn validate_whisper_text(raw: Option<&str>) -> Result<String, HubError> {
+    if raw.is_some_and(|s| s.contains('\0')) {
+        return Err(HubError::unprocessable(
+            "whisper must not contain NUL bytes.",
+        ));
+    }
     let cleaned = raw.unwrap_or("").trim();
     if cleaned.is_empty() {
         return Ok(String::new());
@@ -1129,7 +1134,7 @@ pub(super) async fn find_agent_instance_by_candidates_on_tx(
     let rows = tx
         .query_all(
             &format!(
-                "SELECT instance_id, coding_agent, coding_agent_model, status, last_heartbeat_at, current_task_id, current_lease_id \
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model, status, last_heartbeat_at, current_task_id, current_lease_id \
                  FROM agent_instances WHERE agent_id = ? AND instance_id IN ({ph})"
             ),
             &params,
@@ -1163,7 +1168,7 @@ pub(super) async fn find_agent_instance_by_candidates_on_read(
     let rows = read
         .query_all(
             &format!(
-                "SELECT instance_id, coding_agent, coding_agent_model, status, last_heartbeat_at, current_task_id, current_lease_id \
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model, status, last_heartbeat_at, current_task_id, current_lease_id \
                  FROM agent_instances WHERE agent_id = ? AND instance_id IN ({ph})"
             ),
             &params,
@@ -1198,7 +1203,8 @@ pub(super) async fn find_active_agent_instances_by_candidates_on_tx(
         &format!(
             "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
              FROM agent_instances \
-             WHERE agent_id = ? AND status = 'active' AND instance_id IN ({ph})"
+             WHERE agent_id = ? AND status = 'active' AND instance_id IN ({ph}) \
+             ORDER BY instance_id ASC"
         ),
         &params,
     )
