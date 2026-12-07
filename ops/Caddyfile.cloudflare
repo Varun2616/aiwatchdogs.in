@@ -18,6 +18,9 @@
 }
 
 http://aiwatchdogs.in, http://www.aiwatchdogs.in {
+	header {
+		-Server
+	}
 	redir https://aiwatchdogs.in{uri} permanent
 }
 

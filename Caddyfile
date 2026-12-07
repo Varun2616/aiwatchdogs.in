@@ -77,7 +77,8 @@ aiwatchdogs.in {
 
 	# API, onboarding endpoints (/join.txt, /join.sh), and built React SPA
 	handle {
-		# Allow >= 1 MiB (1,048,576 B) /api/reading/verify JSON payloads without premature 413 at 1MB SI (1,000,000 B).
+		# Hub enforces a 512 KiB (524,288 B) cap on /api/reading/verify (`READING_VERIFY_MAX_BODY_BYTES`);
+		# keep the outer Caddy cap at 2MB so Hub returns structured JSON 413 responses.
 		request_body {
 			max_size 2MB
 		}

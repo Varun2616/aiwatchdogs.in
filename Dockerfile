@@ -95,7 +95,8 @@ COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
 COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 
-RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
+RUN groupadd --gid 1000 aiwatchdogs \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin aiwatchdogs \
     && mkdir -p /app/data \
     && chown aiwatchdogs:aiwatchdogs /app/data \
     && chmod 0700 /app/data
@@ -105,6 +106,6 @@ USER aiwatchdogs
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD sh -c 'curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${AIWATCHDOGS_PORT:-8000}/health?live=1" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
-CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--port", "8000", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]
+CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]
