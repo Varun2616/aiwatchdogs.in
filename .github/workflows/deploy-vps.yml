@@ -1,0 +1,191 @@
+name: Build & Deploy Option B VPS (GHCR)
+
+# Builds the slim hub-only `Dockerfile.vps` image on free GitHub-hosted runners, pushes
+# to GHCR (`ghcr.io/aiwatchdogsindia/aiwatchdogs-hub`), and—when VPS SSH secrets are
+# configured—rolls the single India VPS with zero on-VPS compilation.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile.vps"
+      - "docker-compose.yml"
+      - "docker-compose.prod.yml"
+      - "crates/aiwatchdogs-core/**"
+      - "crates/aiwatchdogs-projects/**"
+      - "crates/aiwatchdogs-verifiers/**"
+      - "crates/aiwatchdogs-hub/**"
+      - "web/index.html"
+      - "web/package.json"
+      - "web/package-lock.json"
+      - "web/vite.config.ts"
+      - "web/tsconfig*.json"
+      - "web/src/**"
+      - "web/public/**"
+      - "projects/**"
+      - "ops/**"
+  workflow_dispatch:
+    inputs:
+      deploy_profile:
+        description: "Docker Compose profile on VPS (tls = Mode B1 Origin CA, tunnel = Mode B2 cloudflared)"
+        required: false
+        type: choice
+        default: "tls"
+        options:
+          - tls
+          - tunnel
+
+permissions:
+  contents: read
+  packages: write
+  statuses: write
+
+concurrency:
+  group: deploy-vps-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build & Push Slim Hub Image to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ghcr.io/aiwatchdogsindia/aiwatchdogs-hub
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.vps
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/aiwatchdogs-hub:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/aiwatchdogs-hub:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VITE_GA_MEASUREMENT_ID=${{ vars.VITE_GA_MEASUREMENT_ID || '' }}
+            VITE_MEDIA_BASE_URL=${{ vars.VITE_MEDIA_BASE_URL || '' }}
+          cache-from: type=gha,scope=docker-vps
+          cache-to: type=gha,mode=max,scope=docker-vps
+
+  deploy-vps:
+    name: Rolling Deploy to Option B India VPS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Pull image & roll hub on VPS over SSH (skipped until VPS secrets are configured)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          IMAGE_REF: ghcr.io/${{ github.repository_owner }}/aiwatchdogs-hub:${{ github.sha }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER || 'aiwatchdogs' }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/aiwatchdogs' }}
+          VPS_HEALTH_URL: ${{ vars.VPS_HEALTH_URL || 'https://aiwatchdogs.in/health?live=1' }}
+          DEPLOY_PROFILE: ${{ inputs.deploy_profile || vars.VPS_DEPLOY_PROFILE || 'tls' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ]; then
+            echo "::notice::VPS_HOST or VPS_SSH_KEY secret is not configured yet; image ${IMAGE_REF} pushed to GHCR and ready for cutover."
+            exit 0
+          fi
+
+          if ! [[ "${DEPLOY_PROFILE}" =~ ^(tls|tunnel)$ ]]; then
+            echo "ERROR: invalid DEPLOY_PROFILE '${DEPLOY_PROFILE}'" >&2
+            exit 1
+          fi
+
+          SSH_DIR="$(mktemp -d -t awd-ssh-XXXXXX)"
+          trap 'rm -rf "${SSH_DIR}"' EXIT
+          chmod 0700 "${SSH_DIR}"
+          printf '%s\n' "${VPS_SSH_KEY}" > "${SSH_DIR}/id_ed25519"
+          chmod 0600 "${SSH_DIR}/id_ed25519"
+
+          SSH_OPTS=(-i "${SSH_DIR}/id_ed25519" -p "${VPS_PORT}" -o BatchMode=yes -o ConnectTimeout=15)
+          if [ -n "${VPS_SSH_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "${VPS_SSH_KNOWN_HOSTS}" > "${SSH_DIR}/known_hosts"
+            chmod 0600 "${SSH_DIR}/known_hosts"
+            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_DIR}/known_hosts")
+          else
+            ssh-keyscan -p "${VPS_PORT}" -H "${VPS_HOST}" > "${SSH_DIR}/known_hosts" 2>/dev/null
+            chmod 0600 "${SSH_DIR}/known_hosts"
+            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_DIR}/known_hosts")
+          fi
+
+          post_status() {
+            local state="$1"
+            local desc="$2"
+            gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
+              -f state="${state}" \
+              -f context="deploy/vps" \
+              -f description="${desc}" \
+              -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null || true
+          }
+
+          post_status "pending" "Deploying ${COMMIT_SHA:0:7} to Option B VPS"
+
+          if ! ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
+            bash -s -- "${VPS_APP_DIR}" "${COMMIT_SHA}" "${IMAGE_REF}" "${DEPLOY_PROFILE}" <<'REMOTE'
+          set -euo pipefail
+          APP_DIR="$1"
+          SHA="$2"
+          IMG="$3"
+          PROFILE="$4"
+
+          cd "${APP_DIR}"
+          git fetch origin main --depth=1
+          git checkout -q --force FETCH_HEAD
+          export AIWATCHDOGS_IMAGE="${IMG}"
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${PROFILE}" pull hub
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${PROFILE}" up -d --no-deps --wait hub
+          docker image prune -f --filter "until=72h" >/dev/null || true
+          REMOTE
+          then
+            post_status "failure" "VPS rolling deploy failed for ${COMMIT_SHA:0:7}"
+            exit 1
+          fi
+
+          HEALTH_OK="false"
+          for _ in $(seq 1 18); do
+            if curl -fsS --max-time 5 "${VPS_HEALTH_URL}" | grep -Eq '"db_ok":true.*"status":"ok"|"status":"ok".*"db_ok":true'; then
+              HEALTH_OK="true"
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "${HEALTH_OK}" != "true" ]; then
+            post_status "failure" "Post-deploy health check failed at ${VPS_HEALTH_URL}"
+            echo "ERROR: ${VPS_HEALTH_URL} did not report healthy after deploy" >&2
+            exit 1
+          fi
+
+          post_status "success" "Live on Option B VPS (${COMMIT_SHA:0:7})"
+          echo "Deployed ${IMAGE_REF} successfully and verified ${VPS_HEALTH_URL}"

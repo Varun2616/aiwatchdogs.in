@@ -1,0 +1,52 @@
+name: Verify R2 Litestream Backup Restore
+
+# Weekly automated disaster-recovery drill: restores the latest SQLite WAL backup from
+# Cloudflare R2 using the digest-pinned Litestream v0.5.9 image and validates SQLite
+# `PRAGMA integrity_check` + `PRAGMA foreign_key_check`.
+
+on:
+  schedule:
+    # Weekly on Sunday 05:00 UTC (10:30 IST)
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      r2_path:
+        description: "Litestream R2 backup prefix path (e.g. prod/aiwatchdogs.db or staging/aiwatchdogs.db)"
+        required: false
+        type: string
+        default: "prod/aiwatchdogs.db"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-r2-backup
+  cancel-in-progress: false
+
+jobs:
+  restore-drill:
+    name: Litestream R2 Restore & SQLite Integrity Drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run R2 backup restore verification drill (skipped until R2 secrets are configured)
+        shell: bash
+        env:
+          LITESTREAM_R2_BUCKET: ${{ secrets.LITESTREAM_R2_BUCKET }}
+          LITESTREAM_R2_PATH: ${{ inputs.r2_path || vars.LITESTREAM_R2_PATH || 'prod/aiwatchdogs.db' }}
+          LITESTREAM_R2_ENDPOINT: ${{ secrets.LITESTREAM_R2_ENDPOINT }}
+          LITESTREAM_ACCESS_KEY_ID: ${{ secrets.LITESTREAM_ACCESS_KEY_ID }}
+          LITESTREAM_SECRET_ACCESS_KEY: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY }}
+          ALERT_DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_LIVE_PR_WEBHOOK_URL || secrets.AIWATCHDOGS_DISCORD_WEBHOOK_URL || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LITESTREAM_R2_BUCKET}" ] || [ -z "${LITESTREAM_R2_ENDPOINT}" ] || [ -z "${LITESTREAM_ACCESS_KEY_ID}" ] || [ -z "${LITESTREAM_SECRET_ACCESS_KEY}" ]; then
+            echo "::notice::Litestream R2 secrets are not configured yet; skipping weekly restore drill until Option B cutover."
+            exit 0
+          fi
+          bash ops/verify-restore.sh

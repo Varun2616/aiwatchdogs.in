@@ -531,16 +531,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate Docker Compose configuration (default & --profile tls)
+      - name: Validate Docker Compose configuration (default, --profile tls & Option B prod overlay)
         run: |
           docker compose config -q
           docker compose --profile tls config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel config -q
 
       - name: Verify Dockerfiles pin base images by digest, ship zero Python, run non-root, and have no missing datasets/ copy
         shell: bash
         run: |
           set -euo pipefail
-          for df in Dockerfile Dockerfile.vercel; do
+          for df in Dockerfile Dockerfile.vercel Dockerfile.vps; do
             if grep -En '^FROM[[:space:]]+.*:latest([[:space:]]|$)' "$df"; then
               echo "ERROR: $df uses mutable :latest base image tag" >&2
               exit 1

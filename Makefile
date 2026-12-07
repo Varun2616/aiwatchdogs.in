@@ -255,9 +255,9 @@ endef
 export ANNOUNCE_TEST_PY
 
 test-workflows:
-	@python3 -c 'import glob, yaml; files = sorted(glob.glob(".github/workflows/*.yml") + [".github/dependabot.yml", "docker-compose.yml"]); [yaml.safe_load(open(f, encoding="utf-8")) for f in files]; print(f"YAML syntax OK ({len(files)} files)")'
+	@python3 -c 'import glob, yaml; files = sorted(glob.glob(".github/workflows/*.yml") + [".github/dependabot.yml", "docker-compose.yml", "docker-compose.prod.yml", "ops/litestream.yml"]); [yaml.safe_load(open(f, encoding="utf-8")) for f in files]; print(f"YAML syntax OK ({len(files)} files)")'
 	@bash -euo pipefail -c ' \
-		for df in Dockerfile Dockerfile.vercel; do \
+		for df in Dockerfile Dockerfile.vercel Dockerfile.vps; do \
 			if grep -En "^FROM[[:space:]]+.*:latest([[:space:]]|$$)" "$$df"; then echo "ERROR: $$df uses :latest" >&2; exit 1; fi; \
 			if grep -Ein "^FROM[[:space:]]+.*python" "$$df"; then echo "ERROR: $$df uses python" >&2; exit 1; fi; \
 			if grep -En "COPY[[:space:]]+datasets/" "$$df"; then echo "ERROR: $$df copies datasets/" >&2; exit 1; fi; \
@@ -272,7 +272,10 @@ test-workflows:
 	'
 	@python3 -c "$$ANNOUNCE_TEST_PY"
 	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then \
-		docker compose --profile tls config -q && echo "Docker Compose (--profile tls) config OK"; \
+		docker compose --profile tls config -q && \
+		docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls config -q && \
+		docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel config -q && \
+		echo "Docker Compose (default, --profile tls & Option B prod overlays) config OK"; \
 	fi
 
 validate:

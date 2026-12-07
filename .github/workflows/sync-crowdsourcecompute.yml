@@ -14,9 +14,9 @@ on:
   repository_dispatch:
     types: [crowdsourcecompute-updated]
   schedule:
-    # Zero-secret fallback poller so upstream crowdsourcecompute commits are picked up
-    # automatically within 15 minutes with zero personal tokens configured.
-    - cron: "*/15 * * * *"
+    # Zero-secret fallback poller every 6 hours (repository_dispatch still triggers immediate
+    # instant sync on upstream main pushes while cutting idle scheduled workflow runs by 96%).
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       target_rev:
