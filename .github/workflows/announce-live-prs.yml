@@ -1,13 +1,13 @@
 name: Announce live PRs on Discord
 
-# When Option B VPS (`deploy-vps.yml`, commit status `deploy/vps`) — or legacy Vercel
-# during the 7-day post-cutover soak (`Vercel` commit status from `vercel[bot]`) — finishes
-# deploying a commit on `main`, post the merged pull request to Discord.
+# When Option B VPS (`deploy-vps.yml`, commit status `deploy/vps` from `github-actions[bot]`)
+# finishes deploying a commit on `main`, post the merged pull request to Discord.
 #
+# `deploy/vps` is strictly authoritative — legacy `Vercel` statuses are intentionally ignored
+# so failed or in-progress VPS deploys are never falsely announced as live (`VB2-AWD-H03`).
 # Note: GitHub suppresses `on: status` triggers for commit statuses written via `GITHUB_TOKEN`,
 # so `workflow_run` on `Build & Deploy Option B VPS (GHCR)` triggers automatic VPS announcements
-# while `on: status` remains active for legacy `vercel[bot]` deploys and `workflow_dispatch`
-# supports manual backfill.
+# while `workflow_dispatch` supports manual backfill.
 on:
   workflow_run:
     workflows: ["Build & Deploy Option B VPS (GHCR)"]
@@ -39,8 +39,8 @@ jobs:
        github.event.workflow_run.head_branch == 'main') ||
       (github.event_name == 'status' &&
        github.event.state == 'success' &&
-       ((github.event.context == 'deploy/vps' && github.event.sender.login == 'github-actions[bot]') ||
-        (github.event.context == 'Vercel' && github.event.sender.login == 'vercel[bot]'))) ||
+       github.event.context == 'deploy/vps' &&
+       github.event.sender.login == 'github-actions[bot]') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -79,24 +79,22 @@ jobs:
             exit 1
           fi
           # Paginate commit statuses completely and confirm via the Statuses API that the LATEST
-          # authoritative production deploy status is `success` (preferring `deploy/vps` from
-          # `github-actions[bot]` whenever present, falling back to legacy `Vercel` from `vercel[bot]`).
+          # authoritative `deploy/vps` status from `github-actions[bot]` is `success`.
+          # Legacy `Vercel` statuses are NEVER accepted as fallback so in-progress or failed VPS
+          # deploys can never be falsely announced as live on Discord (`VB2-AWD-H03`).
           # Never accept a stale earlier success after a failed redeploy, and deduplicate per-commit
           # using `discord/announced` written ONLY after Discord returns HTTP 2xx.
           statuses_json=$(gh api --paginate --slurp "repos/${REPO}/commits/${SHA}/statuses?per_page=100" | jq -c 'add // []')
           deploy_ok=$(jq -r '
             ([.[] | select(.context == "deploy/vps" and .creator.login == "github-actions[bot]")] | sort_by(.created_at, .id)) as $vps
-            | ([.[] | select(.context == "Vercel" and .creator.login == "vercel[bot]")] | sort_by(.created_at, .id)) as $vercel
             | if ($vps | length) > 0 then
                 (($vps | last).state == "success")
-              elif ($vercel | length) > 0 then
-                (($vercel | last).state == "success")
               else
                 false
               end
           ' <<<"${statuses_json}")
           if [ "${deploy_ok}" != "true" ]; then
-            echo "Commit ${SHA} does not have a latest successful deploy/vps or Vercel status; skipping."
+            echo "Commit ${SHA} does not have a latest successful deploy/vps status; skipping."
             exit 0
           fi
           # Automatic events (workflow_run / status) announce commits at the tip of main AND

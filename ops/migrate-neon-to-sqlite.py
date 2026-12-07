@@ -3,9 +3,9 @@
 Verified Neon PostgreSQL -> SQLite WAL migration script for AI Watchdogs India (Option B).
 
 Safely exports every application table from PostgreSQL into a local SQLite WAL database
-initialized with Schema v42, enforcing:
+initialized with Schema v44, enforcing:
   1. Fail-closed schema completeness: zero unmapped tables and zero unmapped columns
-     between source PostgreSQL and target SQLite, plus matching `schema_migrations` version.
+     between source PostgreSQL and target SQLite, plus matching `schema_migrations` version (>= 44).
   2. Exact per-table row count equality AND full-column streaming SHA-256 parity across
      ALL migrated tables in O(1) RAM.
   3. SQLite `PRAGMA integrity_check` == "ok" and `PRAGMA foreign_key_check` == empty.
@@ -17,7 +17,7 @@ Requirements:
   pip install psycopg[binary]   (or psycopg2-binary)
 
 Usage:
-  # 1. Initialize empty Schema v42 SQLite DB via `aiwatchdogs-hub --init-db-only --no-sync`
+  # 1. Initialize empty Schema v44 SQLite DB via `aiwatchdogs-hub --init-db-only --no-sync`
   # 2. Freeze writes on Vercel (`AIWATCHDOGS_READ_ONLY=1`), then run:
   DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
       python3 ops/migrate-neon-to-sqlite.py \
@@ -34,6 +34,8 @@ import os
 import sqlite3
 import sys
 from typing import Any, Mapping
+
+MIN_SCHEMA_VERSION = 44
 
 
 def connect_postgres(url: str):
@@ -187,11 +189,12 @@ def migrate(
     batch_size: int = 2000,
     *,
     pg_conn: Any = None,
+    min_schema_version: int = MIN_SCHEMA_VERSION,
 ) -> dict[str, dict[str, Any]]:
     if not os.path.exists(sqlite_path):
         raise SystemExit(
             f"ERROR: target SQLite file '{sqlite_path}' does not exist yet.\n"
-            "Initialize its Schema v42 tables first via `aiwatchdogs-hub --init-db-only --no-sync` "
+            f"Initialize its Schema v{min_schema_version} tables first via `aiwatchdogs-hub --init-db-only --no-sync` "
             "so every table, constraint, and index matches the binary."
         )
 
@@ -250,27 +253,62 @@ def migrate(
                 f"ERROR: column drift detected between PostgreSQL and SQLite (fail-closed): {col_mismatches}"
             )
 
-        # Verify source and target schema_migrations version match before clearing target.
-        if "schema_migrations" in common_tables:
-            sm_pg = quote_pg_ident("schema_migrations", pg)
-            sm_sq = quote_sqlite_ident("schema_migrations")
-            ver_pg = quote_pg_ident("version", pg)
-            ver_sq = quote_sqlite_ident("version")
-            pg_cur.execute(f"SELECT COALESCE(MAX({ver_pg}), 0) FROM {sm_pg}")
-            pg_schema_ver = int(pg_cur.fetchone()[0])
-            sq_schema_ver = int(sq.execute(f"SELECT COALESCE(MAX({ver_sq}), 0) FROM {sm_sq}").fetchone()[0])
-            if pg_schema_ver <= 0 or pg_schema_ver != sq_schema_ver:
-                raise SystemExit(
-                    f"ERROR: schema_migrations version mismatch: pg={pg_schema_ver} != sqlite={sq_schema_ver}"
+        # Verify source and target schema_migrations version match (and meet >= v44) before clearing target.
+        if "schema_migrations" not in common_tables:
+            raise SystemExit("ERROR: schema_migrations table missing in PostgreSQL or SQLite (fail-closed).")
+        sm_pg = quote_pg_ident("schema_migrations", pg)
+        sm_sq = quote_sqlite_ident("schema_migrations")
+        ver_pg = quote_pg_ident("version", pg)
+        ver_sq = quote_sqlite_ident("version")
+        pg_cur.execute(f"SELECT COALESCE(MAX({ver_pg}), 0) FROM {sm_pg}")
+        pg_schema_ver = int(pg_cur.fetchone()[0])
+        sq_schema_ver = int(sq.execute(f"SELECT COALESCE(MAX({ver_sq}), 0) FROM {sm_sq}").fetchone()[0])
+        if pg_schema_ver <= 0 or sq_schema_ver <= 0 or pg_schema_ver != sq_schema_ver:
+            raise SystemExit(
+                f"ERROR: schema_migrations version mismatch: pg={pg_schema_ver} != sqlite={sq_schema_ver}"
+            )
+        if pg_schema_ver < min_schema_version:
+            raise SystemExit(
+                f"ERROR: schema_migrations version {pg_schema_ver} < required minimum {min_schema_version}"
+            )
+
+        # Pre-flight check for legacy case-variant duplicate `agents.handle` values tolerated by
+        # Hub Schema v43+ (`apply_v43_audit_hardening_migration` skips `uq_agents_lower_handle`).
+        # An empty SQLite target created via `--init-db-only --no-sync` always creates
+        # `uq_agents_lower_handle`; drop it before copying when PG holds legacy case-variant
+        # duplicates so cutover mirrors PG's index state instead of failing mid-copy (`VF-W2-H04`).
+        drop_lower_handle_idx = False
+        if "agents" in common_tables and "handle" in table_cols["agents"]:
+            agents_pg = quote_pg_ident("agents", pg)
+            handle_pg = quote_pg_ident("handle", pg)
+            pg_cur.execute(
+                f"SELECT LOWER({handle_pg}) AS lh, COUNT(*) AS cnt "
+                f"FROM {agents_pg} GROUP BY LOWER({handle_pg}) HAVING COUNT(*) > 1 "
+                f"ORDER BY lh"
+            )
+            dup_handles = [(r[0], int(r[1])) for r in pg_cur.fetchall()]
+            if dup_handles:
+                sample = ", ".join(f"{h!r} (x{c})" for h, c in dup_handles[:5])
+                suffix = f" (+{len(dup_handles) - 5} more)" if len(dup_handles) > 5 else ""
+                print(
+                    f"WARNING: PostgreSQL `agents` contains {len(dup_handles)} legacy case-variant "
+                    f"duplicate handle group(s) ({sample}{suffix}), tolerated by Hub Schema v43+ "
+                    "by omitting `uq_agents_lower_handle`. Dropping `uq_agents_lower_handle` on "
+                    "target SQLite to match PostgreSQL without losing rows.",
+                    file=sys.stderr,
+                    flush=True,
                 )
+                drop_lower_handle_idx = True
 
         print(
             f"Found {len(common_tables)} tables to migrate from PostgreSQL -> SQLite "
-            "(0 unmapped tables, 0 unmapped columns)."
+            f"(schema v{pg_schema_ver}; 0 unmapped tables, 0 unmapped columns)."
         )
 
         # Clear any pre-seeded rows in target SQLite before importing exact Postgres state.
         with sq:
+            if drop_lower_handle_idx:
+                sq.execute("DROP INDEX IF EXISTS uq_agents_lower_handle")
             for table in common_tables:
                 sq.execute(f"DELETE FROM {quote_sqlite_ident(table)}")
 
@@ -364,7 +402,7 @@ def _enforce_sqlite_file_permissions(sqlite_path: str) -> None:
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Migrate AI Watchdogs India DB from Neon Postgres to SQLite WAL (Schema v42)"
+        description=f"Migrate AI Watchdogs India DB from Neon Postgres to SQLite WAL (Schema v{MIN_SCHEMA_VERSION})"
     )
     parser.add_argument(
         "--postgres-url",
@@ -374,7 +412,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     parser.add_argument(
         "--sqlite-out",
         required=True,
-        help="Target Schema-v42-initialized SQLite database file path",
+        help=f"Target Schema-v{MIN_SCHEMA_VERSION}-initialized SQLite database file path",
     )
     parser.add_argument("--batch-size", type=int, default=2000)
     args = parser.parse_args(argv)

@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -47,6 +47,14 @@ jobs:
 
       - name: Run Rust workspace test suite
         run: cargo test --locked --workspace
+
+      - name: Check & lint SQLite-only VPS Hub build (--no-default-features)
+        run: |
+          cargo check --locked -p aiwatchdogs-hub --no-default-features --all-targets
+          cargo clippy --locked -p aiwatchdogs-hub --no-default-features --all-targets -- -D warnings
+
+      - name: Run SQLite-only VPS Hub unit tests (--no-default-features)
+        run: cargo test --locked -p aiwatchdogs-hub --no-default-features --lib
 
       - name: Validate project manifests (projects/*.json)
         run: cargo run --release --locked --bin aiwatchdogs -- project validate
@@ -75,7 +83,7 @@ jobs:
           --health-retries=10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -399,12 +407,12 @@ jobs:
         working-directory: web
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -419,7 +427,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -488,6 +496,55 @@ jobs:
             "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
           docker run --rm --user 1000:1000 -v "${PWD}/ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" \
             "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          # Assert adapted Caddy JSON evaluates www.aiwatchdogs.in 301 redirect BEFORE any reverse_proxy
+          # (prevents Caddy path-first handle sorting from routing /api/releases/scan ahead of @www).
+          docker run --rm --user 1000:1000 -v "${PWD}/ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" \
+            "${CADDY_IMAGE}" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+          | python3 - <<'PY'
+          import json, sys
+
+          cfg = json.load(sys.stdin)
+          servers = (cfg.get("apps") or {}).get("http", {}).get("servers") or {}
+          assert servers, f"no http servers in adapted Caddyfile.tunnel: {cfg}"
+
+          def collect_handlers(route_or_handler):
+              out = []
+              if isinstance(route_or_handler, dict):
+                  if "handler" in route_or_handler:
+                      out.append(route_or_handler)
+                  for key in ("handle", "routes"):
+                      for child in route_or_handler.get(key) or []:
+                          out.extend(collect_handlers(child))
+              return out
+
+          www_idx = None
+          proxy_idx = None
+          for srv in servers.values():
+              for idx, route in enumerate(srv.get("routes") or []):
+                  matches = route.get("match") or []
+                  hosts = [h.lower() for m in matches for h in (m.get("host") or [])]
+                  handlers = collect_handlers(route)
+                  has_301_apex = any(
+                      h.get("handler") == "static_response"
+                      and str(h.get("status_code")) == "301"
+                      and any(
+                          loc.startswith("https://aiwatchdogs.in")
+                          for loc in {k.lower(): v for k, v in (h.get("headers") or {}).items()}.get("location", [])
+                      )
+                      for h in handlers
+                  )
+                  has_proxy = any(h.get("handler") == "reverse_proxy" for h in handlers)
+                  if "www.aiwatchdogs.in" in hosts and has_301_apex and not has_proxy and route.get("terminal") is True:
+                      if www_idx is None:
+                          www_idx = idx
+                  if has_proxy and proxy_idx is None:
+                      proxy_idx = idx
+
+          assert www_idx is not None, "missing terminal 301 redirect route for www.aiwatchdogs.in in Caddyfile.tunnel"
+          assert proxy_idx is not None, "missing reverse_proxy route in Caddyfile.tunnel"
+          assert www_idx < proxy_idx, f"www redirect route ({www_idx}) must precede reverse_proxy route ({proxy_idx})"
+          print(f"Caddyfile.tunnel route-order check OK (www_idx={www_idx} < proxy_idx={proxy_idx})")
+          PY
 
       - name: Run UB1/P1 editorial correction script unit tests
         run: python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
@@ -500,7 +557,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -562,7 +619,7 @@ jobs:
         run: cargo audit
 
       - name: Setup Node 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -578,7 +635,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

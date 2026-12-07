@@ -76,7 +76,9 @@ fmt-check:
 test:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo clippy --locked -p aiwatchdogs-hub --no-default-features --all-targets -- -D warnings
 	cargo test --locked --workspace
+	cargo test --locked -p aiwatchdogs-hub --no-default-features --lib
 	python3 -m unittest ops/test_migrations.py
 	python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
 	cd web && npm test && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build
@@ -272,7 +274,7 @@ try:
             "WEBHOOK": valid_webhook,
             "GH_TOKEN": "tok",
             "REPO": "aiwatchdogsindia/aiwatchdogs.in",
-            "EVENT_NAME": "status",
+            "EVENT_NAME": "workflow_run",
             "WORKFLOW_RUN_SHA": sha,
             "STATUS_SHA": sha,
             "INPUT_SHA": "",
@@ -282,7 +284,7 @@ try:
             "MOCK_CURL_ARGS": args_f,
             "MOCK_STATUS_POSTS": posts_f,
             "MOCK_STATUSES": json.dumps([
-                {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}}
+                {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 1, "creator": {"login": "github-actions[bot]"}}
             ]),
             "MOCK_COMPARE": json.dumps({"status": "identical", "behind_by": 0}),
             "MOCK_PULLS": json.dumps([
@@ -309,12 +311,12 @@ try:
     run_case("invalid_webhook_url", {"WEBHOOK": "https://evil.example/hook"}, 1, False)
 
     # 3. Invalid SHA fails fast.
-    run_case("invalid_sha", {"STATUS_SHA": "not-a-sha!"}, 1, False)
+    run_case("invalid_sha", {"EVENT_NAME": "status", "STATUS_SHA": "not-a-sha!"}, 1, False)
 
-    # 4. Stale success followed by failure is skipped without recording discord/announced.
+    # 4. Stale deploy/vps success followed by failure is skipped without recording discord/announced.
     run_case("stale_success_then_fail", {"MOCK_STATUSES": json.dumps([
-        {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
-        {"context": "Vercel", "state": "failure", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
+        {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 1, "creator": {"login": "github-actions[bot]"}},
+        {"context": "deploy/vps", "state": "failure", "created_at": "2026-12-07T10:05:00Z", "id": 2, "creator": {"login": "github-actions[bot]"}},
     ])}, 0, False)
 
     # 5. Failed Discord delivery must NOT write discord/announced, so redeploy retries cleanly.
@@ -329,17 +331,17 @@ try:
     # 7. Rapid merge: SHA1 announced while HEAD_SHA=SHA2 must NOT suppress SHA2!
     rapid_posts = os.path.join(tmp, "rapid-posts.json")
     run_case("rapid_merge_sha1", {
-        "STATUS_SHA": sha,
+        "WORKFLOW_RUN_SHA": sha,
         "HEAD_SHA": sha2,
         "MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 1}),
     }, 0, True, shared_posts_file=rapid_posts)
     run_case("rapid_merge_sha2", {
-        "STATUS_SHA": sha2,
+        "WORKFLOW_RUN_SHA": sha2,
         "HEAD_SHA": sha2,
         "MOCK_COMPARE": json.dumps({"status": "identical", "behind_by": 0}),
     }, 0, True, shared_posts_file=rapid_posts)
     run_case("rapid_merge_sha1_redeploy_dedup", {
-        "STATUS_SHA": sha,
+        "WORKFLOW_RUN_SHA": sha,
         "HEAD_SHA": sha2,
         "MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 1}),
     }, 0, False, shared_posts_file=rapid_posts)
@@ -352,13 +354,14 @@ try:
         {"number": 43, "title": "chore(changelog): sync", "html_url": "https://example/43", "merged_at": "2026-12-03T09:59:00Z", "base": {"ref": "main"}, "user": {"login": "github-actions[bot]"}},
     ])}, 0, False)
 
-    # 10. Option B VPS workflow_run with deploy/vps status succeeds and deduplicates cleanly.
+    # 10. Option B VPS workflow_run with pending -> success deploy/vps status succeeds and deduplicates cleanly.
     vps_posts = os.path.join(tmp, "vps-posts.json")
     vps_payload = run_case("vps_workflow_run_success", {
         "EVENT_NAME": "workflow_run",
         "WORKFLOW_RUN_SHA": sha,
         "MOCK_STATUSES": json.dumps([
-            {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 10, "creator": {"login": "github-actions[bot]"}}
+            {"context": "deploy/vps", "state": "pending", "created_at": "2026-12-07T09:58:00Z", "id": 9, "creator": {"login": "github-actions[bot]"}},
+            {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 10, "creator": {"login": "github-actions[bot]"}},
         ]),
     }, 0, True, shared_posts_file=vps_posts)
     assert vps_payload["allowed_mentions"] == {"parse": []} and "#42 feat: add audit check" in vps_payload["content"], vps_payload
@@ -366,16 +369,37 @@ try:
         "EVENT_NAME": "workflow_run",
         "WORKFLOW_RUN_SHA": sha,
         "MOCK_STATUSES": json.dumps([
-            {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 10, "creator": {"login": "github-actions[bot]"}}
+            {"context": "deploy/vps", "state": "pending", "created_at": "2026-12-07T09:58:00Z", "id": 9, "creator": {"login": "github-actions[bot]"}},
+            {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 10, "creator": {"login": "github-actions[bot]"}},
         ]),
     }, 0, False, shared_posts_file=vps_posts)
 
-    # 11. Failed deploy/vps overrides stale Vercel success (prevents premature announcement during soak).
+    # 11. VB2-AWD-H03: Legacy Vercel=success alone (no deploy/vps), with deploy/vps=pending, or
+    #     with deploy/vps=failure must NEVER announce on Discord (deploy/vps is strictly authoritative).
+    run_case("vercel_only_never_announces", {
+        "EVENT_NAME": "status",
+        "MOCK_STATUSES": json.dumps([
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
+        ]),
+    }, 0, False)
+    run_case("vps_pending_blocks_vercel_success", {
+        "EVENT_NAME": "status",
+        "MOCK_STATUSES": json.dumps([
+            {"context": "deploy/vps", "state": "pending", "created_at": "2026-12-07T09:59:00Z", "id": 1, "creator": {"login": "github-actions[bot]"}},
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
+        ]),
+    }, 0, False)
     run_case("vps_failure_blocks_vercel_success", {
         "EVENT_NAME": "workflow_run",
         "MOCK_STATUSES": json.dumps([
             {"context": "Vercel", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
             {"context": "deploy/vps", "state": "failure", "created_at": "2026-12-07T10:01:00Z", "id": 2, "creator": {"login": "github-actions[bot]"}},
+        ]),
+    }, 0, False)
+    run_case("spoofed_deploy_vps_creator_rejected", {
+        "EVENT_NAME": "status",
+        "MOCK_STATUSES": json.dumps([
+            {"context": "deploy/vps", "state": "success", "created_at": "2026-12-07T10:00:00Z", "id": 1, "creator": {"login": "untrusted-user"}},
         ]),
     }, 0, False)
 
@@ -388,13 +412,16 @@ try:
         ]),
     }, 0, True)
 
-    # 13. Valid legacy Vercel announcement posts payload with allowed_mentions=[] and records discord/announced on SHA.
+    # 13. Valid deploy/vps status event posts payload with allowed_mentions=[] and records discord/announced on SHA.
     valid_posts = os.path.join(tmp, "valid-posts.json")
-    payload = run_case("valid_announce", {}, 0, True, shared_posts_file=valid_posts)
+    payload = run_case("valid_announce", {"EVENT_NAME": "status"}, 0, True, shared_posts_file=valid_posts)
     assert payload["allowed_mentions"] == {"parse": []} and "#42 feat: add audit check" in payload["content"], payload
     status_posts = json.load(open(valid_posts, encoding="utf-8"))
     assert len(status_posts) == 1 and status_posts[0]["sha"] == sha and status_posts[0]["context"] == "discord/announced" and status_posts[0]["state"] == "success", status_posts
-    print("announce-live-prs.yml tests OK (17/17 cases passed)")
+    # Also assert workflow `if:` no longer allows legacy Vercel status events.
+    if_expr = str(wf["jobs"]["announce"]["if"])
+    assert "Vercel" not in if_expr and "vercel[bot]" not in if_expr, if_expr
+    print("announce-live-prs.yml tests OK (20/20 cases passed)")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 endef

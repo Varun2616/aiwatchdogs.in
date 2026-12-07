@@ -21,6 +21,17 @@
 	}
 }
 
+# Dedicated host-matched site block guarantees `www.aiwatchdogs.in` ALWAYS receives a terminal
+# 301 redirect BEFORE any path-matched handles inside `:8080` (Caddy sorts sibling `handle`
+# blocks by path length, which previously let `/api/releases/scan` jump ahead of `@www`).
+http://www.aiwatchdogs.in:8080 {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+	}
+	redir https://aiwatchdogs.in{uri} permanent
+}
+
 :8080 {
 	header {
 		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
@@ -32,11 +43,6 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 		-Server
-	}
-
-	@www host www.aiwatchdogs.in
-	handle @www {
-		redir https://aiwatchdogs.in{uri} permanent
 	}
 
 	@public_cross_origin_assets path_regexp ^/(?:og-[^/]+\.(?:png|jpg|jpeg|webp)|logo[^/]*\.(?:png|svg)|favicon\.(?:svg|ico)|apple-touch-icon[^/]*\.png|agents/[^/]+\.(?:svg|png))$
