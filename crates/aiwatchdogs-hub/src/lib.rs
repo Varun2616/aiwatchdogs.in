@@ -457,7 +457,7 @@ pub(crate) fn vercel_team_host_re() -> Option<Regex> {
     Regex::new(&format!(r"^aiwatchdogs-[a-z0-9-]+-{escaped}\.vercel\.app$")).ok()
 }
 
-pub(crate) fn is_vercel_runtime() -> bool {
+pub fn is_vercel_runtime() -> bool {
     env_truthy("VERCEL")
 }
 
@@ -713,6 +713,13 @@ impl Default for CatalogSyncState {
     }
 }
 
+/// Returns `true` when `AIWATCHDOGS_SINGLE_NODE` is explicitly enabled (`1`/`true`/`yes`/`on`).
+/// Single-node VPS deployments serve all writes in-process, allowing SSE streams to push events
+/// directly via `tokio::sync::broadcast` with zero periodic DB polling.
+pub fn is_single_node_mode() -> bool {
+    env_truthy("AIWATCHDOGS_SINGLE_NODE")
+}
+
 /// Shared application state cloned cheaply across Axum handlers.
 #[derive(Clone)]
 pub struct HubState {
@@ -724,6 +731,7 @@ pub struct HubState {
     pub auth_limiter: Arc<InMemoryRateLimiter>,
     pub distinct_voter_limiter: Arc<DistinctVoterLimiter>,
     pub catalog_sync: Arc<Mutex<CatalogSyncState>>,
+    pub index_html_cache: Arc<Mutex<Option<(PathBuf, String, String)>>>,
     pub projects_dir: PathBuf,
     pub web_dist: PathBuf,
     pub canonical_web_dist: Option<PathBuf>,
@@ -1074,6 +1082,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         auth_limiter,
         distinct_voter_limiter,
         catalog_sync,
+        index_html_cache: Arc::new(Mutex::new(None)),
         projects_dir,
         web_dist,
         canonical_web_dist,

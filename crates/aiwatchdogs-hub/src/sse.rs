@@ -78,6 +78,7 @@ pub struct SSEBroker {
     max_opens_per_min: usize,
     gap_ttl: Duration,
     db_poll_interval: Duration,
+    db_poll_enabled: bool,
 }
 
 /// RAII slot guard guaranteeing per-client and global SSE slot release even on abrupt disconnect.
@@ -133,17 +134,23 @@ impl SSEBroker {
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_MAX_OPENS_PER_MIN)
             .max(1);
-        let db_poll_secs = std::env::var("AIWATCHDOGS_SSE_DB_POLL_SECONDS")
+        let explicit_poll_env = std::env::var("AIWATCHDOGS_SSE_DB_POLL_SECONDS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
+            .filter(|v| v.is_finite());
+        let db_poll_secs = explicit_poll_env
             .unwrap_or(DEFAULT_DB_POLL_SECONDS)
             .clamp(0.25, 30.0);
+        // In single-node VPS mode (`AIWATCHDOGS_SINGLE_NODE=1`), all DB mutations execute in-process
+        // and publish directly to `self.tx`, so periodic DB tail polling is disabled unless the
+        // operator explicitly sets `AIWATCHDOGS_SSE_DB_POLL_SECONDS`.
+        let db_poll_enabled = !crate::is_single_node_mode() || explicit_poll_env.is_some();
         let mut broker = Self::with_limits(db, max_subscribers, max_per_client);
         broker.reserved_auth_slots = compute_reserved_auth_slots(max_subscribers);
         broker.auth_max_per_client = auth_max_per_client;
         broker.max_opens_per_min = max_opens_per_min;
         broker.db_poll_interval = Duration::from_secs_f64(db_poll_secs);
+        broker.db_poll_enabled = db_poll_enabled;
         broker
     }
 
@@ -181,7 +188,17 @@ impl SSEBroker {
             max_opens_per_min: DEFAULT_MAX_OPENS_PER_MIN,
             gap_ttl: Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
             db_poll_interval: Duration::from_secs_f64(DEFAULT_DB_POLL_SECONDS),
+            db_poll_enabled: true,
         }
+    }
+
+    pub fn with_db_poll_enabled(mut self, enabled: bool) -> Self {
+        self.db_poll_enabled = enabled;
+        self
+    }
+
+    pub fn is_db_poll_enabled(&self) -> bool {
+        self.db_poll_enabled
     }
 
     /// Signal all active SSE streams to emit a final `reconnect` frame and exit promptly so
@@ -889,13 +906,16 @@ impl SSEBroker {
             }
 
             let poll_interval = broker.db_poll_interval;
+            let db_poll_enabled = broker.db_poll_enabled;
             let mut last_db_poll = Instant::now();
             loop {
                 let now = Instant::now();
                 if let Some(dl) = deadline {
                     if now >= dl {
                         // Drain any cross-instance or gap-pending committed DB events before reconnect.
-                        if !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await {
+                        if (db_poll_enabled || sub.tracker.has_gaps())
+                            && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
+                        {
                             return;
                         }
                         sub.tracker.expire(Instant::now(), &sub.replay_suppressed);
@@ -916,9 +936,13 @@ impl SSEBroker {
 
                 let until_keepalive =
                     eff_keepalive.saturating_sub(now.saturating_duration_since(sub.last_keepalive));
-                let until_poll =
-                    poll_interval.saturating_sub(now.saturating_duration_since(last_db_poll));
-                let mut wait = until_keepalive.min(until_poll);
+                let mut wait = if db_poll_enabled || sub.tracker.has_gaps() {
+                    let until_poll =
+                        poll_interval.saturating_sub(now.saturating_duration_since(last_db_poll));
+                    until_keepalive.min(until_poll)
+                } else {
+                    until_keepalive
+                };
                 if let Some(dl) = deadline {
                     wait = wait.min(dl.saturating_duration_since(now));
                 }
@@ -1017,8 +1041,12 @@ impl SSEBroker {
                     }
                     Err(_) => {
                         let tick = Instant::now();
-                        // Multi-instance DB tailing & open-gap resolution
-                        if tick.saturating_duration_since(last_db_poll) >= poll_interval {
+                        // Multi-instance DB tailing & open-gap resolution. In single-node VPS mode
+                        // (`db_poll_enabled == false`), skip periodic DB queries unless an explicit
+                        // event-ID gap needs resolution.
+                        if (db_poll_enabled || sub.tracker.has_gaps())
+                            && tick.saturating_duration_since(last_db_poll) >= poll_interval
+                        {
                             last_db_poll = tick;
                             sub.tracker.expire(tick, &sub.replay_suppressed);
                             sub.prune_suppressed_below_contiguous();
@@ -1449,5 +1477,40 @@ mod tests {
                 .expect("ok");
             assert!(format!("{first:?}").contains("connected"));
         }
+    }
+
+    #[tokio::test]
+    async fn single_node_mode_pushes_broadcast_events_without_periodic_db_polling() {
+        use tokio_stream::StreamExt;
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db, 10, 10)
+            .with_db_poll_interval(Duration::from_millis(25))
+            .with_db_poll_enabled(false);
+        assert!(!broker.is_db_poll_enabled());
+
+        let slot = broker.acquire_client_slot("198.51.100.91").expect("slot");
+        let mut stream = Box::pin(broker.subscribe(slot, 30.0, Some(2), Some(5.0), None));
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("connected")
+            .expect("item")
+            .expect("ok");
+        assert!(format!("{first:?}").contains("connected"));
+
+        // Publish directly in-process (matching single-node VPS write path)
+        broker.publish_envelope(json!({
+            "id": 1,
+            "type": "whisper",
+            "message": "single-node-instant",
+        }));
+        let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("broadcast event")
+            .expect("item")
+            .expect("ok");
+        assert!(
+            format!("{second:?}").contains("single-node-instant"),
+            "expected instant in-process broadcast event: {second:?}"
+        );
     }
 }

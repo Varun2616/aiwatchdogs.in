@@ -60,6 +60,8 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
@@ -98,6 +100,67 @@ const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, s-maxage=31536000, i
 const STATIC_FILE_CACHE: &str =
     "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
 const UNHASHED_TEXT_CACHE: &str = "public, max-age=0, s-maxage=86400, must-revalidate";
+const HEALTH_PUBLIC_CACHE: &str = "public, max-age=15, s-maxage=30, stale-while-revalidate=30";
+const SPA_HTML_BROWSER_CACHE: &str = "public, max-age=0, must-revalidate";
+const SPA_HTML_CDN_CACHE: &str = "public, max-age=300, stale-while-revalidate=3600";
+
+/// Derive a standards-compliant `CDN-Cache-Control` / `Cloudflare-CDN-Cache-Control` header from
+/// an origin `Cache-Control` value so shared CDNs (Cloudflare & Vercel) honor edge TTLs even when
+/// an intermediate proxy strips `s-maxage`. Returns `None` for `no-store`, `private`, or zero-TTL
+/// responses.
+fn derive_cdn_cache_control(cache_control: &str) -> Option<String> {
+    let trimmed = cache_control.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("no-store") || lower.contains("private") {
+        return None;
+    }
+    let mut is_public = false;
+    let mut max_age: Option<u64> = None;
+    let mut s_maxage: Option<u64> = None;
+    let mut swr: Option<u64> = None;
+    let mut immutable = false;
+
+    for raw_part in trimmed.split(',') {
+        let part = raw_part.trim();
+        let part_lower = part.to_ascii_lowercase();
+        if part_lower == "public" {
+            is_public = true;
+        } else if part_lower == "immutable" {
+            immutable = true;
+        } else if let Some(val) = part_lower.strip_prefix("s-maxage=") {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                s_maxage = Some(n);
+            }
+        } else if let Some(val) = part_lower.strip_prefix("max-age=") {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                max_age = Some(n);
+            }
+        } else if let Some(val) = part_lower.strip_prefix("stale-while-revalidate=") {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                swr = Some(n);
+            }
+        }
+    }
+
+    if !is_public {
+        return None;
+    }
+    let edge_ttl = s_maxage.or(max_age)?;
+    if edge_ttl == 0 {
+        return None;
+    }
+    let mut out = format!("public, max-age={edge_ttl}");
+    if let Some(s) = swr.filter(|&v| v > 0) {
+        out.push_str(&format!(", stale-while-revalidate={s}"));
+    }
+    if immutable {
+        out.push_str(", immutable");
+    }
+    Some(out)
+}
 
 pub(crate) const MIN_OFFICIAL_CLI_VERSION: (u32, u32) = (1, 1);
 
@@ -668,6 +731,28 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
             HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
         );
     }
+    // Emit explicit CDN-Cache-Control + Cloudflare-CDN-Cache-Control on cacheable public responses
+    // so Cloudflare & Vercel edge caches preserve s-maxage / stale-while-revalidate across hops.
+    if let Some(cc_str) = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    {
+        if let Some(cdn_cc) = derive_cdn_cache_control(&cc_str) {
+            if let Ok(cdn_val) = HeaderValue::from_str(&cdn_cc) {
+                insert_if_missing(
+                    headers,
+                    HeaderName::from_static("cdn-cache-control"),
+                    cdn_val.clone(),
+                );
+                insert_if_missing(
+                    headers,
+                    HeaderName::from_static("cloudflare-cdn-cache-control"),
+                    cdn_val,
+                );
+            }
+        }
+    }
     resp
 }
 
@@ -675,7 +760,18 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 // Health & Atom Feeds
 // ===========================================================================
 
-async fn health(State(state): State<HubState>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct HealthQuery {
+    live: Option<String>,
+}
+
+async fn health(State(state): State<HubState>, Query(query): Query<HealthQuery>) -> Response {
+    let force_live = query.live.as_deref().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
     let db_ok = state.db.health_check().await;
     let catalog = state.catalog_health();
     let catalog_ok = !catalog.sync_expected || catalog.ok;
@@ -731,7 +827,12 @@ async fn health(State(state): State<HubState>) -> Response {
             "timestamp": utc_now_iso(),
         })
     };
-    (status, Json(payload)).into_response()
+    let cc = if healthy && !force_live {
+        HEALTH_PUBLIC_CACHE
+    } else {
+        "no-store"
+    };
+    json_with_cache(status, payload, cc)
 }
 
 fn atom_response(
@@ -4332,48 +4433,121 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
             }
         }
 
-        // SPA index.html with dynamic route-specific HTML-escaped OG metadata
+        // SPA index.html with cached disk load, ETag/304 support, CDN edge caching, and
+        // ReadCache-backed dynamic route-specific HTML-escaped OG metadata.
         let index_path: PathBuf = dist_canon.join("index.html");
-        if tokio::fs::metadata(&index_path)
-            .await
-            .is_ok_and(|m| m.is_file())
-        {
-            if let Ok(raw_html) = tokio::fs::read_to_string(&index_path).await {
-                let known_route = is_known_spa_route(norm_path);
-                let resp_status = if known_route {
-                    StatusCode::OK
+        let cached_index = {
+            let guard = state.index_html_cache.lock();
+            guard
+                .as_ref()
+                .filter(|(p, _, _)| *p == index_path)
+                .map(|(_, html, etag)| (html.clone(), etag.clone()))
+        };
+        let loaded_index = match cached_index {
+            Some(pair) => Some(pair),
+            None => {
+                if tokio::fs::metadata(&index_path)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
+                    tokio::fs::read_to_string(&index_path)
+                        .await
+                        .ok()
+                        .map(|raw_html| {
+                            let digest = hex::encode(Sha256::digest(raw_html.as_bytes()));
+                            let etag = format!("\"idx-{}\"", &digest[..16]);
+                            *state.index_html_cache.lock() =
+                                Some((index_path.clone(), raw_html.clone(), etag.clone()));
+                            (raw_html, etag)
+                        })
                 } else {
-                    StatusCode::NOT_FOUND
-                };
-                let mut h = HeaderMap::new();
-                h.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/html; charset=utf-8"),
-                );
-                h.insert(header::VARY, HeaderValue::from_static("Accept"));
+                    None
+                }
+            }
+        };
+        if let Some((raw_html, root_etag)) = loaded_index {
+            let known_route = is_known_spa_route(norm_path);
+            let resp_status = if known_route {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            h.insert(header::VARY, HeaderValue::from_static("Accept"));
+            if known_route {
                 h.insert(
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static(if known_route { "no-cache" } else { "no-store" }),
+                    HeaderValue::from_static(SPA_HTML_BROWSER_CACHE),
                 );
-                if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
-                    md_alt.as_deref().unwrap_or("/index.md"),
-                ))) {
-                    h.insert(header::LINK, link);
-                }
-                let final_html = if norm_path.is_empty() || !known_route {
-                    raw_html
-                } else {
-                    inject_spa_route_metadata(
-                        &state,
-                        &raw_html,
-                        &base,
-                        norm_path,
-                        md_alt.as_deref(),
-                    )
-                    .await
-                };
-                return (resp_status, h, final_html).into_response();
+                h.insert(
+                    HeaderName::from_static("cdn-cache-control"),
+                    HeaderValue::from_static(SPA_HTML_CDN_CACHE),
+                );
+                h.insert(
+                    HeaderName::from_static("cloudflare-cdn-cache-control"),
+                    HeaderValue::from_static(SPA_HTML_CDN_CACHE),
+                );
+            } else {
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
+            if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
+                md_alt.as_deref().unwrap_or("/index.md"),
+            ))) {
+                h.insert(header::LINK, link);
+            }
+            if norm_path.is_empty() && known_route {
+                if let Ok(etag_val) = HeaderValue::from_str(&root_etag) {
+                    h.insert(header::ETAG, etag_val);
+                }
+                if let Some(inm) = header_str(&headers, "if-none-match") {
+                    let matched = inm.split(',').any(|cand| {
+                        let c = cand.trim().trim_start_matches("W/");
+                        c == "*" || c == root_etag
+                    });
+                    if matched {
+                        return (StatusCode::NOT_MODIFIED, h, Body::empty()).into_response();
+                    }
+                }
+                return (resp_status, h, raw_html).into_response();
+            }
+            let final_html = if !known_route {
+                raw_html
+            } else {
+                let cache_params =
+                    format!("{base}|{norm_path}|{}", md_alt.as_deref().unwrap_or(""));
+                let cached = state
+                    .read_cache
+                    .get_or_compute("spa_meta", &cache_params, || async {
+                        let rendered = inject_spa_route_metadata(
+                            &state,
+                            &raw_html,
+                            &base,
+                            norm_path,
+                            md_alt.as_deref(),
+                        )
+                        .await;
+                        Ok::<Value, std::convert::Infallible>(Value::String(rendered))
+                    })
+                    .await;
+                match cached {
+                    Ok(Value::String(s)) => s,
+                    _ => {
+                        inject_spa_route_metadata(
+                            &state,
+                            &raw_html,
+                            &base,
+                            norm_path,
+                            md_alt.as_deref(),
+                        )
+                        .await
+                    }
+                }
+            };
+            return (resp_status, h, final_html).into_response();
         }
     }
 
@@ -4597,16 +4771,32 @@ pub fn build_router(state: HubState) -> Router {
         .route("/back.md", get(md_back))
         .route("/sponsors.md", get(md_back))
         .route("/ledger.md", get(md_back))
-        // Static assets from web/dist
-        .route("/assets/{*file_path}", get(serve_assets))
         // Merge native crowdsourcecompute/1.0 protocol surface
         .merge(protocol_router(state.clone()))
-        // SPA + dynamic .md + Accept: text/markdown + static fallback
+        // Scope CORS strictly to API, protocol, feed, MCP, and agent-discovery routes so static
+        // assets (/assets/*, /media/*, /fonts/*) and browser SPA HTML never emit
+        // `Vary: origin, access-control-request-method, access-control-request-headers`.
+        .layer(build_cors_layer());
+
+    let static_and_spa = Router::new()
+        .route("/assets/{*file_path}", get(serve_assets))
         .fallback(spa_fallback);
 
+    let compression_predicate = DefaultPredicate::new()
+        .and(NotForContentType::new("video/mp4"))
+        .and(NotForContentType::new("video/webm"))
+        .and(NotForContentType::new("font/woff2"))
+        .and(NotForContentType::new("font/woff"))
+        .and(NotForContentType::new("application/octet-stream"));
+    let compression_layer = CompressionLayer::new()
+        .gzip(true)
+        .compress_when(compression_predicate);
+
     // Middleware layering (inner -> outer):
-    // CliVersion -> ReadOnly -> MaxBodySize -> RequestTimeout -> CatchPanic -> CORS -> SecurityHeaders
+    // [Route CORS on api_and_public only] -> CliVersion -> ReadOnly -> MaxBodySize
+    // -> RequestTimeout -> CatchPanic -> Compression -> SecurityHeaders (+ CDN-Cache-Control)
     api_and_public
+        .merge(static_and_spa)
         .layer(middleware::from_fn(enforce_current_cli_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -4615,7 +4805,7 @@ pub fn build_router(state: HubState) -> Router {
         .layer(middleware::from_fn(max_body_size_middleware))
         .layer(middleware::from_fn(request_timeout_middleware))
         .layer(CatchPanicLayer::custom(panic_json_response))
-        .layer(build_cors_layer())
+        .layer(compression_layer)
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -5756,5 +5946,209 @@ mod tests {
             None,
             "http://[::1]:5173",
         ));
+    }
+
+    #[test]
+    fn derive_cdn_cache_control_converts_s_maxage_and_skips_no_store() {
+        assert_eq!(
+            derive_cdn_cache_control("public, max-age=10, s-maxage=30, stale-while-revalidate=120")
+                .as_deref(),
+            Some("public, max-age=30, stale-while-revalidate=120")
+        );
+        assert_eq!(
+            derive_cdn_cache_control("public, max-age=31536000, s-maxage=31536000, immutable")
+                .as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(derive_cdn_cache_control("no-store"), None);
+        assert_eq!(derive_cdn_cache_control("private, max-age=60"), None);
+        assert_eq!(derive_cdn_cache_control("no-cache"), None);
+    }
+
+    #[tokio::test]
+    async fn pr1_compression_scoped_cors_cdn_headers_etag_and_health_live() {
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("dist");
+        let assets = dist.join("assets");
+        std::fs::create_dir_all(&assets).expect("mkdir assets");
+        std::fs::write(
+            dist.join("index.html"),
+            "<!doctype html><html><head><title>AIW</title></head><body>Hello Watchdogs</body></html>",
+        )
+        .expect("write index");
+        std::fs::write(
+            assets.join("app-abc123.js"),
+            "console.log('aiwatchdogs');\n".repeat(120),
+        )
+        .expect("write js");
+        std::fs::write(dist.join("clip.mp4"), vec![0u8; 4096]).expect("write mp4");
+
+        let (app, _state) = make_unit_hub(&tmp, None, Some(dist), false).await;
+
+        // 1. Gzip origin compression triggers on JSON /api/head + CDN-Cache-Control emitted
+        let (st, hdrs, body) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/head")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            hdrs.get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(body.starts_with(&[0x1f, 0x8b]), "expected gzip magic bytes");
+        assert!(
+            hdrs.get("cloudflare-cdn-cache-control")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("max-age=30")),
+            "expected Cloudflare-CDN-Cache-Control on /api/head: {hdrs:?}"
+        );
+
+        // 2. Static /assets/* and / HTML do NOT emit Vary: origin (CorsLayer scoped to API only!)
+        let (st_js, hdrs_js, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/assets/app-abc123.js")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_js, StatusCode::OK);
+        let vary_js: String = hdrs_js
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",")
+            .to_ascii_lowercase();
+        assert!(
+            !vary_js.contains("origin"),
+            "static asset must not emit Vary: origin: {vary_js}"
+        );
+
+        // 3. video/mp4 must NOT be gzip-compressed
+        let (st_mp4, hdrs_mp4, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/clip.mp4")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_mp4, StatusCode::OK);
+        assert!(
+            hdrs_mp4.get(header::CONTENT_ENCODING).is_none(),
+            "mp4 must not be gzip-compressed"
+        );
+
+        // 4. Root / emits ETag, CDN cache headers, no Vary: origin, and returns 304 on If-None-Match
+        let (st_root, hdrs_root, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_root, StatusCode::OK);
+        let etag = hdrs_root
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag on /")
+            .to_string();
+        assert_eq!(
+            hdrs_root
+                .get("cloudflare-cdn-cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some(SPA_HTML_CDN_CACHE)
+        );
+        let vary_root: String = hdrs_root
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",")
+            .to_ascii_lowercase();
+        assert!(
+            !vary_root.contains("origin"),
+            "/ HTML must not emit Vary: origin: {vary_root}"
+        );
+        let (st_304, _, body_304) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+        assert!(body_304.is_empty());
+
+        // 5. /join.sh remains strictly no-store with NO CDN-Cache-Control
+        let (st_join, hdrs_join, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/join.sh")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_join, StatusCode::OK);
+        assert_eq!(
+            hdrs_join
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(hdrs_join.get("cloudflare-cdn-cache-control").is_none());
+
+        // 6. /health caches publicly by default and bypasses cache with ?live=1
+        let (st_h, hdrs_h, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert_eq!(
+            hdrs_h
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(HEALTH_PUBLIC_CACHE)
+        );
+        let (st_hl, hdrs_hl, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/health?live=1")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_hl, StatusCode::OK);
+        assert_eq!(
+            hdrs_hl
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(hdrs_hl.get("cloudflare-cdn-cache-control").is_none());
     }
 }

@@ -125,8 +125,11 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start Hub: {e}"))?;
 
-    // Background expired-lease reaper (runs every 60s when not read-only).
-    let reaper_handle = if !state.read_only {
+    // Background expired-lease reaper (runs every 60s on always-on self-hosted deployments).
+    // On serverless Vercel containers (`VERCEL=1`), skip the background ticker because
+    // `claim_next_task_with_options` already reclaims expired leases atomically on demand, and
+    // a 60s background DB loop prevents both container and Neon Postgres scale-to-zero.
+    let reaper_handle = if !state.read_only && !aiwatchdogs_hub::is_vercel_runtime() {
         let desk = state.desk.clone();
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
