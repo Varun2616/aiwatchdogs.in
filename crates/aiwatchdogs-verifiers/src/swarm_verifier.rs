@@ -7179,7 +7179,8 @@ mod tests {
             json!("https://github.com/orga/repoa")
         );
 
-        // VB-M74: unknown verified_reading_ids in finding mode rejected; cleared deduplicates cited_reading_ids
+        // VB-M74: unknown verified_reading_ids in finding mode rejected; covering required_reading_id
+        // via metrics.verified_reading_ids requires concrete summary; cleared deduplicates cited_reading_ids
         let dup_cleared = verify_cross_check_submission(
             &json!({
                 "outcome": "cleared",
@@ -7193,6 +7194,78 @@ mod tests {
         );
         assert!(dup_cleared.accepted, "errors: {:?}", dup_cleared.errors);
         assert_eq!(dup_cleared.meta["cited_reading_ids"], json!(["r-1"]));
+
+        let reading_2 = json!({
+            "reading_task_id": "r-2",
+            "document_sha256": "c".repeat(64),
+            "source_url": "https://cag.gov.in/rep2.pdf",
+            "extraction": {
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "entity_name": "Water Utility Board",
+                    "label": "Water Supply Scheme",
+                    "be": 10.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Water Utility Board Water Supply Scheme Rs 10 crore"
+                }]
+            }
+        });
+        let base_finding_m74 = |metrics_val: Value| {
+            json!({
+                "outcome": "finding",
+                "metrics": metrics_val,
+                "findings": [{
+                    "title": "Rural Road Agency Rs 5 crore variance observation",
+                    "summary": "Rural Road Agency reports Rs 5 crore budget in published audit report.",
+                    "severity": "medium",
+                    "entity_name": "Rural Road Agency",
+                    "monetary_exposure_inr": 50_000_000.0,
+                    "anomaly_metrics": {"amount_crore": 5.0},
+                    "benign_explanations": [
+                        "Phased multi-year disbursement across district road packages.",
+                        "Pending utilisation certificates from block engineers."
+                    ],
+                    "evidence_quotes": [{
+                        "reading_task_id": "r-1",
+                        "document_sha256": SHA_A,
+                        "page": 1,
+                        "verbatim_quote": "Rural Road Agency Road Scheme Rs 5 crore 50000 beneficiaries"
+                    }]
+                }]
+            })
+        };
+        let two_readings = vec![reading.clone(), reading_2];
+        // Unknown ID inside metrics.verified_reading_ids in finding mode MUST be rejected
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding_m74(json!({"verified_reading_ids": ["r-1", "r-bogus"]})),
+                &two_readings,
+                &json!({"required_reading_id": "r-1"})
+            )
+            .accepted,
+            "unknown reading_task_id in finding-mode metrics.verified_reading_ids must be rejected"
+        );
+        // Covering required_reading_id ("r-2") via metrics.verified_reading_ids WITHOUT >=20-char summary MUST fail
+        assert!(
+            !verify_cross_check_submission(
+                &base_finding_m74(json!({"verified_reading_ids": ["r-2"], "summary": "too short"})),
+                &two_readings,
+                &json!({"required_reading_id": "r-2"})
+            )
+            .accepted,
+            "covering trigger reading via metrics.verified_reading_ids without concrete summary must fail"
+        );
+        // Covering required_reading_id ("r-2") via metrics.verified_reading_ids WITH >=20-char summary MUST pass
+        let res_m74_ok = verify_cross_check_submission(
+            &base_finding_m74(json!({
+                "verified_reading_ids": ["r-2"],
+                "summary": "Inspected trigger reading r-2 Water Utility Board table and found no budget discrepancy."
+            })),
+            &two_readings,
+            &json!({"required_reading_id": "r-2"}),
+        );
+        assert!(res_m74_ok.accepted, "errors: {:?}", res_m74_ok.errors);
 
         // VB-L47: strip_digit_commas does not merge CSV "100,60,40", and "Rs 5 (500 lakh)" under _crore works
         assert_eq!(strip_digit_commas("100,60,40"), "100,60,40");

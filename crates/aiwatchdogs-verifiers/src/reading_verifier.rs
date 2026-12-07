@@ -492,11 +492,23 @@ pub(crate) fn collapse_valid_digit_commas(text: &str) -> String {
 }
 
 pub(crate) fn norm_text(text: &str) -> String {
-    let comma_norm = collapse_valid_digit_commas(text.trim());
-    // Preserve accounting negative parentheses like `(50.00)` or `(1,250)` as `-50.00` / `-1250`
-    // while leaving footnotes/serials/years like `(1)` or `(2024)` untouched.
-    let neg_norm = ACCOUNTING_NEG_PAREN_RE.replace_all(&comma_norm, " -$1 ");
-    let collapsed = WS_RE.replace_all(&neg_norm, " ").to_lowercase();
+    // Preserve accounting negative parentheses like `(50.00)`, `(1,250)`, or `(1,00,000)` as
+    // `-50.00` / `-1250` / `-100000` BEFORE collapsing digit commas, guarding comma matches with
+    // `is_valid_comma_grouping` so CSV tuples like `(100,60,40)` and footnotes/years like `(1)` /
+    // `(2024)` are never negated (`VB-H35`).
+    let neg_norm =
+        ACCOUNTING_NEG_PAREN_RE.replace_all(text.trim(), |caps: &regex::Captures<'_>| {
+            let inner = caps.get(1).map_or("", |m| m.as_str());
+            if inner.contains(',') {
+                let int_part = inner.split_once('.').map(|(ip, _)| ip).unwrap_or(inner);
+                if !is_valid_comma_grouping(int_part) {
+                    return caps[0].to_string();
+                }
+            }
+            format!(" -{inner} ")
+        });
+    let comma_norm = collapse_valid_digit_commas(&neg_norm);
+    let collapsed = WS_RE.replace_all(&comma_norm, " ").to_lowercase();
     let cleaned = PUNCT_NORM_RE.replace_all(&collapsed, " ");
     WS_RE.replace_all(cleaned.trim(), " ").into_owned()
 }
@@ -6566,6 +6578,13 @@ mod tests {
         assert!(norm_quote_matches_text(
             &norm_text("Deficit -50.00"),
             &norm_text("Deficit (50.00)")
+        ));
+        assert_eq!(norm_text("Deficit (1,250)"), "deficit -1250");
+        assert_eq!(norm_text("Deficit (1,00,000)"), "deficit -100000");
+        assert_eq!(norm_text("Tuple (100,60,40)"), "tuple 100 60 40");
+        assert!(norm_quote_matches_text(
+            &norm_text("Deficit -1250"),
+            &norm_text("Deficit (1,250)")
         ));
         // "50.00" must NOT match "50.00%" in quote matcher!
         assert!(!norm_quote_matches_text("50.00", "utilization 50.00%"));
