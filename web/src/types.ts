@@ -1222,6 +1222,8 @@ export interface VisualAuditingGovernmentExams {
   unique_documents_count?: number;
   states_and_uts_covered?: number;
   leads_source?: 'live' | 'corpus_fallback' | string;
+  sample_leads_total?: number;
+  preview_capped?: boolean;
   documents_url?: string;
   coverage_url?: string;
   headline_counts?: VisualExamHeadlineCounts;

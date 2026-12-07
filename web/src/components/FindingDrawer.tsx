@@ -716,6 +716,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   {workTag.label}
                 </span>
               )}
+              {finding?.is_demo_sample && (
+                <span
+                  className="badge badge-demo-sample"
+                  title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+                >
+                  Demo / sample
+                </span>
+              )}
               {(() => {
                 const editorialTag = getEditorialStatusTag(finding?.editorial_status);
                 if (!editorialTag || editorialTag.id === sm?.id) return null;
@@ -771,6 +779,20 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
           {finding && (
             <>
+              {/* Demo / Sample Data Disclosure (LEGAL_AND_ETHICS.md Sec 6) */}
+              {finding.is_demo_sample && (
+                <div className="dossier-demo-notice" role="status">
+                  <div className="dossier-notice-head">
+                    <AlertTriangle size={15} aria-hidden="true" />
+                    <span>Demo / sample record · [SAMPLE DEMO DATA]</span>
+                  </div>
+                  <p style={{ margin: '6px 0 0', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink)' }}>
+                    This dossier is a sample demonstration record served for illustration or testing
+                    and is not a live public-portal audit finding.
+                  </p>
+                </div>
+              )}
+
               {/* Quarantine Notice Shell (Privacy / Legal Compliance Hold) */}
               {isQuarantined && (
                 <div className="dossier-quarantine" role="alert">

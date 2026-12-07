@@ -491,9 +491,37 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
     name: 'Innocent But Locked Up: post-acquittal custody overruns & contempt compliance (2021–2026)',
     rule: 'Verifies SHA-256-pinned Supreme Court, High Court, prison, police, NHRC/SHRC, NALSA/SLSA, Parliamentary, and CAG records (2021–2026) across the 4-stage custody chain (acquittal/release order → continued prison detention → contempt/habeas intervention → verified release), while publishing timely-release compliance benchmarks as Cleared.',
   },
+  M1: {
+    name: 'Single-Bidder & Shortened Bid-Window Concentration',
+    rule: 'Audits public procurement records against GFR 2017 Rule 166, State procurement rules, and CVC guidelines for >35% buyer single-bidder share, repeat single-bidder awards (>=3), and compressed (<14-day) open-tender windows while keeping positive, zero, and unknown bidder counts strictly separate.',
+  },
+  M2: {
+    name: 'Split-Tendering & Jurisdiction-Aware Threshold Hugging',
+    rule: 'Checks awarded purchase orders and tender estimates against applicable Union GFR 2017 Rules 149/154/155/161 (pre- and post-July 2024) or State procurement ceilings for >=3 awards clustered in 85%–99.9% of a ceiling within 60 days, keeping award values strictly separate from tender estimates.',
+  },
+  M3: {
+    name: 'Repeat-Winner Vendor Concentration & Bid-Spread Clustering',
+    rule: 'Measures vendor concentration across awarded public contracts using the Herfindahl–Hirschman Index (HHI > 0.35), top-supplier share (>40%), and narrow L2–L1 bid spreads (<=3% across >=3 tenders) in line with CCI and OECD bid-rigging guidelines.',
+  },
+  M4: {
+    name: 'Unit-Price Outlier, Award-vs-Estimate Variance & Post-Award Escalation',
+    rule: 'Flags statistically extreme unit prices (MAD z-score > 2.5 or >1.75× peer median), award-to-estimate variances (>20% and >= Rs 1 lakh), and post-award contract cost escalations (>20% where final/revised values are recorded) under GFR 2017 Rule 173.',
+  },
+  M5: {
+    name: 'March Rush Expenditure Pacing & Same-Year Budget Variance',
+    rule: 'Audits official Union and State expenditure accounts against GFR 2017 Rule 62(3) and MoF Cash Management norms, flagging Q4 spending >33% of annual outlay, March spending >15%, and same-year BE/RE/Actuals variances >25% (plus PAC explanatory-note triggers >= Rs 100 crore when explicitly unrecorded).',
+  },
   M6: {
     name: 'CAG Linked Audit Para & Dated Disposition Tracker',
     rule: 'Tracks quantified CAG audit paragraphs requiring explicit heading, sentence, or table-cell amount linkage and dated departmental disposition or PAC Action Taken Report (ATR) evidence, preserving unrecorded fields rather than fabricating pending durations.',
+  },
+  M7: {
+    name: 'PMGSY, MPLADS & MGNREGA Physical-Financial Verification',
+    rule: 'Cross-checks official PMGSY OMMAS road completion (>=90% financial vs <70% observed physical progress), MPLADS 12-month execution timelines against explicit as-of dates, and MGNREGA 60:40 wage-to-material ratios and pending social-audit recoveries.',
+  },
+  M8: {
+    name: 'Corporate–Electoral–Procurement Proximity Disclosure Lead',
+    rule: 'Cross-references official MCA21/CSR filings, ECI/SBI Electoral Bond disclosures, and procurement awards under neutral disclosure framing, strictly separating corroborated exact-CIN matches from normalized-name linkages without fabricating identifiers.',
   },
 };
 
