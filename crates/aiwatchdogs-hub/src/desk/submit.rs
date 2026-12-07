@@ -34,6 +34,40 @@ fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Opt
         .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
 }
 
+/// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
+/// `protocol_outcome`) inside the whitelisted `tasks.output_json` payload without persisting any
+/// arbitrary untrusted top-level keys (VB-M24 + VB-L28).
+fn attach_protocol_idempotency_meta(stored_output: &mut Value, payload: &Value) {
+    let Some(out_obj) = stored_output.as_object_mut() else {
+        return;
+    };
+    if let Some(sha) = payload
+        .get("submission_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        out_obj
+            .entry("submission_sha256".to_string())
+            .or_insert_with(|| json!(sha.to_ascii_lowercase()));
+    }
+    if let Some(po) = payload
+        .get("protocol_outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        out_obj
+            .entry("protocol_outcome".to_string())
+            .or_insert_with(|| json!(po));
+    }
+}
+
 /// Validate a caller-supplied `usage` JSON object via `UsageReport::validate()`, accepting both
 /// flat/layered `UsageReport` objects and top-level `{"agent": {...}, "engine": {...}}` maps (VB-M24).
 fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubError> {
@@ -2204,6 +2238,8 @@ impl DeskService {
                 )
                 .await?;
 
+                // VB-L28 / VB-M24: Preserve validated protocol idempotency metadata inside whitelisted output_json.
+                attach_protocol_idempotency_meta(&mut stored_output, payload);
                 // HD-04: Mark this R1 task as 'completed' (with output_json & attribution) BEFORE
                 // advancing the dual-reading pipeline so paired sibling queries always see consistent
                 // state under the pair advisory lock.
@@ -3349,6 +3385,7 @@ impl DeskService {
             )
             .await?;
         } else {
+            attach_protocol_idempotency_meta(&mut stored_output, payload);
             let settle_affected = tx
                 .execute(
                     "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
