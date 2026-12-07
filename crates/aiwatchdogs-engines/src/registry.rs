@@ -8,14 +8,16 @@
 
 use std::sync::OnceLock;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use aiwatchdogs_core::models::{AuditLead, Citation, EngineRunResult, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
-    compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii, scrub_pii_in_value,
+    compute_sha256, lint_lead_neutrality, sanitize_external_neutrality_text, scan_forbidden_terms,
+    scrub_pii, scrub_pii_in_value_with_tags, validate_safe_http_url_opts, DEPTH_EXCEEDED_TAG,
 };
 
 use crate::{
@@ -49,6 +51,8 @@ const NON_RULE_CONTEXT_KEYS: &[&str] = &[
     "expected_sha256",
     "secondary_expected_sha256",
     "secondary_sha256",
+    "secondary_observed_sha256",
+    "observed_secondary_sha256",
     "observed_sha256",
     "digest_verified",
     "secondary_digest_verified",
@@ -219,6 +223,10 @@ fn lookup_dispatchable(code: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|e| e.dispatchable && e.code == code)
 }
 
+fn lookup_catalog(code: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|e| e.code == code)
+}
+
 fn nested_spec_key(code: &str) -> Option<&'static str> {
     match code {
         "UB1" => Some("union_budget"),
@@ -255,14 +263,28 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
         "P8" => Some(cached_sha!(include_str!("sovereign_lies.rs"))),
         "P9" => Some(cached_sha!(include_str!("auditing_government_exams.rs"))),
         "P10" => Some(cached_sha!(include_str!("innocent_but_locked_up.rs"))),
+        "W1" => Some(cached_sha!(include_str!("gov_pages.rs"))),
+        "R1" => Some(cached_sha!(include_str!("reproduce_suite.rs"))),
         _ => None,
     }
 }
 
 fn registry_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| compute_sha256(include_str!("registry.rs").as_bytes()))
-        .as_str()
+    HASH.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for (path, src) in [
+            ("registry.rs", include_str!("registry.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            hasher.update(path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(src.as_bytes());
+            hasher.update(b"\0");
+        }
+        hex::encode(hasher.finalize())
+    })
+    .as_str()
 }
 
 fn dispatch_engine(
@@ -311,7 +333,49 @@ pub fn is_supported_methodology(code: &str) -> bool {
     lookup_dispatchable(&norm).is_some()
 }
 
-fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
+/// Parse an RFC 3339 timezone-aware timestamp and convert it to an Indian Standard Time (UTC+05:30)
+/// calendar date so midnight-IST timestamps serialized in UTC do not shift backward by one day.
+pub(crate) fn parse_rfc3339_date_ist(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60)?;
+    Some(dt.with_timezone(&ist).date_naive())
+}
+
+/// Validate a citation/source URL strictly as a safe public HTTPS URL (max 2,048 chars).
+pub(crate) fn validate_safe_citation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    validate_safe_http_url_opts(trimmed, true, false, 2048).ok()
+}
+
+/// Return the first non-null, non-blank-string, non-empty-array JSON value matching any key in `keys`.
+pub(crate) fn first_non_blank_value<'a>(
+    map: &'a Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    for &key in keys {
+        if let Some(val) = map.get(key) {
+            let is_blank = match val {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                Value::Array(arr) => arr.is_empty(),
+                _ => false,
+            };
+            if !is_blank {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
     let text = match val {
         None | Some(Value::Null) => return None,
         Some(Value::String(s)) => s.trim().to_string(),
@@ -320,13 +384,16 @@ fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let raw = text.split('T').next().unwrap_or(&text);
+    if let Some(ist_date) = parse_rfc3339_date_ist(&text) {
+        return Some(ist_date.format("%Y-%m-%d").to_string());
+    }
+    let raw = text.split('T').next().unwrap_or(&text).trim();
     for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"] {
         if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
             return Some(d.format("%Y-%m-%d").to_string());
         }
     }
-    Some(raw.to_string())
+    None
 }
 
 fn resolve_as_of_date(code: &str, ctx: &Context) -> Option<String> {
@@ -372,6 +439,33 @@ fn canonicalize_value(val: &Value) -> Value {
     }
 }
 
+fn clamp_limit_keys(ctx: &mut Map<String, Value>) {
+    if let Some(raw_rows) = ctx.get("max_rows").cloned() {
+        let parsed = match raw_rows {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_rows".to_string(), Value::from(n.clamp(1, 50_000)));
+        } else {
+            ctx.remove("max_rows");
+        }
+    }
+    if let Some(raw_leads) = ctx.get("max_leads").cloned() {
+        let parsed = match raw_leads {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_leads".to_string(), Value::from(n.clamp(1, 50)));
+        } else {
+            ctx.remove("max_leads");
+        }
+    }
+}
+
 fn canonical_rule_config(ctx: &Context) -> Map<String, Value> {
     let mut keys: Vec<&String> = ctx.keys().collect();
     keys.sort();
@@ -384,6 +478,7 @@ fn canonical_rule_config(ctx: &Context) -> Map<String, Value> {
             out.insert(k.clone(), canonicalize_value(v));
         }
     }
+    clamp_limit_keys(&mut out);
     out
 }
 
@@ -391,14 +486,15 @@ fn canonical_json_string(val: &Value) -> String {
     serde_json::to_string(&canonicalize_value(val)).unwrap_or_default()
 }
 
-/// Build the complete deterministic fingerprint manifest for a dispatchable methodology engine.
+/// Build the complete deterministic fingerprint manifest for any cataloged methodology engine
+/// (all 17 dispatchable engines plus standalone `W1` and `R1`).
 pub fn get_engine_fingerprint(
     code: &str,
     ctx: &Context,
     as_of_override: Option<&str>,
 ) -> Result<Value, EngineError> {
     let norm_code = code.trim().to_ascii_uppercase();
-    let Some(entry) = lookup_dispatchable(&norm_code) else {
+    let Some(entry) = lookup_catalog(&norm_code) else {
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
     let Some(engine_module_sha256) = engine_module_sha256(&norm_code) else {
@@ -510,35 +606,38 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
         }
     }
 
-    if let Some(raw_rows) = ctx.get("max_rows").cloned() {
-        let parsed = match raw_rows {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        };
-        if let Some(n) = parsed {
-            ctx.insert("max_rows".to_string(), Value::from(n.clamp(1, 50_000)));
-        } else {
-            ctx.remove("max_rows");
-        }
-    }
-    if let Some(raw_leads) = ctx.get("max_leads").cloned() {
-        let parsed = match raw_leads {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        };
-        if let Some(n) = parsed {
-            ctx.insert("max_leads".to_string(), Value::from(n.clamp(1, 50)));
-        } else {
-            ctx.remove("max_leads");
-        }
-    }
+    clamp_limit_keys(&mut ctx);
 
     ctx
 }
 
 const MAX_FORBIDDEN_TERM_SCAN_DEPTH: usize = 32;
+
+fn sanitize_value_neutrality(val: &Value, depth: usize) -> Result<Value, EngineError> {
+    if depth > MAX_FORBIDDEN_TERM_SCAN_DEPTH {
+        return Err(EngineError::InvalidContext(format!(
+            "engine_meta nesting depth exceeds maximum ({MAX_FORBIDDEN_TERM_SCAN_DEPTH})"
+        )));
+    }
+    match val {
+        Value::String(s) => Ok(Value::String(sanitize_external_neutrality_text(s))),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(sanitize_value_neutrality(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), sanitize_value_neutrality(v, depth + 1)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
 
 fn scan_value_forbidden_terms(val: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
     if depth > MAX_FORBIDDEN_TERM_SCAN_DEPTH {
@@ -584,6 +683,52 @@ pub fn get_engine_script_hash(code: &str, ctx: &Context) -> Result<String, Engin
         .to_string())
 }
 
+fn scrub_opt_string(opt: Option<String>) -> Option<String> {
+    opt.map(|s| scrub_pii(&s))
+}
+
+fn scrub_citation_in_place(cit: &mut Citation, method: &str) -> Result<(), EngineError> {
+    cit.source_url = scrub_opt_string(cit.source_url.take());
+    cit.source_sha256 = scrub_opt_string(cit.source_sha256.take());
+    cit.locator = scrub_opt_string(cit.locator.take());
+    cit.excerpt = scrub_opt_string(cit.excerpt.take());
+    cit.role = scrub_opt_string(cit.role.take());
+    cit.source = scrub_opt_string(cit.source.take());
+    cit.quote = scrub_opt_string(cit.quote.take());
+    cit.sha256 = scrub_opt_string(cit.sha256.take());
+
+    if let Some(ref raw_url) = cit.source_url {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            cit.source_url = None;
+        } else if let Some(clean_url) = validate_safe_citation_url(trimmed) {
+            cit.source_url = Some(clean_url);
+        } else {
+            cit.source_url = None;
+            cit.source_sha256 = None;
+        }
+    }
+
+    if !cit.extra.is_empty() {
+        let extra_val = Value::Object(std::mem::take(&mut cit.extra));
+        let (scrubbed_extra, tags) = scrub_pii_in_value_with_tags(&extra_val);
+        if tags.iter().any(|t| t == DEPTH_EXCEEDED_TAG) {
+            return Err(EngineError::InvalidContext(format!(
+                "Engine {method} emitted citation.extra exceeding PII scrub depth limit"
+            )));
+        }
+        match scrubbed_extra {
+            Value::Object(map) => cit.extra = map,
+            _ => {
+                return Err(EngineError::InvalidContext(format!(
+                    "Engine {method} citation.extra PII scrub produced non-object value"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_and_lint_lead(
     mut lead: AuditLead,
     ruleset_version: &str,
@@ -596,27 +741,56 @@ fn sanitize_and_lint_lead(
     lead.rule_triggered = scrub_pii(&lead.rule_triggered);
     lead.jurisdiction = scrub_pii(&lead.jurisdiction);
     lead.fiscal_year = scrub_pii(&lead.fiscal_year);
-    lead.source_locator = lead.source_locator.map(|s| scrub_pii(&s));
-    lead.editorial_interpretation = lead.editorial_interpretation.map(|s| scrub_pii(&s));
+    lead.fiscal_year_start = scrub_opt_string(lead.fiscal_year_start.take());
+    lead.fiscal_year_end = scrub_opt_string(lead.fiscal_year_end.take());
+    lead.amount_type = scrub_opt_string(lead.amount_type.take());
+    lead.source_locator = scrub_opt_string(lead.source_locator.take());
+    lead.editorial_interpretation = scrub_opt_string(lead.editorial_interpretation.take());
+    lead.plain_brief = scrub_opt_string(lead.plain_brief.take());
+    lead.plain_detail = scrub_opt_string(lead.plain_detail.take());
+    lead.source_url = scrub_opt_string(lead.source_url.take());
+    lead.artifact_sha256 = scrub_opt_string(lead.artifact_sha256.take());
     lead.benign_explanations = lead
         .benign_explanations
         .into_iter()
         .map(|s| scrub_pii(&s))
         .collect();
 
-    // Recursively scrub anomaly_metrics and citations
-    let (scrubbed_metrics, _) = scrub_pii_in_value(&Value::Object(lead.anomaly_metrics));
+    // Defense-in-depth URL validation on lead.source_url (VB-H58).
+    if let Some(ref raw_url) = lead.source_url {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            lead.source_url = None;
+        } else if let Some(clean_url) = validate_safe_citation_url(trimmed) {
+            lead.source_url = Some(clean_url);
+        } else {
+            lead.source_url = None;
+            lead.artifact_sha256 = None;
+        }
+    }
+
+    // Recursively scrub anomaly_metrics (fail closed on depth-exceeded tag).
+    let (scrubbed_metrics, metric_tags) =
+        scrub_pii_in_value_with_tags(&Value::Object(lead.anomaly_metrics));
+    if metric_tags.iter().any(|t| t == DEPTH_EXCEEDED_TAG) {
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {} emitted anomaly_metrics exceeding PII scrub depth limit",
+            lead.methodology_code
+        )));
+    }
     if let Value::Object(m) = scrubbed_metrics {
         lead.anomaly_metrics = m;
     } else {
-        lead.anomaly_metrics = Map::new();
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {} anomaly_metrics PII scrub produced non-object value",
+            lead.methodology_code
+        )));
     }
 
-    if let Ok(cits_val) = serde_json::to_value(&lead.citations) {
-        let (scrubbed_cits, _) = scrub_pii_in_value(&cits_val);
-        if let Ok(parsed_cits) = serde_json::from_value::<Vec<Citation>>(scrubbed_cits) {
-            lead.citations = parsed_cits;
-        }
+    // Scrub and URL-validate every Citation in-place (never fail open on deserialization error).
+    let method_code = lead.methodology_code.clone();
+    for cit in &mut lead.citations {
+        scrub_citation_in_place(cit, &method_code)?;
     }
 
     if lead.ruleset_version.as_deref().unwrap_or("").is_empty() {
@@ -635,7 +809,33 @@ fn sanitize_and_lint_lead(
         ("entity_name", lead.entity_name.as_str()),
         ("suggested_authority", lead.suggested_authority.as_str()),
         ("rule_triggered", lead.rule_triggered.as_str()),
+        ("jurisdiction", lead.jurisdiction.as_str()),
+        ("fiscal_year", lead.fiscal_year.as_str()),
     ];
+    if let Some(fys) = lead
+        .fiscal_year_start
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("fiscal_year_start", fys));
+    }
+    if let Some(fye) = lead
+        .fiscal_year_end
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("fiscal_year_end", fye));
+    }
+    if let Some(loc) = lead
+        .source_locator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("source_locator", loc));
+    }
     if let Some(ed) = lead
         .editorial_interpretation
         .as_deref()
@@ -643,6 +843,22 @@ fn sanitize_and_lint_lead(
         .filter(|s| !s.is_empty())
     {
         extra_fields.push(("editorial_interpretation", ed));
+    }
+    if let Some(pb) = lead
+        .plain_brief
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("plain_brief", pb));
+    }
+    if let Some(pd) = lead
+        .plain_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_fields.push(("plain_detail", pd));
     }
     if !citation_excerpts.trim().is_empty() {
         extra_fields.push(("citations.excerpt", citation_excerpts.as_str()));
@@ -661,6 +877,13 @@ fn sanitize_and_lint_lead(
         0,
         &mut violations,
     );
+    let cits_val = serde_json::to_value(&lead.citations).map_err(|e| {
+        EngineError::InvalidContext(format!(
+            "Engine {} failed serializing citations for neutrality lint: {e}",
+            lead.methodology_code
+        ))
+    })?;
+    scan_value_forbidden_terms(&cits_val, "citations", 0, &mut violations);
     if !violations.is_empty() {
         return Err(EngineError::InvalidContext(format!(
             "Engine {} emitted lead failing neutrality lint: {:?}",
@@ -678,7 +901,8 @@ fn sanitize_and_lint_lead(
             .is_empty()
             && !plain.brief.is_empty()
         {
-            lead.plain_brief = Some(plain.brief);
+            let clean_brief = sanitize_external_neutrality_text(&scrub_pii(&plain.brief));
+            lead.plain_brief = Some(clean_brief);
         }
         if lead
             .plain_detail
@@ -688,7 +912,8 @@ fn sanitize_and_lint_lead(
             .is_empty()
             && !plain.detail.is_empty()
         {
-            lead.plain_detail = Some(plain.detail);
+            let clean_detail = sanitize_external_neutrality_text(&scrub_pii(&plain.detail));
+            lead.plain_detail = Some(clean_detail);
         }
     }
 
@@ -707,14 +932,25 @@ fn has_non_empty_str(val: Option<&Value>) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-fn record_is_secondary(rec: &Record) -> bool {
+fn is_explicit_false(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(false)) => true,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("false"),
+        _ => false,
+    }
+}
+
+pub(crate) fn record_is_secondary(rec: &Record) -> bool {
     rec.get("document")
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|d| d.eq_ignore_ascii_case("secondary"))
 }
 
-fn digest_gate_failure_reason(records: &[Record], ctx: &Context) -> Option<&'static str> {
+pub(crate) fn digest_gate_failure_reason(
+    records: &[Record],
+    ctx: &Context,
+) -> Option<&'static str> {
     let expected_sha = non_empty_sha_lower(ctx.get("expected_sha256"));
     let observed_sha = non_empty_sha_lower(ctx.get("observed_sha256"));
     let primary_ctx_mismatch = expected_sha
@@ -730,7 +966,7 @@ fn digest_gate_failure_reason(records: &[Record], ctx: &Context) -> Option<&'sta
         })
     });
     let primary_sha_mismatch = primary_ctx_mismatch || primary_rec_mismatch;
-    let primary_digest_failed = ctx.get("digest_verified") == Some(&Value::Bool(false));
+    let primary_digest_failed = is_explicit_false(ctx.get("digest_verified"));
 
     let expected_sec_sha = non_empty_sha_lower(ctx.get("secondary_expected_sha256"));
     let has_secondary_records_ctx = ctx
@@ -744,11 +980,12 @@ fn digest_gate_failure_reason(records: &[Record], ctx: &Context) -> Option<&'sta
         || has_non_empty_str(ctx.get("observed_secondary_sha256"))
         || has_non_empty_str(ctx.get("secondary_url"))
         || has_non_empty_str(ctx.get("secondary_dataset_url"))
+        || has_non_empty_str(ctx.get("secondary_path"))
         || has_secondary_records_ctx
         || has_secondary_doc_record;
 
     let secondary_digest_failed =
-        has_secondary_context && ctx.get("secondary_digest_verified") == Some(&Value::Bool(false));
+        has_secondary_context && is_explicit_false(ctx.get("secondary_digest_verified"));
     let secondary_ctx_sha_mismatch = has_secondary_context
         && expected_sec_sha.as_deref().is_some_and(|exp| {
             [
@@ -818,10 +1055,13 @@ pub fn run_engine(
             effective_ctx.insert(k.clone(), v.clone());
         }
     }
+    clamp_limit_keys(&mut effective_ctx);
 
     let normalized_as_of = resolve_as_of_date(&norm_code, &effective_ctx);
     if let Some(aod) = &normalized_as_of {
         effective_ctx.insert("as_of_date".into(), Value::String(aod.clone()));
+    } else {
+        effective_ctx.remove("as_of_date");
     }
 
     if let Some(reason) = digest_failure {
@@ -864,26 +1104,70 @@ pub fn run_engine(
         return Ok(res);
     }
 
-    let output = dispatch_engine(&norm_code, records, &effective_ctx)?;
+    let mut output = dispatch_engine(&norm_code, records, &effective_ctx)?;
     let ruleset_version = entry.ruleset_version;
+
+    // Enforce hard lead-count ceiling (VB-M102) so no engine can return unbounded leads.
+    let effective_max_leads = effective_ctx
+        .get("max_leads")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 50))
+        .unwrap_or(50);
+    if output.leads.len() > effective_max_leads {
+        let extra_omitted = output.leads.len() - effective_max_leads;
+        output.leads.truncate(effective_max_leads);
+        output.omitted_leads = output.omitted_leads.saturating_add(extra_omitted);
+    }
 
     let mut verified_leads = Vec::with_capacity(output.leads.len());
     for lead in output.leads {
         verified_leads.push(sanitize_and_lint_lead(lead, ruleset_version)?);
     }
 
-    let resolved_as_of =
-        normalized_as_of.or_else(|| normalize_as_of_date_val(output.engine_meta.get("as_of_date")));
+    // Compute deterministic fingerprint strictly from input `normalized_as_of` (VB-H61)
+    // so `get_engine_script_hash(code, ctx)` and `run_engine(code, records, ctx).script_hash`
+    // always match identically.
     let fingerprint =
-        get_engine_fingerprint(&norm_code, &effective_ctx, resolved_as_of.as_deref())?;
+        get_engine_fingerprint(&norm_code, &effective_ctx, normalized_as_of.as_deref())?;
     let script_hash = fingerprint
         .get("combined_hash")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let resolved_as_of =
+        normalized_as_of.or_else(|| normalize_as_of_date_val(output.engine_meta.get("as_of_date")));
 
-    let summary = output
-        .engine_meta
+    // Scrub DPDP PII and enforce BNS Sec 356 neutrality on engine_meta & summary (VB-H57).
+    let (scrubbed_meta_val, meta_pii_tags) =
+        scrub_pii_in_value_with_tags(&Value::Object(output.engine_meta));
+    if meta_pii_tags.iter().any(|t| t == DEPTH_EXCEEDED_TAG) {
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {norm_code} emitted engine_meta exceeding PII scrub depth limit"
+        )));
+    }
+    let neutralized_meta_val = sanitize_value_neutrality(&scrubbed_meta_val, 0)?;
+    let mut meta_violations = Vec::new();
+    scan_value_forbidden_terms(
+        &neutralized_meta_val,
+        "engine_meta",
+        0,
+        &mut meta_violations,
+    );
+    if !meta_violations.is_empty() {
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {norm_code} emitted engine_meta failing neutrality lint: {meta_violations:?}"
+        )));
+    }
+    let scrubbed_engine_meta = match neutralized_meta_val {
+        Value::Object(m) => m,
+        _ => {
+            return Err(EngineError::InvalidContext(format!(
+                "Engine {norm_code} engine_meta scrub produced non-object value"
+            )));
+        }
+    };
+
+    let raw_summary = scrubbed_engine_meta
         .get("summary")
         .and_then(Value::as_str)
         .map(ToString::to_string)
@@ -896,11 +1180,17 @@ pub fn run_engine(
                 output.unevaluable_count
             )
         });
+    let summary = sanitize_external_neutrality_text(&scrub_pii(&raw_summary));
+    let summary_violations = scan_forbidden_terms(&summary);
+    if !summary_violations.is_empty() {
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {norm_code} emitted summary failing neutrality lint: {summary_violations:?}"
+        )));
+    }
     let amount_type = if !output.amount_type.is_empty() {
-        output.amount_type
+        scrub_pii(&output.amount_type)
     } else {
-        output
-            .engine_meta
+        scrubbed_engine_meta
             .get("amount_type")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -921,7 +1211,7 @@ pub fn run_engine(
         unevaluable_count: output.unevaluable_count,
         as_of_date: resolved_as_of,
         fingerprint_manifest: fingerprint,
-        engine_meta: output.engine_meta,
+        engine_meta: scrubbed_engine_meta,
         amount_type,
     };
     res.sanitize();
@@ -1368,5 +1658,150 @@ mod tests {
         let res_ok = run_engine("M1", &m1_records, &ctx_exp_only).expect("M1 expected_sha256 only");
         assert_eq!(res_ok.unevaluable_count, 0);
         assert_eq!(res_ok.leads.len(), 1);
+    }
+
+    #[test]
+    fn vb_h57_h58_sanitize_and_lint_covers_all_fields_citations_and_urls() {
+        let base = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            benign_explanations: vec![
+                "Procurement concentration may reflect specialized technical specifications."
+                    .into(),
+            ],
+            ..Default::default()
+        };
+
+        // Forbidden term in jurisdiction / fiscal_year / source_locator / plain_brief / citations.extra must fail closed
+        let mut bad_jur = base.clone();
+        bad_jur.jurisdiction = "Corrupt State".into();
+        assert!(sanitize_and_lint_lead(bad_jur, "M3-2026.12-v4").is_err());
+
+        let mut bad_fy = base.clone();
+        bad_fy.fiscal_year_start = Some("FY2024 fraud".into());
+        assert!(sanitize_and_lint_lead(bad_fy, "M3-2026.12-v4").is_err());
+
+        let mut bad_loc = base.clone();
+        bad_loc.source_locator = Some("Row 1 scam".into());
+        assert!(sanitize_and_lint_lead(bad_loc, "M3-2026.12-v4").is_err());
+
+        let mut bad_pb = base.clone();
+        bad_pb.plain_brief = Some("This agency committed bribery.".into());
+        assert!(sanitize_and_lint_lead(bad_pb, "M3-2026.12-v4").is_err());
+
+        let mut bad_cit_extra = base.clone();
+        let mut cit = Citation::default();
+        cit.extra
+            .insert("printed_line".into(), json!("Alleged scam in tender"));
+        bad_cit_extra.citations.push(cit);
+        assert!(sanitize_and_lint_lead(bad_cit_extra, "M3-2026.12-v4").is_err());
+
+        // Pre-populated plain_brief/plain_detail PII must be scrubbed, and unsafe URLs stripped (VB-H58)
+        let mut pii_and_urls = base;
+        pii_and_urls.plain_brief = Some("Contact officer@example.org for audit record.".into());
+        pii_and_urls.plain_detail = Some("Phone 9876543210 listed in tender.".into());
+        pii_and_urls.source_url = Some("javascript:alert(1)".into());
+        pii_and_urls.artifact_sha256 = Some("a".repeat(64));
+        pii_and_urls.citations.push(Citation {
+            source_url: Some("http://169.254.169.254/latest/meta-data".into()),
+            source_sha256: Some("b".repeat(64)),
+            excerpt: Some("Email citizen@example.com for tender info".into()),
+            ..Default::default()
+        });
+        pii_and_urls.citations.push(Citation {
+            source_url: Some("https://eprocure.gov.in/tender/123".into()),
+            source_sha256: Some("c".repeat(64)),
+            ..Default::default()
+        });
+        let clean = sanitize_and_lint_lead(pii_and_urls, "M3-2026.12-v4").expect("clean lead");
+        assert!(!clean
+            .plain_brief
+            .as_deref()
+            .unwrap_or("")
+            .contains("officer@example.org"));
+        assert!(!clean
+            .plain_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("9876543210"));
+        assert!(clean.source_url.is_none());
+        assert!(clean.artifact_sha256.is_none());
+        assert!(clean.citations[0].source_url.is_none());
+        assert!(clean.citations[0].source_sha256.is_none());
+        assert!(!clean.citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("citizen@example.com"));
+        assert_eq!(
+            clean.citations[1].source_url.as_deref(),
+            Some("https://eprocure.gov.in/tender/123")
+        );
+
+        // EngineRunResult.summary & engine_meta must scrub PII and neutralize BNS-356 terms
+        let mut p5_ctx = Context::new();
+        p5_ctx.insert(
+            "one_teacher_five_grades".into(),
+            json!({
+                "state_name": "Corrupt State citizen@example.org 9876543210",
+                "academic_year": "2025-26 scam"
+            }),
+        );
+        let p5_res = run_engine("P5", &[], &p5_ctx).expect("P5 scrubbed summary/meta");
+        let meta_json = serde_json::to_string(&p5_res.engine_meta).unwrap_or_default();
+        assert!(!p5_res.summary.contains("citizen@example.org"));
+        assert!(!p5_res.summary.contains("9876543210"));
+        assert!(scan_forbidden_terms(&p5_res.summary).is_empty());
+        assert!(!meta_json.contains("citizen@example.org"));
+        assert!(!meta_json.contains("9876543210"));
+        assert!(scan_forbidden_terms(&meta_json).is_empty());
+    }
+
+    #[test]
+    fn vb_h61_m102_i18_script_hash_parity_clamping_and_w1_r1_fingerprints() {
+        let mut base_ctx = Context::new();
+        base_ctx.insert("as_of_date".into(), json!("TBD"));
+        base_ctx.insert("max_leads".into(), json!(0));
+        base_ctx.insert("max_rows".into(), json!(999_999));
+        base_ctx.insert("nested".into(), json!({"as_of_date": "2026-11-20"}));
+
+        let mut with_sec_obs = base_ctx.clone();
+        with_sec_obs.insert("secondary_observed_sha256".into(), json!("d".repeat(64)));
+        with_sec_obs.insert("observed_secondary_sha256".into(), json!("e".repeat(64)));
+
+        let h1 = get_engine_script_hash("M1", &base_ctx).expect("h1");
+        let h2 = get_engine_script_hash("M1", &with_sec_obs).expect("h2");
+        assert_eq!(
+            h1, h2,
+            "secondary_observed_sha256 / observed_secondary_sha256 must not alter script_hash"
+        );
+
+        let fp = get_engine_fingerprint("M1", &base_ctx, None).expect("fp");
+        assert_eq!(
+            fp["as_of_date"],
+            json!("2026-11-20"),
+            "invalid top-level as_of_date must fall back to valid nested date"
+        );
+        assert_eq!(fp["effective_config"]["max_leads"], json!(1));
+        assert_eq!(fp["effective_config"]["max_rows"], json!(50_000));
+
+        let run_res = run_engine("M1", &[], &with_sec_obs).expect("run_engine");
+        assert_eq!(run_res.script_hash, h1);
+
+        // VB-I18: W1 and R1 now have deterministic fingerprint coverage while remaining non-dispatchable
+        for code in ["W1", "R1"] {
+            assert!(!is_supported_methodology(code));
+            let mfp = get_engine_fingerprint(code, &Context::new(), None).expect("W1/R1 fp");
+            assert_eq!(
+                mfp["combined_hash"].as_str().map(str::len),
+                Some(64),
+                "{code} combined_hash must be 64-char SHA-256 hex"
+            );
+        }
     }
 }

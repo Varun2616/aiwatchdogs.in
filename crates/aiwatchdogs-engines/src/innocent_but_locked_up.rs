@@ -24,12 +24,14 @@ use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::safety::{
-    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
+    sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
+    validate_safe_http_url_opts,
 };
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{digest_gate_failure_reason, record_is_secondary};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG: &str = "innocent-but-locked-up";
@@ -43,8 +45,10 @@ pub const MAX_EVIDENCE_TOKENS: usize = 10;
 pub const LONG_OVERRUN_DAYS: i64 = 7;
 pub const SEVERE_OVERRUN_DAYS: i64 = 30;
 pub const EXTREME_OVERRUN_DAYS: i64 = 90;
+pub const MAX_OVERRUN_DAYS: i64 = 36_500;
 pub const HIGH_COMPENSATION_INR: f64 = 100_000.0;
 pub const MAJOR_COMPENSATION_INR: f64 = 500_000.0;
+pub const MAX_COMPENSATION_INR: f64 = 1e13;
 
 const VALID_PORTAL_CATEGORIES: &[&str] = &[
     "court_portal",
@@ -146,14 +150,6 @@ static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static HELD_GUILTY_CONTEMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:held|found)[\s_]+guilty[\s_]+of[\s_]+contempt").expect("valid static regex")
-});
-static ACB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
-static NEUTRAL_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:mers|mer|ming|med|s)?|corrupt(?:ing|ive|ed|ly|ion|s)?|brib(?:ery|ers|ing|er|es|ed|e)|fraud(?:ulently|ulent|sters|ster|s)?|kickback(?:s)?|guilty|steal(?:ing|s)?|stole|stolen|thefts?|rigg(?:ing|ed)|crook(?:edly|ed|s)?|loot(?:ers|ing|er|ed|s)?|embezzl(?:ements|ement|ers|ing|er|es|ed|e)|siphon(?:ing|ed)?|collusively|collusion|collusive|collud(?:ing|ed|es|e))",
-    )
-    .expect("valid static regex")
 });
 
 #[derive(Debug, Clone)]
@@ -1365,55 +1361,10 @@ fn replace_alpha_bounded(src: &str, re: &Regex, replacement: &str) -> String {
     out
 }
 
-fn is_exempt_not_guilty(src: &str, guilty_start: usize) -> bool {
-    let prefix = &src[..guilty_start];
-    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '_');
-    if trimmed.len() == prefix.len() || trimmed.len() < 3 {
-        return false;
-    }
-    let not_start = trimmed.len() - 3;
-    if !trimmed.is_char_boundary(not_start) || !trimmed[not_start..].eq_ignore_ascii_case("not") {
-        return false;
-    }
-    !trimmed[..not_start]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric())
-}
-
-fn replace_non_exempt_banned_terms(src: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut last_end = 0usize;
-    for m in NEUTRAL_WORD_RE.find_iter(src) {
-        let start = m.start();
-        let end = m.end();
-        let prev_is_alpha = src[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let next_is_alpha = src[end..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !prev_is_alpha && !next_is_alpha {
-            if m.as_str().eq_ignore_ascii_case("guilty") && is_exempt_not_guilty(src, start) {
-                continue;
-            }
-            out.push_str(&src[last_end..start]);
-            out.push_str(replacement);
-            last_end = end;
-        }
-    }
-    out.push_str(&src[last_end..]);
-    out
-}
-
 fn neutral_text(text: &str) -> String {
     let s1 = strip_invisible_and_nfkc(text);
     let s2 = replace_alpha_bounded(&s1, &HELD_GUILTY_CONTEMPT_RE, "held in contempt");
-    let s3 = ACB_RE.replace_all(&s2, "Vigilance");
-    let s4 = replace_non_exempt_banned_terms(&s3, "[REDACTED]");
-    sanitize_external_neutrality_text(&s4)
+    sanitize_external_neutrality_text(&s2)
 }
 
 fn safe_https_url(val: Option<&Value>) -> String {
@@ -1432,8 +1383,7 @@ fn clean_primary_quote_str(raw: &str, max_len: Option<usize>) -> String {
         return String::new();
     }
     let scrubbed = scrub_pii(trimmed);
-    let redacted = replace_non_exempt_banned_terms(&scrubbed, "[REDACTED]");
-    let redacted = sanitize_external_neutrality_text(&redacted);
+    let redacted = sanitize_external_neutrality_text(&scrubbed);
     let collapsed = MULTI_SPACE_RE.replace_all(&redacted, " ");
     let final_s = collapsed.trim();
     match max_len {
@@ -1464,12 +1414,17 @@ fn truncate_chars_with_ellipsis(text: &str, max_len: usize) -> String {
         return text.to_string();
     }
     let keep = max_len.saturating_sub(1).max(1);
-    let prefix: String = text.chars().take(keep).collect();
-    format!("{}…", prefix.trim_end())
+    let prefix = truncate_preserving_redaction_tokens(text, keep);
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        "…".to_string()
+    } else {
+        format!("{trimmed}…")
+    }
 }
 
 fn truncate_chars(text: &str, max_len: usize) -> String {
-    text.chars().take(max_len).collect()
+    truncate_preserving_redaction_tokens(text, max_len)
 }
 
 fn clean_custody_str(raw: &str, max_len: Option<usize>) -> String {
@@ -1569,11 +1524,15 @@ fn match_token_in_norm(norm_tok: &str, norm_text: &str) -> Option<(usize, usize)
     None
 }
 
-fn format_commas_u64(n: u64) -> String {
-    let digits = n.to_string();
-    let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (idx, ch) in digits.chars().enumerate() {
+fn format_commas_digits(digits: &str) -> String {
+    let (sign, unsigned) = match digits.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", digits),
+    };
+    let len = unsigned.len();
+    let mut out = String::with_capacity(digits.len() + len / 3);
+    out.push_str(sign);
+    for (idx, ch) in unsigned.chars().enumerate() {
         if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(',');
         }
@@ -1582,13 +1541,19 @@ fn format_commas_u64(n: u64) -> String {
     out
 }
 
+fn format_commas_u64(n: u64) -> String {
+    format_commas_digits(&n.to_string())
+}
+
 fn format_commas_f64_2(v: f64) -> String {
+    if !v.is_finite() {
+        return "0.00".to_string();
+    }
     let rounded = format!("{v:.2}");
     let Some((int_part, frac_part)) = rounded.split_once('.') else {
-        return rounded;
+        return format_commas_digits(&rounded);
     };
-    let int_val = int_part.parse::<u64>().unwrap_or(0);
-    format!("{}.{}", format_commas_u64(int_val), frac_part)
+    format!("{}.{}", format_commas_digits(int_part), frac_part)
 }
 
 fn format_inr_brief(amount: Option<f64>) -> String {
@@ -1626,30 +1591,27 @@ fn indian_fy_from_date(dt: Option<NaiveDate>, fallback_year: Option<i64>) -> Str
 
 fn parse_optional_nonneg_float(val: Option<&Value>) -> Option<f64> {
     let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) => None,
-        Value::Number(n) => {
-            let f = n.as_f64()?;
-            if f.is_finite() && f >= 0.0 {
-                Some((f * 100.0).round() / 100.0)
-            } else {
-                None
-            }
-        }
+    let f = match v {
+        Value::Null | Value::Bool(_) => return None,
+        Value::Number(n) => n.as_f64()?,
         Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 return None;
             }
-            let f = trimmed.parse::<f64>().ok()?;
-            if f.is_finite() && f >= 0.0 {
-                Some((f * 100.0).round() / 100.0)
-            } else {
-                None
-            }
+            trimmed.parse::<f64>().ok()?
         }
-        _ => None,
+        _ => return None,
+    };
+    if !f.is_finite() || !(0.0..=MAX_COMPENSATION_INR).contains(&f) {
+        return None;
     }
+    let scaled = f * 100.0;
+    if !scaled.is_finite() {
+        return None;
+    }
+    let rounded = scaled.round() / 100.0;
+    (rounded.is_finite() && (0.0..=MAX_COMPENSATION_INR).contains(&rounded)).then_some(rounded)
 }
 
 fn parse_optional_nonneg_int(val: Option<&Value>) -> Option<i64> {
@@ -1658,13 +1620,13 @@ fn parse_optional_nonneg_int(val: Option<&Value>) -> Option<i64> {
         Value::Null | Value::Bool(_) => None,
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                return (i >= 0).then_some(i);
+                return (0..=MAX_OVERRUN_DAYS).contains(&i).then_some(i);
             }
             if let Some(u) = n.as_u64() {
-                return i64::try_from(u).ok();
+                return (u <= MAX_OVERRUN_DAYS as u64).then_some(u as i64);
             }
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= i64::MAX as f64 {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_OVERRUN_DAYS as f64 {
                     return Some(f as i64);
                 }
             }
@@ -1676,7 +1638,7 @@ fn parse_optional_nonneg_int(val: Option<&Value>) -> Option<i64> {
                 return None;
             }
             let parsed = trimmed.parse::<i64>().ok()?;
-            (parsed >= 0).then_some(parsed)
+            (0..=MAX_OVERRUN_DAYS).contains(&parsed).then_some(parsed)
         }
         _ => None,
     }
@@ -1832,16 +1794,13 @@ fn split_primary_and_secondary(records: &[Record]) -> (Vec<&Record>, Vec<&Record
     let mut sec_sha: Option<String> = None;
 
     for rec in records {
-        let doc_tag = rec
-            .get("document")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if doc_tag == "secondary" {
+        if record_is_secondary(rec) {
             secondary.push(rec);
             if sec_sha.is_none() {
                 if let Some(s) = rec
                     .get("secondary_sha256")
+                    .or_else(|| rec.get("observed_sha256"))
+                    .or_else(|| rec.get("sha256"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
@@ -2304,13 +2263,15 @@ fn make_unevaluable(
     summary: String,
     case_key: &str,
 ) -> EngineOutput {
+    let safe_case_key = clean_custody_str(case_key, Some(160));
+    let safe_summary = clean_custody_str(&summary, Some(1200));
     meta.insert("verdict".into(), json!("unevaluable"));
     meta.insert("unevaluable_count".into(), json!(1));
     meta.insert("reason".into(), json!(reason));
-    if !case_key.is_empty() || meta.contains_key("case_key") {
-        meta.insert("case_key".into(), json!(case_key));
+    if !safe_case_key.is_empty() || meta.contains_key("case_key") {
+        meta.insert("case_key".into(), json!(safe_case_key));
     }
-    meta.insert("summary".into(), json!(summary));
+    meta.insert("summary".into(), json!(safe_summary));
     meta.insert("omitted_leads".into(), json!(0));
     EngineOutput {
         leads: Vec::new(),
@@ -2385,43 +2346,31 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let safe_case_key = clean_custody_str(&case_key, Some(160));
 
     // Fail closed on primary or secondary SHA-256 verification failure or digest mismatch.
-    if ctx.get("digest_verified") == Some(&Value::Bool(false))
-        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
-    {
-        let label = if case_key.is_empty() {
+    if let Some(reason) = digest_gate_failure_reason(records, ctx) {
+        let label = if safe_case_key.is_empty() {
             "unknown"
         } else {
-            &case_key
+            &safe_case_key
         };
-        return Ok(make_unevaluable(
-            meta,
-            "digest_verification_failed",
-            format!("P10 unevaluable ({label}): artifact SHA-256 verification failed."),
-            &case_key,
-        ));
+        let msg = match reason {
+            "primary_sha256_mismatch" => {
+                format!("P10 unevaluable ({label}): primary document SHA-256 mismatch.")
+            }
+            "secondary_sha256_mismatch" => {
+                format!("P10 unevaluable ({label}): secondary document SHA-256 mismatch.")
+            }
+            _ => format!("P10 unevaluable ({label}): artifact SHA-256 verification failed."),
+        };
+        return Ok(make_unevaluable(meta, reason, msg, &safe_case_key));
     }
 
     let expected_sha_early =
         value_as_nonempty_str(ctx.get("expected_sha256")).map(|s| s.to_ascii_lowercase());
     let observed_sha_early =
         value_as_nonempty_str(ctx.get("observed_sha256")).map(|s| s.to_ascii_lowercase());
-    if let (Some(exp), Some(obs)) = (&expected_sha_early, &observed_sha_early) {
-        if exp != obs {
-            let label = if case_key.is_empty() {
-                "unknown"
-            } else {
-                &case_key
-            };
-            return Ok(make_unevaluable(
-                meta,
-                "primary_sha256_mismatch",
-                format!("P10 unevaluable ({label}): primary document SHA-256 mismatch."),
-                &case_key,
-            ));
-        }
-    }
 
     if records.is_empty() || spec.is_empty() || case_key.is_empty() {
         return Ok(make_unevaluable(
@@ -2637,9 +2586,21 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             meta,
             "invalid_overrun_days",
             format!(
-                "P10 unevaluable ({case_key}): overrun_days must be a valid non-negative integer when provided."
+                "P10 unevaluable ({safe_case_key}): overrun_days must be a valid non-negative integer within 0..={MAX_OVERRUN_DAYS} when provided."
             ),
-            &case_key,
+            &safe_case_key,
+        ));
+    }
+    let comp_raw = spec.get("compensation_inr");
+    let explicit_compensation_inr = parse_optional_nonneg_float(comp_raw);
+    if is_present_field(comp_raw) && explicit_compensation_inr.is_none() {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_compensation_inr",
+            format!(
+                "P10 unevaluable ({safe_case_key}): compensation_inr must be a finite non-negative amount within 0..={MAX_COMPENSATION_INR:.0} when provided."
+            ),
+            &safe_case_key,
         ));
     }
     let derived_overrun_days = match (acq_dt, release_dt) {
@@ -2670,54 +2631,8 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let (mut primary_records, mut secondary_records, sec_sha_from_recs) =
         split_primary_and_secondary(records);
 
-    // Verify primary and secondary record-level & context-level observed SHA-256 digests.
-    if let Some(exp) = &expected_sha_early {
-        for rec in &primary_records {
-            let rec_sha = value_as_nonempty_str(rec.get("observed_sha256"))
-                .or_else(|| value_as_nonempty_str(rec.get("sha256")))
-                .map(|s| s.to_ascii_lowercase());
-            if let Some(rs) = rec_sha {
-                if &rs != exp {
-                    return Ok(make_unevaluable(
-                        meta,
-                        "primary_sha256_mismatch",
-                        format!("P10 unevaluable ({case_key}): primary document SHA-256 mismatch."),
-                        &case_key,
-                    ));
-                }
-            }
-        }
-    }
-
     let expected_sec_sha_early =
         value_as_nonempty_str(ctx.get("secondary_expected_sha256")).map(|s| s.to_ascii_lowercase());
-    if let Some(exp_sec) = &expected_sec_sha_early {
-        let mut observed_sec_candidates: Vec<String> = Vec::new();
-        for k in [
-            "secondary_observed_sha256",
-            "observed_secondary_sha256",
-            "secondary_sha256",
-        ] {
-            if let Some(v) = value_as_nonempty_str(ctx.get(k)) {
-                observed_sec_candidates.push(v.to_ascii_lowercase());
-            }
-        }
-        for rec in &secondary_records {
-            for k in ["secondary_sha256", "observed_sha256", "sha256"] {
-                if let Some(v) = value_as_nonempty_str(rec.get(k)) {
-                    observed_sec_candidates.push(v.to_ascii_lowercase());
-                }
-            }
-        }
-        if observed_sec_candidates.iter().any(|obs| obs != exp_sec) {
-            return Ok(make_unevaluable(
-                meta,
-                "secondary_sha256_mismatch",
-                format!("P10 unevaluable ({case_key}): secondary document SHA-256 mismatch."),
-                &case_key,
-            ));
-        }
-    }
 
     let selector_val = spec.get("record_selector");
     if let Some(sv) = selector_val {
@@ -2977,23 +2892,30 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
 
     if !custody_ver.all_matched || !contempt_ver.all_matched {
-        meta.insert(
-            "missing_custody_tokens".into(),
-            json!(custody_ver.missing_tokens),
-        );
+        let safe_missing_custody: Vec<String> = custody_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_primary_quote_str(t, Some(120)))
+            .collect();
+        let safe_missing_contempt: Vec<String> = contempt_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_primary_quote_str(t, Some(120)))
+            .collect();
+        meta.insert("missing_custody_tokens".into(), json!(safe_missing_custody));
         meta.insert(
             "missing_contempt_tokens".into(),
-            json!(contempt_ver.missing_tokens),
+            json!(safe_missing_contempt),
         );
         return Ok(make_unevaluable(
             meta,
             "evidence_tokens_not_verified",
             format!(
-                "P10 unevaluable ({case_key}): downloaded official bytes did not verify all required evidence tokens (missing custody_order={}, missing contempt_or_outcome={}).",
+                "P10 unevaluable ({safe_case_key}): downloaded official bytes did not verify all required evidence tokens (missing custody_order={}, missing contempt_or_outcome={}).",
                 custody_ver.missing_tokens.len(),
                 contempt_ver.missing_tokens.len(),
             ),
-            &case_key,
+            &safe_case_key,
         ));
     }
 
@@ -3339,17 +3261,17 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .iter()
         .map(|d| d.format("%Y-%m-%d").to_string())
         .collect();
-    let explicit_compensation_inr = parse_optional_nonneg_float(spec.get("compensation_inr"));
+    // F004: Require documentary verification in retrieved bytes before certifying compensation_inr
+    // (never auto-verify 0.0 without documentary proof).
     let (compensation_inr, compensation_inr_verified, unverified_compensation_inr_claimed) =
         match explicit_compensation_inr {
-            Some(c) if c > 0.0 => {
-                if verify_compensation_inr_in_segments(c, &all_stage_segments) {
+            Some(c) => {
+                if c > 0.0 && verify_compensation_inr_in_segments(c, &all_stage_segments) {
                     (Some(c), true, None)
                 } else {
                     (None, false, Some(c))
                 }
             }
-            Some(c) => (Some(c), true, None),
             None => (None, false, None),
         };
     let audited_inr = clamp_nonneg_finite(compensation_inr.unwrap_or(0.0));
@@ -3483,7 +3405,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
 
         let cleared_summary = clean_custody_str(
             &format!(
-                "P10 cleared ({case_key}, timely_release_or_compliant): {case_title} ({jurisdiction}, {year}) — primary record ({document_ref}) verified in official bytes with compliant custody release / benchmark outcome: {judicial_direction_summary}"
+                "P10 cleared ({safe_case_key}, timely_release_or_compliant): {case_title} ({jurisdiction}, {year}) — primary record ({document_ref}) verified in official bytes with compliant custody release / benchmark outcome: {judicial_direction_summary}"
             ),
             Some(1200),
         );
@@ -3491,7 +3413,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             "verdict".into(),
             json!("cleared_timely_release_or_compliant"),
         );
-        meta.insert("case_key".into(), json!(case_key));
+        meta.insert("case_key".into(), json!(safe_case_key));
         meta.insert("overrun_mechanism".into(), json!(overrun_mechanism));
         meta.insert("portal_category".into(), json!(portal_category));
         meta.insert("court_tier".into(), json!(court_tier));
@@ -3621,6 +3543,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             " Stage 2 (Detention): {prison_name} / {custody_authority}; continued detention not verified in document bytes."
         )
     };
+    // When F004 rejects claimed compensation or overrun duration, prefer verified verbatim
+    // document excerpts over untrusted spec prose so rejected claims do not leak into summary.
+    let f004_numeric_rejected =
+        unverified_compensation_inr_claimed.is_some() || unverified_overrun_days_claimed.is_some();
     let stage3_clause = if stage_3 {
         let c_court = contempt_court.as_deref().unwrap_or(&acquittal_court);
         let c_case = contempt_case_number.as_deref().unwrap_or(&document_ref);
@@ -3628,9 +3554,20 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .clone()
             .or_else(|| document_date_iso.clone())
             .unwrap_or_else(|| year.to_string());
-        let c_quote = contempt_quote
-            .as_deref()
-            .unwrap_or(&judicial_direction_summary);
+        let c_quote = if f004_numeric_rejected {
+            s3_ev
+                .excerpt
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!contempt_ver.excerpt.is_empty()).then_some(contempt_ver.excerpt.as_str())
+                })
+                .unwrap_or("contempt or remedial action recorded in cited official document.")
+        } else {
+            contempt_quote
+                .as_deref()
+                .unwrap_or(&judicial_direction_summary)
+        };
         format!(
             " Stage 3 (Contempt/Action): {c_court} ({c_case}, order {c_order_date}) — {c_quote}"
         )
@@ -3649,8 +3586,18 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         (Some(r), true) => format!(" on {r}"),
         _ => String::new(),
     };
+    let outcome_direction = if f004_numeric_rejected {
+        s4_ev
+            .excerpt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!contempt_ver.excerpt.is_empty()).then_some(contempt_ver.excerpt.as_str()))
+            .unwrap_or("remedial outcome recorded in cited official document.")
+    } else {
+        judicial_direction_summary.as_str()
+    };
     let stage4_clause = format!(
-        " Stage 4 (Outcome): release {}{release_date_part}; direction: {judicial_direction_summary}{comp_clause}",
+        " Stage 4 (Outcome): release {}{release_date_part}; direction: {outcome_direction}{comp_clause}",
         if release_verified {
             "verified"
         } else {
@@ -3719,12 +3666,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         contempt_locator.clone(),
         contempt_sha,
         if contempt_ver.excerpt.is_empty() {
-            truncate_chars(
-                contempt_quote
-                    .as_deref()
-                    .unwrap_or(&judicial_direction_summary),
-                340,
-            )
+            if f004_numeric_rejected {
+                "Custody/remedial outcome verified in cited official document.".to_string()
+            } else {
+                truncate_chars(
+                    contempt_quote
+                        .as_deref()
+                        .unwrap_or(&judicial_direction_summary),
+                    340,
+                )
+            }
         } else {
             contempt_ver.excerpt.clone()
         },
@@ -3764,7 +3715,6 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         None,
     );
 
-    let safe_case_key = clean_custody_str(&case_key, Some(160));
     let mut anomaly_metrics = Map::new();
     anomaly_metrics.insert("case_key".into(), json!(safe_case_key));
     anomaly_metrics.insert("case_title".into(), json!(case_title));
@@ -3885,7 +3835,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     };
 
     let entity_short = truncate_chars(&custody_authority, 160);
-    let rounded_audited = (audited_inr * 100.0).round() / 100.0;
+    let rounded_audited = clamp_nonneg_finite((audited_inr * 100.0).round() / 100.0);
     let lead = AuditLead {
         title: lead_title,
         summary,
@@ -3912,13 +3862,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         ruleset_version: None,
     };
 
-    let run_summary = format!(
-        "P10 flagged {case_key} ({case_title}, {jurisdiction}): {rule_triggered} ({overrun_mechanism}, {stages_verified_count}/4 stages, overrun={overrun_disp}d, severity={severity})."
+    let run_summary = clean_custody_str(
+        &format!(
+            "P10 flagged {safe_case_key} ({case_title}, {jurisdiction}): {rule_triggered} ({overrun_mechanism}, {stages_verified_count}/4 stages, overrun={overrun_disp}d, severity={severity})."
+        ),
+        Some(1200),
     );
     meta.insert("verdict".into(), json!("flagged_custody_overrun"));
     meta.insert("signal_category".into(), json!(signal_category));
     meta.insert("rule_triggered".into(), json!(rule_triggered));
-    meta.insert("case_key".into(), json!(case_key));
+    meta.insert("case_key".into(), json!(safe_case_key));
     meta.insert("portal_category".into(), json!(portal_category));
     meta.insert("court_tier".into(), json!(court_tier));
     meta.insert("chain_status".into(), json!(chain_status));
@@ -4329,7 +4282,18 @@ mod tests {
                 "The accused pleaded not guilty and was found guilty of fraud.",
                 None
             ),
-            "The accused pleaded not guilty and was found [REDACTED] of [REDACTED]."
+            "The accused pleaded not guilty and was found compliance-review of compliance-review."
+        );
+        assert_eq!(
+            neutral_text("Inquiry under Prevention of Corruption Act by Anti-Corruption Bureau."),
+            "Inquiry under Prevention of Corruption Act by Anti-Corruption Bureau."
+        );
+        assert_eq!(
+            clean_primary_quote_str(
+                "Case under Prevention of Corruption Act before Anti-Corruption Bureau.",
+                None
+            ),
+            "Case under Prevention of Corruption Act before Anti-Corruption Bureau."
         );
     }
 
@@ -5746,5 +5710,153 @@ mod tests {
             out_many.engine_meta.get("reason"),
             Some(&json!("too_many_evidence_tokens"))
         );
+    }
+
+    #[test]
+    fn stack02_p10_digest_gate_numeric_caps_formatting_zero_comp_f004_prose_and_meta_scrub() {
+        // 1. VB-L70: truncation never bisects [REDACTED_*] tokens
+        let t1 = truncate_chars_with_ellipsis("Prisoner [REDACTED_AADHAAR] order", 18);
+        assert!(
+            !t1.contains("[REDACTED_") || t1.contains("[REDACTED_AADHAAR]"),
+            "must not bisect redaction token: {t1}"
+        );
+        let t2 = truncate_chars("Prisoner [REDACTED_AADHAAR] order", 17);
+        assert!(
+            !t2.contains("[REDACTED_") || t2.contains("[REDACTED_AADHAAR]"),
+            "must not bisect redaction token: {t2}"
+        );
+
+        // 2. VB-M107: f64 overflow & domain caps + string-based format_commas_f64_2
+        assert_eq!(parse_optional_nonneg_float(Some(&json!(1e307))), None);
+        assert_eq!(parse_optional_nonneg_float(Some(&json!(1e14))), None);
+        assert_eq!(
+            parse_optional_nonneg_float(Some(&json!(500_000.0))),
+            Some(500_000.0)
+        );
+        assert_eq!(
+            parse_optional_nonneg_int(Some(&json!(MAX_OVERRUN_DAYS + 1))),
+            None
+        );
+        assert_eq!(
+            parse_optional_nonneg_int(Some(&json!(MAX_OVERRUN_DAYS))),
+            Some(MAX_OVERRUN_DAYS)
+        );
+        let big_fmt = format_commas_f64_2(1e20);
+        assert!(
+            big_fmt.starts_with("100,000,000,000,000,000,000.00"),
+            "must not truncate >= u64::MAX to 0.00: {big_fmt}"
+        );
+
+        let valid_recs = vec![make_rec(
+            "primary",
+            "Supreme Court order dated 2025-05-27 in Crl.A. 1234/2025 directed prisoner be released forthwith. District Jail Ghaziabad delayed release for 28 days; Court ordered Rs 5 lakh compensation and recorded prisoner was subsequently released on 2025-06-24.",
+            None,
+            None,
+        )];
+
+        // 3. VB-H59: single-doc secondary_digest_verified=false does NOT fail closed,
+        //    while string digest_verified="false" DOES fail closed.
+        let spec_single = base_spec("post_acquittal_contempt_overrun");
+        let mut ctx_single = Map::new();
+        ctx_single.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_single.clone()),
+        );
+        ctx_single.insert("secondary_digest_verified".into(), json!(false));
+        let out_single = run_p10(&valid_recs, &ctx_single).expect("p10 single sec false");
+        assert_eq!(out_single.leads.len(), 1);
+
+        let mut ctx_str_false = Map::new();
+        ctx_str_false.insert("innocent_but_locked_up".into(), Value::Object(spec_single));
+        ctx_str_false.insert("digest_verified".into(), json!("false"));
+        let out_str_false = run_p10(&valid_recs, &ctx_str_false).expect("p10 str false");
+        assert_eq!(out_str_false.unevaluable_count, 1);
+        assert_eq!(
+            out_str_false.engine_meta.get("reason"),
+            Some(&json!("digest_verification_failed"))
+        );
+
+        // 4. VB-M107: extreme compensation_inr and overrun_days fail closed
+        let mut spec_big_comp = base_spec("post_acquittal_contempt_overrun");
+        spec_big_comp.insert("compensation_inr".into(), json!(1e307));
+        let mut ctx_big_comp = Map::new();
+        ctx_big_comp.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_big_comp),
+        );
+        let out_big_comp = run_p10(&valid_recs, &ctx_big_comp).expect("p10 big comp");
+        assert_eq!(out_big_comp.unevaluable_count, 1);
+        assert_eq!(
+            out_big_comp.engine_meta.get("reason"),
+            Some(&json!("invalid_compensation_inr"))
+        );
+
+        let mut spec_big_od = base_spec("post_acquittal_contempt_overrun");
+        spec_big_od.insert("overrun_days".into(), json!(999_999));
+        let mut ctx_big_od = Map::new();
+        ctx_big_od.insert("innocent_but_locked_up".into(), Value::Object(spec_big_od));
+        let out_big_od = run_p10(&valid_recs, &ctx_big_od).expect("p10 big od");
+        assert_eq!(out_big_od.unevaluable_count, 1);
+        assert_eq!(
+            out_big_od.engine_meta.get("reason"),
+            Some(&json!("invalid_overrun_days"))
+        );
+
+        // 5. VB-M107: compensation_inr=0.0 does NOT auto-verify, and F004 rejection suppresses
+        //    untrusted contempt_quote / judicial_direction_summary prose in lead.summary.
+        let mut spec_f004 = base_spec("bail_or_release_order_contempt");
+        spec_f004.insert("is_anchor_case".into(), json!(false));
+        spec_f004.insert("overrun_days".into(), Value::Null);
+        spec_f004.insert("compensation_inr".into(), json!(0.0));
+        spec_f004.insert(
+            "contempt_quote".into(),
+            json!("Unverified claim of 999-day detention and Rs 77 crore award."),
+        );
+        spec_f004.insert(
+            "judicial_direction_summary".into(),
+            json!("Unverified spec prose claiming Rs 77 crore payment."),
+        );
+        spec_f004.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Bail Order", "Ghaziabad"]),
+        );
+        spec_f004.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["continued detention", "contempt notice"]),
+        );
+        let mut ctx_f004 = Map::new();
+        ctx_f004.insert("innocent_but_locked_up".into(), Value::Object(spec_f004));
+        let recs_f004 = vec![make_rec(
+            "primary",
+            "Bail Order at Ghaziabad directed release forthwith; prisoner remained in continued detention and contempt notice was issued before release on 2025-06-24.",
+            None,
+            None,
+        )];
+        let out_f004 = run_p10(&recs_f004, &ctx_f004).expect("p10 zero comp f004");
+        assert_eq!(out_f004.leads.len(), 1);
+        let lead_f004 = &out_f004.leads[0];
+        assert_eq!(
+            lead_f004.anomaly_metrics.get("compensation_inr"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            lead_f004.anomaly_metrics.get("compensation_inr_verified"),
+            Some(&json!(false))
+        );
+        assert!(!lead_f004.summary.contains("77 crore"));
+        assert!(!lead_f004.summary.contains("999-day"));
+
+        // 6. VB-H57: dirty case_key with PII & forbidden terms is scrubbed in engine_meta & summary
+        let mut spec_dirty = base_spec("post_acquittal_contempt_overrun");
+        spec_dirty.insert("case_key".into(), json!("fraud-case-user@example.com"));
+        let mut ctx_dirty = Map::new();
+        ctx_dirty.insert("innocent_but_locked_up".into(), Value::Object(spec_dirty));
+        let out_dirty = run_p10(&valid_recs, &ctx_dirty).expect("p10 dirty meta");
+        let meta_ck = out_dirty.engine_meta["case_key"].as_str().unwrap_or("");
+        let meta_sum = out_dirty.engine_meta["summary"].as_str().unwrap_or("");
+        assert!(!meta_ck.to_ascii_lowercase().contains("fraud"));
+        assert!(!meta_ck.contains("user@example.com"));
+        assert!(!meta_sum.to_ascii_lowercase().contains("fraud"));
+        assert!(!meta_sum.contains("user@example.com"));
     }
 }

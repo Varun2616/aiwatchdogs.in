@@ -14,13 +14,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{
-    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
-};
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const SOVEREIGN_LIES_PROJECT_SLUG: &str = "sovereign-lies";
@@ -29,6 +31,7 @@ pub const SOVEREIGN_LIES_METHODOLOGY: &str = "P8";
 pub const MIN_READABLE_DOC_CHARS: usize = 40;
 pub const MIN_EVIDENCE_TOKENS: usize = 2;
 pub const MAX_EVIDENCE_TOKENS: usize = 10;
+pub const MAX_EVIDENCE_TOKEN_CHARS: usize = 256;
 pub const HIGH_EXPOSURE_INR: f64 = 1_000_000_000.0;
 pub const MAJOR_EXPOSURE_INR: f64 = 10_000_000_000.0;
 pub const CRITICAL_EXPOSURE_INR: f64 = 50_000_000_000.0;
@@ -446,11 +449,7 @@ fn neutral_text(text: &str) -> String {
 }
 
 fn safe_https_url(val: Option<&Value>) -> String {
-    let raw = val_to_str(val).trim().to_string();
-    if raw.is_empty() {
-        return String::new();
-    }
-    validate_safe_http_url_opts(&raw, true, false, 2048).unwrap_or_default()
+    validate_safe_citation_url(&val_to_str(val)).unwrap_or_default()
 }
 
 fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
@@ -734,7 +733,9 @@ fn extract_dates_with_spans(text: &str) -> Vec<(NaiveDate, usize, usize)> {
             continue;
         };
         let dt = if let Some(iso_m) = caps.name("iso") {
-            NaiveDate::parse_from_str(iso_m.as_str(), "%Y-%m-%d").ok()
+            NaiveDate::parse_from_str(iso_m.as_str(), "%Y-%m-%d")
+                .ok()
+                .and_then(|d| safe_date(d.year(), d.month(), d.day()))
         } else if let Some(dmy_m) = caps.name("dmy_num") {
             let parts: Vec<&str> = dmy_m.as_str().split(['.', '/', '-']).collect();
             if parts.len() == 3 {
@@ -1234,6 +1235,111 @@ fn monetary_metric_unit_multiplier(unit: &str) -> Option<f64> {
     }
 }
 
+fn strip_currency_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        let before = s;
+        if let Some(rest) = s.strip_prefix('₹') {
+            s = rest.trim_start();
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        for pfx in ["rs.", "rs", "inr", "rupees", "rupee"] {
+            if lower.starts_with(pfx) {
+                let after = &s[pfx.len()..];
+                if after.is_empty() || after.starts_with(|c: char| !c.is_ascii_alphabetic()) {
+                    s = after.trim_start_matches(['.', ':', ' ', '\t']);
+                    break;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_currency_and_unit_for_amount(raw: &str) -> String {
+    let mut s = strip_currency_prefix(raw).trim().to_string();
+    if let Some(stripped) = s.strip_suffix("/-") {
+        s = stripped.trim_end().to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    for sfx in [
+        "crores",
+        "crore",
+        "crs.",
+        "crs",
+        "cr.",
+        "cr",
+        "lakhs",
+        "lakh",
+        "lacs",
+        "lac",
+        "thousands",
+        "thousand",
+        "only",
+    ] {
+        if lower.ends_with(sfx) {
+            let cut = s.len() - sfx.len();
+            if cut > 0 && !s[..cut].ends_with(|c: char| c.is_ascii_alphabetic()) {
+                s = s[..cut].trim_end().to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn is_monetary_exposure_col(k_spaced: &str, col_mult: Option<f64>) -> bool {
+    if NON_MONETARY_UNIT_NOUN_RE.is_match(k_spaced) && !MONETARY_COL_KEY_RE.is_match(k_spaced) {
+        return false;
+    }
+    col_mult.is_some()
+        || MONETARY_COL_KEY_RE.is_match(k_spaced)
+        || FUNDING_DOMAIN_RE.is_match(k_spaced)
+        || RELEASE_COL_PRIORITY_RE.is_match(k_spaced)
+        || ARREARS_COL_KEY_RE.is_match(k_spaced)
+}
+
+fn is_funding_or_bare_fy_col(k_spaced: &str) -> bool {
+    if NON_RELEASE_COL_KEY_RE.is_match(k_spaced) {
+        return false;
+    }
+    if RELEASE_COL_PRIORITY_RE.is_match(k_spaced)
+        || FUNDING_DOMAIN_RE.is_match(k_spaced)
+        || MONETARY_COL_KEY_RE.is_match(k_spaced)
+    {
+        return true;
+    }
+    if extract_fy_labels(k_spaced).is_empty() {
+        return false;
+    }
+    let without_fys = FY_TOKEN_RE.replace_all(k_spaced, " ");
+    without_fys
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .all(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "fy" | "rs"
+                    | "inr"
+                    | "rupee"
+                    | "rupees"
+                    | "crore"
+                    | "crores"
+                    | "cr"
+                    | "crs"
+                    | "lakh"
+                    | "lakhs"
+                    | "lac"
+                    | "lacs"
+                    | "in"
+            )
+        })
+}
+
 fn verify_exposure_inr_in_sources(
     exposure_inr: f64,
     segments: &[TextSegment],
@@ -1304,15 +1410,19 @@ fn verify_exposure_inr_in_sources(
                 continue;
             }
             let k_spaced = k.replace(['_', '/', '-'], " ").to_ascii_lowercase();
-            if NON_MONETARY_UNIT_NOUN_RE.is_match(&k_spaced)
-                && !MONETARY_COL_KEY_RE.is_match(&k_spaced)
-            {
+            let col_mult = monetary_metric_unit_multiplier(k);
+            if !is_monetary_exposure_col(&k_spaced, col_mult) {
                 continue;
             }
-            let effective_mult = monetary_metric_unit_multiplier(k).or(unit_mult);
+            let effective_mult = col_mult.or(unit_mult);
             let parsed_f = v.as_f64().or_else(|| {
-                v.as_str()
-                    .and_then(|s| s.replace(',', "").trim().parse::<f64>().ok())
+                v.as_str().and_then(|s| {
+                    strip_currency_prefix(s)
+                        .replace(',', "")
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
             });
             if let Some(f) = parsed_f {
                 if matches_val(f) || effective_mult.is_some_and(|m| m > 1.0 && matches_val(f * m)) {
@@ -1378,24 +1488,26 @@ fn verify_arrears_documentary_evidence(
             let k_spaced = k.replace('_', " ");
             if ARREARS_COL_KEY_RE.is_match(&k_spaced) {
                 // Arrears/pending/dues column proves arrears ONLY when positive (non-zero)!
-                if let Ok(num) = trimmed.replace(',', "").parse::<f64>() {
+                let amt_clean = strip_currency_and_unit_for_amount(trimmed);
+                if amt_clean.is_empty() {
+                    continue;
+                }
+                if let Ok(num) = amt_clean.replace(',', "").parse::<f64>() {
                     if num.is_finite() && num > 0.0 {
                         return (true, "");
                     }
-                } else if !is_zero_or_nil_token(trimmed)
+                } else if !is_zero_or_nil_token(&amt_clean)
                     && !NEGATED_ARREARS_RE.is_match(trimmed)
                     && !matches!(
-                        trimmed.to_ascii_lowercase().as_str(),
+                        amt_clean.to_ascii_lowercase().as_str(),
                         "no" | "none" | "n/a" | "na" | "cleared" | "settled"
                     )
                 {
                     return (true, "");
                 }
-            } else if (FUNDING_DOMAIN_RE.is_match(&k_spaced)
-                || !extract_fy_labels(&k_spaced).is_empty())
-                && !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced)
-            {
-                if is_zero_or_nil_token(trimmed) {
+            } else if is_funding_or_bare_fy_col(&k_spaced) {
+                let amt_clean = strip_currency_and_unit_for_amount(trimmed);
+                if !amt_clean.is_empty() && is_zero_or_nil_token(&amt_clean) {
                     return (true, "");
                 }
             } else if has_positive_arrears_cue(trimmed) {
@@ -1471,12 +1583,14 @@ fn verify_numeric_funding_binding(
         }
 
         let mut first_struct_failure: Option<(&'static str, Map<String, Value>)> = None;
+        let mut long_format_zero_fys: HashSet<String> = HashSet::new();
+        let mut long_format_nonzero_fys: HashSet<String> = HashSet::new();
         for row in candidate_rows {
             // Preserve all same-FY columns keyed by (fy -> Vec<(col_key, value)>) so
             // alphabetical BTreeMap order never overwrites release columns with sanctioned/unspent!
             let mut fy_col_entries: HashMap<String, Vec<(String, String)>> = HashMap::new();
-            let mut all_zero_count = 0_usize;
-            let mut has_nonzero_release_col = false;
+            let mut row_release_vals: Vec<String> = Vec::new();
+            let mut row_funding_vals: Vec<String> = Vec::new();
             for (k, v) in row {
                 if SKIP_FLATTEN_KEYS.contains(&k.as_str()) {
                     continue;
@@ -1491,102 +1605,174 @@ fn verify_numeric_funding_binding(
                             .or_default()
                             .push((k_spaced.clone(), v_str.clone()));
                     }
-                }
-                let fy_scope_matches = k_fys.is_empty()
-                    || claimed_fys.is_empty()
-                    || k_fys.iter().any(|fy| claimed_fys.contains(fy));
-                if !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced)
-                    && (FUNDING_DOMAIN_RE.is_match(&k_spaced) || !k_fys.is_empty())
-                    && fy_scope_matches
-                    && !v_str.is_empty()
-                    && is_zero_or_nil_token(&v_str)
-                {
-                    all_zero_count += 1;
-                }
-                if RELEASE_COL_PRIORITY_RE.is_match(&k_spaced)
-                    && !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced)
-                    && fy_scope_matches
-                    && !v_str.is_empty()
-                    && !is_zero_or_nil_token(&v_str)
-                {
-                    has_nonzero_release_col = true;
+                } else if !v_str.is_empty() && !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced) {
+                    if RELEASE_COL_PRIORITY_RE.is_match(&k_spaced) {
+                        row_release_vals.push(v_str.clone());
+                    } else if FUNDING_DOMAIN_RE.is_match(&k_spaced)
+                        || MONETARY_COL_KEY_RE.is_match(&k_spaced)
+                    {
+                        row_funding_vals.push(v_str.clone());
+                    }
                 }
             }
 
-            let pick_fy_val = |fy: &str| -> Option<String> {
+            let pick_fy_vals = |fy: &str| -> Option<Vec<String>> {
                 let entries = fy_col_entries.get(fy)?;
-                // Priority 1: explicit release/disbursal/actual/expenditure column
-                if let Some((_, val)) = entries.iter().find(|(ck, _)| {
-                    RELEASE_COL_PRIORITY_RE.is_match(ck) && !NON_RELEASE_COL_KEY_RE.is_match(ck)
-                }) {
-                    return Some(val.clone());
-                }
-                // Priority 2: any funding/bare FY column excluding non-release metrics (unspent/arrears/target)
-                if let Some((_, val)) = entries
+                // Priority 1: ALL explicit release/disbursal/actual/expenditure columns for this FY.
+                let release_vals: Vec<String> = entries
                     .iter()
-                    .find(|(ck, _)| !NON_RELEASE_COL_KEY_RE.is_match(ck))
-                {
-                    return Some(val.clone());
+                    .filter(|(ck, _)| {
+                        RELEASE_COL_PRIORITY_RE.is_match(ck) && !NON_RELEASE_COL_KEY_RE.is_match(ck)
+                    })
+                    .map(|(_, val)| val.clone())
+                    .collect();
+                if !release_vals.is_empty() {
+                    return Some(release_vals);
+                }
+                // Priority 2: ALL funding or bare-FY columns (excluding non-funding columns like "Complaints 2023-24").
+                let funding_vals: Vec<String> = entries
+                    .iter()
+                    .filter(|(ck, _)| is_funding_or_bare_fy_col(ck))
+                    .map(|(_, val)| val.clone())
+                    .collect();
+                if !funding_vals.is_empty() {
+                    return Some(funding_vals);
                 }
                 None
             };
 
-            if !claimed_fys.is_empty() {
-                let mut obs = Map::new();
-                let mut present_count = 0_usize;
-                let mut any_claimed_nonzero = false;
-                for fy in &claimed_fys {
-                    if let Some(val) = pick_fy_val(fy) {
-                        present_count += 1;
-                        if val.is_empty() || !is_zero_or_nil_token(&val) {
-                            any_claimed_nonzero = true;
+            if !fy_col_entries.is_empty() {
+                if !claimed_fys.is_empty() {
+                    let mut obs = Map::new();
+                    let mut present_count = 0_usize;
+                    let mut any_claimed_nonzero = false;
+                    for fy in &claimed_fys {
+                        if let Some(vals) = pick_fy_vals(fy) {
+                            present_count += 1;
+                            if vals.iter().any(|val| {
+                                let cleaned = strip_currency_and_unit_for_amount(val);
+                                cleaned.is_empty() || !is_zero_or_nil_token(&cleaned)
+                            }) {
+                                any_claimed_nonzero = true;
+                            }
+                            let val_json = if vals.len() == 1 {
+                                json!(vals[0])
+                            } else {
+                                json!(vals)
+                            };
+                            obs.insert(fy.clone(), val_json);
                         }
-                        obs.insert(fy.clone(), json!(val));
                     }
-                }
-                if present_count == claimed_fys.len() {
-                    let mut d = Map::new();
-                    d.insert("claimed_fys".into(), json!(claimed_fys));
-                    if !any_claimed_nonzero {
-                        d.insert("bound_values".into(), Value::Object(obs));
-                        return (true, "structured_fy_bound", d);
-                    }
-                    if first_struct_failure.is_none() {
-                        d.insert("observed_values".into(), Value::Object(obs));
-                        first_struct_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
-                    }
-                    continue;
-                }
-                if any_claimed_nonzero {
-                    if first_struct_failure.is_none() {
+                    if present_count == claimed_fys.len() {
                         let mut d = Map::new();
                         d.insert("claimed_fys".into(), json!(claimed_fys));
-                        d.insert("observed_values".into(), Value::Object(obs));
-                        first_struct_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                        if !any_claimed_nonzero {
+                            d.insert("bound_values".into(), Value::Object(obs));
+                            return (true, "structured_fy_bound", d);
+                        }
+                        if first_struct_failure.is_none() {
+                            d.insert("observed_values".into(), Value::Object(obs));
+                            first_struct_failure =
+                                Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                        }
+                        continue;
+                    }
+                    if any_claimed_nonzero {
+                        if first_struct_failure.is_none() {
+                            let mut d = Map::new();
+                            d.insert("claimed_fys".into(), json!(claimed_fys));
+                            d.insert("observed_values".into(), Value::Object(obs));
+                            first_struct_failure =
+                                Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                        }
+                        continue;
                     }
                     continue;
                 }
-            }
 
-            let row_raw = flatten_record_text(row, 0);
-            let row_fys = extract_fy_labels(&row_raw);
-            if claimed_fys.is_empty() || claimed_fys.iter().all(|fy| row_fys.contains(fy)) {
-                if has_nonzero_release_col {
-                    if first_struct_failure.is_none() {
-                        let mut d = Map::new();
-                        d.insert("claimed_fys".into(), json!(claimed_fys));
-                        d.insert("entity".into(), json!(state_or_ut));
-                        first_struct_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                // Count DISTINCT FYs where ALL release/funding columns are zero (never double-counting 2 columns of 1 FY).
+                let mut distinct_zero_fys: HashSet<String> = HashSet::new();
+                for fy in fy_col_entries.keys() {
+                    if let Some(vals) = pick_fy_vals(fy) {
+                        let all_zero = vals.iter().all(|val| {
+                            let cleaned = strip_currency_and_unit_for_amount(val);
+                            !cleaned.is_empty() && is_zero_or_nil_token(&cleaned)
+                        });
+                        if all_zero {
+                            distinct_zero_fys.insert(fy.clone());
+                        }
                     }
-                    continue;
                 }
-                if all_zero_count >= min_zero_years {
+                if distinct_zero_fys.len() >= min_zero_years {
                     let mut d = Map::new();
                     d.insert("claimed_fys".into(), json!(claimed_fys));
-                    d.insert("zero_cells".into(), json!(all_zero_count));
+                    d.insert("zero_cells".into(), json!(distinct_zero_fys.len()));
                     return (true, "structured_row_zero_bound", d);
                 }
+                continue;
             }
+
+            let effective_vals = if !row_release_vals.is_empty() {
+                &row_release_vals
+            } else {
+                &row_funding_vals
+            };
+            if effective_vals.is_empty() {
+                continue;
+            }
+            let all_zero = effective_vals.iter().all(|val| {
+                let cleaned = strip_currency_and_unit_for_amount(val);
+                !cleaned.is_empty() && is_zero_or_nil_token(&cleaned)
+            });
+            let row_raw = flatten_record_text(row, 0);
+            let row_fys = extract_fy_labels(&row_raw);
+            if !all_zero {
+                for fy in &row_fys {
+                    long_format_nonzero_fys.insert(fy.clone());
+                }
+                if (claimed_fys.is_empty() || row_fys.iter().any(|fy| claimed_fys.contains(fy)))
+                    && first_struct_failure.is_none()
+                {
+                    let mut d = Map::new();
+                    d.insert("claimed_fys".into(), json!(claimed_fys));
+                    d.insert("entity".into(), json!(state_or_ut));
+                    first_struct_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                }
+                continue;
+            }
+            if row_fys.is_empty() {
+                if claimed_fys.is_empty() && min_zero_years <= 1 {
+                    let mut d = Map::new();
+                    d.insert("claimed_fys".into(), json!(claimed_fys));
+                    d.insert("zero_cells".into(), json!(1));
+                    return (true, "structured_row_zero_bound", d);
+                }
+            } else {
+                for fy in row_fys {
+                    long_format_zero_fys.insert(fy);
+                }
+            }
+        }
+
+        let clean_long_zero_fys: HashSet<&String> = long_format_zero_fys
+            .iter()
+            .filter(|fy| !long_format_nonzero_fys.contains(*fy))
+            .collect();
+        if !claimed_fys.is_empty() {
+            if claimed_fys
+                .iter()
+                .all(|fy| clean_long_zero_fys.contains(fy))
+            {
+                let mut d = Map::new();
+                d.insert("claimed_fys".into(), json!(claimed_fys));
+                d.insert("zero_cells".into(), json!(claimed_fys.len()));
+                return (true, "structured_row_zero_bound", d);
+            }
+        } else if clean_long_zero_fys.len() >= min_zero_years {
+            let mut d = Map::new();
+            d.insert("claimed_fys".into(), json!(claimed_fys));
+            d.insert("zero_cells".into(), json!(clean_long_zero_fys.len()));
+            return (true, "structured_row_zero_bound", d);
         }
 
         if let Some((reason, detail)) = first_struct_failure {
@@ -1690,40 +1876,46 @@ fn verify_numeric_funding_binding(
 
                 if columns_align {
                     let aligned_cells = &cells[..header_fys.len()];
-                    let col_map: HashMap<&str, &str> = header_fys
-                        .iter()
-                        .map(String::as_str)
-                        .zip(aligned_cells.iter().map(String::as_str))
-                        .collect();
-                    if !claimed_fys.is_empty()
-                        && claimed_fys
+                    let mut col_map: HashMap<&str, Vec<&str>> = HashMap::new();
+                    for (fy, cell) in header_fys.iter().zip(aligned_cells.iter()) {
+                        col_map.entry(fy.as_str()).or_default().push(cell.as_str());
+                    }
+                    if !claimed_fys.is_empty() {
+                        if claimed_fys
                             .iter()
                             .all(|fy| col_map.contains_key(fy.as_str()))
-                    {
-                        let all_zero = claimed_fys.iter().all(|fy| {
-                            col_map
-                                .get(fy.as_str())
-                                .is_some_and(|v| is_zero_or_nil_token(v))
-                        });
-                        let mut bmap = Map::new();
-                        for fy in &claimed_fys {
-                            bmap.insert(
-                                fy.clone(),
-                                col_map
-                                    .get(fy.as_str())
-                                    .map(|v| json!(v))
-                                    .unwrap_or(Value::Null),
-                            );
-                        }
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        if all_zero {
-                            d.insert("bound_values".into(), Value::Object(bmap));
-                            return (true, "table_fy_row_bound", d);
-                        }
-                        if first_pdf_failure.is_none() {
-                            d.insert("observed_values".into(), Value::Object(bmap));
-                            first_pdf_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                        {
+                            let all_zero = claimed_fys.iter().all(|fy| {
+                                col_map.get(fy.as_str()).is_some_and(|vals| {
+                                    !vals.is_empty() && vals.iter().all(|v| is_zero_or_nil_token(v))
+                                })
+                            });
+                            let mut bmap = Map::new();
+                            for fy in &claimed_fys {
+                                let v_json = match col_map.get(fy.as_str()) {
+                                    Some(vals) if vals.len() == 1 => json!(vals[0]),
+                                    Some(vals) => json!(vals),
+                                    None => Value::Null,
+                                };
+                                bmap.insert(fy.clone(), v_json);
+                            }
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            if all_zero {
+                                d.insert("bound_values".into(), Value::Object(bmap));
+                                return (true, "table_fy_row_bound", d);
+                            }
+                            if first_pdf_failure.is_none() {
+                                d.insert("observed_values".into(), Value::Object(bmap));
+                                first_pdf_failure =
+                                    Some(("numeric_funding_nonzero_in_claimed_fy", d));
+                            }
+                        } else if first_pdf_failure.is_none() {
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            d.insert("claimed_fys".into(), json!(claimed_fys));
+                            d.insert("header_fys".into(), json!(header_fys));
+                            first_pdf_failure = Some(("numeric_funding_fy_header_missing", d));
                         }
                         continue;
                     }
@@ -1744,10 +1936,14 @@ fn verify_numeric_funding_binding(
                     continue;
                 }
 
-                // Multi-column per-FY table (e.g. Allocated + Released per FY) where cells.len() != header_fys.len():
-                // do not blindly misalign &cells[..header_fys.len()]; fall back only if all cells on row are zero.
+                // Multi-column per-FY table (e.g. Allocated + Released per FY) where cells.len() > header_fys.len():
+                // do not blindly misalign &cells[..header_fys.len()]; fall back only if all cells on row are zero
+                // and every claimed FY appears in the table header.
                 if !header_fys.is_empty() && cells.len() > header_fys.len() {
-                    let all_cells_zero = !cells.is_empty()
+                    let header_covers_claimed = claimed_fys.is_empty()
+                        || claimed_fys.iter().all(|fy| header_fys.contains(fy));
+                    let all_cells_zero = header_covers_claimed
+                        && !cells.is_empty()
                         && cells.iter().all(|c| is_zero_or_nil_token(c))
                         && cells.len() >= min_zero_years;
                     if all_cells_zero {
@@ -1765,8 +1961,30 @@ fn verify_numeric_funding_binding(
                     continue;
                 }
 
+                // Truncated PDF row (fewer numeric cells than FY headers): treat as ambiguous
+                // unless every cell on the row is zero and no specific FYs were claimed.
+                if !header_fys.is_empty() && !cells.is_empty() && cells.len() < header_fys.len() {
+                    let all_cells_zero = claimed_fys.is_empty()
+                        && cells.iter().all(|c| is_zero_or_nil_token(c))
+                        && cells.len() >= min_zero_years;
+                    if all_cells_zero {
+                        let mut d = Map::new();
+                        d.insert("entity".into(), json!(state_or_ut));
+                        d.insert("zero_cells".into(), json!(cells.len()));
+                        return (true, "entity_line_zero_bound", d);
+                    }
+                    if first_pdf_failure.is_none() {
+                        let mut d = Map::new();
+                        d.insert("entity".into(), json!(state_or_ut));
+                        d.insert("row_values".into(), json!(cells));
+                        d.insert("header_fys".into(), json!(header_fys));
+                        first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
+                    }
+                    continue;
+                }
+
                 let zero_cells_line = cells.iter().filter(|c| is_zero_or_nil_token(c)).count();
-                if zero_cells_line >= min_zero_years {
+                if claimed_fys.is_empty() && zero_cells_line >= min_zero_years {
                     let mut d = Map::new();
                     d.insert("entity".into(), json!(state_or_ut));
                     d.insert("zero_cells".into(), json!(zero_cells_line));
@@ -1825,10 +2043,9 @@ fn split_primary_and_secondary(records: &[Record]) -> (Vec<Record>, Vec<Record>,
     let mut sec_sha: Option<String> = None;
 
     for rec in records {
-        let doc_tag = val_to_str(rec.get("document")).trim().to_lowercase();
-        if doc_tag == "secondary" {
+        if record_is_secondary(rec) {
             if sec_sha.is_none() {
-                let s = val_to_str(first_non_blank_val(
+                let s = val_to_str(first_non_blank_value(
                     rec,
                     &["secondary_sha256", "observed_sha256", "sha256"],
                 ))
@@ -2171,43 +2388,25 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         })
     };
 
-    // Fail closed on digest verification failure or SHA-256 mismatch
-    if ctx.get("digest_verified") == Some(&Value::Bool(false))
-        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
-    {
-        return uneval(
-            meta,
-            "digest_verification_failed",
-            format!(
-                "P8 unevaluable ({}): artifact SHA-256 verification failed.",
-                if case_key.is_empty() {
-                    "unknown"
-                } else {
-                    &case_key
-                }
-            ),
-        );
+    // Fail closed on digest verification failure or SHA-256 mismatch (AW-012 shared gate).
+    if let Some(reason) = digest_gate_failure_reason(records, ctx) {
+        let ck = if case_key.is_empty() {
+            "unknown"
+        } else {
+            &case_key
+        };
+        let msg = match reason {
+            "primary_sha256_mismatch" => {
+                format!("P8 unevaluable ({ck}): primary document SHA-256 mismatch.")
+            }
+            "secondary_sha256_mismatch" => {
+                format!("P8 unevaluable ({ck}): secondary document SHA-256 mismatch.")
+            }
+            _ => format!("P8 unevaluable ({ck}): artifact SHA-256 verification failed."),
+        };
+        return uneval(meta, reason, msg);
     }
-
     let expected_sha_early = val_to_str(ctx.get("expected_sha256")).trim().to_lowercase();
-    let observed_sha_early = val_to_str(ctx.get("observed_sha256")).trim().to_lowercase();
-    if !expected_sha_early.is_empty()
-        && !observed_sha_early.is_empty()
-        && expected_sha_early != observed_sha_early
-    {
-        return uneval(
-            meta,
-            "primary_sha256_mismatch",
-            format!(
-                "P8 unevaluable ({}): primary document SHA-256 mismatch.",
-                if case_key.is_empty() {
-                    "unknown"
-                } else {
-                    &case_key
-                }
-            ),
-        );
-    }
 
     if records.is_empty() || spec_opt.is_none() || case_key.is_empty() {
         return uneval(
@@ -2272,61 +2471,24 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             ),
         );
     }
+    if promise_tokens.len() > MAX_EVIDENCE_TOKENS
+        || walkback_tokens.len() > MAX_EVIDENCE_TOKENS
+        || promise_tokens
+            .iter()
+            .chain(walkback_tokens.iter())
+            .any(|t| t.chars().count() > MAX_EVIDENCE_TOKEN_CHARS)
+    {
+        return uneval(
+            meta,
+            "excessive_evidence_tokens",
+            format!(
+                "P8 unevaluable ({case_key}): evidence tokens exceed maximum count ({MAX_EVIDENCE_TOKENS}) or per-token length ({MAX_EVIDENCE_TOKEN_CHARS} chars)."
+            ),
+        );
+    }
 
     let (mut primary_records, mut secondary_records, sec_sha_from_recs) =
         split_primary_and_secondary(records);
-
-    // Record-level primary SHA-256 verification
-    if !expected_sha_early.is_empty() {
-        for rec in &primary_records {
-            for k in ["observed_sha256", "sha256"] {
-                let rec_sha = val_to_str(rec.get(k)).trim().to_lowercase();
-                if !rec_sha.is_empty() && rec_sha != expected_sha_early {
-                    return uneval(
-                        meta,
-                        "primary_sha256_mismatch",
-                        format!("P8 unevaluable ({case_key}): primary document SHA-256 mismatch."),
-                    );
-                }
-            }
-        }
-    }
-
-    // Context-level & record-level secondary SHA-256 verification
-    let expected_sec_sha_early = val_to_str(ctx.get("secondary_expected_sha256"))
-        .trim()
-        .to_lowercase();
-    if !expected_sec_sha_early.is_empty() {
-        let mut observed_sec_candidates: Vec<String> = Vec::new();
-        for k in [
-            "secondary_observed_sha256",
-            "observed_secondary_sha256",
-            "secondary_sha256",
-        ] {
-            let v = val_to_str(ctx.get(k)).trim().to_lowercase();
-            if !v.is_empty() {
-                observed_sec_candidates.push(v);
-            }
-        }
-        for rec in &secondary_records {
-            for k in ["secondary_sha256", "observed_sha256", "sha256"] {
-                let v = val_to_str(rec.get(k)).trim().to_lowercase();
-                if !v.is_empty() {
-                    observed_sec_candidates.push(v);
-                }
-            }
-        }
-        if observed_sec_candidates
-            .iter()
-            .any(|obs| obs != &expected_sec_sha_early)
-        {
-            return uneval(
-                meta,
-                "secondary_sha256_mismatch",
-                format!("P8 unevaluable ({case_key}): secondary document SHA-256 mismatch."),
-            );
-        }
-    }
 
     let selector: &Map<String, Value> = match spec.get("record_selector") {
         None | Some(Value::Null) => &empty_map,
@@ -2421,13 +2583,40 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
-    let retrieval_url = safe_https_url(first_non_blank_val(ctx, &["retrieval_url", "dataset_url"]));
-    let secondary_url = safe_https_url(first_non_blank_val(
+    let raw_retrieval_url = val_to_str(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ))
+    .trim()
+    .to_string();
+    let raw_secondary_url = val_to_str(first_non_blank_value(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ))
+    .trim()
+    .to_string();
+    let retrieval_url = safe_https_url(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ));
+    let secondary_url = safe_https_url(first_non_blank_value(
         ctx,
         &["secondary_url", "secondary_dataset_url"],
     ));
-    let has_secondary = !secondary_records.is_empty()
-        || (!secondary_url.is_empty() && secondary_url != retrieval_url);
+    let spec_secondary_role_configured = !val_to_str(spec.get("secondary_role")).trim().is_empty();
+    let has_secondary_config = (!raw_secondary_url.is_empty()
+        && raw_secondary_url != raw_retrieval_url)
+        || spec_secondary_role_configured;
+    let has_secondary = !secondary_records.is_empty() || has_secondary_config;
+    if has_secondary_config && secondary_records.is_empty() {
+        return uneval(
+            meta,
+            "secondary_document_unloaded",
+            format!(
+                "P8 unevaluable ({case_key}): configured secondary document failed to load (0 secondary records)."
+            ),
+        );
+    }
 
     let promise_page_hint = selector
         .get("promise_page")
@@ -2969,8 +3158,13 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     );
 
     let pick_url_and_sha = |use_sec: bool| -> (String, Option<String>) {
-        if use_sec && !secondary_url.is_empty() {
-            (secondary_url.clone(), expected_sec_sha.clone())
+        if use_sec {
+            if !secondary_url.is_empty() {
+                (secondary_url.clone(), expected_sec_sha.clone())
+            } else {
+                // Never fall back to primary (retrieval_url, expected_sha) for secondary evidence!
+                (String::new(), None)
+            }
         } else if !retrieval_url.is_empty() {
             (retrieval_url.clone(), expected_sha.clone())
         } else {
@@ -4129,5 +4323,182 @@ mod tests {
         let res = crate::registry::run_engine("P8", &records, &ctx)
             .expect("P8 via registry::run_engine must pass neutrality lint");
         assert_eq!(res.leads.len(), 1);
+    }
+
+    #[test]
+    fn stack02_p8_secondary_provenance_token_caps_iso_bounds_and_all_four_h64_bypasses() {
+        // 1. VB-I19: ISO dates in extract_dates_with_spans respect safe_date year bounds (1947-08-15..=2040-12-31).
+        assert!(
+            extract_dates_with_spans("Historical date 1200-01-01 and far future 2099-12-31")
+                .is_empty()
+        );
+        assert_eq!(extract_dates_with_spans("Valid date 2024-07-23").len(), 1);
+
+        // 2. VB-H63: secondary evidence with rejected secondary_url NEVER falls back to primary URL+SHA,
+        //    and configured http:// secondary_url with unloaded secondary_records fails closed!
+        let sha_pri = "a".repeat(64);
+        let recs_both = vec![
+            rec(json!({
+                "document": "primary",
+                "page": 1,
+                "raw_text": "Original notification promised 100% tax exemption on Sovereign Gold Bond tranches."
+            })),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Finance Bill amendment restricted Sovereign Gold Bond exemption to original subscribers."
+            })),
+        ];
+        let mut ctx_sec_bad_url = Context::new();
+        ctx_sec_bad_url.insert(
+            "retrieval_url".into(),
+            json!("https://indiabudget.gov.in/memo.pdf"),
+        );
+        ctx_sec_bad_url.insert(
+            "secondary_url".into(),
+            json!("http://indiabudget.gov.in/insecure.pdf"),
+        );
+        ctx_sec_bad_url.insert("expected_sha256".into(), json!(sha_pri));
+        ctx_sec_bad_url.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "sec-no-primary-fallback",
+                "scheme_name": "Sovereign Gold Bond",
+                "walkback_mechanism": "retroactive_tax_reversal",
+                "retroactive_impact": "retroactive_existing_holders",
+                "promise_date": "2016-05-01",
+                "walkback_date": "2026-02-01",
+                "promise_evidence_tokens": ["Sovereign Gold Bond", "tax exemption"],
+                "walkback_evidence_tokens": ["Sovereign Gold Bond", "original subscribers"]
+            }),
+        );
+        let out_sec = run_p8(&recs_both, &ctx_sec_bad_url).expect("sec no primary fallback");
+        assert_eq!(out_sec.leads.len(), 1);
+        assert_eq!(out_sec.leads[0].citations[1].source_url, None);
+        assert_eq!(out_sec.leads[0].citations[1].source_sha256, None);
+
+        // Configured secondary_url (even http://) with 0 secondary records fails closed!
+        let out_unloaded = run_p8(&recs_both[..1], &ctx_sec_bad_url).expect("unloaded secondary");
+        assert!(out_unloaded.leads.is_empty());
+        assert_eq!(out_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            out_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 3. VB-M109: > MAX_EVIDENCE_TOKENS or > 256-char token fails closed with excessive_evidence_tokens.
+        let mut ctx_too_many = ctx_sec_bad_url.clone();
+        ctx_too_many.remove("secondary_url");
+        let many_tokens: Vec<String> = (0..=MAX_EVIDENCE_TOKENS)
+            .map(|i| format!("tok{i}"))
+            .collect();
+        ctx_too_many
+            .get_mut("sovereign_lies")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("promise_evidence_tokens".into(), json!(many_tokens));
+        let out_many = run_p8(&recs_both[..1], &ctx_too_many).expect("too many tokens");
+        assert_eq!(out_many.unevaluable_count, 1);
+        assert_eq!(
+            out_many.engine_meta.get("reason"),
+            Some(&json!("excessive_evidence_tokens"))
+        );
+
+        // 4a. VB-H64(a): claimed FY absent from table headers must NOT fall through to table_row_zero_bound.
+        let spec_fy25: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Sikkim",
+            "walkback_summary": "Zero fund release recorded for Sikkim in FY 2024-25."
+        }))
+        .unwrap();
+        let segs_wrong_fy = vec![TextSegment {
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: "Note on 2024-25 status.\nState 2021-22 2022-23\nSikkim 0.00 0.00".into(),
+            norm_text: norm_search(
+                "Note on 2024-25 status.\nState 2021-22 2022-23\nSikkim 0.00 0.00",
+            ),
+        }];
+        let (ok_a, _, _) = verify_numeric_funding_binding(&spec_fy25, &[], &segs_wrong_fy);
+        assert!(
+            !ok_a,
+            "absent claimed FY 2024-25 must not certify via 2021-22 zero row"
+        );
+
+        // 4b. VB-H64(b): truncated PDF row (2 cells under 3 FY headers, with non-zero cell) is ambiguous.
+        let segs_trunc = vec![TextSegment {
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: "State 2022-23 2023-24 2024-25\nSikkim 0.00 12.50".into(),
+            norm_text: norm_search("State 2022-23 2023-24 2024-25\nSikkim 0.00 12.50"),
+        }];
+        let (ok_b, reason_b, _) = verify_numeric_funding_binding(&spec_fy25, &[], &segs_trunc);
+        assert!(
+            !ok_b,
+            "truncated PDF row must not pass entity_line_zero_bound: {reason_b}"
+        );
+
+        // 4c. VB-H64(c): multiple release cols for 1 FY require ALL to be zero; 2 zero cols of 1 FY
+        //     must NOT satisfy min_zero_years=2; "Complaints 2023-24": 0 must be rejected.
+        let spec_fy24: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Sikkim",
+            "walkback_summary": "Zero fund release recorded for Sikkim in FY 2023-24."
+        }))
+        .unwrap();
+        let rows_partial_zero = vec![rec(json!({
+            "state": "Sikkim",
+            "2023-24_central_released": 0.0,
+            "2023-24_state_released": 50.0
+        }))];
+        assert!(!verify_numeric_funding_binding(&spec_fy24, &rows_partial_zero, &[]).0);
+
+        let spec_two_yr: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Sikkim",
+            "walkback_summary": "Zero fund release recorded for Sikkim across two consecutive financial years."
+        }))
+        .unwrap();
+        let rows_one_fy_two_cols = vec![rec(json!({
+            "state": "Sikkim",
+            "2023-24_released": 0.0,
+            "2023-24_disbursed": 0.0
+        }))];
+        assert!(!verify_numeric_funding_binding(&spec_two_yr, &rows_one_fy_two_cols, &[]).0);
+
+        let rows_complaints = vec![rec(json!({
+            "state": "Sikkim",
+            "Complaints 2023-24": 0
+        }))];
+        assert!(!verify_numeric_funding_binding(&spec_fy24, &rows_complaints, &[]).0);
+
+        // 4d. VB-H64(d): metadata integers (year, serial_no) must NOT scale by 1e7; "Rs. 0" is NOT positive arrears.
+        let recs_meta_ints = vec![rec(json!({
+            "document": "secondary",
+            "serial_no": 50,
+            "year": 2024,
+            "state": "Goa"
+        }))];
+        assert!(!verify_exposure_inr_in_sources(
+            500_000_000.0,
+            &[],
+            &recs_meta_ints,
+            "INR crore"
+        ));
+        assert!(!verify_exposure_inr_in_sources(
+            20_240_000_000.0,
+            &[],
+            &recs_meta_ints,
+            "INR crore"
+        ));
+        let recs_rs_zero = vec![rec(json!({
+            "document": "secondary",
+            "state": "Goa",
+            "arrears_inr": "Rs. 0",
+            "pending_dues": "₹ 0.00 crore",
+            "Complaints 2023-24": 0
+        }))];
+        assert!(!verify_arrears_documentary_evidence(&[], &[], &recs_rs_zero).0);
     }
 }

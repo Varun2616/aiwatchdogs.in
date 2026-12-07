@@ -12,7 +12,35 @@ use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{first_non_blank_value, record_is_secondary};
 use crate::{Context, EngineError, EngineOutput, Record};
+
+fn format_threshold_pct(threshold: f64) -> String {
+    let clean = if !threshold.is_finite() || threshold.abs() < 1e-12 {
+        0.0
+    } else {
+        threshold
+    };
+    if (clean - clean.round()).abs() < 1e-9 {
+        format!("{:.0}", clean.round())
+    } else {
+        let s = format!("{clean:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
+    let default_clamped = default_cap.clamp(1, 50);
+    ctx.get("max_leads")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, 50) as usize)
+        .unwrap_or(default_clamped)
+}
 
 pub const CRORE: f64 = 1e7;
 pub const VALUES_PER_ROW: usize = 12;
@@ -266,13 +294,19 @@ fn round2(val: f64) -> f64 {
     if !scaled.is_finite() {
         return scaled;
     }
-    scaled.round() / 100.0
+    let rounded = scaled.round() / 100.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
 }
 
 fn format_commas_2dp(value: f64) -> String {
-    let neg = value < 0.0;
     let abs = value.abs();
     let formatted = format!("{abs:.2}");
+    let is_formatted_zero = formatted.bytes().all(|b| b == b'0' || b == b'.');
+    let neg = value < 0.0 && !is_formatted_zero;
     let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
     let mut rev = String::with_capacity(int_part.len() + int_part.len() / 3);
     for (idx, ch) in int_part.chars().rev().enumerate() {
@@ -435,10 +469,179 @@ impl SbeDocument {
     }
 }
 
+fn is_label_decimal_prefix(prev_tok: &str) -> bool {
+    let low = prev_tok.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "@" | "at"
+            | "rs."
+            | "rs"
+            | "₹"
+            | "inr"
+            | "no."
+            | "no"
+            | "phase"
+            | "stage"
+            | "part"
+            | "sec."
+            | "section"
+            | "clause"
+            | "para"
+            | "tier"
+            | "grade"
+            | "v."
+            | "version"
+            | "rate"
+            | "interest"
+    )
+}
+
+fn sbe_triples_consistent(vals: &[&str]) -> bool {
+    if vals.len() != VALUES_PER_ROW {
+        return false;
+    }
+    for triple in vals.as_chunks::<3>().0 {
+        let a_nil = triple[0] == NIL_TOKEN;
+        let b_nil = triple[1] == NIL_TOKEN;
+        let c_nil = triple[2] == NIL_TOKEN;
+        if a_nil && b_nil {
+            if !c_nil {
+                let Some(c) = to_number(triple[2]) else {
+                    return false;
+                };
+                if c.abs() > 0.021 {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if c_nil {
+            let a = if a_nil {
+                0.0
+            } else {
+                match to_number(triple[0]) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            };
+            let b = if b_nil {
+                0.0
+            } else {
+                match to_number(triple[1]) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            };
+            if (a + b).abs() > 0.021 {
+                return false;
+            }
+            continue;
+        }
+        let a = if a_nil {
+            0.0
+        } else {
+            match to_number(triple[0]) {
+                Some(v) => v,
+                None => return false,
+            }
+        };
+        let b = if b_nil {
+            0.0
+        } else {
+            match to_number(triple[1]) {
+                Some(v) => v,
+                None => return false,
+            }
+        };
+        let Some(c) = to_number(triple[2]) else {
+            return false;
+        };
+        if !((a + b) - c).is_finite() || ((a + b) - c).abs() > 0.021 {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_contiguous_row_values(tokens: &[&str]) -> bool {
+    let mut streak = 0usize;
+    for &tok in tokens {
+        if is_value(tok) {
+            streak += 1;
+            if streak >= VALUES_PER_ROW {
+                return true;
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    false
+}
+
+fn is_summary_or_footnote_token(tok: &str, rest: &[&str]) -> bool {
+    if tok.is_empty() {
+        return true;
+    }
+    let low = tok.to_ascii_lowercase();
+    if GRAND_TOTAL_RE.is_match(tok)
+        || low == "sub-total"
+        || low.starts_with("sub-total")
+        || low == "subtotal"
+        || low.starts_with("subtotal")
+        || low.starts_with("total-")
+        || low.starts_with("total:")
+        || low.starts_with("total/")
+        || low.starts_with("net-")
+        || low.starts_with("gross-")
+        || low.starts_with("grand-")
+        || low == "note"
+        || low == "notes"
+        || low.starts_with("note:")
+        || low.starts_with("notes:")
+        || low.starts_with("note-")
+        || low.starts_with("footnote")
+    {
+        return true;
+    }
+    if matches!(low.as_str(), "total" | "net" | "gross" | "grand")
+        && (rest.is_empty() || is_value(rest[0]) || rest[0].eq_ignore_ascii_case("total"))
+    {
+        return true;
+    }
+    if tok.starts_with(['(', '[', '*', '#', '\u{2020}', '\u{2021}'])
+        || !tok.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_hierarchical_next_subnumber(label: &[String], candidate: &str) -> bool {
+    let Some(first) = label.first().map(String::as_str) else {
+        return false;
+    };
+    let cur_major: Option<u32> = if let Some(caps) = TOP_NUMBER_RE.captures(first) {
+        caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok())
+    } else if SUB_NUMBER_RE.is_match(first) {
+        first.split('.').next().and_then(|s| s.parse::<u32>().ok())
+    } else {
+        None
+    };
+    let cand_major = candidate
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok());
+    match (cur_major, cand_major) {
+        (Some(cur), Some(cand)) => cand == cur || cand == cur.saturating_add(1),
+        _ => false,
+    }
+}
+
 /// Split one extracted text line into `(label_tokens, Some(12 value_tokens) | None)` segments.
 ///
 /// Caps completed runs at `VALUES_PER_ROW = 12` so an adjacent dotted SBE sub-line number
-/// (e.g. `12.03`) starting a second row on the same line never shifts columns left (CRIT-04).
+/// (e.g. `12.03`) starting a second row on the same line never shifts columns left (CRIT-04),
+/// while excluding label-embedded decimals before the trailing 12-value block (`VB-H65`).
 pub fn split_segments(line: &str) -> Vec<(Vec<String>, Option<Vec<String>>)> {
     let mut segments: Vec<(Vec<String>, Option<Vec<String>>)> = Vec::new();
     let mut label: Vec<String> = Vec::new();
@@ -448,35 +651,67 @@ pub fn split_segments(line: &str) -> Vec<(Vec<String>, Option<Vec<String>>)> {
 
     for (i, &token) in tokens.iter().enumerate() {
         if is_value(token) {
+            // Exclude a label-embedded decimal immediately preceding a full 12-value block
+            // (e.g. "1.01 Loan @ 7.50 1.00 ... 1.00 ...") so it never enters `run`.
+            if run.is_empty()
+                && token != NIL_TOKEN
+                && label
+                    .last()
+                    .is_some_and(|prev| is_label_decimal_prefix(prev))
+                && i + VALUES_PER_ROW < n
+                && tokens[i + 1..i + 1 + VALUES_PER_ROW]
+                    .iter()
+                    .all(|t| is_value(t))
+            {
+                label.push(token.to_string());
+                continue;
+            }
+
             if run.len() >= VALUES_PER_ROW
                 && SUB_NUMBER_RE.is_match(token)
                 && !token.ends_with(".00")
             {
-                let next_tok = tokens.get(i + 1).copied().unwrap_or("");
-                let next_low = next_tok.to_ascii_lowercase();
-                let next_is_summary = !next_tok.is_empty()
-                    && (GRAND_TOTAL_RE.is_match(next_tok)
-                        || (matches!(next_low.as_str(), "total" | "net" | "gross" | "grand")
-                            && (i + 2 >= n
-                                || is_value(tokens[i + 2])
-                                || tokens[i + 2].eq_ignore_ascii_case("total"))));
-                let next_is_label = !next_tok.is_empty()
-                    && !is_value(next_tok)
-                    && !TOP_NUMBER_RE.is_match(next_tok)
-                    && !next_is_summary;
-                let next_is_full_row = i + VALUES_PER_ROW < n
-                    && tokens[i + 1..i + 1 + VALUES_PER_ROW]
-                        .iter()
-                        .all(|t| is_value(t));
+                // If taking `token` as the 12th value restores SBE Revenue+Capital==Total
+                // consistency while splitting before `token` breaks it, `token` is the 12th
+                // financial figure (after a label-embedded decimal), NOT a new sub-line number.
+                let curr_12: Vec<&str> = run[run.len() - VALUES_PER_ROW..]
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut shifted_12: Vec<&str> = run[run.len() - VALUES_PER_ROW + 1..]
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                shifted_12.push(token);
+                let token_completes_valid_row =
+                    !sbe_triples_consistent(&curr_12) && sbe_triples_consistent(&shifted_12);
 
-                if next_is_label || next_is_full_row {
-                    let split_at = run.len() - VALUES_PER_ROW;
-                    let mut seg_label = std::mem::take(&mut label);
-                    seg_label.extend(run.drain(..split_at));
-                    let seg_vals = std::mem::take(&mut run);
-                    segments.push((seg_label, Some(seg_vals)));
-                    label.push(token.to_string());
-                    continue;
+                if !token_completes_valid_row {
+                    let next_tok = tokens.get(i + 1).copied().unwrap_or("");
+                    let rest = if i + 2 <= n { &tokens[i + 2..] } else { &[] };
+                    let next_is_summary = is_summary_or_footnote_token(next_tok, rest);
+                    let next_is_full_row = i + VALUES_PER_ROW < n
+                        && tokens[i + 1..i + 1 + VALUES_PER_ROW]
+                            .iter()
+                            .all(|t| is_value(t));
+                    let next_starts_valid_item = !next_tok.is_empty()
+                        && !is_value(next_tok)
+                        && !TOP_NUMBER_RE.is_match(next_tok)
+                        && !next_is_summary
+                        && next_tok.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && (has_contiguous_row_values(&tokens[i + 1..])
+                            || (run.len() == VALUES_PER_ROW
+                                && is_hierarchical_next_subnumber(&label, token)));
+
+                    if next_starts_valid_item || next_is_full_row {
+                        let split_at = run.len() - VALUES_PER_ROW;
+                        let mut seg_label = std::mem::take(&mut label);
+                        seg_label.extend(run.drain(..split_at));
+                        let seg_vals = std::mem::take(&mut run);
+                        segments.push((seg_label, Some(seg_vals)));
+                        label.push(token.to_string());
+                        continue;
+                    }
                 }
             }
             run.push(token.to_string());
@@ -938,12 +1173,11 @@ fn pages_by_document(records: &[Record]) -> (BTreeMap<i64, String>, BTreeMap<i64
         let Some(pg) = page else {
             continue;
         };
-        let raw_text = rec
-            .get("raw_text")
+        let raw_text = first_non_blank_value(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if rec.get("document").and_then(Value::as_str) == Some("secondary") {
+        if record_is_secondary(rec) {
             secondary.insert(pg, raw_text);
         } else {
             primary.insert(pg, raw_text);
@@ -963,7 +1197,7 @@ fn safe_url(raw: Option<&Value>) -> String {
 fn parse_threshold(raw: Option<&Value>, default: f64) -> f64 {
     match raw {
         Some(Value::Number(n)) => match n.as_f64() {
-            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(v) if v.is_finite() && v > 0.0 => v,
             _ => default,
         },
         _ => default,
@@ -1187,6 +1421,7 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
         };
         if !comp_be.is_finite()
             || !comp_re.is_finite()
+            || comp_re < 0.0
             || !comp_carried
             || comp_re > NIL_ACTUAL_MAX_REVISED_SHARE * comp_be
         {
@@ -1227,22 +1462,26 @@ fn make_citations(
     role: &str,
     budget: &str,
 ) -> Vec<Citation> {
+    let cit_source_url = (!url.is_empty()).then(|| url.to_string());
+    let cit_source_sha = cit_source_url
+        .as_ref()
+        .and_then(|_| (!sha.is_empty()).then(|| sha.to_string()));
     rows.iter()
         .map(|row| {
             let mut extra = Map::new();
             extra.insert(
                 "printed_line".into(),
-                Value::String(row.printed.join(" | ")),
+                Value::String(neutral_text(&row.printed.join(" | "))),
             );
             extra.insert(
                 "document".into(),
-                Value::String(format!(
+                Value::String(neutral_text(&format!(
                     "Notes on Demands for Grants, Union Budget {budget}"
-                )),
+                ))),
             );
             Citation {
-                source_url: (!url.is_empty()).then(|| url.to_string()),
-                source_sha256: (!sha.is_empty()).then(|| sha.to_string()),
+                source_url: cit_source_url.clone(),
+                source_sha256: cit_source_sha.clone(),
                 role: Some(role.to_string()),
                 page: u32::try_from(row.page).ok(),
                 extra,
@@ -1297,28 +1536,43 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         DEFAULT_UNSPENT_CRORE,
     );
 
-    let estimates_url = safe_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")));
-    let estimates_sha = ctx
-        .get("expected_sha256")
+    let estimates_url = safe_url(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ));
+    let estimates_sha = first_non_blank_value(ctx, &["expected_sha256", "observed_sha256"])
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string();
-    let actuals_url = safe_url(
-        ctx.get("secondary_url")
-            .or_else(|| ctx.get("secondary_dataset_url")),
+        .trim()
+        .to_ascii_lowercase();
+    let actuals_url = safe_url(first_non_blank_value(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ));
+    let actuals_sha = first_non_blank_value(
+        ctx,
+        &[
+            "secondary_expected_sha256",
+            "secondary_sha256",
+            "secondary_observed_sha256",
+            "observed_secondary_sha256",
+        ],
+    )
+    .and_then(Value::as_str)
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+    let jurisdiction = neutral_text(
+        ctx.get("jurisdiction")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Union of India"),
     );
-    let actuals_sha = ctx
-        .get("secondary_expected_sha256")
-        .or_else(|| ctx.get("secondary_sha256"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let jurisdiction = ctx
-        .get("jurisdiction")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Union of India")
-        .to_string();
+    let threshold_pct_str = format_threshold_pct(threshold_pct);
+    let lead_source_url = (!estimates_url.is_empty()).then(|| estimates_url.clone());
+    let lead_artifact_sha = lead_source_url
+        .as_ref()
+        .and_then(|_| (!estimates_sha.is_empty()).then(|| estimates_sha.clone()));
 
     let skip_all = |reason: &str| -> EngineOutput {
         let uneval = all_line_specs.len().max(1);
@@ -1633,7 +1887,9 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 || (est_rows.len() == 1
                     && act_rows.len() > 1
                     && act_rows.iter().any(|r| r.values[COL_ACTUAL].is_none())))
-                && (!both_printed || revised > NIL_ACTUAL_MAX_REVISED_SHARE * budget_estimate);
+                && (!both_printed
+                    || revised < 0.0
+                    || revised > NIL_ACTUAL_MAX_REVISED_SHARE * budget_estimate);
             if !nil_actual_components.is_empty() || aggregate_nil_unevaluable {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
@@ -1672,6 +1928,18 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 reading_obj.insert(
                     "reason".into(),
                     Value::String("the printed actual is negative (net of recoveries)".into()),
+                );
+                readings.push(Value::Object(reading_obj));
+                continue;
+            }
+            if revised < 0.0 {
+                unevaluable += 1;
+                reading_obj.insert("status".into(), Value::String("unevaluable".into()));
+                reading_obj.insert(
+                    "reason".into(),
+                    Value::String(
+                        "the printed revised estimate is negative (net of recoveries)".into(),
+                    ),
                 );
                 readings.push(Value::Object(reading_obj));
                 continue;
@@ -1791,13 +2059,13 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 fiscal_year: format!("FY{year}"),
                 monetary_exposure_inr: unspent * CRORE,
                 severity: severity_for(pct, unspent),
-                rule_triggered: format!("UB1-ACTUAL-BELOW-BE>={threshold_pct:.0}%"),
+                rule_triggered: format!("UB1-ACTUAL-BELOW-BE>={threshold_pct_str}%"),
                 anomaly_metrics: metrics,
                 citations: cites,
                 benign_explanations: BENIGN_ACTUAL.iter().map(|s| (*s).to_string()).collect(),
                 suggested_authority: ministry.clone(),
-                source_url: (!estimates_url.is_empty()).then(|| estimates_url.clone()),
-                artifact_sha256: (!estimates_sha.is_empty()).then(|| estimates_sha.clone()),
+                source_url: lead_source_url.clone(),
+                artifact_sha256: lead_artifact_sha.clone(),
                 source_locator: (!locator.is_empty()).then_some(locator),
                 amount_type: Some("budget_and_treasury_expenditure".into()),
                 ..Default::default()
@@ -1913,13 +2181,13 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             fiscal_year: format!("FY{year}"),
             monetary_exposure_inr: cut * CRORE,
             severity: severity_for(pct, cut),
-            rule_triggered: format!("UB1-RE-BELOW-BE>={threshold_pct:.0}%"),
+            rule_triggered: format!("UB1-RE-BELOW-BE>={threshold_pct_str}%"),
             anomaly_metrics: metrics,
             citations: cites,
             benign_explanations: BENIGN_REVISED.iter().map(|s| (*s).to_string()).collect(),
             suggested_authority: ministry.clone(),
-            source_url: (!estimates_url.is_empty()).then(|| estimates_url.clone()),
-            artifact_sha256: (!estimates_sha.is_empty()).then(|| estimates_sha.clone()),
+            source_url: lead_source_url.clone(),
+            artifact_sha256: lead_artifact_sha.clone(),
             source_locator: (!locator.is_empty()).then_some(locator),
             amount_type: Some("budget_and_treasury_expenditure".into()),
             ..Default::default()
@@ -1946,16 +2214,26 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .then_with(|| a.title.cmp(&b.title))
     });
 
+    let total_detected = leads.len();
+    let max_leads = resolve_max_leads(ctx, 50);
+    if leads.len() > max_leads {
+        leads.truncate(max_leads);
+    }
+    let omitted = total_detected.saturating_sub(leads.len());
+
     let read_count = readings
         .iter()
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("read"))
         .count();
-    let summary = format!(
-        "UB1 read {read_count} of {} budget lines for {year} ({where_str}): {} below the budget estimate by at least {threshold_pct:.0}%, {cleared} within it, {unevaluable} unevaluable.",
+    let mut summary = format!(
+        "UB1 read {read_count} of {} budget lines for {year} ({where_str}): {total_detected} below the budget estimate by at least {threshold_pct_str}%, {cleared} within it, {unevaluable} unevaluable.",
         all_line_specs.len(),
-        leads.len()
     );
+    if omitted > 0 {
+        summary.push_str(&format!(" The configured limit omitted {omitted} signals."));
+    }
     let mut meta = Map::new();
+    meta.insert("omitted_leads".into(), json!(omitted));
     meta.insert("unevaluable_count".into(), json!(unevaluable));
     meta.insert(
         "amount_type".into(),
@@ -1969,7 +2247,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         cleared_count: cleared,
         unevaluable_count: unevaluable,
         monetary_audited_inr: audited_crore * CRORE,
-        omitted_leads: 0,
+        omitted_leads: omitted,
         amount_type: "budget_and_treasury_expenditure".into(),
         engine_meta: meta,
     })
@@ -2788,5 +3066,176 @@ mod tests {
                 .unwrap_or("")
         )
         .is_empty());
+    }
+
+    #[test]
+    fn vb_hardening_ub1_split_segments_label_decimals_secondary_case_neg_re_max_leads_and_shas() {
+        // VB-H65: Label-embedded decimal followed by 12 columns ending in a SUB_NUMBER_RE value
+        // + hyphenated Total-* / Sub-Total / footnote marker must NOT shift columns left!
+        for trailing in [
+            "Total-Schemes 1.00 ... 1.00 2.00 ... 2.00 3.00 ... 3.00 12.03 ... 12.03",
+            "Sub-Total 1.00 ... 1.00 2.00 ... 2.00 3.00 ... 3.00 12.03 ... 12.03",
+            "*",
+            "Note: provisional",
+            "Remarks",
+        ] {
+            let line = format!(
+                "1.01 Loan @ 7.50 1.00 ... 1.00 2.00 ... 2.00 3.00 ... 3.00 12.03 ... 12.03 {trailing}"
+            );
+            let segs = split_segments(&line);
+            assert!(!segs.is_empty(), "must parse row for trailing={trailing:?}");
+            assert_eq!(segs[0].0, vec!["1.01", "Loan", "@", "7.50"]);
+            let vals = segs[0].1.as_ref().expect("12 values");
+            assert_eq!(vals.len(), 12);
+            assert_eq!(
+                vals[0], "1.00",
+                "trailing={trailing:?} shifted vals={vals:?}"
+            );
+            assert_eq!(
+                vals[11], "12.03",
+                "trailing={trailing:?} shifted vals={vals:?}"
+            );
+        }
+        // Even without "@" prefix, triple consistency prevents column shift on label-embedded decimal
+        let line_no_at =
+            "1.01 Bond 7.50 1.00 ... 1.00 2.00 ... 2.00 3.00 ... 3.00 12.03 ... 12.03 Provisional";
+        let segs_no_at = split_segments(line_no_at);
+        assert_eq!(segs_no_at[0].0, vec!["1.01", "Bond", "7.50"]);
+        assert_eq!(segs_no_at[0].1.as_ref().expect("vals")[0], "1.00");
+        assert_eq!(segs_no_at[0].1.as_ref().expect("vals")[11], "12.03");
+
+        // VB-L73: negative zero formatting & > 0.0 thresholds
+        assert_eq!(format_commas_2dp(-0.001), "0.00");
+        assert_eq!(format_commas_2dp(-0.0), "0.00");
+        assert_eq!(
+            parse_threshold(Some(&json!(0.0)), DEFAULT_UNSPENT_PCT),
+            DEFAULT_UNSPENT_PCT
+        );
+        assert_eq!(
+            parse_threshold(Some(&json!(12.5)), DEFAULT_UNSPENT_PCT),
+            12.5
+        );
+        assert_eq!(format_threshold_pct(12.5), "12.5");
+
+        // VB-M101, VB-M111, VB-H62, VB-H63, VB-I19:
+        // Case-insensitive/trimmed " Secondary ", negative RE rejected in Actuals stage,
+        // nil-actual with negative RE rejected, max_leads honored with omitted_leads,
+        // null fallback on URLs/SHAs, observed_sha256 fallback, and SHA omitted when URL absent.
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Good Shortfall A 10.00 ... 10.00 100.00 ... 100.00 80.00 ... 80.00 100.00 ... 100.00",
+            "2. Good Shortfall B 10.00 ... 10.00 200.00 ... 200.00 150.00 ... 150.00 200.00 ... 200.00",
+            "3. Neg RE With Actual 10.00 ... 10.00 100.00 ... 100.00 -5.00 ... -5.00 100.00 ... 100.00",
+            "4. Neg RE Nil Actual 10.00 ... 10.00 100.00 ... 100.00 -5.00 ... -5.00 100.00 ... 100.00",
+            "Grand Total 40.00 ... 40.00 500.00 ... 500.00 220.00 ... 220.00 500.00 ... 500.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Good Shortfall A 50.00 ... 50.00 100.00 ... 100.00 100.00 ... 100.00 100.00 ... 100.00",
+            "2. Good Shortfall B 100.00 ... 100.00 200.00 ... 200.00 200.00 ... 200.00 200.00 ... 200.00",
+            "3. Neg RE With Actual 50.00 ... 50.00 100.00 ... 100.00 100.00 ... 100.00 100.00 ... 100.00",
+            "4. Neg RE Nil Actual ... ... ... 100.00 ... 100.00 100.00 ... 100.00 100.00 ... 100.00",
+            "Grand Total 200.00 ... 200.00 500.00 ... 500.00 500.00 ... 500.00 500.00 ... 500.00",
+        ]
+        .join("\n");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": " Secondary "}))
+                .expect("r2");
+        let est_sha = "A".repeat(64);
+        let sec_sha = "B".repeat(64);
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": null,
+            "dataset_url": "https://www.indiabudget.gov.in/est.pdf",
+            "expected_sha256": null,
+            "observed_sha256": format!("  {est_sha}  "),
+            "secondary_url": null,
+            "secondary_dataset_url": "https://www.indiabudget.gov.in/act.pdf",
+            "secondary_expected_sha256": null,
+            "secondary_sha256": format!("  {sec_sha}  "),
+            "max_leads": 1,
+            "union_budget": {
+                "financial_year": "2019-20",
+                "thresholds": {"unspent_pct": 12.5, "unspent_crore": 1.0},
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [
+                    {"key": "1", "estimates": [{"number": "1"}], "actuals": [{"number": "1"}]},
+                    {"key": "2", "estimates": [{"number": "2"}], "actuals": [{"number": "2"}]},
+                    {"key": "3", "estimates": [{"number": "3"}], "actuals": [{"number": "3"}]},
+                    {"key": "4", "estimates": [{"number": "4"}], "actuals": [{"number": "4"}]}
+                ]
+            }
+        }))
+        .expect("ctx");
+        let out = run_ub1(&[r1.clone(), r2.clone()], &ctx).expect("run_ub1");
+        assert_eq!(
+            out.unevaluable_count, 2,
+            "both neg-RE lines must be unevaluable"
+        );
+        assert_eq!(out.leads.len(), 1, "max_leads=1 must truncate to 1 lead");
+        assert_eq!(
+            out.omitted_leads, 1,
+            "omitted_leads must record 1 omitted lead"
+        );
+        let lead = &out.leads[0];
+        assert_eq!(lead.rule_triggered, "UB1-ACTUAL-BELOW-BE>=12.5%");
+        assert_eq!(
+            lead.source_url.as_deref(),
+            Some("https://www.indiabudget.gov.in/est.pdf")
+        );
+        assert_eq!(
+            lead.artifact_sha256.as_deref(),
+            Some(est_sha.to_ascii_lowercase().as_str())
+        );
+        let act_cit = lead
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("actuals"))
+            .expect("actuals citation");
+        assert_eq!(
+            act_cit.source_url.as_deref(),
+            Some("https://www.indiabudget.gov.in/act.pdf")
+        );
+        assert_eq!(
+            act_cit.source_sha256.as_deref(),
+            Some(sec_sha.to_ascii_lowercase().as_str())
+        );
+
+        // Without source URL, artifact_sha256 and citation source_sha256 must both be None
+        let no_url_ctx: Context = serde_json::from_value(json!({
+            "expected_sha256": est_sha,
+            "secondary_expected_sha256": sec_sha,
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [{"key": "1", "estimates": [{"number": "1"}], "actuals": [{"number": "1"}]}]
+            }
+        }))
+        .expect("no_url_ctx");
+        let no_url_out = run_ub1(&[r1, r2], &no_url_ctx).expect("no_url_out");
+        assert_eq!(no_url_out.leads.len(), 1);
+        assert_eq!(no_url_out.leads[0].source_url, None);
+        assert_eq!(no_url_out.leads[0].artifact_sha256, None);
+        assert!(no_url_out.leads[0]
+            .citations
+            .iter()
+            .all(|c| c.source_sha256.is_none()));
     }
 }
