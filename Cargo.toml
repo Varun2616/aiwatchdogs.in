@@ -4,6 +4,7 @@ members = [
     "crates/aiwatchdogs-core",
     "crates/aiwatchdogs-connectors",
     "crates/aiwatchdogs-projects",
+    "crates/aiwatchdogs-verifiers",
     "crates/aiwatchdogs-engines",
     "crates/aiwatchdogs-hub",
     "crates/aiwatchdogs-cli",
@@ -23,6 +24,7 @@ crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecom
 aiwatchdogs-core = { path = "crates/aiwatchdogs-core" }
 aiwatchdogs-connectors = { path = "crates/aiwatchdogs-connectors" }
 aiwatchdogs-projects = { path = "crates/aiwatchdogs-projects" }
+aiwatchdogs-verifiers = { path = "crates/aiwatchdogs-verifiers" }
 aiwatchdogs-engines = { path = "crates/aiwatchdogs-engines" }
 aiwatchdogs-hub = { path = "crates/aiwatchdogs-hub" }
 

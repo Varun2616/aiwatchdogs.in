@@ -33,12 +33,12 @@ use aiwatchdogs_core::safety::{
     validate_strict_single_line_text, verify_token_digest, MAX_VALUE_PII_DEPTH,
 };
 use aiwatchdogs_core::usage::{merge_usage_layers, public_usage, tokens_used, UsageReport};
-use aiwatchdogs_engines::{gigw_matrix, reading_verifier, swarm_verifier};
 use aiwatchdogs_projects::{
     filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_project_headers,
     project_mission_id, project_task_id, try_fingerprint_and_headers, try_load_projects,
     ub_line_keys, CANONICAL_PROJECT_CODES,
 };
+use aiwatchdogs_verifiers::{gigw_matrix, reading_verifier, swarm_verifier};
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use parking_lot::RwLock;
 use rand::RngCore;

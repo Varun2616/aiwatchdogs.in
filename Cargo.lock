@@ -154,6 +154,7 @@ dependencies = [
  "aiwatchdogs-connectors",
  "aiwatchdogs-core",
  "aiwatchdogs-projects",
+ "aiwatchdogs-verifiers",
  "chrono",
  "hex",
  "percent-encoding",
@@ -174,8 +175,8 @@ name = "aiwatchdogs-hub"
 version = "1.8.0"
 dependencies = [
  "aiwatchdogs-core",
- "aiwatchdogs-engines",
  "aiwatchdogs-projects",
+ "aiwatchdogs-verifiers",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -184,7 +185,6 @@ dependencies = [
  "clap",
  "crowdsourcecompute",
  "csv",
- "dirs",
  "hex",
  "ipnet",
  "parking_lot",
@@ -200,7 +200,6 @@ dependencies = [
  "sqlx",
  "subtle",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-stream",
  "tower",
@@ -217,6 +216,20 @@ dependencies = [
  "aiwatchdogs-core",
  "chrono",
  "crowdsourcecompute",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
+name = "aiwatchdogs-verifiers"
+version = "1.8.0"
+dependencies = [
+ "aiwatchdogs-core",
+ "aiwatchdogs-projects",
  "percent-encoding",
  "regex",
  "serde",

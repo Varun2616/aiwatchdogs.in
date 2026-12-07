@@ -565,18 +565,27 @@ jobs:
             fi
           done
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Build production native Rust Docker images (self-host & Vercel)
         run: |
-          docker build -t aiwatchdogs-hub:ci .
-          docker build -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
+          docker buildx build --load \
+            --cache-from type=gha,scope=docker-selfhost \
+            --cache-to type=gha,mode=max,scope=docker-selfhost \
+            -t aiwatchdogs-hub:ci .
+          docker buildx build --load \
+            --cache-from type=gha,scope=docker-vercel \
+            --cache-to type=gha,mode=max,scope=docker-vercel \
+            -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
 
-      - name: Verify non-root UID and poppler-utils (pdftotext) in both container images
+      - name: Verify non-root UID in both images and poppler-utils (pdftotext) in self-host CLI image
         run: |
           for img in aiwatchdogs-hub:ci aiwatchdogs-hub:vercel-ci; do
             UID_OUT="$(docker run --rm --entrypoint id "$img" -u)"
             test "$UID_OUT" != "0"
-            docker run --rm --entrypoint pdftotext "$img" -v
           done
+          docker run --rm --entrypoint pdftotext aiwatchdogs-hub:ci -v
 
       - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash

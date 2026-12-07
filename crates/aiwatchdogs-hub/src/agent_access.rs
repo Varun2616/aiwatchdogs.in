@@ -842,7 +842,35 @@ pub fn render_how_it_works_md(base_url: &str) -> String {
     out
 }
 
-const CANONICAL_CHANGELOG_JSON: &str = include_str!("../../../web/src/lib/changelog.json");
+/// Load `changelog.json` at runtime from `AIWATCHDOGS_WEB_DIST/changelog.json` (with container
+/// and repo-checkout fallbacks) so changelog updates never invalidate the Rust binary build cache.
+fn canonical_changelog_json() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+            let trimmed = dist.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed).join("changelog.json"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from("/app/web/dist/changelog.json"));
+        candidates.push(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/src/lib/changelog.json"),
+        );
+        candidates.push(std::path::PathBuf::from("web/dist/changelog.json"));
+        candidates.push(std::path::PathBuf::from("web/src/lib/changelog.json"));
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.trim().is_empty() {
+                    return content;
+                }
+            }
+        }
+        "{\"entries\":[]}".to_string()
+    })
+}
 
 pub fn render_changelog_md(base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
@@ -856,7 +884,7 @@ pub fn render_changelog_md(base_url: &str) -> String {
     out.push_str(
         "Public changelog for AI Watchdogs India (native Rust Hub & CLI + React dashboard).\n\n",
     );
-    if let Ok(doc) = serde_json::from_str::<Value>(CANONICAL_CHANGELOG_JSON) {
+    if let Ok(doc) = serde_json::from_str::<Value>(canonical_changelog_json()) {
         if let Some(entries) = doc.get("entries").and_then(Value::as_array) {
             for entry in entries.iter().take(60) {
                 let title = entry

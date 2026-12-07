@@ -5751,7 +5751,7 @@ mod tests {
 
     #[test]
     fn wave1_feeds_registry_invariants_and_s1_allowed_domains_zero_policy_blocked() {
-        use aiwatchdogs_engines::swarm_verifier::is_official_public_record_url;
+        use aiwatchdogs_verifiers::swarm_verifier::is_official_public_record_url;
         use std::collections::BTreeSet;
 
         assert_eq!(FEEDS.len(), 25, "expected 5 legacy + 20 Wave-1 feeds");

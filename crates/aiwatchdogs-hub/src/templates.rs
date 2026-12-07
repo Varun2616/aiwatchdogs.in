@@ -8,11 +8,40 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use url::Url;
 
-const CANONICAL_ENLIST_TXT: &str = include_str!("../../../web/public/enlist.txt");
+/// Load the canonical `/enlist.txt` guide at runtime from `AIWATCHDOGS_WEB_DIST/enlist.txt`
+/// (with container and repo-checkout fallbacks) so edits to `web/public/enlist.txt` never
+/// trigger Rust recompilation.
+fn canonical_enlist_txt() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+            let trimmed = dist.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join("enlist.txt"));
+            }
+        }
+        candidates.push(PathBuf::from("/app/web/dist/enlist.txt"));
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/public/enlist.txt"),
+        );
+        candidates.push(PathBuf::from("web/dist/enlist.txt"));
+        candidates.push(PathBuf::from("web/public/enlist.txt"));
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.trim().is_empty() {
+                    return content;
+                }
+            }
+        }
+        "AI Watchdogs India — List an Audit Project\nVisit https://aiwatchdogs.in/projects for the latest enlistment guide.\n".to_string()
+    })
+}
 
 const SITEMAP_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -708,10 +737,11 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 /// `web/public/enlist.txt` (IO-02 / WA-11).
 pub fn render_enlist_txt(base_url: &str) -> String {
     let hub = normalize_base_url(base_url);
+    let raw = canonical_enlist_txt();
     if hub == DEFAULT_PUBLIC_HUB_URL {
-        CANONICAL_ENLIST_TXT.to_string()
+        raw.to_string()
     } else {
-        CANONICAL_ENLIST_TXT.replace(DEFAULT_PUBLIC_HUB_URL, &hub)
+        raw.replace(DEFAULT_PUBLIC_HUB_URL, &hub)
     }
 }
 

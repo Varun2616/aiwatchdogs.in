@@ -791,7 +791,7 @@ async fn d15_d17_d21_d22_d23_d74_c_m4_submit_gates_cleared_findings_and_plain_fi
     // C-M4: Submit a schema-valid W1 observation so gigw_matrix validation passes and
     // validate_w1_assignment_coverage itself fails closed with 500 when batch CSV cannot be loaded!
     let mut valid_checks = serde_json::Map::new();
-    for &k in aiwatchdogs_engines::gigw_matrix::W1_CHECKS {
+    for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
         valid_checks.insert(k.to_string(), json!("not_observed"));
     }
     valid_checks.insert("contact_link".into(), json!("observed"));

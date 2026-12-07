@@ -3,6 +3,11 @@ FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48
 
 WORKDIR /app/web
 
+ARG VITE_GA_MEASUREMENT_ID=""
+ARG VITE_MEDIA_BASE_URL=""
+ENV VITE_GA_MEASUREMENT_ID=${VITE_GA_MEASUREMENT_ID} \
+    VITE_MEDIA_BASE_URL=${VITE_MEDIA_BASE_URL}
+
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 
@@ -16,10 +21,13 @@ FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb
 
 WORKDIR /app
 
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates/aiwatchdogs-core/Cargo.toml crates/aiwatchdogs-core/Cargo.toml
 COPY crates/aiwatchdogs-connectors/Cargo.toml crates/aiwatchdogs-connectors/Cargo.toml
 COPY crates/aiwatchdogs-projects/Cargo.toml crates/aiwatchdogs-projects/Cargo.toml
+COPY crates/aiwatchdogs-verifiers/Cargo.toml crates/aiwatchdogs-verifiers/Cargo.toml
 COPY crates/aiwatchdogs-engines/Cargo.toml crates/aiwatchdogs-engines/Cargo.toml
 COPY crates/aiwatchdogs-hub/Cargo.toml crates/aiwatchdogs-hub/Cargo.toml
 COPY crates/aiwatchdogs-cli/Cargo.toml crates/aiwatchdogs-cli/Cargo.toml
@@ -28,12 +36,14 @@ RUN mkdir -p \
         crates/aiwatchdogs-core/src \
         crates/aiwatchdogs-connectors/src \
         crates/aiwatchdogs-projects/src \
+        crates/aiwatchdogs-verifiers/src \
         crates/aiwatchdogs-engines/src \
         crates/aiwatchdogs-hub/src \
         crates/aiwatchdogs-cli/src \
     && : > crates/aiwatchdogs-core/src/lib.rs \
     && : > crates/aiwatchdogs-connectors/src/lib.rs \
     && : > crates/aiwatchdogs-projects/src/lib.rs \
+    && : > crates/aiwatchdogs-verifiers/src/lib.rs \
     && : > crates/aiwatchdogs-engines/src/lib.rs \
     && : > crates/aiwatchdogs-hub/src/lib.rs \
     && : > crates/aiwatchdogs-cli/src/lib.rs \
@@ -44,13 +54,12 @@ RUN mkdir -p \
         -p aiwatchdogs-core \
         -p aiwatchdogs-connectors \
         -p aiwatchdogs-projects \
+        -p aiwatchdogs-verifiers \
         -p aiwatchdogs-engines \
         -p aiwatchdogs-hub \
         -p aiwatchdogs-cli \
     && rm -rf crates/*/src
 
-COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
-COPY web/public/enlist.txt ./web/public/enlist.txt
 COPY crates/ ./crates/
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
@@ -83,6 +92,7 @@ COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs /usr/local/bin/aiwatchdogs
 COPY --chown=root:root projects/ /app/projects/
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
+COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
 COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 
 RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
@@ -95,6 +105,6 @@ USER aiwatchdogs
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD sh -c 'curl -fsS --max-time 3 http://127.0.0.1:8000/health | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
+    CMD sh -c 'curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
 CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--port", "8000", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]
