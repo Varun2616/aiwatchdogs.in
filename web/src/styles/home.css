@@ -607,6 +607,13 @@
   border-radius: var(--r-tag);
 }
 
+@media (max-width: 760px) {
+  .hp-open .timeline-card-open {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 .hp-open .timeline-card .timeline {
   flex: none;
   overflow: visible;

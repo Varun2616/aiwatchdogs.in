@@ -3,7 +3,7 @@ import { api, normalizeGraveyardCause } from '../api/client';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type { GraveyardCause, GraveyardEntry } from '../types';
-import { formatRelativeTime, safeExternalUrl } from '../utils';
+import { formatRelativeTime, safeExternalUrl, truncateChars } from '../utils';
 
 interface GraveyardPageProps {
   onSelectFinding: (id: string | number) => void;
@@ -22,10 +22,11 @@ const CAUSE_OPTIONS: Array<{ key: '' | GraveyardCause; label: string }> = [
 
 function clip(text: string, max: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  const cut = clean.slice(0, max - 1);
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
   const space = cut.lastIndexOf(' ');
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return space > cut.length * 0.6 ? `${cut.slice(0, space).trimEnd()}…` : truncateChars(clean, max);
 }
 
 /** Short project name, the way the Projects page and Findings trending line name it. */

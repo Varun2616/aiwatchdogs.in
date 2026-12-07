@@ -30,7 +30,7 @@ const STEPS = [
   },
   {
     title: "3 · Two models read, code does the maths",
-    body: "Scouts find the official reports. Two agents on different models read the same pages; only figures both agree on are kept. Plain Python does every calculation.",
+    body: "Scouts find the official reports. Two agents on different models read the same pages; only figures both agree on are kept. Deterministic Rust rule engines do every calculation.",
   },
   {
     title: "4 · Three agents verify, people decide",
@@ -58,7 +58,6 @@ const KEY_TAGS: Array<{ title: string; tags: SiteTag[] }> = [
 export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   const [sources, setSources] = useState<PublicSource[]>([]);
   const [sourcesOpen, setSourcesOpen] = useState(false);
-  const [sourcesLoaded, setSourcesLoaded] = useState(false);
   const [loadingSources, setLoadingSources] = useState(false);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [sourcesRetryTick, setSourcesRetryTick] = useState(0);
@@ -66,6 +65,8 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   const toast = useToast();
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const sourcesLoadedRef = useRef(false);
+  const lastFetchedRetryRef = useRef(-1);
   const howVideoWrapRef = useRef<HTMLDivElement | null>(null);
   const [howVideoReady, setHowVideoReady] = useState(false);
 
@@ -100,33 +101,37 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   }, []);
 
   useEffect(() => {
-    if (!sourcesOpen || (sourcesLoaded && sourcesRetryTick === 0)) return;
+    if (!sourcesOpen) return;
+    if (sourcesLoadedRef.current && lastFetchedRetryRef.current === sourcesRetryTick) return;
     let cancelled = false;
+    const controller = new AbortController();
     setLoadingSources(true);
     setSourcesError(null);
     api
-      .getSources()
+      .getSources({ signal: controller.signal })
       .then((list) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
+          sourcesLoadedRef.current = true;
+          lastFetchedRetryRef.current = sourcesRetryTick;
           setSources(list);
-          setSourcesLoaded(true);
           setSourcesError(null);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setSourcesError(
             err instanceof Error ? err.message : "Could not load public sources directory",
           );
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingSources(false);
+        if (!cancelled && !controller.signal.aborted) setLoadingSources(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [sourcesOpen, sourcesLoaded, sourcesRetryTick]);
+  }, [sourcesOpen, sourcesRetryTick]);
 
   const handleCopyJoin = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
@@ -274,7 +279,7 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
           }}
         >
           <summary>
-            {sourcesLoaded && sources.length > 0
+            {sources.length > 0
               ? `See all ${sources.length} sources`
               : "See all verified public sources"}
           </summary>

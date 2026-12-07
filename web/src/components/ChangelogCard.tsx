@@ -1,4 +1,4 @@
-import { CHANGELOG_ENTRIES, type ChangelogEntry } from '../lib/changelog';
+import { CHANGELOG_RECENT_ENTRIES, type ChangelogEntry } from '../lib/changelogRecent';
 import { TimelineCard, type TimelineItem } from './TimelineCard';
 
 const SHORT_DATE = new Intl.DateTimeFormat('en-GB', {
@@ -30,7 +30,7 @@ function shortDate(iso: string): string {
 
 /** Homepage card: the latest releases on a vertical timeline. */
 export function ChangelogCard({ limit = 5 }: { limit?: number }) {
-  const items: TimelineItem[] = CHANGELOG_ENTRIES.slice(0, limit).map((entry) => {
+  const items: TimelineItem[] = CHANGELOG_RECENT_ENTRIES.slice(0, limit).map((entry) => {
     const anchor = changelogAnchor(entry);
     return {
       key: anchor,

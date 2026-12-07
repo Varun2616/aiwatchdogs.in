@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { FINDING_TAGS, TASK_TAGS } from '../../lib/tags';
 import { computeProjectProgress, formatPerReviewPct, formatProgressPct } from '../../lib/progress';
-import { calcPct, fmtPct } from './shared';
+import { calcPct, fmtPct, safeNum } from './shared';
 import type { CompactProgressBarProps } from './shared';
 
 /* ============================================================================
@@ -25,22 +25,26 @@ export function CompactProgressBar({
   label,
 }: CompactProgressBarProps) {
   const [hovered, setHovered] = useState<'ring' | 'completed' | 'review' | 'claimed' | 'queued' | null>(null);
+  const tooltipId = useId();
 
-  const safeTotal = Math.max(0, total);
-  const safeDone = Math.max(0, Math.min(safeTotal, completed));
-  const safeClaimed = Math.max(0, Math.min(safeTotal - safeDone, claimed));
+  const safeTotal = Math.max(0, safeNum(total, 0));
+  const safeDone = Math.max(0, Math.min(safeTotal, safeNum(completed, 0)));
+  const safeClaimed = Math.max(0, Math.min(safeTotal - safeDone, safeNum(claimed, 0)));
   const safeQueued =
-    queued != null
-      ? Math.max(0, Math.min(safeTotal - safeDone - safeClaimed, queued))
+    queued != null && Number.isFinite(Number(queued))
+      ? Math.max(0, Math.min(safeTotal - safeDone - safeClaimed, safeNum(queued, 0)))
       : Math.max(0, safeTotal - safeDone - safeClaimed);
   const remainder = Math.max(0, safeTotal - safeDone - safeClaimed - safeQueued);
   const openCount = safeQueued + remainder;
+  const safeVerified = verified != null && Number.isFinite(Number(verified)) ? Math.max(0, Number(verified)) : undefined;
+  const safePeerReview =
+    peerReview != null && Number.isFinite(Number(peerReview)) ? Math.max(0, Number(peerReview)) : undefined;
 
   const progress = computeProjectProgress({
     completed: safeDone,
     total: safeTotal,
-    verified,
-    peerReview,
+    verified: safeVerified,
+    peerReview: safePeerReview,
     reviewsRequired,
     reviewsDone,
     reviewsRemaining,
@@ -133,6 +137,7 @@ export function CompactProgressBar({
     <div className="pv-compact" onMouseLeave={() => setHovered(null)}>
       {tooltipContent ? (
         <div
+          id={tooltipId}
           className={`pv-tooltip pv-tooltip--compact pv-tooltip--${tooltipAlign}`}
           role="tooltip"
         >
@@ -145,6 +150,7 @@ export function CompactProgressBar({
           className="pv-compact-ring-pill"
           tabIndex={0}
           role="note"
+          aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
           aria-label={
             progress.hasReviewPhase
               ? `${displayPct} ${TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews)`
@@ -153,6 +159,9 @@ export function CompactProgressBar({
           onMouseEnter={() => setHovered('ring')}
           onFocus={() => setHovered('ring')}
           onBlur={() => setHovered(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setHovered(null);
+          }}
         >
           <svg
             className="pv-mini-ring"
@@ -210,14 +219,14 @@ export function CompactProgressBar({
           )}
         </span>
 
-        {verified != null && verified > 0 ? (
+        {safeVerified != null && safeVerified > 0 ? (
           <span className="pv-compact-stat pv-compact-stat--verified tabular">
-            {verified.toLocaleString('en-IN')} {FINDING_TAGS.verified.label}
+            {safeVerified.toLocaleString('en-IN')} {FINDING_TAGS.verified.label}
           </span>
         ) : null}
-        {peerReview != null && peerReview > 0 ? (
+        {safePeerReview != null && safePeerReview > 0 ? (
           <span className="pv-compact-stat pv-compact-stat--review tabular">
-            {peerReview.toLocaleString('en-IN')} {FINDING_TAGS.in_review.label}
+            {safePeerReview.toLocaleString('en-IN')} {FINDING_TAGS.in_review.label}
           </span>
         ) : null}
       </div>
@@ -231,48 +240,32 @@ export function CompactProgressBar({
           <span
             className={`pv-compact-seg pv-compact-seg--done${hovered === 'completed' ? ' is-active' : ''}`}
             style={{ flex: `${Math.max(donePct, 1)} 1 0%`, minWidth: '5px' }}
-            tabIndex={0}
-            role="note"
-            aria-label={`${displayPct} ${TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks${progress.hasReviewPhase ? `, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews` : ''})`}
+            aria-hidden="true"
             onMouseEnter={() => setHovered('completed')}
-            onFocus={() => setHovered('completed')}
-            onBlur={() => setHovered(null)}
           />
         ) : null}
         {reviewRemainingPct > 0 ? (
           <span
             className={`pv-compact-seg pv-compact-seg--review${hovered === 'review' ? ' is-active' : ''}`}
             style={{ flex: `${Math.max(reviewRemainingPct, 0.5)} 1 0%`, minWidth: '6px' }}
-            tabIndex={0}
-            role="note"
-            aria-label={`${progress.reviewsRemaining} of ${progress.reviewsRequired} independent reviews remaining (${fmtPct(reviewRemainingPct)})`}
+            aria-hidden="true"
             onMouseEnter={() => setHovered('review')}
-            onFocus={() => setHovered('review')}
-            onBlur={() => setHovered(null)}
           />
         ) : null}
         {safeClaimed > 0 ? (
           <span
             className={`pv-compact-seg pv-compact-seg--claimed${hovered === 'claimed' ? ' is-active' : ''}`}
             style={{ flex: `${Math.max(claimedPct, 1)} 1 0%`, minWidth: '5px' }}
-            tabIndex={0}
-            role="note"
-            aria-label={`${safeClaimed} of ${safeTotal}, ${fmtPct(claimedPct)} ${TASK_TAGS.in_progress.label}`}
+            aria-hidden="true"
             onMouseEnter={() => setHovered('claimed')}
-            onFocus={() => setHovered('claimed')}
-            onBlur={() => setHovered(null)}
           />
         ) : null}
         {openCount > 0 ? (
           <span
             className={`pv-compact-seg pv-compact-seg--open${hovered === 'queued' ? ' is-active' : ''}`}
             style={{ flex: `${Math.max(openPct, 1)} 1 0%`, minWidth: '5px' }}
-            tabIndex={0}
-            role="note"
-            aria-label={`${openCount} of ${safeTotal}, ${fmtPct(openPct)} ${TASK_TAGS.open.label}`}
+            aria-hidden="true"
             onMouseEnter={() => setHovered('queued')}
-            onFocus={() => setHovered('queued')}
-            onBlur={() => setHovered(null)}
           />
         ) : null}
       </div>

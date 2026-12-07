@@ -1,3 +1,4 @@
+import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { VoteButtons } from './VoteButtons';
@@ -35,12 +36,13 @@ import {
   formatWalkbackMechanism,
   isUnverifiedStatus,
   resolveFindingCardMetric,
+  truncateChars,
 } from '../utils';
 
 function clipCardText(text?: string | null, maxLen = 135): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
+  return truncateChars(clean, maxLen);
 }
 
 interface FindingCardProps {
@@ -307,15 +309,13 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
             ? finding.quarantine_reason ||
               'This record is quarantined pending privacy or legal compliance review. Raw metrics and excerpts are withheld.'
             : finding.summary
-              ? finding.summary.length > 220
-                ? `${finding.summary.slice(0, 220)}…`
-                : finding.summary
+              ? truncateChars(finding.summary, 220)
               : ''}
         </p>
       )}
 
       {p7Record && (
-        <div className="fc-p7-strip" aria-label="Tender competition facts">
+        <div className="fc-p7-strip" role="group" aria-label="Tender competition facts">
           <div className="fc-p7-meta-row">
             {p7Record.portal && <span className="tag-mono">{p7Record.portal}</span>}
             {(p7Record.tenderId || p7Record.ocid) && (
@@ -379,7 +379,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       )}
 
       {p8Record && (
-        <div className="fc-p8-strip" aria-label="Original promise versus subsequent revision">
+        <div className="fc-p8-strip" role="group" aria-label="Original promise versus subsequent revision">
           <div className="fc-p8-meta-row">
             {p8Jurisdiction && <span className="tag-mono">{p8Jurisdiction}</span>}
             {p8Category && <span className="tag-mono">{p8Category.shortLabel}</span>}
@@ -437,7 +437,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       )}
 
       {p9Record && (
-        <div className="fc-p9-strip" aria-label="Original exam schedule versus actual conduct outcome">
+        <div className="fc-p9-strip" role="group" aria-label="Original exam schedule versus actual conduct outcome">
           <div className="fc-p8-meta-row">
             {p9Jurisdiction && <span className="tag-mono">{p9Jurisdiction}</span>}
             {p9Record.examYear != null && (
@@ -504,7 +504,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       )}
 
       {p10Record && (
-        <div className="fc-p10-strip" aria-label="4-stage post-acquittal custody chain summary">
+        <div className="fc-p10-strip" role="group" aria-label="4-stage post-acquittal custody chain summary">
           <div className="fc-p8-meta-row">
             {p10Portal && <span className={p10Portal.chipClass}>{p10Portal.shortLabel}</span>}
             {p10Tier && <span className={p10Tier.chipClass}>{p10Tier.shortLabel}</span>}

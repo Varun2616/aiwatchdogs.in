@@ -807,6 +807,13 @@
   }
 }
 
+@media (max-width: 760px) {
+  .theme-switcher-option {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 @media (max-width: 640px) {
   .colophon-main {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -828,10 +835,5 @@
 
   .colophon-links a {
     padding: 10px 0;
-  }
-
-  .theme-switcher-option {
-    width: 44px;
-    height: 40px;
   }
 }

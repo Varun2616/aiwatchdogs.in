@@ -1,103 +1,24 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModules, webDir } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-web-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-const webmcpOut = path.join(tmpDir, 'webmcp.mjs');
-const clientOut = path.join(tmpDir, 'client.mjs');
-const votesOut = path.join(tmpDir, 'votes.mjs');
-const visitorsOut = path.join(tmpDir, 'visitors.mjs');
-const calendarOut = path.join(tmpDir, 'FindingsCalendar.mjs');
-
-const uiStubPlugin = {
-  name: 'stub-ui-deps',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'ui-stub',
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, () => ({
-      contents: `
-        const noop = () => null;
-        export const jsx = noop;
-        export const jsxs = noop;
-        export const Fragment = noop;
-        export const useEffect = noop;
-        export const useCallback = (fn) => fn;
-        export const useMemo = (fn) => fn();
-        export const useRef = (v) => ({ current: v });
-        export const useState = (v) => [typeof v === 'function' ? v() : v, noop];
-        export const ChevronLeft = noop;
-        export const ChevronRight = noop;
-        export default {};
-      `,
-      loader: 'js',
-    }));
-  },
-};
-
-await Promise.all([
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/utils.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: utilsOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/webmcp.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: webmcpOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/api/client.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: clientOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/votes.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: votesOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/visitors.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: visitorsOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/FindingsCalendar.tsx')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    jsx: 'automatic',
-    outfile: calendarOut,
-    plugins: [uiStubPlugin],
-  }),
+const loaded = await loadWebModules([
+  'src/utils.ts',
+  'src/lib/webmcp.ts',
+  'src/api/client.ts',
+  'src/lib/votes.ts',
+  'src/lib/visitors.ts',
+  'src/components/FindingsCalendar.tsx',
 ]);
 
-const utils = await import(pathToFileURL(utilsOut).href);
-const webmcp = await import(pathToFileURL(webmcpOut).href);
-const client = await import(pathToFileURL(clientOut).href);
-const votes = await import(pathToFileURL(votesOut).href);
-const visitors = await import(pathToFileURL(visitorsOut).href);
-const calendar = await import(pathToFileURL(calendarOut).href);
+const utils = loaded['src/utils.ts'];
+const webmcp = loaded['src/lib/webmcp.ts'];
+const client = loaded['src/api/client.ts'];
+const votes = loaded['src/lib/votes.ts'];
+const visitors = loaded['src/lib/visitors.ts'];
+const calendar = loaded['src/components/FindingsCalendar.tsx'];
 
 const readWeb = (relPath) => fs.readFileSync(path.join(webDir, relPath), 'utf8');
 const readSrc = (relPath) => fs.readFileSync(path.join(webDir, 'src', relPath), 'utf8');
@@ -123,10 +44,6 @@ async function withWindowStub(fn, extra = {}) {
     else delete globalThis.window;
   }
 }
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
 
 // ---------------------------------------------------------------------------
 // L8 + M18: safeInternalPath()
@@ -176,11 +93,11 @@ test('M18 & M19: routeToMarkdownPath rejects open-redirect / traversal .md paths
   assert.equal(webmcp.routeToMarkdownPath('/findings/F-42.md'), '/findings/F-42.md');
   assert.equal(webmcp.routeToMarkdownPath('/a/audit_bot.md'), '/a/audit_bot.md');
 
-  // M19 SPA route -> .md mappings
+  // M19 + VF-M33 SPA route -> .md mappings
   assert.equal(webmcp.routeToMarkdownPath('/releases'), '/releases.md');
   assert.equal(webmcp.routeToMarkdownPath('/back'), '/back.md');
-  assert.equal(webmcp.routeToMarkdownPath('/sponsors'), '/back.md');
-  assert.equal(webmcp.routeToMarkdownPath('/ledger'), '/back.md');
+  assert.equal(webmcp.routeToMarkdownPath('/sponsors'), '/sponsors.md');
+  assert.equal(webmcp.routeToMarkdownPath('/ledger'), '/ledger.md');
   assert.equal(webmcp.routeToMarkdownPath('/missions/only-one-bid?tab=1#top'), '/projects/only-one-bid.md');
 });
 
@@ -527,7 +444,8 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   const websiteVisSrc = readSrc('components/visuals/WebsiteAuditVisualizer.tsx');
   const unionBudgetVisSrc = readSrc('components/visuals/UnionBudgetVisualizer.tsx');
   const p10VisSrc = readSrc('components/visuals/InnocentButLockedUpVisualiser.tsx');
-  assert.match(websiteVisSrc, /safeInternalPath\(web\?\.matrix_endpoint\)/);
+  assert.match(websiteVisSrc, /safeInternalPath\(rawEndpoint\)/);
+  assert.match(websiteVisSrc, /resolveMatrixEndpoint\(web\?\.matrix_endpoint/);
   assert.match(unionBudgetVisSrc, /safeInternalPath\(ub\?\.documents_url\)/);
   assert.match(p10VisSrc, /safeInternalPath\(p10\?\.coverage_url\)/);
 

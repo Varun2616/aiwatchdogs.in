@@ -28,7 +28,7 @@ export interface ProjectProgressWidgetProps {
   mission: MissionItem;
   visualSummary?: ProjectVisualSummary;
   tasks: MissionTask[];
-  onCopyTaskPrompt?: (task: MissionTask) => void;
+  onCopyTaskPrompt?: (task: MissionTask) => boolean | void | Promise<boolean | void>;
 }
 
 export interface ProjectResultsVisualizerProps {
@@ -108,13 +108,21 @@ export function safeStr(val: unknown): string {
 }
 
 export function safeNum(val: unknown, fallback = 0): number {
+  if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) {
+    return fallback;
+  }
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
 }
 
 export function fmtFixed(val: unknown, decimals = 1): string {
+  if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) {
+    return '—';
+  }
   const n = Number(val);
-  return Number.isFinite(n) ? n.toFixed(decimals) : (0).toFixed(decimals);
+  if (!Number.isFinite(n)) return '—';
+  const normalized = Math.abs(n) < 0.5 * 10 ** -decimals ? 0 : n;
+  return normalized.toFixed(decimals);
 }
 
 export function calcPct(part: number, total: number): number {
@@ -127,7 +135,8 @@ export function calcPct(part: number, total: number): number {
 export function fmtPct(pct: number): string {
   const n = Number(pct);
   if (!Number.isFinite(n)) return '0.0%';
-  return `${n.toFixed(1)}%`;
+  const normalized = Math.abs(n) < 0.05 ? 0 : n;
+  return `${normalized.toFixed(1)}%`;
 }
 
 export function buildDashedArcArray(
@@ -136,19 +145,31 @@ export function buildDashedArcArray(
   dash = 6,
   gap = 4,
 ): string {
-  if (arcLen <= 0) return `0 ${circumference.toFixed(2)}`;
+  const safeCirc = Number.isFinite(circumference) && circumference > 0 ? circumference : 0;
+  if (!Number.isFinite(arcLen) || arcLen <= 0 || safeCirc <= 0) {
+    return `0 ${safeCirc.toFixed(2)}`;
+  }
+  const clampedArc = Math.min(arcLen, safeCirc);
+  const safeDash = Number.isFinite(dash) && dash > 0 ? dash : 6;
+  const safeGap = Number.isFinite(gap) && gap >= 0 ? gap : 4;
+  if (safeDash + safeGap <= 0) {
+    return `${clampedArc.toFixed(2)} ${Math.max(0, safeCirc - clampedArc).toFixed(2)}`;
+  }
   const parts: number[] = [];
   let used = 0;
-  while (used < arcLen) {
-    const d = Math.min(dash, arcLen - used);
+  let guard = 0;
+  while (used < clampedArc && guard < 2000) {
+    guard += 1;
+    const d = Math.min(safeDash, clampedArc - used);
     parts.push(Number(d.toFixed(2)));
     used += d;
-    if (used >= arcLen) break;
-    const g = Math.min(gap, arcLen - used);
+    if (used >= clampedArc) break;
+    const g = Math.min(safeGap, clampedArc - used);
+    if (g <= 0) break;
     parts.push(Number(g.toFixed(2)));
     used += g;
   }
-  const remaining = Math.max(0, circumference - arcLen);
+  const remaining = Math.max(0, safeCirc - clampedArc);
   if (parts.length % 2 === 0) {
     parts[parts.length - 1] = Number((parts[parts.length - 1] + remaining).toFixed(2));
   } else {
@@ -163,8 +184,10 @@ export function formatSignedPct(val: unknown): string {
   }
   const n = Number(val);
   if (!Number.isFinite(n)) return '—';
-  const sign = n > 0 ? '+' : '';
-  return `${sign}${n.toFixed(1)}%`;
+  const rounded = Number(n.toFixed(1));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  const sign = normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(1)}%`;
 }
 
 /**
@@ -210,7 +233,10 @@ export function isExcludedEditorialFinding(finding: {
 }
 
 export function formatReasonLabel(key: string): string {
-  return W1_REASON_LABELS[key] || key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+  if (Object.hasOwn(W1_REASON_LABELS, key)) {
+    return W1_REASON_LABELS[key];
+  }
+  return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 }
 
 export function classifyTaskStatus(task: MissionTask): TaskStatusBucket {
@@ -225,6 +251,9 @@ export function extractNumericMetric(metrics: Record<string, unknown> | undefine
   const candidates = [
     metrics.pct_difference,
     metrics.variance_pct,
+    metrics.be_variance_pct,
+    metrics.re_variance_pct,
+    metrics.unspent_pct,
     metrics.re_vs_be_pct,
     metrics.actual_vs_be_pct,
     metrics.yoy_pct,

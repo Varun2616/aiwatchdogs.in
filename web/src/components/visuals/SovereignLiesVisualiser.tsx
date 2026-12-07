@@ -50,6 +50,7 @@ import {
   p8FilterSchemes,
   p8FilterLeads,
   p8ShortText,
+  inferP8Tier,
 } from './p8Helpers';
 import type { P8TierKey, P8NormalizedTier } from './p8Helpers';
 
@@ -127,10 +128,9 @@ export function SovereignLiesVisualiser({
     () => p8FilterJurisdictions(jurisdictions, jurisdictionQuery, selectedTier),
     [jurisdictions, jurisdictionQuery, selectedTier],
   );
-  const visibleJurisdictions =
-    showAllJurisdictions || jurisdictionQuery.trim().length > 0 || selectedTier !== 'all'
-      ? filteredJurisdictions
-      : filteredJurisdictions.slice(0, P8_INITIAL_JURISDICTIONS);
+  const visibleJurisdictions = showAllJurisdictions
+    ? filteredJurisdictions
+    : filteredJurisdictions.slice(0, P8_INITIAL_JURISDICTIONS);
 
   const filteredSchemes = useMemo(
     () =>
@@ -151,15 +151,9 @@ export function SovereignLiesVisualiser({
       selectedJurisdiction,
     ],
   );
-  const visibleSchemes =
-    showAllSchemes ||
-    schemeQuery.trim().length > 0 ||
-    selectedTier !== 'all' ||
-    selectedCategory !== 'all' ||
-    selectedMechanism !== 'all' ||
-    selectedJurisdiction !== 'all'
-      ? filteredSchemes
-      : filteredSchemes.slice(0, P8_INITIAL_SCHEMES);
+  const visibleSchemes = showAllSchemes
+    ? filteredSchemes
+    : filteredSchemes.slice(0, P8_INITIAL_SCHEMES);
 
   const filteredLeads = useMemo(
     () =>
@@ -585,7 +579,7 @@ export function SovereignLiesVisualiser({
                     setSelectedMechanism((prev) => (prev === m.key ? 'all' : m.key))
                   }
                 >
-                  <div className="pv-p7-signal-top">
+                  <span className="pv-p7-signal-top">
                     <span className={m.chipClass}>{m.label}</span>
                     <span className="pv-p7-signal-count tabular">
                       <strong>{fmtCount(m.tasks)}</strong> {m.tasks === 1 ? 'task' : 'tasks'}
@@ -593,7 +587,7 @@ export function SovereignLiesVisualiser({
                         ? ` · ${fmtCount(m.leads)} ${m.leads === 1 ? 'lead' : 'leads'}`
                         : ''}
                     </span>
-                  </div>
+                  </span>
                   <span className="pv-p7-signal-track" aria-hidden="true">
                     <span
                       className={`pv-p7-signal-fill ${m.fillClass}`}
@@ -638,7 +632,7 @@ export function SovereignLiesVisualiser({
 
           {/* Retroactive Impact Distribution Strip */}
           {impacts.total > 0 ? (
-            <div className="pv-p8-impact-strip" aria-label="Retroactive impact distribution">
+            <div className="pv-p8-impact-strip" role="group" aria-label="Retroactive impact distribution">
               <span className="pv-p7-jur-label">Impact scope:</span>
               {impacts.items
                 .filter((imp) => imp.count > 0)
@@ -738,7 +732,7 @@ export function SovereignLiesVisualiser({
                           j.state_or_ut,
                           j.jurisdiction_level,
                         );
-                        const lvl = (j.jurisdiction_level || 'union').toLowerCase();
+                        const lvl = inferP8Tier(j.jurisdiction_level, j.jurisdiction) || 'union';
                         const total = Math.max(0, j.tasks);
                         const done = Math.max(0, j.done ?? 0);
                         const donePct = calcPct(done, total);
@@ -750,6 +744,8 @@ export function SovereignLiesVisualiser({
                             : lvl === 'ut'
                               ? 'p8-tier-chip--ut'
                               : 'p8-tier-chip--union';
+                        const tierBadgeLabel =
+                          lvl === 'state' ? 'State' : lvl === 'ut' ? 'UT' : 'Union';
                         const segClass =
                           lvl === 'state'
                             ? 'pv-p8-seg--state'
@@ -765,6 +761,7 @@ export function SovereignLiesVisualiser({
                             onClick={(e) => {
                               const target = e.target as HTMLElement | null;
                               if (target?.closest('a, button')) return;
+                              if (window.getSelection?.()?.toString()) return;
                               setSelectedJurisdiction((prev) =>
                                 prev === j.jurisdiction ? 'all' : j.jurisdiction,
                               );
@@ -785,7 +782,7 @@ export function SovereignLiesVisualiser({
                               </button>
                               <span className="pv-ub-sub">
                                 <span className={`p8-tier-chip ${tierClass}`} style={{ fontSize: 10.5, padding: '0 6px' }}>
-                                  {lvl === 'union' ? 'Union' : lvl === 'ut' ? 'UT' : 'State'}
+                                  {tierBadgeLabel}
                                 </span>
                               </span>
                             </th>
@@ -844,9 +841,7 @@ export function SovereignLiesVisualiser({
                 </div>
               )}
 
-              {jurisdictionQuery.trim().length === 0 &&
-              selectedTier === 'all' &&
-              filteredJurisdictions.length > P8_INITIAL_JURISDICTIONS ? (
+              {filteredJurisdictions.length > P8_INITIAL_JURISDICTIONS ? (
                 <div className="pv-list-more">
                   <button
                     type="button"
@@ -1045,9 +1040,7 @@ export function SovereignLiesVisualiser({
               </div>
             )}
 
-            {schemeQuery.trim().length === 0 &&
-            !hasActiveFilters &&
-            filteredSchemes.length > P8_INITIAL_SCHEMES ? (
+            {filteredSchemes.length > P8_INITIAL_SCHEMES ? (
               <div className="pv-list-more">
                 <button
                   type="button"

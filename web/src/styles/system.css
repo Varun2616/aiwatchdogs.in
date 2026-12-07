@@ -14,6 +14,15 @@ html {
   background-color: var(--paper);
 }
 
+code,
+pre,
+kbd,
+samp,
+.font-code,
+.font-data {
+  font-synthesis-weight: auto;
+}
+
 body {
   font-family: var(--font-sans);
   font-size: var(--t-body);
@@ -832,8 +841,13 @@ textarea {
 }
 
 .oneline-copy[data-copied="true"] {
-  background: var(--flag-green);
+  background: var(--flag-green-deep);
   color: #FFFFFF;
+}
+
+:root[data-theme="dark"] .oneline-copy[data-copied="true"] {
+  background: var(--flag-green);
+  color: #08090C;
 }
 
 :root[data-theme="dark"] .oneline {

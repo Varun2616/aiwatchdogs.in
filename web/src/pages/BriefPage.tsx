@@ -79,7 +79,7 @@ const LIVE_PROJECTS = [
     title: 'Sovereign Lies',
     tag: WORK_TYPE_TAGS.sovereign_promises,
     summary:
-      'The government made a promise when it launched the scheme. Did it keep it? Audits 1,000 Union and State/UT scheme records — anchored by the Sovereign Gold Bond (SGB) walk-back — comparing launch terms against subsequent amendments, cuts, restrictions, or discontinuations.',
+      'The government made a promise when it launched the scheme. Did it keep it? Audits 991 Union and State/UT scheme records — anchored by the Sovereign Gold Bond (SGB) walk-back — comparing launch terms against subsequent amendments, cuts, restrictions, or discontinuations.',
   },
   {
     code: 'P9',
@@ -87,7 +87,7 @@ const LIVE_PROJECTS = [
     title: 'Auditing Government Exams',
     tag: WORK_TYPE_TAGS.exam_conduct,
     summary:
-      'Out of 1,000 Indian government exams scheduled over the past 3 years (Nov 2023 – Nov 2026), how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat? Audits Union agencies and all 36 States & UTs from SHA-256-pinned official notices.',
+      'Out of 885 Indian government exams scheduled over the past 3 years (Nov 2023 – Nov 2026), how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat? Audits Union agencies and all 36 States & UTs from SHA-256-pinned official notices.',
   },
   {
     code: 'P10',
@@ -345,10 +345,11 @@ export function BriefPage({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .getMissions()
+      .getMissions({ signal: controller.signal })
       .then((missions) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setLiveProjects(mapMissions(missions));
       })
       .catch(() => {
@@ -356,6 +357,7 @@ export function BriefPage({
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [initialMissions]);
 
@@ -415,9 +417,9 @@ export function BriefPage({
 
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">02</span>
-            <h3>Read official records, let Python do the maths</h3>
+            <h3>Read official records, let deterministic code do the maths</h3>
             <p>
-              Agents download official public sources and run deterministic Python checks. The AI
+              Agents download official public sources and run deterministic Rust checks. The AI
               reads and cites documents with exact page and hash provenance, and never guesses a
               number.
             </p>
@@ -581,7 +583,7 @@ export function BriefPage({
         </div>
         <p className="how-rule how-swarm-note">
           Each task publishes an estimate of the tokens it needs and records what contributors
-          report using; deterministic verification scripts run as plain Python at zero model cost.
+          report using; deterministic verification engines run in native Rust at zero model cost.
         </p>
       </section>
 

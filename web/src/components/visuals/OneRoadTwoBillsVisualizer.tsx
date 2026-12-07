@@ -7,7 +7,7 @@ import {
 } from '../../lib/tags';
 import type { MissionItem, ProjectVisualSummary } from '../../types';
 import { formatInrCr, safeInternalPath } from '../../utils';
-import { fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl } from './shared';
+import { fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl, safeNum } from './shared';
 
 /* ---------- 3D. OR1 One Road, Two Bills: Union duplicate billing & dual-agency claims ---------- */
 
@@ -49,7 +49,13 @@ export function OneRoadTwoBillsVisualizer({
     safeInternalPath(or1?.coverage_url),
     `/api/missions/${slugPath}/coverage.json`,
   );
-  const maxYearFlagged = Math.max(1, ...years.map((y) => y.flagged_inr_cr || 0));
+  const maxYearFlagged = Math.max(
+    1,
+    ...years.map((y) => Math.max(0, safeNum(y.flagged_inr_cr, 0))),
+  );
+  const generatedOnDisplay = or1?.generated_on
+    ? String(or1.generated_on).trim().replace(/T.*$/, '')
+    : '';
 
   return (
     <section className="card card-pad pv-results" aria-label="One Road Two Bills results">
@@ -64,7 +70,7 @@ export function OneRoadTwoBillsVisualizer({
 
         <div className="pv-summary-pills tabular">
           <span className="tag-mono">{fmtCount(or1?.reports)} CAG Union reports</span>
-          <span className="tag-mono">{fmtCount(or1?.pages)} pages read</span>
+          <span className="tag-mono">{fmtCount(or1?.pages)} pages indexed</span>
           <span className="tag-mono">{fmtCount(or1?.blocks)} section blocks</span>
           <span className="tag-mono">
             {fmtCount(leads)} {leads === 1 ? 'lead' : 'leads'}
@@ -121,9 +127,10 @@ export function OneRoadTwoBillsVisualizer({
                 </thead>
                 <tbody>
                   {years.map((y) => {
-                    const total = Math.max(0, y.tasks);
+                    const total = Math.max(0, safeNum(y.tasks, 0));
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
+                    const openPct = Math.max(0, 100 - donePct - claimedPct);
                     return (
                       <tr key={y.year}>
                         <th scope="row" className="pv-ub-year">
@@ -149,13 +156,20 @@ export function OneRoadTwoBillsVisualizer({
                             {donePct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--done"
-                                style={{ width: `${Math.max(donePct, 1.5)}%` }}
+                                style={{ flex: `${donePct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                             {claimedPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--claimed"
-                                style={{ width: `${Math.max(claimedPct, 1.5)}%` }}
+                                style={{ flex: `${claimedPct} 1 0%`, minWidth: '2px' }}
+                              />
+                            ) : null}
+                            {openPct > 0 ? (
+                              <span
+                                className="pv-ub-bar-seg pv-ub-bar-seg--spacer"
+                                style={{ flex: `${openPct} 1 0%` }}
+                                aria-hidden="true"
                               />
                             ) : null}
                           </span>
@@ -225,8 +239,8 @@ export function OneRoadTwoBillsVisualizer({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {or1?.generated_on ? (
-            <p className="pv-chart-note">Report index built {or1.generated_on}.</p>
+          {generatedOnDisplay ? (
+            <p className="pv-chart-note">Report index built {generatedOnDisplay}.</p>
           ) : null}
         </div>
       </div>
@@ -284,7 +298,7 @@ export function OneRoadTwoBillsVisualizer({
                         {lead.report_no || plainFiscalYear(lead.fiscal_year)}
                       </td>
                       <td className="num tabular" data-label="Page">
-                        {lead.page ?? '—'}
+                        {lead.page != null && String(lead.page).trim() !== '' ? lead.page : '—'}
                       </td>
                       <td data-label="Signal">{signalLabel(lead.signal_category)}</td>
                       <td className="num pv-ub-lead-below" data-label="Cited amount">

@@ -67,7 +67,10 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
   useDialogFocus(mobileOpen, drawerRef, closeMobile);
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
-  const liveActive = pathname.replace(/\/+$/, '') === '/live';
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  const liveActive = cleanPath === '/live';
+  const briefActive = cleanPath === '/brief';
+  const changelogActive = cleanPath === '/changelog';
   const liveLabel =
     agentsActive == null
       ? 'Live swarm'
@@ -186,16 +189,16 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
           </Link>
           <Link
             to="/brief"
-            aria-current={pathname === '/brief' ? 'page' : undefined}
-            className={`mobile-nav-link ${pathname === '/brief' ? 'active' : ''}`}
+            aria-current={briefActive ? 'page' : undefined}
+            className={`mobile-nav-link ${briefActive ? 'active' : ''}`}
             onClick={closeMobile}
           >
             Project Brief
           </Link>
           <Link
             to="/changelog"
-            aria-current={pathname === '/changelog' ? 'page' : undefined}
-            className={`mobile-nav-link ${pathname === '/changelog' ? 'active' : ''}`}
+            aria-current={changelogActive ? 'page' : undefined}
+            className={`mobile-nav-link ${changelogActive ? 'active' : ''}`}
             onClick={closeMobile}
           >
             Changelog
