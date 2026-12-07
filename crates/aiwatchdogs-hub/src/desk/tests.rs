@@ -3983,7 +3983,7 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let p = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         m1["formerly"] = json!(["old-cat-alias"]);
         std::fs::write(&p, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
     }
@@ -4029,11 +4029,11 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let pa = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&pa).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         std::fs::write(&pa, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
         let pb = pdir.join("cat-b.json");
         let mut m2: Value = serde_json::from_slice(&std::fs::read(&pb).unwrap()).unwrap();
-        m2["project_code"] = json!("P21");
+        m2["project_code"] = json!("P92");
         std::fs::write(&pb, serde_json::to_vec_pretty(&m2).unwrap()).unwrap();
     }
     // F014: set pending_sync_json to verify it clears upon re-sync once un-claimed!
@@ -10855,7 +10855,7 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
             "re": 200.0,
             "actual": 120.0,
             "amount_crore": 130.0,
-            "quote": "Unspent ULB Grants 250.00 200.00 120.00"
+            "verbatim_quote": "Unspent ULB Grants 250.00 200.00 120.00"
         }]
     });
     desk.submit_task(

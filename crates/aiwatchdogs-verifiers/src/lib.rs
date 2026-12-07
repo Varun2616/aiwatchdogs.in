@@ -23,7 +23,9 @@ pub struct VerificationOutcome {
     pub meta: Map<String, Value>,
 }
 
-pub use gigw_matrix::{load_conformity_matrix, validate_website_report};
+pub use gigw_matrix::{
+    load_conformity_matrix, load_conformity_matrix_arc, validate_website_report,
+};
 pub use reading_verifier::{
     is_no_qualifying_records_extraction, unit_to_inr_multiplier, verify_budget_extraction,
     verify_document_extraction,

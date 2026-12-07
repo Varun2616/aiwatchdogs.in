@@ -130,21 +130,16 @@ name = "aiwatchdogs-core"
 version = "1.8.0"
 dependencies = [
  "aes-gcm",
- "base64 0.22.1",
  "chrono",
  "crowdsourcecompute",
  "hex",
  "hkdf",
  "hmac",
- "ipnet",
- "rand 0.8.8",
  "regex",
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "unicode-normalization",
- "url",
 ]
 
 [[package]]
@@ -234,7 +229,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "tempfile",
  "url",
 ]
 

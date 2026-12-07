@@ -13,6 +13,42 @@ pub const MAX_TOKENS: u64 = 1_000_000_000_000;
 pub const MAX_ITERATIONS: u64 = 1_000_000;
 pub const MAX_TOOL_CALLS: u64 = 1_000_000;
 pub const MAX_DURATION_SECONDS: u64 = 31_536_000;
+pub const MAX_COST_USD: f64 = 1_000_000.0;
+
+const ALLOWED_LAYER_FIELDS: &[&str] = &[
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "cached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "estimated_tokens",
+    "cost_usd",
+    "iterations",
+    "tool_calls",
+    "duration_seconds",
+    "split_across",
+    "provider",
+    "model",
+    "source",
+    "work_type",
+];
+
+fn effective_cached_tokens(
+    explicit: Option<u64>,
+    read: Option<u64>,
+    write: Option<u64>,
+) -> Option<u64> {
+    let split_sum = match (read, write) {
+        (None, None) => None,
+        (r, w) => Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0))),
+    };
+    match (explicit, split_sum) {
+        (Some(0), Some(s)) if s > 0 => Some(s),
+        (Some(e), _) => Some(e),
+        (None, s) => s,
+    }
+}
 
 pub const WORK_TYPES: &[&str] = &[
     "find_sources",
@@ -124,8 +160,10 @@ impl UsageReport {
             }
         }
         if let Some(cost) = self.cost_usd {
-            if !cost.is_finite() || cost < 0.0 {
-                return Err("cost_usd must be a finite non-negative number.".to_string());
+            if !cost.is_finite() || cost < 0.0 || cost > MAX_COST_USD {
+                return Err(format!(
+                    "cost_usd must be a finite non-negative number <= {MAX_COST_USD}."
+                ));
             }
         }
         if self.split_across == Some(0) {
@@ -157,6 +195,11 @@ impl UsageReport {
                 let Some(sub) = layer_val.as_object() else {
                     return Err(format!("Usage layer '{layer_key}' must be a JSON object."));
                 };
+                for k in sub.keys() {
+                    if !ALLOWED_LAYER_FIELDS.contains(&k.as_str()) {
+                        return Err(format!("Unknown field '{k}' in usage layer '{layer_key}'."));
+                    }
+                }
                 for (field, max_bound) in [
                     ("input_tokens", MAX_TOKENS),
                     ("output_tokens", MAX_TOKENS),
@@ -189,13 +232,40 @@ impl UsageReport {
                 if let Some(v) = sub.get("cost_usd") {
                     if !v.is_null() {
                         let cost = if v.is_boolean() { None } else { v.as_f64() };
-                        let Some(c) = cost.filter(|c| c.is_finite() && *c >= 0.0) else {
+                        let Some(c) =
+                            cost.filter(|c| c.is_finite() && *c >= 0.0 && *c <= MAX_COST_USD)
+                        else {
                             return Err(format!(
-                                "layers.{layer_key}.cost_usd must be a finite non-negative number."
+                                "layers.{layer_key}.cost_usd must be a finite non-negative number <= {MAX_COST_USD}."
                             ));
                         };
                         let _ = c;
                         has_any = true;
+                    }
+                }
+                for str_field in ["provider", "model"] {
+                    if let Some(v) = sub.get(str_field) {
+                        if !v.is_null() && !v.is_string() {
+                            return Err(format!(
+                                "layers.{layer_key}.{str_field} must be a string."
+                            ));
+                        }
+                    }
+                }
+                if let Some(v) = sub.get("source") {
+                    if !v.is_null() {
+                        let Some(src) = v.as_str().map(str::trim) else {
+                            return Err(format!("layers.{layer_key}.source must be a string."));
+                        };
+                        if !src.is_empty()
+                            && src != "agent"
+                            && src != "coding_agent"
+                            && src != "engine"
+                        {
+                            return Err(format!(
+                                "layers.{layer_key}.source must be 'agent', 'coding_agent', or 'engine' (got '{src}')."
+                            ));
+                        }
                     }
                 }
                 if let Some(v) = sub.get("split_across") {
@@ -326,12 +396,11 @@ impl UsageReport {
         if let Some(v) = self.input_tokens {
             map.insert("input_tokens".into(), Value::Number(v.into()));
         }
-        let eff_cached = self.cached_tokens.or_else(|| {
-            match (self.cache_read_tokens, self.cache_write_tokens) {
-                (None, None) => None,
-                (r, w) => Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0))),
-            }
-        });
+        let eff_cached = effective_cached_tokens(
+            self.cached_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        );
         if let Some(v) = eff_cached {
             map.insert("cached_input_tokens".into(), Value::Number(v.into()));
         }
@@ -377,12 +446,24 @@ impl UsageReport {
     }
 
     /// Serialize into canonical layered JSON (`{"agent": {...}}` or `{"engine": {...}}`) while
-    /// preserving and merging any explicit nested `layers`.
+    /// preserving and merging any explicit nested `layers` (explicit `layers` take precedence
+    /// over flat fallback fields, matching [`normalize_usage_layers`]).
     pub fn to_layered_value(&self) -> Value {
         let mut root = Map::new();
+        let counts = self.to_counts_map();
+        if !counts.is_empty() {
+            let layer_key = self.normalized_layer_name().to_string();
+            let entry = root
+                .entry(layer_key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                merge_layer_fields(obj, &counts);
+            }
+        }
         if let Some(ref layers) = self.layers {
             // Merge `coding_agent` first, then `agent` so explicit `agent` keys take precedence
-            // without discarding disjoint fields from `coding_agent`.
+            // without discarding disjoint fields from `coding_agent`, and explicit `layers`
+            // take precedence over top-level flat fallback fields.
             for pass in 0..2 {
                 for (k, v) in layers {
                     let trimmed_k = k.trim();
@@ -403,16 +484,6 @@ impl UsageReport {
                         }
                     }
                 }
-            }
-        }
-        let counts = self.to_counts_map();
-        if !counts.is_empty() {
-            let layer_key = self.normalized_layer_name().to_string();
-            let entry = root
-                .entry(layer_key)
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(obj) = entry.as_object_mut() {
-                merge_layer_fields(obj, &counts);
             }
         }
         Value::Object(root)
@@ -462,22 +533,15 @@ pub fn layer_tokens(layer: &Value) -> Option<u64> {
         total = total.saturating_add(v);
         found = true;
     }
-    if let Some(v) = obj
+    let explicit_cached = obj
         .get("cached_input_tokens")
         .and_then(parse_nonneg_int)
-        .or_else(|| obj.get("cached_tokens").and_then(parse_nonneg_int))
-    {
+        .or_else(|| obj.get("cached_tokens").and_then(parse_nonneg_int));
+    let cache_read = obj.get("cache_read_tokens").and_then(parse_nonneg_int);
+    let cache_write = obj.get("cache_write_tokens").and_then(parse_nonneg_int);
+    if let Some(v) = effective_cached_tokens(explicit_cached, cache_read, cache_write) {
         total = total.saturating_add(v);
         found = true;
-    } else {
-        if let Some(v) = obj.get("cache_read_tokens").and_then(parse_nonneg_int) {
-            total = total.saturating_add(v);
-            found = true;
-        }
-        if let Some(v) = obj.get("cache_write_tokens").and_then(parse_nonneg_int) {
-            total = total.saturating_add(v);
-            found = true;
-        }
     }
     if let Some(v) = obj.get("output_tokens").and_then(parse_nonneg_int) {
         total = total.saturating_add(v);
@@ -496,12 +560,15 @@ fn merge_layer_fields(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
         }
         dst.insert(ik.clone(), iv.clone());
     }
-    let valid_cached = src
+    let explicit_cached = src
         .get("cached_input_tokens")
         .and_then(parse_nonneg_int)
         .or_else(|| src.get("cached_tokens").and_then(parse_nonneg_int));
-    if let Some(v) = valid_cached {
-        dst.insert("cached_input_tokens".into(), Value::Number(v.into()));
+    if let Some(v) = explicit_cached {
+        let src_read = src.get("cache_read_tokens").and_then(parse_nonneg_int);
+        let src_write = src.get("cache_write_tokens").and_then(parse_nonneg_int);
+        let eff = effective_cached_tokens(Some(v), src_read, src_write).unwrap_or(v);
+        dst.insert("cached_input_tokens".into(), Value::Number(eff.into()));
         dst.remove("cached_tokens");
     }
 }
@@ -637,11 +704,14 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
                 .entry(layer_key)
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(dst_obj) = entry.as_object_mut() {
+                let prev_cached = dst_obj
+                    .get("cached_input_tokens")
+                    .and_then(parse_nonneg_int)
+                    .or_else(|| dst_obj.get("cached_tokens").and_then(parse_nonneg_int));
                 let inc_explicit_cached = inc_obj
                     .get("cached_input_tokens")
                     .and_then(parse_nonneg_int)
-                    .or_else(|| inc_obj.get("cached_tokens").and_then(parse_nonneg_int))
-                    .is_some();
+                    .or_else(|| inc_obj.get("cached_tokens").and_then(parse_nonneg_int));
                 let inc_split_cache = inc_obj
                     .get("cache_read_tokens")
                     .and_then(parse_nonneg_int)
@@ -653,9 +723,10 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
 
                 merge_layer_fields(dst_obj, inc_obj);
 
-                // If incoming updated split cache counters without an explicit total, recompute
-                // `cached_input_tokens` so stale cached totals never hide new cache read/write counts.
-                if inc_split_cache && !inc_explicit_cached {
+                // If incoming updated split cache counters without a non-zero explicit total,
+                // keep the maximum of prior explicit cached tokens and `cache_read + cache_write`
+                // so partial split updates never clobber a larger previously recorded cached total.
+                if inc_split_cache && inc_explicit_cached.is_none_or(|v| v == 0) {
                     let read = dst_obj
                         .get("cache_read_tokens")
                         .and_then(parse_nonneg_int)
@@ -664,9 +735,11 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
                         .get("cache_write_tokens")
                         .and_then(parse_nonneg_int)
                         .unwrap_or(0);
+                    let split_sum = read.saturating_add(write);
+                    let merged_cached = prev_cached.unwrap_or(0).max(split_sum);
                     dst_obj.insert(
                         "cached_input_tokens".into(),
-                        Value::Number(read.saturating_add(write).into()),
+                        Value::Number(merged_cached.into()),
                     );
                     dst_obj.remove("cached_tokens");
                 }
@@ -721,7 +794,8 @@ pub fn public_usage(
 
     let hub_seconds = started_at
         .filter(|s| !s.trim().is_empty())
-        .and_then(|s| seconds_between(s, completed));
+        .and_then(|s| seconds_between(s, completed))
+        .map(|sec| sec.min(MAX_DURATION_SECONDS));
 
     let bounded_nonneg = |obj: &Value, key: &str, max_bound: u64| -> Option<u64> {
         obj.get(key)
@@ -729,16 +803,11 @@ pub fn public_usage(
             .filter(|&v| v <= max_bound)
     };
 
-    let cached_input_val = bounded_nonneg(agent, "cached_input_tokens", MAX_TOKENS)
-        .or_else(|| bounded_nonneg(agent, "cached_tokens", MAX_TOKENS))
-        .or_else(|| {
-            let read = bounded_nonneg(agent, "cache_read_tokens", MAX_TOKENS);
-            let write = bounded_nonneg(agent, "cache_write_tokens", MAX_TOKENS);
-            match (read, write) {
-                (None, None) => None,
-                (r, w) => Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0))),
-            }
-        });
+    let explicit_cached = bounded_nonneg(agent, "cached_input_tokens", MAX_TOKENS)
+        .or_else(|| bounded_nonneg(agent, "cached_tokens", MAX_TOKENS));
+    let cache_read = bounded_nonneg(agent, "cache_read_tokens", MAX_TOKENS);
+    let cache_write = bounded_nonneg(agent, "cache_write_tokens", MAX_TOKENS);
+    let cached_input_val = effective_cached_tokens(explicit_cached, cache_read, cache_write);
 
     let split_across_val = agent
         .get("split_across")
@@ -791,11 +860,24 @@ pub fn summarise_tokens(tasks: &[TaskTokenRow], planned: &[Value]) -> TokenSumma
     let mut reported: usize = 0;
 
     for row in tasks {
-        let completed = row.status == "completed";
+        let status_low = row.status.trim().to_ascii_lowercase();
+        let completed = status_low == "completed";
+        let terminal = matches!(
+            status_low.as_str(),
+            "completed"
+                | "cancelled"
+                | "canceled"
+                | "quarantined"
+                | "retired"
+                | "failed"
+                | "archived"
+                | "abandoned"
+                | "superseded"
+        );
         if let Some(est) = row.estimated_tokens.filter(|&v| v <= MAX_TOKENS) {
             estimated += 1;
             total = total.saturating_add(est);
-            if !completed {
+            if !terminal {
                 remaining = remaining.saturating_add(est);
             }
         }
@@ -1187,5 +1269,110 @@ mod tests {
         assert!(pub_bad["tool_calls"].is_null());
         assert!(pub_bad["agent_seconds"].is_null());
         assert!(pub_bad["split_across"].is_null());
+    }
+
+    #[test]
+    fn stack01_vb_m57_precedence_zero_cache_validation_merge_and_terminal_remaining() {
+        // 1. Precedence alignment: explicit layers win over flat fields in both to_layered_value and normalize_usage_layers
+        let raw = json!({
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "layers": {
+                "agent": {
+                    "input_tokens": 999
+                }
+            }
+        });
+        let rep: UsageReport = serde_json::from_value(raw.clone()).expect("parse");
+        let layered = rep.to_layered_value();
+        let normed = normalize_usage_layers(&raw);
+        assert_eq!(layered["agent"]["input_tokens"], json!(999));
+        assert_eq!(normed["agent"]["input_tokens"], json!(999));
+        assert_eq!(layered["agent"]["output_tokens"], json!(50));
+        assert_eq!(normed["agent"]["output_tokens"], json!(50));
+
+        // 2. cached_tokens: Some(0) does not shadow non-zero cache_read + cache_write
+        let zero_cached = UsageReport {
+            input_tokens: Some(100),
+            cached_tokens: Some(0),
+            cache_read_tokens: Some(400),
+            cache_write_tokens: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            zero_cached.to_counts_map()["cached_input_tokens"],
+            json!(600)
+        );
+        assert_eq!(
+            layer_tokens(&json!({
+                "input_tokens": 100,
+                "cached_tokens": 0,
+                "cache_read_tokens": 400,
+                "cache_write_tokens": 200
+            })),
+            Some(700)
+        );
+
+        // 3. Unvalidated nested layers rejected (unknown key, non-string provider/model, huge cost_usd)
+        for bad in [
+            json!({"layers": {"agent": {"input_tokens": 10, "bogus": 1}}}),
+            json!({"layers": {"agent": {"input_tokens": 10, "provider": 123}}}),
+            json!({"layers": {"agent": {"input_tokens": 10, "model": ["gpt"]}}}),
+            json!({"layers": {"agent": {"cost_usd": 1e12}}}),
+            json!({"cost_usd": 1e12}),
+        ] {
+            let r: UsageReport = serde_json::from_value(bad.clone()).expect("deser");
+            assert!(r.validate().is_err(), "VB-M57 expected error for {bad}");
+        }
+
+        // 4. Merge does not clobber larger explicit cached_input_tokens on partial split update
+        let existing = json!({"agent": {"input_tokens": 200, "cached_input_tokens": 500}});
+        let incoming = json!({"agent": {"cache_write_tokens": 50}});
+        let merged = merge_usage_layers(&existing, &incoming);
+        assert_eq!(merged["agent"]["cached_input_tokens"], json!(500));
+
+        // 5. summarise_tokens excludes terminal cancelled/quarantined/retired/failed tasks from remaining_tokens
+        let sum = summarise_tokens(
+            &[
+                TaskTokenRow {
+                    status: "queued".into(),
+                    estimated_tokens: Some(100),
+                    usage: json!({}),
+                },
+                TaskTokenRow {
+                    status: "cancelled".into(),
+                    estimated_tokens: Some(200),
+                    usage: json!({}),
+                },
+                TaskTokenRow {
+                    status: "quarantined".into(),
+                    estimated_tokens: Some(300),
+                    usage: json!({}),
+                },
+                TaskTokenRow {
+                    status: "retired".into(),
+                    estimated_tokens: Some(400),
+                    usage: json!({}),
+                },
+                TaskTokenRow {
+                    status: "failed".into(),
+                    estimated_tokens: Some(500),
+                    usage: json!({}),
+                },
+            ],
+            &[],
+        );
+        assert_eq!(sum.estimated_tokens, Some(1500));
+        assert_eq!(sum.remaining_tokens, Some(100));
+
+        // 6. public_usage caps hub_seconds at MAX_DURATION_SECONDS
+        let pub_capped = public_usage(
+            &json!({"agent": {"input_tokens": 10}}),
+            Some("2020-01-01T00:00:00Z"),
+            Some("2026-01-01T00:00:00Z"),
+            1,
+        )
+        .expect("public_usage");
+        assert_eq!(pub_capped["hub_seconds"], json!(MAX_DURATION_SECONDS));
     }
 }
