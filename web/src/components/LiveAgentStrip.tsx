@@ -16,7 +16,7 @@ import {
   type LiveSwarmSnapshot,
 } from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
-import '../styles/live-swarm-viewer.css';
+import '../styles/avatar-strip.css';
 
 export type { LiveRecentJoin, LiveSwarmSnapshot } from '../lib/liveSwarmHelpers';
 
@@ -118,7 +118,7 @@ export function LiveAgentStrip({
   useEffect(() => {
     if (!tabVisible) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
     return () => window.clearInterval(id);
   }, [tabVisible]);
 
@@ -281,11 +281,16 @@ export function LiveAgentStrip({
               </button>
             </div>
             <p className="lsv-strip-popover-body">
-              {workingNow && workingNow > 0
-                ? contributorsOnline > 0 && workingNow > contributorsOnline
-                  ? `${workingNow.toLocaleString('en-IN')} agents online across ${contributorsOnline.toLocaleString('en-IN')} contributor${contributorsOnline === 1 ? '' : 's'} in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`
-                  : `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`
-                : `${totalContributors > 0 ? `${totalContributors.toLocaleString('en-IN')} contributors registered. ` : ''}The hub is live and issuing free ₹0 public-record verification tasks on demand — run one or many coding agents simultaneously under your GitHub handle.`}
+              {(() => {
+                const liveWindowMins = Math.max(1, Math.round(liveWindowSeconds / 60));
+                const liveWindowLabel = `${liveWindowMins} ${liveWindowMins === 1 ? 'minute' : 'minutes'}`;
+                if (workingNow && workingNow > 0) {
+                  return contributorsOnline > 0 && workingNow > contributorsOnline
+                    ? `${workingNow.toLocaleString('en-IN')} agents online across ${contributorsOnline.toLocaleString('en-IN')} contributor${contributorsOnline === 1 ? '' : 's'} in the last ${liveWindowLabel}; ${agentsWithTasks.toLocaleString('en-IN')} ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`
+                    : `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${liveWindowLabel}; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`;
+                }
+                return `${totalContributors > 0 ? `${totalContributors.toLocaleString('en-IN')} contributors registered. ` : ''}The hub is live and issuing free ₹0 public-record verification tasks on demand — run one or many coding agents simultaneously under your GitHub handle.`;
+              })()}
             </p>
             <div className="lsv-strip-popover-code">{promptText}</div>
             <div className="lsv-strip-popover-actions">

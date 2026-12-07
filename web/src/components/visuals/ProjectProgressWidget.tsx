@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react';
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -11,7 +12,9 @@ import type { MissionTask } from '../../types';
 import {
   STATUS_META,
   calcPct,
+  fmtCount,
   fmtPct,
+  safeNum,
   buildDashedArcArray,
   classifyTaskStatus,
 } from './shared';
@@ -34,11 +37,16 @@ export function ProjectProgressWidget({
     hovered: StatusBucket | null;
   }>({ pinned: null, hovered: null });
   const pinnedBucket = bucketState.pinned;
-  const activeBucket = bucketState.pinned ?? bucketState.hovered;
+  const activeBucket = bucketState.hovered ?? bucketState.pinned;
   const [hoveredTileIdx, setHoveredTileIdx] = useState<number | null>(null);
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const [mosaicPage, setMosaicPage] = useState(0);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeSlugRef = useRef(mission.slug);
+  activeSlugRef.current = mission.slug;
+  const donutTooltipId = useId();
+  const mosaicTooltipId = useId();
 
   const setHoveredBucket = (key: StatusBucket | null) => {
     setBucketState((prev) => (prev.hovered === key ? prev : { ...prev, hovered: key }));
@@ -61,13 +69,21 @@ export function ProjectProgressWidget({
   useEffect(() => {
     setMosaicPage(0);
     setHoveredTileIdx(null);
+    setCopiedTaskId(null);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setBucketState({ pinned: null, hovered: null });
   }, [mission.slug]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, []);
@@ -106,32 +122,43 @@ export function ProjectProgressWidget({
       checksOpen: number;
     };
 
-    if (sc && sc.total > 0) {
+    if (sc && safeNum(sc.total, 0) > 0) {
+      const scTotal = Math.max(0, safeNum(sc.total, 0));
+      const scCompleted = Math.max(0, safeNum(sc.completed, 0));
+      const scClaimed = Math.max(0, safeNum(sc.claimed, 0));
+      const scQueued = Math.max(0, safeNum(sc.queued, 0));
+      const scPlanned = Math.max(0, safeNum(sc.planned, 0));
+      const scAuditsDone = Math.max(0, safeNum(sc.audits_done, scCompleted));
+      const scAuditsTotal = Math.max(0, safeNum(sc.audits_total, scTotal));
+      const scChecksDone = Math.max(0, safeNum(sc.checks_done, 0));
+      const scChecksTotal = Math.max(0, safeNum(sc.checks_total, 0));
       const checksOpen =
-        mission.peer_checks_open ?? Math.max(0, sc.checks_total - sc.checks_done);
+        mission.peer_checks_open != null && Number.isFinite(Number(mission.peer_checks_open))
+          ? Math.max(0, Number(mission.peer_checks_open))
+          : Math.max(0, scChecksTotal - scChecksDone);
       const primaryRemainder = Math.max(
         0,
-        sc.total - sc.completed - sc.claimed - sc.queued,
+        scTotal - scCompleted - scClaimed - scQueued,
       );
-      const rawWaiting = Math.max(0, sc.waiting || 0);
+      const rawWaiting = Math.max(0, safeNum(sc.waiting, 0));
       const isPeerVerifyWaitingLeak =
         rawWaiting > 0 &&
         rawWaiting > primaryRemainder &&
-        (checksOpen > 0 || (sc.reviews_remaining ?? mission.reviews_remaining ?? 0) > 0);
+        (checksOpen > 0 || safeNum(sc.reviews_remaining ?? mission.reviews_remaining, 0) > 0);
       const primaryWaiting = isPeerVerifyWaitingLeak
         ? 0
         : Math.min(rawWaiting, primaryRemainder);
       base = {
-        completed: sc.completed,
-        claimed: sc.claimed,
-        queued: sc.queued,
+        completed: scCompleted,
+        claimed: scClaimed,
+        queued: scQueued,
         waiting: primaryWaiting,
-        planned: sc.planned,
-        total: sc.total,
-        auditsDone: sc.audits_done,
-        auditsTotal: sc.audits_total,
-        checksDone: sc.checks_done,
-        checksTotal: sc.checks_total,
+        planned: scPlanned,
+        total: scTotal,
+        auditsDone: scAuditsDone,
+        auditsTotal: scAuditsTotal,
+        checksDone: scChecksDone,
+        checksTotal: scChecksTotal,
         checksOpen,
       };
     } else if (!truncated && mosaicTasks.length > 0) {
@@ -278,19 +305,42 @@ export function ProjectProgressWidget({
   const projectTaskTotal = truncated ? counts.auditsTotal || counts.total : mosaicTasks.length;
   const tileWeightPct = projectTaskTotal > 0 ? 100 / projectTaskTotal : 0;
 
+  const visibleMosaicPageIndices = useMemo(() => {
+    if (mosaicPageCount <= 9) {
+      return Array.from({ length: mosaicPageCount }, (_, i) => i);
+    }
+    const pages = new Set<number>([0, mosaicPageCount - 1]);
+    for (let i = safeMosaicPage - 2; i <= safeMosaicPage + 2; i += 1) {
+      if (i >= 0 && i < mosaicPageCount) pages.add(i);
+    }
+    return Array.from(pages).sort((a, b) => a - b);
+  }, [mosaicPageCount, safeMosaicPage]);
+
   const handleTileClick = (task: MissionTask, bucket: StatusBucket, globalIdx: number) => {
     setHoveredTileIdx(globalIdx);
     if (bucket !== 'queued' || !onCopyTaskPrompt) return;
-    onCopyTaskPrompt(task);
+    const slugAtClick = mission.slug;
     const idStr = String(task.id);
-    setCopiedTaskId(idStr);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
+    const markCopied = () => {
+      if (!mountedRef.current || activeSlugRef.current !== slugAtClick) return;
+      setCopiedTaskId(idStr);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return;
+        setCopiedTaskId(null);
+        copyTimerRef.current = null;
+      }, 2000);
+    };
+    const result = onCopyTaskPrompt(task);
+    if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
+      Promise.resolve(result).then((ok) => {
+        if (ok !== false) markCopied();
+      });
+    } else if (result !== false) {
+      markCopied();
     }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedTaskId(null);
-      copyTimerRef.current = null;
-    }, 2000);
   };
 
   return (
@@ -313,7 +363,7 @@ export function ProjectProgressWidget({
             onMouseLeave={() => setHoveredBucket(null)}
           >
             {activeSeg ? (
-              <div className="pv-tooltip pv-tooltip--donut" role="tooltip">
+              <div id={donutTooltipId} className="pv-tooltip pv-tooltip--donut" role="tooltip">
                 <strong>{activeSeg.label}:</strong>{' '}
                 <span className="tabular">
                   {activeSeg.key === 'review'
@@ -330,7 +380,7 @@ export function ProjectProgressWidget({
               viewBox="0 0 196 196"
               width="196"
               height="196"
-              role="img"
+              role="group"
               aria-label={`Project progress chart: ${displayOverallPct} ${TASK_TAGS.done.label} (${counts.completed} of ${counts.total} tasks${counts.progress.hasReviewPhase ? `, ${counts.progress.reviewsDone} of ${counts.progress.reviewsRequired} independent reviews` : ''})`}
             >
               <circle
@@ -367,6 +417,7 @@ export function ProjectProgressWidget({
                       tabIndex={0}
                       role="button"
                       aria-pressed={pinnedBucket === seg.key}
+                      aria-describedby={activeSeg?.key === seg.key ? donutTooltipId : undefined}
                       aria-label={
                         seg.key === 'review'
                           ? `${seg.label}: ${counts.progress.reviewsRemaining} of ${counts.progress.reviewsRequired} independent reviews remaining (${fmtPct(seg.pct)})`
@@ -433,6 +484,7 @@ export function ProjectProgressWidget({
                     key={seg.key}
                     type="button"
                     aria-pressed={pinnedBucket === seg.key}
+                    aria-describedby={activeSeg?.key === seg.key ? donutTooltipId : undefined}
                     className={`pv-legend-item${isActive ? ' is-active' : ''}`}
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setHoveredBucket(seg.key);
@@ -502,12 +554,12 @@ export function ProjectProgressWidget({
               ) : null}
               {counts.checksTotal > 0 ? (
                 <span className={`${WORK_TYPE_TAGS.peer_check.badgeClass} tabular`}>
-                  {WORK_TYPE_TAGS.peer_check.label}: {counts.checksDone}/{counts.checksTotal}
+                  {WORK_TYPE_TAGS.peer_check.label}: {fmtCount(counts.checksDone)}/{fmtCount(counts.checksTotal)}
                 </span>
               ) : null}
               {counts.planned > 0 ? (
                 <span className={`${TASK_TAGS.planned.badgeClass} tabular`}>
-                  +{counts.planned} {TASK_TAGS.planned.label}
+                  +{fmtCount(counts.planned)} {TASK_TAGS.planned.label}
                 </span>
               ) : null}
             </div>
@@ -527,23 +579,31 @@ export function ProjectProgressWidget({
                     {truncated ? ' shown' : ''}
                   </span>
                   <div className="pv-mosaic-blocks">
-                    {Array.from({ length: mosaicPageCount }, (_, pageIdx) => {
+                    {visibleMosaicPageIndices.map((pageIdx, pos) => {
+                      const prevIdx = pos > 0 ? visibleMosaicPageIndices[pos - 1] : null;
+                      const showGap = prevIdx !== null && pageIdx - prevIdx > 1;
                       const from = pageIdx * MOSAIC_PAGE_SIZE + 1;
                       const to = Math.min(mosaicTasks.length, (pageIdx + 1) * MOSAIC_PAGE_SIZE);
                       const isCurrent = pageIdx === safeMosaicPage;
                       return (
-                        <button
-                          key={pageIdx}
-                          type="button"
-                          className={`pv-mosaic-block-btn tabular${isCurrent ? ' is-active' : ''}`}
-                          aria-current={isCurrent ? 'page' : undefined}
-                          onClick={() => {
-                            setMosaicPage(pageIdx);
-                            setHoveredTileIdx(null);
-                          }}
-                        >
-                          {from}–{to}
-                        </button>
+                        <span key={pageIdx} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                          {showGap ? (
+                            <span className="pv-mosaic-pager-gap" aria-hidden="true">
+                              …
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className={`pv-mosaic-block-btn tabular${isCurrent ? ' is-active' : ''}`}
+                            aria-current={isCurrent ? 'page' : undefined}
+                            onClick={() => {
+                              setMosaicPage(pageIdx);
+                              setHoveredTileIdx(null);
+                            }}
+                          >
+                            {fmtCount(from)}–{fmtCount(to)}
+                          </button>
+                        </span>
                       );
                     })}
                   </div>
@@ -580,9 +640,12 @@ export function ProjectProgressWidget({
                       onMouseEnter={() => setHoveredTileIdx(globalIdx)}
                       onFocus={() => setHoveredTileIdx(globalIdx)}
                       onBlur={() => setHoveredTileIdx(null)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') setHoveredTileIdx(null);
+                      }}
                       onClick={() => handleTileClick(task, bucket, globalIdx)}
+                      aria-describedby={isHovered ? mosaicTooltipId : undefined}
                       aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}, ${fmtPct(tileWeightPct)} of project${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Click to copy 1-line prompt' : ''}`}
-                      title={task.title || `Task ${globalIdx + 1}`}
                     >
                       {isCopied ? <Check size={11} aria-hidden="true" /> : null}
                     </button>
@@ -592,7 +655,7 @@ export function ProjectProgressWidget({
 
               {/* Floating hover tooltip + persistent inspector */}
               {hoveredTile && hoveredTileBucket && hoveredTileTag ? (
-                <div className="pv-tooltip pv-tooltip--mosaic" role="tooltip">
+                <div id={mosaicTooltipId} className="pv-tooltip pv-tooltip--mosaic" role="tooltip">
                   <div className="pv-tooltip-title">
                     {hoveredTile.title || `Task ${String(hoveredTile.id)}`}
                   </div>

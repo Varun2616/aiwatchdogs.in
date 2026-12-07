@@ -1,41 +1,10 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModules } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-progress-web-test-'));
-const progressOut = path.join(tmpDir, 'progress.mjs');
-const clientOut = path.join(tmpDir, 'client.mjs');
-
-await Promise.all([
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/progress.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: progressOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/api/client.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: clientOut,
-  }),
-]);
-
-const progressMod = await import(pathToFileURL(progressOut).href);
-const clientMod = await import(pathToFileURL(clientOut).href);
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const mods = await loadWebModules(['src/lib/progress.ts', 'src/api/client.ts']);
+const progressMod = mods['src/lib/progress.ts'];
+const clientMod = mods['src/api/client.ts'];
 
 test('3 independent reviews: all tasks done starts at 70% and adds 10% per review', () => {
   const steps = [

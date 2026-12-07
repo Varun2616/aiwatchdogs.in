@@ -14,9 +14,11 @@ import {
   nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { ChangelogCard } from '../components/ChangelogCard';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import { resolveMediaUrl } from '../lib/media';
+import { computeProjectProgress } from '../lib/progress';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
@@ -38,6 +40,7 @@ import {
   isProposalMission,
   projectCodeFor,
   sortProjectsDescending,
+  truncateChars,
 } from '../utils';
 
 /** Projects in the homepage ledger: two columns of ten. */
@@ -57,7 +60,7 @@ function formatCount(value: number | null | undefined): string {
 function clipText(text: string | null | undefined, maxLen: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
+  return truncateChars(clean, maxLen);
 }
 
 // The pipeline in four steps, in the words /how-it-works uses.
@@ -72,7 +75,7 @@ const METHOD_STEPS = [
   },
   {
     title: 'Code does the maths',
-    body: 'Plain Python applies the published rule to those figures. No language model does arithmetic.',
+    body: 'Deterministic Rust rule engines apply the published rule to those figures. No language model does arithmetic.',
   },
   {
     title: 'Three agents verify, people decide',
@@ -518,6 +521,9 @@ export function HomePage({
   const [hourContribs, setHourContribs] = useState<AgentRecord[]>([]);
   const hourFetchAbortRef = useRef<AbortController | null>(null);
   const lastHourFetchAtRef = useRef<number>(0);
+  const prevWorkingNowRef = useRef<number | null>(null);
+  const hourFailureCountRef = useRef<number>(0);
+  const hourNextRetryAtRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -528,13 +534,20 @@ export function HomePage({
 
   useEffect(() => {
     const now = Date.now();
+    const prevWorking = prevWorkingNowRef.current;
+    prevWorkingNowRef.current = effectiveWorkingNow ?? null;
+    const justTransitionedToZero =
+      prevWorking != null && prevWorking > 0 && effectiveWorkingNow === 0;
+
+    if (hourFetchAbortRef.current) return;
+    if (now < hourNextRetryAtRef.current && !justTransitionedToZero) return;
     // Always fetch once on mount (to pick up hourly leaders outside the all-time top 12),
-    // then skip periodic hourly re-polls while zero agents are working.
+    // refresh once when activity drops to 0 so stale rows clear, then skip idle re-polls.
     if (
-      hourFetchAbortRef.current ||
-      (lastHourFetchAtRef.current > 0 &&
-        (now - lastHourFetchAtRef.current < 30_000 ||
-          (effectiveWorkingNow != null && effectiveWorkingNow === 0)))
+      !justTransitionedToZero &&
+      lastHourFetchAtRef.current > 0 &&
+      (now - lastHourFetchAtRef.current < 30_000 ||
+        (effectiveWorkingNow != null && effectiveWorkingNow === 0))
     ) {
       return;
     }
@@ -545,11 +558,17 @@ export function HomePage({
       .then((list) => {
         if (!controller.signal.aborted) {
           lastHourFetchAtRef.current = Date.now();
+          hourFailureCountRef.current = 0;
+          hourNextRetryAtRef.current = 0;
           setHourContribs(list);
         }
       })
       .catch(() => {
-        // Ignore transient hourly leaderboard errors; head/swarmLive still populate rows.
+        if (!controller.signal.aborted) {
+          hourFailureCountRef.current = Math.min(hourFailureCountRef.current + 1, 4);
+          const backoffMs = 30_000 * 2 ** (hourFailureCountRef.current - 1);
+          hourNextRetryAtRef.current = Date.now() + backoffMs;
+        }
       })
       .finally(() => {
         if (hourFetchAbortRef.current === controller) {
@@ -586,7 +605,7 @@ export function HomePage({
   useEffect(() => {
     if (!tabVisible) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 2000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, [tabVisible]);
 
@@ -768,13 +787,32 @@ export function HomePage({
         const total = m.total_tasks ?? 0;
         const verified = m.verified_findings_count ?? 0;
         const claimed = m.claimed_tasks ?? 0;
-        const reviewsOpen = Boolean(m.has_reviews_remaining) || (m.peer_checks_open ?? 0) > 0;
+        const isWebsite = (m.methodology_code || '').toUpperCase() === 'W1';
+        const progress = computeProjectProgress({
+          completed: done,
+          total,
+          verified: isWebsite ? undefined : verified,
+          peerReview: isWebsite ? undefined : m.peer_review_count,
+          reviewsRequired: m.reviews_required,
+          reviewsDone: m.reviews_done,
+          reviewsRemaining: m.reviews_remaining,
+          requiredReviews: m.required_reviews,
+          peerChecksTotal: m.peer_checks_total,
+          peerChecksDone: m.peer_checks_done,
+          peerChecksOpen: m.peer_checks_open,
+        });
+        const reviewsOpen =
+          Boolean(m.has_reviews_remaining) || progress.hasReviewsRemaining || (m.peer_checks_open ?? 0) > 0;
         const tone: 'done' | 'active' | 'open' =
           total > 0 && done >= total && !reviewsOpen
             ? 'done'
             : done > 0 || claimed > 0 || (total > 0 && done >= total)
               ? 'active'
               : 'open';
+        const displayPct =
+          progress.hasIncompleteWork || reviewsOpen
+            ? Math.min(99, Math.round(progress.progressPct))
+            : Math.max(0, Math.min(100, Math.round(progress.progressPct)));
         return {
           slug: m.slug,
           code: projectCodeFor(m),
@@ -783,7 +821,7 @@ export function HomePage({
           done,
           total,
           verified,
-          pct: total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : 0,
+          pct: total > 0 ? displayPct : 0,
           tone,
         };
       }),
@@ -1127,19 +1165,21 @@ export function HomePage({
             />
           </div>
 
-          <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
-            <LiveSwarmViewer
-              snapshot={swarmLive}
-              sseStatus={sseStatus}
-              loading={swarmLiveLoading && !swarmLive}
-              oneLiner={canonicalJoinPrompt}
-              onOpenJoin={onOpenJoin}
-              onSelectFinding={onSelectFinding}
-              title="Live swarm viewer"
-              headingAs="h2"
-              hideHeader
-            />
-          </Suspense>
+          <ErrorBoundary resetKey="home-swarm" inline label="Live swarm viewer">
+            <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
+              <LiveSwarmViewer
+                snapshot={swarmLive}
+                sseStatus={sseStatus}
+                loading={swarmLiveLoading && !swarmLive}
+                oneLiner={canonicalJoinPrompt}
+                onOpenJoin={onOpenJoin}
+                onSelectFinding={onSelectFinding}
+                title="Live swarm viewer"
+                headingAs="h2"
+                hideHeader
+              />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </section>
 

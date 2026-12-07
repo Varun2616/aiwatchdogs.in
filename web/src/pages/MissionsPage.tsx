@@ -1,5 +1,7 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, ExternalLink, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import '../styles/finding-badges.css';
+import '../styles/projects.css';
 import { api } from '../api/client';
 import { FindingCard } from '../components/FindingCard';
 import { JoinOneLineButton } from '../components/JoinOneLineButton';
@@ -23,8 +25,8 @@ import type {
 import {
   METHODOLOGY_DESCRIPTIONS,
   buildCanonicalJoinPrompt,
-  buildProjectJoinPrompt,
-  buildTaskJoinPrompt,
+  safeBuildProjectJoinPrompt,
+  safeBuildTaskJoinPrompt,
   copyToClipboard,
   formatSeconds,
   formatTokens,
@@ -202,6 +204,7 @@ export function MissionsPage({
   const [taskFilterRequest, setTaskFilterRequest] = useState<TaskFilterRequest | null>(null);
 
   const prevSearchRef = useRef(search);
+  const mountedRef = useRef(true);
   const projectCopyTimerRef = useRef<number | null>(null);
   const taskCopyTimerRef = useRef<number | null>(null);
 
@@ -237,7 +240,9 @@ export function MissionsPage({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
       if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
     };
@@ -245,6 +250,7 @@ export function MissionsPage({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
@@ -253,9 +259,9 @@ export function MissionsPage({
         prev && prev.slug.toLowerCase() === slug.toLowerCase() ? prev : null,
       );
       api
-        .getMissionDetail(slug)
+        .getMissionDetail(slug, { signal: controller.signal })
         .then((d) => {
-          if (cancelled) return;
+          if (cancelled || controller.signal.aborted) return;
           setDetail(d);
           setResolvedForSlug(slug);
           // Accept canonical slug redirects (e.g. metro-police-finances -> police-finances)
@@ -265,14 +271,14 @@ export function MissionsPage({
           }
         })
         .catch((err) => {
-          if (!cancelled) {
+          if (!cancelled && !controller.signal.aborted) {
             setDetail(null);
             setResolvedForSlug(null);
             setError(err instanceof Error ? err.message : 'Project not found');
           }
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!cancelled && !controller.signal.aborted) setLoading(false);
         });
     } else {
       setDetail(null);
@@ -282,25 +288,29 @@ export function MissionsPage({
         setLoading(false);
         return () => {
           cancelled = true;
+          controller.abort();
         };
       }
       api
-        .getMissions()
+        .getMissions({ signal: controller.signal })
         .then((list) => {
-          if (!cancelled) {
+          if (!cancelled && !controller.signal.aborted) {
             setMissions(list);
           }
         })
         .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load projects');
+          if (!cancelled && !controller.signal.aborted) {
+            setError(err instanceof Error ? err.message : 'Failed to load projects');
+          }
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!cancelled && !controller.signal.aborted) setLoading(false);
         });
     }
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [slug, initialMissions, refreshTick, retryTick, navigate]);
 
@@ -317,35 +327,45 @@ export function MissionsPage({
   }, []);
 
   const handleCopyProject = useCallback(
-    async (mission: MissionItem) => {
-      const prompt = buildProjectJoinPrompt(mission.slug, mission.methodology_code);
+    async (mission: MissionItem): Promise<boolean> => {
+      const prompt = safeBuildProjectJoinPrompt(mission.slug, mission.methodology_code);
       const ok = await copyToClipboard(prompt);
+      if (!mountedRef.current) return ok;
       if (ok) {
         setCopiedProjectSlug(mission.slug);
         toast(`Copied 1-line join prompt for ${mission.slug}`);
         if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
-        projectCopyTimerRef.current = window.setTimeout(() => setCopiedProjectSlug(null), 2000);
+        projectCopyTimerRef.current = window.setTimeout(() => {
+          projectCopyTimerRef.current = null;
+          if (mountedRef.current) setCopiedProjectSlug(null);
+        }, 2000);
       } else {
         toast('Could not access clipboard automatically.');
       }
+      return ok;
     },
     [toast],
   );
 
   const handleCopyTask = useCallback(
-    async (taskId: string | number, taskTitle?: string) => {
-      if (!detail) return;
+    async (taskId: string | number, taskTitle?: string): Promise<boolean> => {
+      if (!detail) return false;
       const idStr = String(taskId);
-      const prompt = buildTaskJoinPrompt(detail.slug, idStr, detail.methodology_code);
+      const prompt = safeBuildTaskJoinPrompt(detail.slug, idStr, detail.methodology_code);
       const ok = await copyToClipboard(prompt);
+      if (!mountedRef.current) return ok;
       if (ok) {
         setCopiedTaskId(idStr);
         toast(`Copied 1-line prompt for ${taskTitle || idStr}`);
         if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
-        taskCopyTimerRef.current = window.setTimeout(() => setCopiedTaskId(null), 2000);
+        taskCopyTimerRef.current = window.setTimeout(() => {
+          taskCopyTimerRef.current = null;
+          if (mountedRef.current) setCopiedTaskId(null);
+        }, 2000);
       } else {
         toast('Could not access clipboard automatically.');
       }
+      return ok;
     },
     [detail, toast],
   );
@@ -382,7 +402,7 @@ export function MissionsPage({
         : projectAllAgents.length
       : 0;
     const projectJoinPrompt = activeDetail
-      ? buildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
+      ? safeBuildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
       : buildCanonicalJoinPrompt();
 
     const projectLeaderboardSubtitle = activeDetail
@@ -504,7 +524,7 @@ export function MissionsPage({
 
               <div className="project-resource-links">
                 <a href={`/projects/${encodeURIComponent(detail.slug)}.md`}>View .md</a>
-                {detail.is_community_project && (
+                {(detail.is_community_project || detail.listing_source === 'auto') && (
                   <a href={`/feeds/${encodeURIComponent(detail.slug)}.atom`}>
                     Follow by RSS
                   </a>
@@ -1166,6 +1186,7 @@ export function MissionsPage({
                     className="project-index-card"
                     style={{ cursor: 'pointer' }}
                     onClick={(e) => {
+                      if (window.getSelection?.()?.toString()) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest('a, button')) return;
                       navigate(projectHref);
@@ -1240,7 +1261,7 @@ export function MissionsPage({
                             e.stopPropagation();
                             void handleCopyProject(m);
                           }}
-                          title={buildProjectJoinPrompt(m.slug, m.methodology_code)}
+                          title={safeBuildProjectJoinPrompt(m.slug, m.methodology_code)}
                           aria-label={`Join ${m.title}: copy one line`}
                         />
                       )}
@@ -1272,6 +1293,7 @@ export function MissionsPage({
                     className="project-index-card"
                     style={{ cursor: 'pointer' }}
                     onClick={(e) => {
+                      if (window.getSelection?.()?.toString()) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest('a, button')) return;
                       navigate(projectHref);
@@ -1431,7 +1453,7 @@ function pickerFilterPlaceholder(methodologyCode: string): string {
 interface ProjectComputeProps {
   detail: MissionItem;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
   filterRequest?: TaskFilterRequest | null;
 }
 
@@ -1494,7 +1516,7 @@ interface TaskPickerProps {
   /** True when `claimableTasks` is only a slice of the open tasks. */
   capped: boolean;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
   /** Optional server-backed open-task pagination/search for large projects (>200 tasks). */
   serverBacked?: boolean;
   loading?: boolean;
@@ -1551,7 +1573,7 @@ function TaskPicker({
         : '';
   const pickedTask = filteredTasks.find((t) => String(t.id) === effectivePickedId) ?? null;
   const pickedPrompt = pickedTask
-    ? buildTaskJoinPrompt(detail.slug, String(pickedTask.id), detail.methodology_code)
+    ? safeBuildTaskJoinPrompt(detail.slug, String(pickedTask.id), detail.methodology_code)
     : '';
   const isPickedCopied = Boolean(pickedTask && copiedTaskId === String(pickedTask.id));
 
@@ -1714,7 +1736,7 @@ function TaskRow({
   detail: MissionItem;
   task: MissionTask;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
 }) {
   const u = t.usage;
   const secs = u?.agent_seconds ?? u?.hub_seconds;
@@ -1831,7 +1853,7 @@ function TaskRow({
             copied={isRowCopied}
             data-task-id={String(t.id)}
             onClick={() => void onCopyTask(t.id, t.title)}
-            title={buildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
+            title={safeBuildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
             aria-label={`Copy 1-line prompt for ${t.title || String(t.id)}`}
           />
         ) : (

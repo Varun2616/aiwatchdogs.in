@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import '../styles/live-swarm-viewer.css';
+import '../styles/avatar-strip.css';
 
 /**
  * Valid GitHub username syntax:
@@ -23,16 +23,16 @@ const SYNTHETIC_HANDLES = new Set([
 /** Remember 404/errored handles per session so re-renders never flash or retry dead URLs. */
 const FAILED_GITHUB_HANDLES = new Set<string>();
 
-/** Editorial & Tiranga-harmonized palette for deterministic geometric identicons. */
+/** Editorial & Tiranga-harmonized palette for deterministic geometric identicons (CSS vars invert cleanly for dark mode). */
 const IDENTICON_PALETTE: ReadonlyArray<{ fg: string; bg: string }> = [
-  { fg: '#C85A32', bg: '#FBF1EC' }, // terracotta / saffron-rust
-  { fg: '#138808', bg: '#EBF6EA' }, // India green
-  { fg: '#A84F00', bg: '#FDF3E7' }, // deep saffron amber
-  { fg: '#2D5A88', bg: '#EDF3FA' }, // civic slate blue
-  { fg: '#8B6D1F', bg: '#FAF5E4' }, // warm brass / gold
-  { fg: '#7A3B5E', bg: '#F7EEF3' }, // muted plum
-  { fg: '#2C6B5C', bg: '#EAF5F2' }, // deep teal
-  { fg: '#4A463E', bg: '#F2F0EB' }, // warm charcoal stone
+  { fg: 'var(--aw-id-fg-0, #C85A32)', bg: 'var(--aw-id-bg-0, #FBF1EC)' }, // terracotta / saffron-rust
+  { fg: 'var(--aw-id-fg-1, #138808)', bg: 'var(--aw-id-bg-1, #EBF6EA)' }, // India green
+  { fg: 'var(--aw-id-fg-2, #A84F00)', bg: 'var(--aw-id-bg-2, #FDF3E7)' }, // deep saffron amber
+  { fg: 'var(--aw-id-fg-3, #2D5A88)', bg: 'var(--aw-id-bg-3, #EDF3FA)' }, // civic slate blue
+  { fg: 'var(--aw-id-fg-4, #8B6D1F)', bg: 'var(--aw-id-bg-4, #FAF5E4)' }, // warm brass / gold
+  { fg: 'var(--aw-id-fg-5, #7A3B5E)', bg: 'var(--aw-id-bg-5, #F7EEF3)' }, // muted plum
+  { fg: 'var(--aw-id-fg-6, #2C6B5C)', bg: 'var(--aw-id-bg-6, #EAF5F2)' }, // deep teal
+  { fg: 'var(--aw-id-fg-7, #4A463E)', bg: 'var(--aw-id-bg-7, #F2F0EB)' }, // warm charcoal stone
 ];
 
 export function normalizeHandle(raw: string): string {

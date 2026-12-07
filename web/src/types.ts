@@ -225,6 +225,7 @@ export interface VisualBudgetAudit {
   cleared_count: number;
   disputed_count: number;
   total_exposure_inr_cr: number;
+  verified_exposure_inr_cr?: number;
   top_divergences: VisualBudgetDivergence[];
   groups: Array<{ label: string; done: number; total: number; pct: number }>;
 }
@@ -355,6 +356,7 @@ export interface VisualUnionBudgetLead {
   actual_cr: number | null;
   below_estimate_cr: number;
   below_estimate_pct: number | null;
+  revised_cut_pct?: number | null;
   /** 'actual_vs_budget_estimate' | 'revised_vs_budget_estimate'. */
   compare: string;
   /** Why actuals were not compared ('not_published' | 'unmatched'), or null when actuals were compared. */
@@ -438,6 +440,7 @@ export interface VisualOneTeacherFiveGradesYear {
   leads: number;
   all_india_single_teacher_schools: number;
   all_india_single_teacher_enrolments: number;
+  has_official_all_india_baseline?: boolean;
 }
 
 export interface VisualOneTeacherFiveGradesState {
@@ -448,9 +451,9 @@ export interface VisualOneTeacherFiveGradesState {
   signal_category: string;
   single_teacher_schools: number;
   total_schools: number;
-  single_teacher_share_pct: number;
+  single_teacher_share_pct: number | null;
   single_teacher_enrolments: number;
-  students_per_single_teacher: number;
+  students_per_single_teacher: number | null;
   gov_primary_schools: number;
   gov_primary_teachers_per_school: number | null;
 }
@@ -461,6 +464,9 @@ export interface VisualOneTeacherFiveGrades {
   total_tasks: number;
   generated_on: string;
   national_baseline: {
+    academic_year?: string;
+    is_flagged_subset?: boolean;
+    scope?: string;
     total_schools?: number;
     single_teacher_schools?: number;
     single_teacher_enrolments?: number;

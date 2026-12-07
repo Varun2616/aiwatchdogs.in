@@ -7,10 +7,15 @@
    ------------------------------------------------------------------------- */
 .container.pulse-page,
 .container.lsv-page,
-.container.treasury-page,
 .container.not-found {
   max-width: none;
   padding-top: 0;
+  padding-bottom: 0;
+}
+
+.container.treasury-page {
+  max-width: 1180px;
+  padding-top: clamp(30px, 4.2vw, 60px);
   padding-bottom: 0;
 }
 
@@ -553,6 +558,44 @@ a.pulse-entity:hover {
 }
 
 @media (max-width: 760px) {
+  .select-field,
+  .input-field,
+  .pulse-search {
+    min-height: 44px;
+  }
+
+  .how {
+    padding: 32px max(var(--gutter), var(--safe-right)) 48px max(var(--gutter), var(--safe-left));
+    gap: 40px;
+  }
+
+  .how-intro h1 {
+    font-size: clamp(28px, 8vw, 38px);
+  }
+
+  .how-intro p,
+  .how-intro p.brief-lead {
+    font-size: 1.0625rem;
+    overflow-wrap: break-word;
+  }
+
+  .how-section h2 {
+    margin: 0 0 18px;
+    font-size: clamp(23px, 6.4vw, 28px);
+  }
+
+  .pulse-title {
+    font-size: clamp(28px, 8vw, 36px);
+  }
+
+  .pulse-headline {
+    font-size: 1.25rem;
+  }
+
+  .ledger-table th {
+    padding: 9px 10px;
+  }
+
   .pulse-tools .pulse-status-filter {
     width: 100%;
     max-width: none;
@@ -566,5 +609,23 @@ a.pulse-entity:hover {
   .lb-peq-card {
     padding-left: 0;
     padding-right: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .lb-peq-seg-btn {
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 0.9375rem;
+  }
+
+  .lb-peq-metric-val {
+    font-size: 1.25rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .lb-peq-metric-val {
+    font-size: 1.1875rem;
   }
 }

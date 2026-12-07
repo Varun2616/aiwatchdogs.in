@@ -54,7 +54,6 @@
   color: var(--ink);
   background: var(--sunk);
   border-color: var(--ink);
-  outline: none;
 }
 
 .av-toggle--header:focus-visible {
@@ -76,7 +75,6 @@
   color: var(--ink);
   background: var(--sunk);
   border-color: var(--ink);
-  outline: none;
 }
 
 .av-toggle--footer:focus-visible {
@@ -150,14 +148,14 @@
   border-bottom-color: var(--ink);
 }
 
-/* Footer tooltip opens ABOVE button (crisp white pill with explicit dark ink on navy footer) */
+/* Footer tooltip opens ABOVE button (inverted ink pill for contrast in both light and dark modes) */
 .av-toggle-tip--footer {
   bottom: calc(100% + 8px);
   left: auto;
   right: 0;
   transform: translateY(-4px);
-  background: var(--paper);
-  color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
 }
 
 .av-toggle-tip--footer::after {
@@ -165,7 +163,7 @@
   left: auto;
   right: 11px;
   transform: none;
-  border-top-color: var(--paper);
+  border-top-color: var(--ink);
 }
 
 .av-toggle-wrap:hover .av-toggle-tip,
@@ -215,22 +213,6 @@
   .av-toggle-wrap:focus-within .av-toggle-tip--header {
     transform: translateY(0);
   }
-
-  .av-raw-exit {
-    top: max(10px, env(safe-area-inset-top, 0px));
-    right: max(10px, env(safe-area-inset-right, 0px));
-    min-height: 44px;
-    padding: 10px 14px;
-    font-size: 14.5px;
-    border-radius: var(--r-6);
-    box-shadow: 0 2px 8px var(--x-000000-a12-sh);
-  }
-
-  .av-raw-md {
-    padding: calc(64px + env(safe-area-inset-top, 0px)) 12px calc(24px + env(safe-area-inset-bottom, 0px));
-    font-size: 14px;
-    overflow-wrap: anywhere;
-  }
 }
 
 @media (hover: none) {
@@ -273,7 +255,8 @@
   top: 8px;
   right: 10px;
   z-index: 20;
-  padding: 2px 7px;
+  min-height: 24px;
+  padding: 3px 8px;
   border: 1px solid var(--x-000000-a16);
   border-radius: var(--r-3);
   background: var(--x-ffffff-a92);
@@ -293,6 +276,24 @@
 .av-raw-exit:focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: 2px;
+}
+
+@media (max-width: 760px) {
+  .av-raw-exit {
+    top: max(10px, env(safe-area-inset-top, 0px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 14.5px;
+    border-radius: var(--r-6);
+    box-shadow: 0 2px 8px var(--x-000000-a12-sh);
+  }
+
+  .av-raw-md {
+    padding: calc(64px + env(safe-area-inset-top, 0px)) 12px calc(24px + env(safe-area-inset-bottom, 0px));
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media print {

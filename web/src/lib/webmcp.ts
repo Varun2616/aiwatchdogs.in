@@ -196,9 +196,9 @@ export function routeToMarkdownPath(pathname: string, search?: string): string {
   if (normalized === '/changelog') return '/changelog.md';
   if (normalized === '/graveyard') return '/graveyard.md';
   if (normalized === '/releases') return '/releases.md';
-  if (normalized === '/back' || normalized === '/sponsors' || normalized === '/ledger') {
-    return '/back.md';
-  }
+  if (normalized === '/back') return '/back.md';
+  if (normalized === '/sponsors') return '/sponsors.md';
+  if (normalized === '/ledger') return '/ledger.md';
 
   return '/index.md';
 }
@@ -391,10 +391,44 @@ let runtimeState: WebMcpRuntimeInfo = {
   toolCount: WEBMCP_TOOL_MANIFEST.length,
 };
 
+const WEBMCP_FETCH_TIMEOUT_MS = 15000;
+const HTML_FALLBACK_RE = /^\s*(?:<!doctype\s+html|<html\b)/i;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = WEBMCP_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`Request timed out after ${timeoutMs}ms fetching ${url}`);
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 async function fetchJsonResult(url: string): Promise<unknown> {
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} from ${url}`);
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
+  }
+  if (typeof res.text === 'function') {
+    const bodyText = await res.text();
+    if (HTML_FALLBACK_RE.test(bodyText)) {
+      throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
+    }
+    if (!bodyText.trim()) return {};
+    return JSON.parse(bodyText);
   }
   return res.json();
 }
@@ -493,7 +527,7 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
         ? `${window.location.pathname}${window.location.search || ''}`
         : '/');
     const mdPath = routeToMarkdownPath(requestedPath);
-    const res = await fetch(mdPath, {
+    const res = await fetchWithTimeout(mdPath, {
       headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
     });
     if (!res.ok) {

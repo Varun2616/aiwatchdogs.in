@@ -323,7 +323,7 @@ export function ContributorProfileView({
           </h1>
           <div className="pf-meta">
             {resolvedModels.length > 1 ? (
-              <span className="pf-models-list" aria-label="Harnesses and models used">
+              <span className="pf-models-list" role="group" aria-label="Harnesses and models used">
                 {resolvedModels.map((rm) => (
                   <span
                     key={rm.key}
@@ -447,7 +447,7 @@ export function ContributorProfileView({
           <span className="pf-sub">
             {activityUnavailable
               ? 'Totals above reflect completed checks; daily history was not returned.'
-              : `${heat.activeDays} active day${heat.activeDays === 1 ? '' : 's'} · longest streak ${streak} day${streak === 1 ? '' : 's'}`}
+              : `${heat.activeDays} active day${heat.activeDays === 1 ? '' : 's'} · longest streak ${streak} day${streak === 1 ? '' : 's'} (UTC days)`}
           </span>
         </div>
         {!activityUnavailable && (

@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ReleaseFeedStatus, type ReleaseItem, type ReleasesResponse } from '../api/client';
-import { Link } from '../router';
-import { formatRelativeTime, safeExternalUrl } from '../utils';
+import { Link, useRouter } from '../router';
+import { formatRelativeTime, safeExternalUrl, truncateChars } from '../utils';
 
 const PAGE_SIZE = 50;
 
+function parseCategoryParam(search: string): string {
+  return (new URLSearchParams(search).get('category') || '').trim();
+}
+
 function clip(text: string, max: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  const cut = clean.slice(0, max - 1);
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
   const space = cut.lastIndexOf(' ');
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return space > cut.length * 0.6 ? `${cut.slice(0, space).trimEnd()}…` : truncateChars(clean, max);
 }
 
 export function resolveReleaseAuditStage(
@@ -98,7 +103,8 @@ function FeedHealth({ feeds }: { feeds: ReleaseFeedStatus[] }) {
 }
 
 export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
-  const [category, setCategory] = useState('');
+  const { pathname, search, hash, navigate } = useRouter();
+  const [category, setCategory] = useState(() => parseCategoryParam(search));
   const [data, setData] = useState<ReleasesResponse | null>(null);
   const [items, setItems] = useState<ReleaseItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -107,6 +113,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [exhausted, setExhausted] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
+  const prevSearchRef = useRef(search);
   const itemsRef = useRef<ReleaseItem[]>([]);
   itemsRef.current = items;
   const seqRef = useRef(0);
@@ -114,6 +121,35 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   const loadedCountRef = useRef(0);
   loadedCountRef.current = items.length;
   const lastCategoryRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (search !== prevSearchRef.current) {
+      prevSearchRef.current = search;
+      setCategory(parseCategoryParam(search));
+    }
+  }, [search]);
+
+  const handleSelectCategory = useCallback(
+    (nextCategory: string) => {
+      setCategory(nextCategory);
+      const sp = new URLSearchParams(search);
+      if (nextCategory) {
+        sp.set('category', nextCategory);
+      } else {
+        sp.delete('category');
+      }
+      const nextQs = sp.toString();
+      const nextSearch = nextQs ? `?${nextQs}` : '';
+      if (nextSearch !== search) {
+        prevSearchRef.current = nextSearch;
+        navigate(`${pathname}${nextSearch}${hash || ''}`, {
+          replace: true,
+          preserveScroll: true,
+        });
+      }
+    },
+    [pathname, search, hash, navigate],
+  );
 
   const load = useCallback(
     async (offset: number, append: boolean, preserveLoaded = false) => {
@@ -207,7 +243,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
           <select
             className="select-field pulse-status-filter"
             value={category}
-            onChange={(e) => setCategory(e.target.value)}
+            onChange={(e) => handleSelectCategory(e.target.value)}
             aria-label="Filter releases by kind"
           >
             <option value="">Every kind</option>
@@ -224,7 +260,28 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         {loading ? 'Loading…' : `${total.toLocaleString('en-IN')} release${total === 1 ? '' : 's'}${category ? ' match' : ''}`}
       </p>
 
-      {error && <div className="state-banner">Failed to load releases: {error}</div>}
+      {error && (
+        <div
+          className="state-banner"
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>Failed to load releases: {error}</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => void load(0, false, false)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {!loading && !error && items.length === 0 && (
         <div className="state-banner">

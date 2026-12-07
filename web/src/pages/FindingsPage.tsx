@@ -13,6 +13,7 @@ import {
   isProposalMission,
   projectCodeFor,
   safeExternalUrl,
+  truncateChars,
 } from '../utils';
 
 interface FindingsPageProps {
@@ -86,10 +87,13 @@ const TOPICS: Array<{ slug: string; code: string; label: string }> = Object.entr
 
 function clip(text: string | null | undefined, max: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  const cut = clean.slice(0, max - 1);
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
   const space = cut.lastIndexOf(' ');
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return space > cut.length * 0.6
+    ? `${cut.slice(0, space).trimEnd()}…`
+    : truncateChars(clean, max);
 }
 
 /** Pulse names its source in a few words; use a body's own abbreviation when it gives one. */
@@ -143,9 +147,12 @@ function parseValidDateParam(qs: string): string {
   return isValidCalendarDate(d) ? d : '';
 }
 
+const VALID_STATUS_KEYS = new Set(FINDING_FILTER_OPTIONS.map((o) => o.value));
+
 function parseStatusParam(qs: string): string {
   const raw = (new URLSearchParams(qs).get('status') || '').trim().toLowerCase();
-  return raw === 'peer_review' ? 'in_review' : raw;
+  const normalized = raw === 'peer_review' ? 'in_review' : raw;
+  return VALID_STATUS_KEYS.has(normalized) ? normalized : '';
 }
 
 function parseMissionParam(qs: string): string {
@@ -375,16 +382,21 @@ export function FindingsPage({
   useEffect(() => {
     if (!defaultView) return;
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .getFindings({ sort: 'top', min_score: 1, limit: FEATURED_COUNT })
+      .getFindings(
+        { sort: 'top', min_score: 1, limit: FEATURED_COUNT },
+        { signal: controller.signal },
+      )
       .then((res) => {
-        if (!cancelled) setFeatured(res.items);
+        if (!cancelled && !controller.signal.aborted) setFeatured(res.items);
       })
       .catch(() => {
-        if (!cancelled) setFeatured([]);
+        if (!cancelled && !controller.signal.aborted) setFeatured([]);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [defaultView, refreshTick]);
 
@@ -394,17 +406,19 @@ export function FindingsPage({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .getMissions()
+      .getMissions({ signal: controller.signal })
       .then((missions) => {
-        if (!cancelled) setProjects(projectTrends(missions));
+        if (!cancelled && !controller.signal.aborted) setProjects(projectTrends(missions));
       })
       .catch(() => {
-        if (!cancelled)
+        if (!cancelled && !controller.signal.aborted)
           setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [initialMissions, refreshTick]);
 
@@ -421,21 +435,25 @@ export function FindingsPage({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     const timer = window.setTimeout(() => {
       api
-        .getFindings({
-          status: status || undefined,
-          mission: topic || undefined,
-          sort,
-          search: search.trim() || undefined,
-          date: day || undefined,
-          limit: PAGE_SIZE,
-          offset: page * PAGE_SIZE,
-        })
+        .getFindings(
+          {
+            status: status || undefined,
+            mission: topic || undefined,
+            sort,
+            search: search.trim() || undefined,
+            date: day || undefined,
+            limit: PAGE_SIZE,
+            offset: page * PAGE_SIZE,
+          },
+          { signal: controller.signal },
+        )
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || controller.signal.aborted) return;
           const nextTotalPages = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
           const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
           if (page > 0 && res.items.length === 0 && clampedPage !== page) {
@@ -450,16 +468,19 @@ export function FindingsPage({
           setHasMore(res.has_more);
         })
         .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load findings');
+          if (!cancelled && !controller.signal.aborted) {
+            setError(err instanceof Error ? err.message : 'Failed to load findings');
+          }
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!cancelled && !controller.signal.aborted) setLoading(false);
         });
     }, 150);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [status, topic, search, sort, day, page, refreshTick, retryTick]);
 
