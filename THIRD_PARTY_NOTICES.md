@@ -374,7 +374,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `phf_generator` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/pkg-config-rs |
 | `polyval` | `0.6.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
