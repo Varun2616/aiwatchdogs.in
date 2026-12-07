@@ -221,14 +221,14 @@ pub async fn feed_entries(
         });
     }
 
-    // 3. Ready-to-file RTI drafts for verified/rti_filed/corrected non-quarantined findings (never held drafts)
+    // 3. Ready-to-file RTI drafts for published non-quarantined findings (never held drafts)
     let sql_rti = format!(
         "SELECT d.id, d.finding_id, d.public_authority, d.created_at, f.title \
          FROM rti_drafts d JOIN findings f ON f.id = d.finding_id \
          JOIN missions m ON m.id = f.mission_id \
          WHERE m.status != 'archived' \
          AND d.status NOT IN ('quarantined', 'editorial_hold') \
-         AND f.status IN ('verified', 'rti_filed', 'corrected') \
+         AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} ORDER BY d.created_at DESC LIMIT ?"
     );
@@ -260,7 +260,8 @@ pub async fn feed_entries(
          AND {HIDDEN_RELEASE_TASK_SQL} \
          AND NOT EXISTS (\
            SELECT 1 FROM findings fq WHERE fq.task_id = t.id \
-           AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined')\
+           AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined' \
+                OR COALESCE(fq.editorial_status, 'none') = 'quarantined')\
          ){where_t} ORDER BY t.completed_at DESC LIMIT ?"
     );
     for r in read.query_all(&sql_tasks, &params_t).await? {

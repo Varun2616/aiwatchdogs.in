@@ -922,15 +922,18 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
         tx.commit().await.unwrap();
     }
 
-    // VB-L34: `/v1/unknown` returns 404 with `Cache-Control: no-store`
-    let (st_404, hdrs_404, _) = get_json(&app, "/v1/does-not-exist").await;
-    assert_eq!(st_404, StatusCode::NOT_FOUND);
-    assert_eq!(
-        hdrs_404
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
+    // VB-L34: Both `/v1/unknown` and bare `/v1` return 404 with `Cache-Control: no-store`
+    for path in ["/v1/does-not-exist", "/v1"] {
+        let (st_404, hdrs_404, _) = get_json(&app, path).await;
+        assert_eq!(st_404, StatusCode::NOT_FOUND, "path={path}");
+        assert_eq!(
+            hdrs_404
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "VB-L34: {path} 404 must emit Cache-Control: no-store"
+        );
+    }
 
     // VB-L34: Non-UTF-8 `X-CrowdsourceCompute-Version` returns 400
     let bad_hdr = axum::http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap();
@@ -1211,13 +1214,28 @@ async fn vb_m12_to_m16_l09_l10_l13_l14_spa_feeds_mcp_csrf_and_cors() {
         .await
         .unwrap();
         tx.execute(
-            "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, is_demo_sample, created_at) \
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_handle, completed_at, created_at, updated_at) \
+             VALUES ('t-edq-completed', 'm-pub', 'pub-proj', 'M1', 'anomaly_scan', 'SECRET EDQ TASK TITLE', 'inst', 'completed', 'alice', '2026-12-01T00:00:05Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:05Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, is_demo_sample, created_at) \
              VALUES \
-               ('fnd-ok-1', 'm-pub', 'pub-proj', 'budget', 'M1', 'Verified Visible Finding', 'Visible summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/1.pdf', 'alice', 'verified', 'none', 0, '2026-12-01T00:00:00Z'), \
-               ('fnd-edq-1', 'm-pub', 'pub-proj', 'budget', 'M1', 'SECRET EDITORIAL QUARANTINED TITLE', 'Secret summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/2.pdf', 'alice', 'verified', 'quarantined', 0, '2026-12-01T00:00:01Z'), \
-               ('fnd-arc-1', 'm-arc', 'arc-proj', 'budget', 'M1', 'SECRET ARCHIVED MISSION TITLE', 'Archived summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/3.pdf', 'alice', 'verified', 'none', 0, '2026-12-01T00:00:02Z'), \
-               ('fnd-demo-1', 'm-pub', 'pub-proj', 'budget', 'M1', 'DEMO SAMPLE TITLE', 'Demo summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/4.pdf', 'alice', 'verified', 'none', 1, '2026-12-01T00:00:03Z'), \
-               ('fnd-raw-1', 'm-pub', 'pub-proj', 'budget', 'M1', 'Unverified Raw Lead', 'Raw summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/5.pdf', 'alice', 'raw_lead', 'none', 0, '2026-12-01T00:00:04Z')",
+               ('fnd-ok-1', 'm-pub', 'pub-proj', 'budget', NULL, 'M1', 'Verified Visible Finding', 'Visible summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/1.pdf', 'alice', 'verified', 'none', 0, '2026-12-01T00:00:00Z'), \
+               ('fnd-edq-1', 'm-pub', 'pub-proj', 'budget', 't-edq-completed', 'M1', 'SECRET EDITORIAL QUARANTINED TITLE', 'Secret summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/2.pdf', 'alice', 'verified', 'quarantined', 0, '2026-12-01T00:00:01Z'), \
+               ('fnd-arc-1', 'm-arc', 'arc-proj', 'budget', NULL, 'M1', 'SECRET ARCHIVED MISSION TITLE', 'Archived summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/3.pdf', 'alice', 'verified', 'none', 0, '2026-12-01T00:00:02Z'), \
+               ('fnd-demo-1', 'm-pub', 'pub-proj', 'budget', NULL, 'M1', 'DEMO SAMPLE TITLE', 'Demo summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/4.pdf', 'alice', 'verified', 'none', 1, '2026-12-01T00:00:03Z'), \
+               ('fnd-raw-1', 'm-pub', 'pub-proj', 'budget', NULL, 'M1', 'Unverified Raw Lead', 'Raw summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/5.pdf', 'alice', 'raw_lead', 'none', 0, '2026-12-01T00:00:04Z'), \
+               ('fnd-offresp-1', 'm-pub', 'pub-proj', 'budget', NULL, 'M1', 'Official Response Logged Finding', 'Response summary', 'MoF', 'Union', '2024-25', 1000.0, 'high', 'M1', 'https://cag.gov.in/6.pdf', 'alice', 'official_response_logged', 'none', 0, '2026-12-01T00:00:06Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, public_authority, cpio_designation, subject, body_text, word_count, status, created_at) \
+             VALUES ('rti-offresp-1', 'fnd-offresp-1', 'MoF', 'CPIO, MoF', 'Response RTI', 'Body', 10, 'draft', '2026-12-01T00:00:07Z')",
             &[],
         )
         .await
@@ -1306,7 +1324,15 @@ async fn vb_m12_to_m16_l09_l10_l13_l14_spa_feeds_mcp_csrf_and_cors() {
     assert_eq!(st_feed, StatusCode::OK);
     let feed = String::from_utf8_lossy(&feed_bytes);
     assert!(feed.contains("fnd-ok-1"));
+    assert!(
+        feed.contains("RTI drafted: Official Response Logged Finding"),
+        "VB-M33: /feed.atom must include RTI drafts for official_response_logged findings: {feed}"
+    );
     assert!(!feed.contains("fnd-edq-1"));
+    assert!(
+        !feed.contains("SECRET EDQ TASK TITLE") && !feed.contains("t-edq-completed"),
+        "VB-M15: /feed.atom must exclude completed tasks linked to editorially quarantined findings: {feed}"
+    );
     assert!(!feed.contains("fnd-arc-1"));
     assert!(!feed.contains("fnd-demo-1"));
 
@@ -1697,6 +1723,8 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
     let db_path = tmp.path().join("init_only.db");
     let bin = env!("CARGO_BIN_EXE_aiwatchdogs-hub");
     let output = tokio::process::Command::new(bin)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
         .arg("--db-path")
         .arg(&db_path)
         .arg("--init-db-only")
@@ -1704,11 +1732,11 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
         .output()
         .await
         .expect("spawn aiwatchdogs-hub --init-db-only");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "VB-H10: --init-db-only must exit 0; stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "VB-H10: --init-db-only must exit 0; stdout={stdout}, stderr={stderr}"
     );
     assert!(db_path.exists(), "VB-H10: SQLite DB file must be created");
     let db = Database::open(Some(&db_path), None, false, false)
@@ -1718,5 +1746,11 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
     assert!(
         ver >= 42,
         "VB-H10: --init-db-only must apply all schema migrations (got v{ver})"
+    );
+    let combined_logs = format!("{stdout}\n{stderr}");
+    assert!(
+        combined_logs.contains(&format!("schema_version={ver}"))
+            && !combined_logs.contains("schema_version=0"),
+        "VB-H10: --init-db-only must log real schema_version={ver}, not 0; logs={combined_logs}"
     );
 }

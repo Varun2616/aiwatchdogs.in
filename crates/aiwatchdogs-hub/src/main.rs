@@ -140,15 +140,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!("Failed to initialize Hub database: {e}"))?;
-        let schema_version = db
-            .read()
-            .await
-            .query_opt("SELECT MAX(version) AS v FROM schema_version", &[])
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.get_i64("v"))
-            .unwrap_or(0);
+        let schema_version = db.schema_version().await;
         tracing::info!(
             backend = db.backend_name(),
             schema_version,

@@ -4605,7 +4605,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     if norm_path == "v1" || norm_path.starts_with("v1/") {
         return (
             StatusCode::NOT_FOUND,
-            protocol_headers(None),
+            protocol_headers(Some("no-store")),
             Json(json!({
                 "error": "not_found",
                 "message": "Protocol endpoint not found",
