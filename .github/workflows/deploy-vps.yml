@@ -1,9 +1,11 @@
 name: Build & Deploy Option B VPS (GHCR)
 
 # Builds the slim hub-only `Dockerfile.vps` image on free GitHub-hosted runners, pushes
-# to public GHCR (`ghcr.io/<owner>/aiwatchdogs-hub`), and—when VPS SSH secrets are
-# configured in the `production` GitHub environment—rolls the Option B India VPS cleanly
-# using immutable `@sha256:` digests, strict host-key pinning, and full profile reconciliation.
+# to GHCR (`ghcr.io/<owner>/aiwatchdogs-hub`), and—when VPS SSH secrets are configured
+# in the `production` GitHub environment—rolls the Option B India VPS cleanly using
+# immutable `@sha256:` digests, strict host-key pinning, 3-job least-privilege separation
+# (build `packages:write` -> deploy `packages:read` only -> status `statuses:write` only),
+# and full profile reconciliation.
 
 on:
   push:
@@ -27,6 +29,7 @@ on:
       - "web/public/**"
       - "projects/**"
       - "ops/**"
+      - ".github/workflows/deploy-vps.yml"
   workflow_dispatch:
     inputs:
       deploy_profile:
@@ -113,13 +116,16 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      statuses: write
+      packages: read
+    outputs:
+      skipped: ${{ steps.deploy.outputs.skipped }}
     steps:
       - name: Pull immutable digest & reconcile Option B stack on VPS over verified SSH
+        id: deploy
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          GHCR_PULL_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
           COMMIT_SHA: ${{ github.sha }}
           IMAGE_REPO: ${{ needs.build-and-push.outputs.image_repo }}
           IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
@@ -146,12 +152,18 @@ jobs:
             echo "ERROR: invalid COMMIT_SHA '${COMMIT_SHA}'" >&2
             exit 1
           fi
+          if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
+            echo "ERROR: invalid GH_ACTOR '${GH_ACTOR}'" >&2
+            exit 1
+          fi
           IMAGE_REF="${IMAGE_REPO}@${IMAGE_DIGEST}"
 
           if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ]; then
+            echo "skipped=true" >> "${GITHUB_OUTPUT}"
             echo "::notice::VPS_HOST or VPS_SSH_KEY secret is not configured yet; image ${IMAGE_REF} pushed to GHCR and ready for cutover."
             exit 0
           fi
+          echo "skipped=false" >> "${GITHUB_OUTPUT}"
 
           # Fail closed if pinned SSH host key is absent (NEVER fall back to TOFU ssh-keyscan).
           if [ -z "${VPS_SSH_KNOWN_HOSTS}" ]; then
@@ -202,24 +214,33 @@ jobs:
             -o "UserKnownHostsFile=${SSH_DIR}/known_hosts"
           )
 
-          post_status() {
-            local state="$1"
-            local desc="$2"
-            gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
-              -f state="${state}" \
-              -f context="deploy/vps" \
-              -f description="${desc}" \
-              -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null || true
-          }
-
-          post_status "pending" "Deploying ${COMMIT_SHA:0:7} to Option B VPS"
-
           REMOTE_B64="$(base64 -w0 <<'REMOTE'
           set -euo pipefail
           APP_DIR="$1"
           IMG="$2"
           PROFILE="$3"
           SHA="$4"
+          ACTOR="$5"
+
+          # Read ephemeral least-privilege (packages:read only) GHCR token from stdin into a
+          # private temporary DOCKER_CONFIG so both private and public GHCR packages pull cleanly
+          # without persisting credentials on disk or forwarding any write-scoped token.
+          IFS= read -r REG_TOKEN || REG_TOKEN=""
+          DOCKER_CONFIG="$(mktemp -d -t awd-docker-XXXXXX)"
+          export DOCKER_CONFIG
+          chmod 0700 "${DOCKER_CONFIG}"
+          cleanup_docker_auth() {
+            if [ -n "${DOCKER_CONFIG:-}" ] && [ -d "${DOCKER_CONFIG}" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              rm -rf "${DOCKER_CONFIG}"
+            fi
+          }
+          trap cleanup_docker_auth EXIT
+
+          if [ -n "${REG_TOKEN}" ]; then
+            printf '%s\n' "${REG_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin >/dev/null
+          fi
+          unset REG_TOKEN
 
           cd "${APP_DIR}"
           CADDY_FILE="ops/Caddyfile.tunnel"
@@ -268,8 +289,11 @@ jobs:
             --profile "${PROFILE}"
           )
 
-          # Public MIT GHCR image requires zero registry authentication or GH_TOKEN forwarding.
           docker compose "${COMPOSE_ARGS[@]}" pull
+          # Purge ephemeral GHCR auth immediately after pull before reconciling containers.
+          cleanup_docker_auth
+          unset DOCKER_CONFIG
+
           docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait
 
           # Single-file bind mounts (`./ops/Caddyfile.*`, `./ops/litestream.yml`) stay pinned to
@@ -290,15 +314,11 @@ jobs:
           REMOTE
           )"
 
-          # Intentional client-side expansion of strictly validated arguments and base64 script.
-          # Zero GitHub tokens are ever transmitted to the VPS.
+          # Intentional client-side expansion of strictly validated arguments and base64 script;
+          # stdin carries ONLY the job-scoped read-only packages:read token (zero write scopes).
           # shellcheck disable=SC2029
-          if ! ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
-            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${COMMIT_SHA}'"
-          then
-            post_status "failure" "VPS rolling deploy failed for ${COMMIT_SHA:0:7}"
-            exit 1
-          fi
+          printf '%s\n' "${GHCR_PULL_TOKEN}" | ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
+            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${COMMIT_SHA}' '${GH_ACTOR}'"
 
           HEALTH_OK="false"
           for _ in $(seq 1 18); do
@@ -310,10 +330,40 @@ jobs:
           done
 
           if [ "${HEALTH_OK}" != "true" ]; then
-            post_status "failure" "Post-deploy health check failed at ${VPS_HEALTH_URL}"
             echo "ERROR: ${VPS_HEALTH_URL} did not report healthy after deploy" >&2
             exit 1
           fi
 
-          post_status "success" "Live on Option B VPS (${COMMIT_SHA:0:7})"
           echo "Deployed ${IMAGE_REF} successfully and verified ${VPS_HEALTH_URL}"
+
+  record-deploy-status:
+    name: Record Option B VPS Deploy Status
+    needs: [build-and-push, deploy-vps]
+    if: ${{ always() && needs.build-and-push.result == 'success' && needs.deploy-vps.result != 'skipped' && needs.deploy-vps.outputs.skipped != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Post deploy/vps GitHub commit status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          DEPLOY_RESULT: ${{ needs.deploy-vps.result }}
+        run: |
+          set -euo pipefail
+          if [ "${DEPLOY_RESULT}" = "success" ]; then
+            STATE="success"
+            DESC="Live on Option B VPS (${COMMIT_SHA:0:7})"
+          else
+            STATE="failure"
+            DESC="VPS rolling deploy failed for ${COMMIT_SHA:0:7}"
+          fi
+          gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
+            -f state="${STATE}" \
+            -f context="deploy/vps" \
+            -f description="${DESC}" \
+            -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
