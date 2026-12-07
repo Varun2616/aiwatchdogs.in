@@ -7,12 +7,14 @@ use crate::agent_access::{
     markdown_response, prefers_markdown, render_back_md, render_brief_md, render_changelog_md,
     render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
     render_how_it_works_md, render_index_md, render_leaderboard_md, render_live_md,
-    render_markdown_for_path, render_mcp_discovery, render_mcp_markdown, render_project_detail_md,
-    render_projects_md, render_releases_md, resolve_spa_markdown_path,
+    render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
+    render_project_detail_md, render_projects_md, render_releases_md, resolve_spa_markdown_path,
+    MCP_MAX_BATCH_SIZE,
 };
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
-    ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams, MAX_TASK_PAGE,
+    ClaimFilterOptions, ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams,
+    MAX_TASK_PAGE,
 };
 use crate::feed::{feed_entries, graveyard_feed_entries, render_atom};
 use crate::protocol::{
@@ -420,8 +422,16 @@ async fn read_only_middleware(State(state): State<HubState>, req: Request, next:
         let allowed_method = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
         let is_read_only_mcp = *method == Method::POST && path == "/mcp";
         if !allowed_method && !is_read_only_mcp {
+            if path.starts_with("/v1/") {
+                return protocol_error_response(HubError::with_code(
+                    StatusCode::FORBIDDEN,
+                    "read_only",
+                    "This is a read-only preview. Use https://aiwatchdogs.in.",
+                ));
+            }
             return (
                 StatusCode::FORBIDDEN,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
                 Json(json!({
                     "detail": "This is a read-only preview. Use https://aiwatchdogs.in."
                 })),
@@ -441,7 +451,10 @@ fn configured_max_body_bytes() -> usize {
 }
 
 async fn max_body_size_middleware(req: Request, next: Next) -> Response {
-    if !matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH) {
+    if !matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
         return next.run(req).await;
     }
 
@@ -630,6 +643,43 @@ fn is_allowed_cors_origin_with_hosts(
     false
 }
 
+/// Browser CSRF / same-origin guard for unauthenticated write endpoints (VB-L09):
+/// rejects cross-site browser requests (`Sec-Fetch-Site: cross-site`), disallowed `Origin`
+/// headers, and HTML `<form>` / simple cross-origin media types (`text/plain`,
+/// `application/x-www-form-urlencoded`, `multipart/form-data`).
+fn enforce_same_origin_browser_post(headers: &HeaderMap, action: &str) -> Result<(), HubError> {
+    if let Some(origin) = header_str(headers, "origin") {
+        if !is_allowed_cors_origin(origin) {
+            return Err(HubError::forbidden(format!(
+                "Cross-origin {action} requests are not permitted from this origin."
+            )));
+        }
+    }
+    if header_str(headers, "sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site")) {
+        return Err(HubError::forbidden(format!(
+            "Cross-site browser {action} requests are not permitted."
+        )));
+    }
+    if let Some(ct) = header_str(headers, "content-type") {
+        let media = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            media.as_str(),
+            "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+        ) {
+            return Err(HubError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!("Unsupported Content-Type '{media}' for {action}; use application/json."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_cors_layer() -> CorsLayer {
     let allow_headers = [
         header::CONTENT_TYPE,
@@ -767,12 +817,7 @@ struct HealthQuery {
 }
 
 async fn health(State(state): State<HubState>, Query(query): Query<HealthQuery>) -> Response {
-    let force_live = query.live.as_deref().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+    let force_live = query.live.as_deref().is_some_and(crate::is_truthy_str);
     let db_ok = state.db.health_check().await;
     let catalog = state.catalog_health();
     let catalog_ok = !catalog.sync_expected || catalog.ok;
@@ -994,12 +1039,15 @@ async fn api_releases_scan_post(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    // HC-08: Rate-limit release-scan auth attempts per IP before secret verification.
+    // HC-08 / VB-L11: Rate-limit release-scan auth attempts per IP before secret verification,
+    // pairing fast in-memory limiting with DB-backed persistence across restarts/instances.
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
-    state
-        .auth_limiter
-        .check(&format!("releases_scan_auth:{rate_ip}"), 20, 600, 1)?;
+    let rl_key = format!("releases_scan_auth:{rate_ip}");
+    state.auth_limiter.check(&rl_key, 20, 600, 1)?;
+    if !state.db.is_read_only() {
+        state.desk.check_rate_limit(&rl_key, 20, 600).await?;
+    }
     require_release_scan_auth(&headers)?;
     if state.read_only {
         return Err(HubError::service_unavailable(
@@ -1212,6 +1260,7 @@ async fn api_visitors_post(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    enforce_same_origin_browser_post(&headers, "visitor counter")?;
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     state
@@ -1232,6 +1281,7 @@ async fn api_record_finding_view(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    enforce_same_origin_browser_post(&headers, "finding view")?;
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     let fid_prefix: String = finding_id.chars().take(80).collect();
@@ -1264,6 +1314,7 @@ async fn api_record_finding_vote(
     headers: HeaderMap,
     Json(body): Json<FindingVoteRequest>,
 ) -> Result<Response, HubError> {
+    enforce_same_origin_browser_post(&headers, "finding vote")?;
     if !matches!(body.vote, -1..=1) {
         return Err(HubError::unprocessable("vote must be -1, 0, or 1."));
     }
@@ -1362,14 +1413,7 @@ async fn build_sse_response(
     include_protocol_headers: bool,
 ) -> Result<Response, HubError> {
     let is_vercel = crate::is_vercel_runtime();
-    let sse_enabled = matches!(
-        std::env::var("AIWATCHDOGS_ENABLE_SSE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
+    let sse_enabled = crate::env_truthy("AIWATCHDOGS_ENABLE_SSE");
     if is_vercel && !sse_enabled {
         let msg = "Live SSE stream is disabled on serverless deployments; poll /api/swarm/live or /api/events instead.";
         if include_protocol_headers {
@@ -1397,14 +1441,7 @@ async fn build_sse_response(
             .into_response());
     }
 
-    let require_auth = matches!(
-        std::env::var("AIWATCHDOGS_SSE_REQUIRE_AUTH")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
+    let require_auth = crate::env_truthy("AIWATCHDOGS_SSE_REQUIRE_AUTH");
     let client_ip = state.extract_client_ip(headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
     let presented_tok = extract_agent_token(headers);
@@ -1578,13 +1615,10 @@ async fn api_mission_detail(
     let fo = q.findings_offset.min(50_000);
     let tl = q.tasks_limit.map(|n| n.clamp(1, 1000));
     let to = q.tasks_offset.min(50_000);
-    // HD-15 / HC-21: Collapse default limits onto the protected `/api/missions/{slug}` key and
-    // avoid polluting ReadCache with unbounded `?tasks_offset=` / `?findings_offset=` sweeps.
-    let is_default_page = (fl.is_none() || fl == Some(100))
-        && fo == 0
-        && (tl.is_none() || tl == Some(200))
-        && to == 0;
-    let is_standard_page_limits = matches!(fl, None | Some(25 | 50 | 100 | 200 | 500))
+    // HD-15 / HC-21 / VB-M39: Only treat explicitly omitted limits (`None`) as the default
+    // unbounded page so explicit `?findings_limit=100` or `?tasks_limit=200` actually paginate.
+    let is_default_page = fl.is_none() && fo == 0 && tl.is_none() && to == 0;
+    let is_standard_page_limits = matches!(fl, None | Some(25 | 50 | 100))
         && matches!(tl, None | Some(25 | 50 | 100 | 200 | 500 | 1000));
     let val = if is_default_page {
         state
@@ -1736,17 +1770,31 @@ fn default_audit() -> String {
 
 async fn api_mission_tasks(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(slug): Path<String>,
     Query(q): Query<MissionTasksQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    // VB-H24: Per-IP rate limit, minimum 2-char search filter, and bounded offset <= 50,000.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("mission_tasks:{rate_ip}"), 60, 60, 1)?;
+    let q_trimmed = q.q.trim();
+    if !q_trimmed.is_empty() && q_trimmed.chars().count() < 2 {
+        return Err(HubError::unprocessable(
+            "Search query 'q' must be at least 2 characters when provided.",
+        ));
+    }
     let val = state
         .desk
         .list_mission_tasks(
             &slug,
             &q.status,
-            &q.q,
+            q_trimmed,
             &q.kind,
-            q.offset.min(1_000_000),
+            q.offset.min(50_000),
             q.limit.clamp(1, MAX_TASK_PAGE),
         )
         .await?;
@@ -2118,6 +2166,7 @@ async fn api_finding_rti_draft(
     headers: HeaderMap,
     body: Option<Json<RtiDraftRequest>>,
 ) -> Result<Response, HubError> {
+    enforce_same_origin_browser_post(&headers, "RTI draft")?;
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     state
@@ -2330,20 +2379,8 @@ async fn api_sponsors_pledge(
     headers: HeaderMap,
     raw_body: bytes::Bytes,
 ) -> Result<Response, HubError> {
-    // Origin / cross-site browser CSRF guard
-    if let Some(origin) = header_str(&headers, "origin") {
-        if !is_allowed_cors_origin(origin) {
-            return Err(HubError::forbidden(
-                "Cross-origin sponsor pledges are not permitted from this origin.",
-            ));
-        }
-    }
-    if header_str(&headers, "sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
-    {
-        return Err(HubError::forbidden(
-            "Cross-site browser sponsor pledges are not permitted.",
-        ));
-    }
+    // Origin / cross-site browser CSRF guard (VB-L09)
+    enforce_same_origin_browser_post(&headers, "sponsor pledge")?;
 
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
@@ -2506,8 +2543,18 @@ fn stream_ledger_csv_response(desk: &DeskService) -> Response {
     (StatusCode::OK, h, Body::from_stream(stream)).into_response()
 }
 
-async fn api_ledger_csv(State(state): State<HubState>) -> Response {
-    stream_ledger_csv_response(&state.desk)
+async fn api_ledger_csv(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    // VB-H23: Rate-limit uncached CSV streaming exports per IP.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("ledger_csv:{rate_ip}"), 10, 60, 1)?;
+    Ok(stream_ledger_csv_response(&state.desk))
 }
 
 #[derive(Deserialize)]
@@ -2526,9 +2573,17 @@ fn default_json_fmt() -> String {
 
 async fn api_ledger(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<LedgerQuery>,
 ) -> Result<Response, HubError> {
     if q.fmt.eq_ignore_ascii_case("csv") {
+        // VB-H23: Rate-limit uncached CSV export via `?format=csv` identically to `/api/ledger.csv`.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("ledger_csv:{rate_ip}"), 10, 60, 1)?;
         return Ok(stream_ledger_csv_response(&state.desk));
     }
     let lim = q.limit.clamp(1, 2000);
@@ -3025,16 +3080,13 @@ async fn api_agents_recover_challenge(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_challenge_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await?;
+    if !is_valid_handle_syntax(&norm_handle) {
+        return Err(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
     }
+    // VB-L34: Pre-auth recovery rate limits stay strictly IP-scoped above so unauthenticated
+    // callers cannot lock out a contributor's handle from another IP.
     let res = state
         .desk
         .create_token_recovery_challenge(&body.handle)
@@ -3062,15 +3114,21 @@ async fn api_agents_recover_confirm(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_confirm_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await?;
+    if !is_valid_handle_syntax(&norm_handle) {
+        return Err(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
+    }
+    let gist_trimmed = body.gist_url.trim();
+    if gist_trimmed.is_empty()
+        || !gist_trimmed
+            .to_ascii_lowercase()
+            .starts_with("https://gist.github.com/")
+        || body.recovery_secret.trim().is_empty()
+    {
+        return Err(HubError::unprocessable(
+            "gist_url (https://gist.github.com/...) and recovery_secret are required.",
+        ));
     }
     let res = state
         .desk
@@ -3095,6 +3153,8 @@ struct DeskNextRequest {
     request_id: Option<String>,
     supported_methodologies: Option<Vec<String>>,
     methodology_rulesets: Option<HashMap<String, String>>,
+    #[serde(default)]
+    allow_legacy_ruleset: bool,
     #[serde(default)]
     instance_id: Option<String>,
     #[serde(default, alias = "harness")]
@@ -3167,7 +3227,14 @@ async fn api_desk_next(
         client_ip: Some(ip),
     };
 
-    let claimed = state.desk.claim_next_task(claim_params.clone()).await?;
+    let filter_opts = ClaimFilterOptions {
+        allow_legacy_ruleset: body.allow_legacy_ruleset,
+        ..Default::default()
+    };
+    let claimed = state
+        .desk
+        .claim_next_task_with_options(claim_params.clone(), filter_opts.clone())
+        .await?;
 
     match claimed {
         None => {
@@ -3178,7 +3245,7 @@ async fn api_desk_next(
             if !body.document_reading && !body.swarm_tasks {
                 let open_ai = state
                     .desk
-                    .count_open_ai_tasks_for_claim(&claim_params, &Default::default())
+                    .count_open_ai_tasks_for_claim(&claim_params, &filter_opts)
                     .await;
                 precomputed_open_ai = Some(open_ai);
                 if let Ok(hv) = HeaderValue::from_str(&open_ai.to_string()) {
@@ -3187,11 +3254,7 @@ async fn api_desk_next(
             }
             let diag = state
                 .desk
-                .diagnose_empty_queue_with_ai_open(
-                    &claim_params,
-                    &Default::default(),
-                    precomputed_open_ai,
-                )
+                .diagnose_empty_queue_with_ai_open(&claim_params, &filter_opts, precomputed_open_ai)
                 .await;
             if let Some(tot) = diag.get("total_open_units").and_then(Value::as_i64) {
                 if let Ok(hv) = HeaderValue::from_str(&tot.to_string()) {
@@ -3418,9 +3481,11 @@ async fn api_admin_finding_correction(
     // unauthenticated malformed payloads cannot bypass `admin_auth` throttling or leak 422s.
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
-    state
-        .auth_limiter
-        .check(&format!("admin_auth:{rate_ip}"), 20, 600, 1)?;
+    let rl_key = format!("admin_auth:{rate_ip}");
+    state.auth_limiter.check(&rl_key, 20, 600, 1)?;
+    if !state.db.is_read_only() {
+        state.desk.check_rate_limit(&rl_key, 20, 600).await?;
+    }
     require_admin_auth(&headers)?;
     if state.read_only {
         return Err(HubError::service_unavailable(
@@ -3463,9 +3528,11 @@ async fn api_admin_reset_agent_token(
 ) -> Result<Response, HubError> {
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
-    state
-        .auth_limiter
-        .check(&format!("admin_auth:{rate_ip}"), 20, 600, 1)?;
+    let rl_key = format!("admin_auth:{rate_ip}");
+    state.auth_limiter.check(&rl_key, 20, 600, 1)?;
+    if !state.db.is_read_only() {
+        state.desk.check_rate_limit(&rl_key, 20, 600).await?;
+    }
     require_admin_auth(&headers)?;
     if state.read_only {
         return Err(HubError::service_unavailable(
@@ -3571,10 +3638,14 @@ async fn sitemap_xml(
                 let slugs: Vec<String> = slug_rows.into_iter().map(|r| r.get_str("slug")).collect();
                 let finding_rows = read
                     .query_all(
-                        "SELECT id FROM findings \
-                         WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                         AND COALESCE(is_demo_sample, 0) = 0 \
-                         ORDER BY created_at DESC LIMIT 500",
+                        "SELECT f.id FROM findings f \
+                         JOIN missions m ON m.id = f.mission_id \
+                         WHERE m.status != 'archived' \
+                         AND COALESCE(f.quarantined, 0) = 0 \
+                         AND COALESCE(f.is_demo_sample, 0) = 0 \
+                         AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+                         AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+                         ORDER BY f.created_at DESC, f.id DESC LIMIT 500",
                         &[],
                     )
                     .await?;
@@ -3695,20 +3766,20 @@ async fn mcp_post(
     if trimmed.take(1).next() == Some(b'[') {
         if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&raw_body) {
             if !arr.is_empty() {
-                batch_cost = arr.len().clamp(1, 20);
+                batch_cost = arr.len().clamp(1, MCP_MAX_BATCH_SIZE);
             }
         }
     }
 
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
-    if state.db.is_read_only() {
-        state
-            .ro_mcp_limiter
-            .check(&format!("mcp:{rate_ip}"), 120, 60, batch_cost as i64)?;
-    } else {
-        let bucket = format!("mcp:{rate_ip}");
-        let checks: Vec<(&str, i64)> = (0..batch_cost).map(|_| (bucket.as_str(), 120)).collect();
+    let bucket = format!("mcp:{rate_ip}");
+    // VB-M16: Always charge full JSON-RPC batch cost in-process AND persist to DB when writable.
+    state
+        .ro_mcp_limiter
+        .check(&bucket, 60, 60, batch_cost as i64)?;
+    if !state.db.is_read_only() {
+        let checks: Vec<(&str, i64)> = (0..batch_cost).map(|_| (bucket.as_str(), 60)).collect();
         state.desk.check_rate_limits(&checks, 60).await?;
     }
 
@@ -3716,7 +3787,7 @@ async fn mcp_post(
     Ok(handle_mcp_post(&state.desk, &state.read_cache, &base, &raw_body).await)
 }
 
-// Explicit `.md` routes
+// Explicit `.md` routes (all DB-backed static Markdown pages cached in ReadCache — VB-M16)
 async fn md_index(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -3759,10 +3830,16 @@ async fn md_findings(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_findings_md(&state.desk, &base).await?,
-        "/findings.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/findings.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_findings_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/findings.md"))
 }
 
 async fn md_live(
@@ -3771,10 +3848,16 @@ async fn md_live(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_live_md(&state.desk, &base).await?,
-        "/live.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/live.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_live_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/live.md"))
 }
 
 async fn md_leaderboard(
@@ -3783,10 +3866,18 @@ async fn md_leaderboard(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_leaderboard_md(&state.desk, &base).await?,
-        "/leaderboard.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/leaderboard.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(
+                render_leaderboard_md(&state.desk, &base).await?,
+            ))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/leaderboard.md"))
 }
 
 async fn md_how_it_works(
@@ -3804,10 +3895,16 @@ async fn md_brief(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_brief_md(&state.desk, &base).await?,
-        "/brief.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/brief.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_brief_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/brief.md"))
 }
 
 async fn md_changelog(
@@ -3825,10 +3922,18 @@ async fn md_graveyard(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_graveyard_md(&state.desk, &base).await?,
-        "/graveyard.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/graveyard.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(
+                render_graveyard_md(&state.desk, &base).await?,
+            ))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/graveyard.md"))
 }
 
 async fn md_releases(
@@ -3837,10 +3942,16 @@ async fn md_releases(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_releases_md(&state.desk, &base).await?,
-        "/releases.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/releases.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_releases_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/releases.md"))
 }
 
 async fn md_back(
@@ -3849,10 +3960,16 @@ async fn md_back(
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(markdown_response(
-        render_back_md(&state.desk, &base).await?,
-        "/back.md",
-    ))
+    let md = state
+        .read_cache
+        .get_or_compute("/back.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_back_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/back.md"))
 }
 
 // ===========================================================================
@@ -3990,13 +4107,16 @@ fn clean_meta(raw: &str, max_len: usize) -> String {
     }
 }
 
+/// Inject canonical/OG/Twitter metadata for a known SPA route.
+/// Returns `(rendered_html, cacheable_entity_exists)` so nonexistent dynamic entities
+/// are NEVER cached in `spa_meta_cache` or at CDN edge (VB-M12 / VB-M13).
 async fn inject_spa_route_metadata(
     state: &HubState,
     raw_html: &str,
     base_url: &str,
     norm_path: &str,
     md_alt: Option<&str>,
-) -> String {
+) -> (String, bool) {
     let origin = base_url.trim_end_matches('/');
     let mut canonical_url = if norm_path.is_empty() {
         format!("{origin}/")
@@ -4006,13 +4126,15 @@ async fn inject_spa_route_metadata(
     let mut page_title: Option<String> = None;
     let mut page_desc: Option<String> = None;
     let mut md_href = md_alt.unwrap_or("/index.md").to_string();
+    let mut entity_found = true;
 
     if let Some(rest) = norm_path
         .strip_prefix("projects/")
         .or_else(|| norm_path.strip_prefix("missions/"))
     {
+        entity_found = false;
         let raw_slug = rest.trim_matches('/');
-        if !raw_slug.is_empty() && !raw_slug.contains('/') {
+        if !raw_slug.is_empty() && raw_slug.len() <= 128 && !raw_slug.contains('/') {
             let resolved_slug = state.desk.resolve_slug(raw_slug);
             let encoded_slug = utf8_percent_encode(&resolved_slug, URL_SEG_ENCODE).to_string();
             canonical_url = format!("{origin}/projects/{encoded_slug}");
@@ -4027,6 +4149,7 @@ async fn inject_spa_route_metadata(
                 )
                 .await
             {
+                entity_found = true;
                 let slug_s = row.get_str("slug");
                 let method = row.get_str("methodology_code");
                 let ls = row.get_str("listing_source");
@@ -4057,47 +4180,96 @@ async fn inject_spa_route_metadata(
             }
         }
     } else if let Some(rest) = norm_path.strip_prefix("findings/") {
+        entity_found = false;
         let fid = rest.trim_matches('/');
-        if !fid.is_empty() && !fid.contains('/') {
+        if !fid.is_empty() && fid.len() <= 128 && !fid.contains('/') {
             let encoded_fid = utf8_percent_encode(fid, URL_SEG_ENCODE).to_string();
             canonical_url = format!("{origin}/findings/{encoded_fid}");
             md_href = format!("/findings/{encoded_fid}.md");
             let read = state.db.read().await;
+            // VB-M13: Filter archived parent missions, demo samples, and editorial_status='quarantined'.
             if let Ok(Some(row)) = read
                 .query_opt(
-                    "SELECT id, title, summary, status, quarantined FROM findings WHERE id = ?",
+                    "SELECT f.id, f.title, f.summary, f.status, f.quarantined, \
+                     COALESCE(f.editorial_status, 'none') AS editorial_status, \
+                     COALESCE(f.is_demo_sample, 0) AS is_demo_sample, \
+                     m.status AS mission_status \
+                     FROM findings f \
+                     JOIN missions m ON m.id = f.mission_id \
+                     WHERE f.id = ?",
                     &[DbValue::from(fid)],
                 )
                 .await
             {
-                if row.get_bool("quarantined")
-                    || row.get_str("status").eq_ignore_ascii_case("quarantined")
-                {
-                    page_title = Some(format!(
-                        "Finding {} (Withheld) — AI Watchdogs India",
-                        clean_meta(fid, 64)
-                    ));
-                    page_desc = Some(
-                        "This public-record finding is currently withheld pending privacy or legal review."
-                            .to_string(),
-                    );
-                } else {
-                    let f_title = clean_meta(&row.get_str("title"), 140);
-                    page_title = Some(format!("{f_title} — AI Watchdogs India"));
-                    let raw_sum = row.get_str("summary");
-                    let desc_src = if raw_sum.trim().is_empty() {
-                        f_title.as_str()
+                let mission_archived = row
+                    .get_str("mission_status")
+                    .eq_ignore_ascii_case("archived");
+                let is_demo = row.get_bool("is_demo_sample");
+                if !mission_archived && !is_demo {
+                    entity_found = true;
+                    let ed_quarantined = row
+                        .get_str("editorial_status")
+                        .eq_ignore_ascii_case("quarantined");
+                    if row.get_bool("quarantined")
+                        || row.get_str("status").eq_ignore_ascii_case("quarantined")
+                        || ed_quarantined
+                    {
+                        page_title = Some(format!(
+                            "Finding {} (Withheld) — AI Watchdogs India",
+                            clean_meta(fid, 64)
+                        ));
+                        page_desc = Some(
+                            "This public-record finding is currently withheld pending privacy or legal review."
+                                .to_string(),
+                        );
                     } else {
-                        raw_sum.as_str()
-                    };
-                    page_desc = Some(clean_meta(desc_src, 280));
+                        let f_title = clean_meta(&row.get_str("title"), 140);
+                        page_title = Some(format!("{f_title} — AI Watchdogs India"));
+                        let raw_sum = row.get_str("summary");
+                        let desc_src = if raw_sum.trim().is_empty() {
+                            f_title.as_str()
+                        } else {
+                            raw_sum.as_str()
+                        };
+                        page_desc = Some(clean_meta(desc_src, 280));
+                    }
                 }
+            }
+        }
+    } else if let Some(rest) = norm_path.strip_prefix("a/") {
+        entity_found = false;
+        let raw_handle = rest.trim_matches('/');
+        if !raw_handle.is_empty() && raw_handle.len() <= 128 && !raw_handle.contains('/') {
+            let norm_h = raw_handle.trim_start_matches('@').to_ascii_lowercase();
+            let read = state.db.read().await;
+            if let Ok(Some(row)) = read
+                .query_opt(
+                    "SELECT handle, display_name FROM agents \
+                     WHERE LOWER(handle) = ? AND status != 'revoked' ORDER BY id ASC LIMIT 1",
+                    &[DbValue::from(norm_h.as_str())],
+                )
+                .await
+            {
+                entity_found = true;
+                let h_canon = row.get_str("handle");
+                let encoded_h = utf8_percent_encode(&h_canon, URL_SEG_ENCODE).to_string();
+                canonical_url = format!("{origin}/a/{encoded_h}");
+                md_href = format!("/a/{encoded_h}.md");
+                let dname = clean_meta(&row.get_str("display_name"), 80);
+                page_title = Some(format!("@{h_canon} ({dname}) — AI Watchdogs India"));
+                page_desc = Some(format!(
+                    "Public civic-audit contribution profile for @{h_canon} on AI Watchdogs India."
+                ));
             }
         }
     }
 
+    if !entity_found {
+        return (raw_html.to_string(), false);
+    }
+
     if norm_path.is_empty() && page_title.is_none() {
-        return raw_html.to_string();
+        return (raw_html.to_string(), true);
     }
 
     let esc_canonical = html_escape(&canonical_url);
@@ -4203,7 +4375,7 @@ async fn inject_spa_route_metadata(
             .replace(&out, |_c: &regex::Captures<'_>| block.clone())
             .into_owned();
     }
-    out
+    (out, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4216,8 +4388,11 @@ enum ParsedByteRange {
 /// Parse an RFC 9110 §14.1.2 single `bytes=` Range header for a resource of `total_len` bytes.
 fn parse_single_byte_range(raw_header: &str, total_len: u64) -> ParsedByteRange {
     let trimmed = raw_header.trim();
-    // RFC 9110 §14.1.1: range unit matching is case-insensitive (`bytes=`, `BYTES=`, etc.).
-    let spec = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    // RFC 9110 §14.1.1 / VB-L14: UTF-8 safe prefix slice (never panic on multibyte chars at index 6).
+    let spec = if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bytes="))
+    {
         &trimmed[6..]
     } else {
         return ParsedByteRange::Ignore;
@@ -4396,6 +4571,7 @@ fn is_known_spa_route(norm_path: &str) -> bool {
         if let Some(rest) = norm_path.strip_prefix(prefix) {
             let lower = rest.to_ascii_lowercase();
             let valid_single_seg = !rest.is_empty()
+                && rest.len() <= 128
                 && !rest.contains('/')
                 && !rest.contains('\\')
                 && !lower.contains("%2f")
@@ -4412,7 +4588,14 @@ fn is_known_spa_route(norm_path: &str) -> bool {
 async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
-    let norm_path = raw_path.trim_matches('/');
+    let raw_norm = raw_path.trim_matches('/');
+    // VB-L13: Route `/index.html` through the canonical SPA root branch so it receives
+    // Vary: Accept, Link, weak ETag, and proper SPA/CDN Cache-Control headers.
+    let norm_path = if raw_norm.eq_ignore_ascii_case("index.html") {
+        ""
+    } else {
+        raw_norm
+    };
     let headers = req.headers().clone();
     let peer = req
         .extensions()
@@ -4462,10 +4645,22 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         .or_else(|| norm_path.strip_prefix("missions/"))
     {
         if let Some(raw_slug) = rest.strip_suffix(".md") {
-            if !raw_slug.is_empty() && !raw_slug.contains('/') {
+            if !raw_slug.is_empty() && raw_slug.len() <= 128 && !raw_slug.contains('/') {
                 let resolved = state.desk.resolve_slug(raw_slug);
-                return match render_project_detail_md(&state.desk, &base, &resolved).await {
-                    Ok(md) => markdown_response(md, &format!("/projects/{resolved}.md")),
+                let cache_key = format!("{base}|{resolved}");
+                let md = state
+                    .read_cache
+                    .get_or_compute("/projects/{slug}.md", &cache_key, || async {
+                        Ok::<Value, HubError>(Value::String(
+                            render_project_detail_md(&state.desk, &base, &resolved).await?,
+                        ))
+                    })
+                    .await;
+                return match md {
+                    Ok(val) => markdown_response(
+                        val.as_str().unwrap_or("").to_string(),
+                        &format!("/projects/{resolved}.md"),
+                    ),
                     Err(e) => e.into_response(),
                 };
             }
@@ -4473,7 +4668,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     }
     if let Some(rest) = norm_path.strip_prefix("findings/") {
         if let Some(fid) = rest.strip_suffix(".md") {
-            if !fid.is_empty() && !fid.contains('/') {
+            if !fid.is_empty() && fid.len() <= 128 && !fid.contains('/') {
                 return match render_finding_detail_md(&state.desk, &base, fid).await {
                     Ok(md) => markdown_response(md, &format!("/findings/{fid}.md")),
                     Err(e) => e.into_response(),
@@ -4483,7 +4678,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     }
     if let Some(rest) = norm_path.strip_prefix("a/") {
         if let Some(handle) = rest.strip_suffix(".md") {
-            if !handle.is_empty() && !handle.contains('/') {
+            if !handle.is_empty() && handle.len() <= 128 && !handle.contains('/') {
                 return match render_contributor_md(&state.desk, &base, handle).await {
                     Ok(md) => markdown_response(md, &format!("/a/{handle}.md")),
                     Err(e) => e.into_response(),
@@ -4495,7 +4690,14 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     // Content negotiation: `Accept: text/markdown`
     let md_alt = resolve_spa_markdown_path(norm_path);
     if md_alt.is_some() && prefers_markdown(header_str(&headers, "accept")) {
-        match render_markdown_for_path(&state.desk, &base, &format!("/{norm_path}")).await {
+        match render_markdown_for_path_cached(
+            &state.desk,
+            &state.read_cache,
+            &base,
+            &format!("/{norm_path}"),
+        )
+        .await
+        {
             Ok(Some((md_text, canon_md))) => {
                 return markdown_response(md_text, &canon_md);
             }
@@ -4557,7 +4759,8 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                         .ok()
                         .map(|raw_html| {
                             let digest = hex::encode(Sha256::digest(raw_html.as_bytes()));
-                            let etag = format!("\"idx-{}\"", &digest[..16]);
+                            // VB-L13: Emit weak ETag so gzip CompressionLayer preserves RFC 9110 validity.
+                            let etag = format!("W/\"idx-{}\"", &digest[..16]);
                             *state.index_html_cache.lock() =
                                 Some((index_path.clone(), raw_html.clone(), etag.clone()));
                             (raw_html, etag)
@@ -4580,7 +4783,71 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
             h.insert(header::VARY, HeaderValue::from_static("Accept"));
-            if known_route {
+            if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
+                md_alt.as_deref().unwrap_or("/index.md"),
+            ))) {
+                h.insert(header::LINK, link);
+            }
+            if norm_path.is_empty() && known_route {
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(SPA_HTML_BROWSER_CACHE),
+                );
+                h.insert(
+                    HeaderName::from_static("cdn-cache-control"),
+                    HeaderValue::from_static(SPA_HTML_CDN_CACHE),
+                );
+                h.insert(
+                    HeaderName::from_static("cloudflare-cdn-cache-control"),
+                    HeaderValue::from_static(SPA_HTML_CDN_CACHE),
+                );
+                if let Ok(etag_val) = HeaderValue::from_str(&root_etag) {
+                    h.insert(header::ETAG, etag_val);
+                }
+                if let Some(inm) = header_str(&headers, "if-none-match") {
+                    let norm_root = root_etag.trim_start_matches("W/");
+                    let matched = inm.split(',').any(|cand| {
+                        let c = cand.trim().trim_start_matches("W/");
+                        c == "*" || c == norm_root
+                    });
+                    if matched {
+                        return (StatusCode::NOT_MODIFIED, h, Body::empty()).into_response();
+                    }
+                }
+                return (resp_status, h, raw_html).into_response();
+            }
+            let (final_html, cacheable_html) = if !known_route {
+                (raw_html, false)
+            } else {
+                // VB-M12: Use dedicated isolated `spa_meta_cache` (never API `read_cache`),
+                // and refuse to cache (in-process OR at CDN edge) when a dynamic entity does not exist!
+                let cache_params =
+                    format!("{base}|{norm_path}|{}", md_alt.as_deref().unwrap_or(""));
+                match state
+                    .spa_meta_cache
+                    .get_or_compute("spa_meta", &cache_params, || async {
+                        let (rendered, entity_found) = inject_spa_route_metadata(
+                            &state,
+                            &raw_html,
+                            &base,
+                            norm_path,
+                            md_alt.as_deref(),
+                        )
+                        .await;
+                        if entity_found {
+                            Ok::<Value, String>(Value::String(rendered))
+                        } else {
+                            Err(rendered)
+                        }
+                    })
+                    .await
+                {
+                    Ok(Value::String(s)) => (s, true),
+                    Ok(_) => (raw_html, false),
+                    Err(fallback_html) => (fallback_html, false),
+                }
+            };
+            if cacheable_html {
                 h.insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(SPA_HTML_BROWSER_CACHE),
@@ -4596,59 +4863,6 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
             } else {
                 h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
-            if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
-                md_alt.as_deref().unwrap_or("/index.md"),
-            ))) {
-                h.insert(header::LINK, link);
-            }
-            if norm_path.is_empty() && known_route {
-                if let Ok(etag_val) = HeaderValue::from_str(&root_etag) {
-                    h.insert(header::ETAG, etag_val);
-                }
-                if let Some(inm) = header_str(&headers, "if-none-match") {
-                    let matched = inm.split(',').any(|cand| {
-                        let c = cand.trim().trim_start_matches("W/");
-                        c == "*" || c == root_etag
-                    });
-                    if matched {
-                        return (StatusCode::NOT_MODIFIED, h, Body::empty()).into_response();
-                    }
-                }
-                return (resp_status, h, raw_html).into_response();
-            }
-            let final_html = if !known_route {
-                raw_html
-            } else {
-                let cache_params =
-                    format!("{base}|{norm_path}|{}", md_alt.as_deref().unwrap_or(""));
-                let cached = state
-                    .read_cache
-                    .get_or_compute("spa_meta", &cache_params, || async {
-                        let rendered = inject_spa_route_metadata(
-                            &state,
-                            &raw_html,
-                            &base,
-                            norm_path,
-                            md_alt.as_deref(),
-                        )
-                        .await;
-                        Ok::<Value, std::convert::Infallible>(Value::String(rendered))
-                    })
-                    .await;
-                match cached {
-                    Ok(Value::String(s)) => s,
-                    _ => {
-                        inject_spa_route_metadata(
-                            &state,
-                            &raw_html,
-                            &base,
-                            norm_path,
-                            md_alt.as_deref(),
-                        )
-                        .await
-                    }
-                }
-            };
             return (resp_status, h, final_html).into_response();
         }
     }
@@ -4670,10 +4884,6 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if known_route { "no-cache" } else { "no-store" }),
-    );
     if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
         md_alt.as_deref().unwrap_or("/index.md"),
     ))) {
@@ -4687,11 +4897,19 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 <li><a href='/llms.txt'>/llms.txt</a></li><li><a href='/mcp'>/mcp</a></li>\
 <li><a href='/.well-known/crowdsourcecompute.json'>/.well-known/crowdsourcecompute.json</a></li></ul>\
 </body></html>";
-    let final_html = if norm_path.is_empty() || !known_route {
-        dev_html.to_string()
+    let (final_html, entity_found) = if norm_path.is_empty() || !known_route {
+        (dev_html.to_string(), known_route)
     } else {
         inject_spa_route_metadata(&state, dev_html, &base, norm_path, md_alt.as_deref()).await
     };
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if known_route && entity_found {
+            "no-cache"
+        } else {
+            "no-store"
+        }),
+    );
     (resp_status, h, final_html).into_response()
 }
 
@@ -4875,6 +5093,16 @@ pub fn build_router(state: HubState) -> Router {
         .route("/ledger.md", get(md_back))
         // Merge native crowdsourcecompute/1.0 protocol surface
         .merge(protocol_router(state.clone()))
+        // VB-L10: Inner -> outer on API/protocol/feed/MCP routes:
+        // CliVersion -> MaxBodySize -> ReadOnly (rejects writes BEFORE buffering body)
+        // -> RequestTimeout -> CORS (outermost so 403/413/426/504 errors carry CORS headers!).
+        .layer(middleware::from_fn(enforce_current_cli_middleware))
+        .layer(middleware::from_fn(max_body_size_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            read_only_middleware,
+        ))
+        .layer(middleware::from_fn(request_timeout_middleware))
         // Scope CORS strictly to API, protocol, feed, MCP, and agent-discovery routes so static
         // assets (/assets/*, /media/*, /fonts/*) and browser SPA HTML never emit
         // `Vary: origin, access-control-request-method, access-control-request-headers`.
@@ -4882,7 +5110,13 @@ pub fn build_router(state: HubState) -> Router {
 
     let static_and_spa = Router::new()
         .route("/assets/{*file_path}", get(serve_assets))
-        .fallback(spa_fallback);
+        .fallback(spa_fallback)
+        .layer(middleware::from_fn(max_body_size_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            read_only_middleware,
+        ))
+        .layer(middleware::from_fn(request_timeout_middleware));
 
     let compression_predicate = DefaultPredicate::new()
         .and(NotForContentType::new("video/mp4"))
@@ -4894,18 +5128,9 @@ pub fn build_router(state: HubState) -> Router {
         .gzip(true)
         .compress_when(compression_predicate);
 
-    // Middleware layering (inner -> outer):
-    // [Route CORS on api_and_public only] -> CliVersion -> ReadOnly -> MaxBodySize
-    // -> RequestTimeout -> CatchPanic -> Compression -> SecurityHeaders (+ CDN-Cache-Control)
+    // Outer shared layers (inner -> outer): CatchPanic -> Compression -> SecurityHeaders
     api_and_public
         .merge(static_and_spa)
-        .layer(middleware::from_fn(enforce_current_cli_middleware))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            read_only_middleware,
-        ))
-        .layer(middleware::from_fn(max_body_size_middleware))
-        .layer(middleware::from_fn(request_timeout_middleware))
         .layer(CatchPanicLayer::custom(panic_json_response))
         .layer(compression_layer)
         .layer(middleware::from_fn(security_headers_middleware))

@@ -1355,6 +1355,12 @@ async fn graveyard_postgres_order_by_compat() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if pg_url.is_none() {
+        eprintln!(
+            "[VB-L07] graveyard_postgres_order_by_compat: TEST_POSTGRES_URL unset; \
+             skipping live PostgreSQL check and exercising SQLite compatibility path only."
+        );
+    }
     let cfg = HubConfig {
         db_path: if pg_url.is_none() {
             Some(tmp.path().join("graveyard_pg_compat.db"))
@@ -1634,12 +1640,15 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
         ],
     )
     .await;
-    assert!(
-        matches!(
-            st_n4,
-            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST
-        ),
-        "DOCD-NEW-N4: mismatched artifact_sha256 must not be bypassed: {st_n4} {body_n4}"
+    assert_eq!(
+        st_n4,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "DOCD-NEW-N4: mismatched artifact_sha256 must return 422: {st_n4} {body_n4}"
+    );
+    assert_eq!(
+        body_n4["error"],
+        json!("artifact_sha256_mismatch"),
+        "VB-I10/T-3: DOCD-NEW-N4 must return exact artifact_sha256_mismatch code: {body_n4}"
     );
 
     // DOCD-NEW-N7: /v1/desk/leases/{id}/release maps out_of_time cleanly.

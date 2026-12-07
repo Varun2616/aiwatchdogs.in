@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 pub const MCP_SUPPORTED_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MCP_DEFAULT_VERSION: &str = "2025-11-25";
+pub const MCP_MAX_BATCH_SIZE: usize = 5;
 
 const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -42,14 +43,7 @@ fn safe_id_re() -> &'static Regex {
 
 pub fn is_mcp_http_enabled() -> bool {
     if crate::is_vercel_runtime() {
-        return matches!(
-            std::env::var("AIWATCHDOGS_ENABLE_MCP")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        );
+        return crate::env_truthy("AIWATCHDOGS_ENABLE_MCP");
     }
     true
 }
@@ -141,9 +135,14 @@ pub fn markdown_response(content: String, md_path: &str) -> Response {
     if let Ok(v) = HeaderValue::from_str(&link) {
         headers.insert(header::LINK, v);
     }
+    let cache_control = if md_path == "/live.md" {
+        "public, max-age=5, s-maxage=10, stale-while-revalidate=30"
+    } else {
+        "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+    };
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"),
+        HeaderValue::from_static(cache_control),
     );
     (StatusCode::OK, headers, content).into_response()
 }
@@ -1003,6 +1002,82 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     Ok(out)
 }
 
+/// Render a Markdown page for `path`, routing static and validated project Markdown pages
+/// through `ReadCache` so repeated crawls and MCP reads do not hammer the database (VB-M16).
+pub async fn render_markdown_for_path_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    path: &str,
+) -> Result<Option<(String, String)>, HubError> {
+    let norm = path.trim().trim_matches('/');
+    let Some(md_alt) = resolve_spa_markdown_path(norm) else {
+        return Ok(None);
+    };
+    let origin = normalize_base_url(base_url);
+    let cache_key = format!("{origin}|{md_alt}");
+    let is_cacheable_static = matches!(
+        md_alt.as_str(),
+        "/index.md"
+            | "/brief.md"
+            | "/projects.md"
+            | "/findings.md"
+            | "/live.md"
+            | "/leaderboard.md"
+            | "/graveyard.md"
+            | "/releases.md"
+            | "/back.md"
+    );
+    if is_cacheable_static {
+        let md_alt_c = md_alt.clone();
+        let origin_c = origin.clone();
+        let val = read_cache
+            .get_or_compute("/md/static", &cache_key, || async move {
+                let text = match md_alt_c.as_str() {
+                    "/index.md" => render_index_md(desk, &origin_c).await?,
+                    "/brief.md" => render_brief_md(desk, &origin_c).await?,
+                    "/projects.md" => render_projects_md(desk, &origin_c).await?,
+                    "/findings.md" => render_findings_md(desk, &origin_c).await?,
+                    "/live.md" => render_live_md(desk, &origin_c).await?,
+                    "/leaderboard.md" => render_leaderboard_md(desk, &origin_c).await?,
+                    "/graveyard.md" => render_graveyard_md(desk, &origin_c).await?,
+                    "/releases.md" => render_releases_md(desk, &origin_c).await?,
+                    "/back.md" => render_back_md(desk, &origin_c).await?,
+                    _ => unreachable!(),
+                };
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        let text = val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(rest) = md_alt
+        .strip_prefix("/projects/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let canon = desk.resolve_slug(rest);
+        let p_key = format!("{origin}|{canon}");
+        let origin_c = origin.clone();
+        let val = read_cache
+            .get_or_compute("/md/project", &p_key, || async move {
+                let text = render_project_detail_md(desk, &origin_c, &canon).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        let text = val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(Some((text, md_alt)));
+    }
+    render_markdown_for_path(desk, &origin, path).await
+}
+
 pub async fn render_markdown_for_path(
     desk: &DeskService,
     base_url: &str,
@@ -1292,8 +1367,14 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
-            match desk
-                .get_mission_detail(slug, Some(50), 0, Some(50), 0)
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
+            let canon = desk.resolve_slug(slug);
+            match read_cache
+                .get_or_compute("/mcp/project", &canon, || {
+                    desk.get_mission_detail(&canon, Some(50), 0, Some(50), 0)
+                })
                 .await
             {
                 Ok(detail) => Ok(Some(ok(detail, None))),
@@ -1309,10 +1390,21 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
             let st = args.get("status").and_then(Value::as_str).unwrap_or("all");
             let q = args.get("search").and_then(Value::as_str).unwrap_or("");
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100) as usize;
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(50_000) as usize;
             match desk
                 .list_mission_tasks(slug, st, q, "all", offset, limit)
                 .await
@@ -1330,11 +1422,17 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
             let tid = args
                 .get("task_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+            if !tid.is_empty() && !safe_id_re().is_match(tid) {
+                return Ok(Some(tool_err(format!("Invalid task_id: '{tid}'"))));
+            }
             let prompt = if tid.is_empty() {
                 format!("Fetch and follow {origin}/join.txt and start auditing project {slug} now")
             } else {
@@ -1346,6 +1444,11 @@ async fn call_mcp_tool(
             )))
         }
         "list_findings" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(25)
+                .clamp(1, 100) as usize;
             let params = FindingListParams {
                 status: args
                     .get("status")
@@ -1367,40 +1470,80 @@ async fn call_mcp_tool(
                     .get("search")
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
-                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize,
+                limit,
                 ..Default::default()
             };
-            match desk.list_findings(&params).await {
+            let has_search = params
+                .search
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let res = if has_search {
+                desk.list_findings(&params).await
+            } else {
+                let cache_key = format!(
+                    "s={}|p={}|m={}|ms={}|l={}",
+                    params.status.as_deref().unwrap_or(""),
+                    params.pillar.as_deref().unwrap_or(""),
+                    params.methodology.as_deref().unwrap_or(""),
+                    params.mission.as_deref().unwrap_or(""),
+                    params.limit,
+                );
+                read_cache
+                    .get_or_compute("/mcp/findings", &cache_key, || desk.list_findings(&params))
+                    .await
+            };
+            match res {
                 Ok(res) => Ok(Some(ok(res, None))),
                 Err(e) => Ok(Some(tool_err(e.message))),
             }
         }
         "get_leaderboard" => {
             let win = args.get("window").and_then(Value::as_str).unwrap_or("all");
+            if !matches!(win, "all" | "hour" | "today" | "week" | "10m" | "24h") {
+                return Ok(Some(tool_err(format!(
+                    "Invalid leaderboard window: '{win}'"
+                ))));
+            }
             if let Some(pslug) = args
                 .get("project_slug")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match desk.get_project_leaderboard(pslug, win, 50).await {
+                if !safe_id_re().is_match(pslug) {
+                    return Ok(Some(tool_err(format!("Invalid project_slug: '{pslug}'"))));
+                }
+                let canon = desk.resolve_slug(pslug);
+                let cache_key = format!("{win}:{canon}");
+                match read_cache
+                    .get_or_compute("/v1/leaderboard/project", &cache_key, || {
+                        desk.get_project_leaderboard(&canon, win, 50)
+                    })
+                    .await
+                {
                     Ok(res) => Ok(Some(ok(res, None))),
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             } else {
-                match desk.list_contributors(win).await {
+                match read_cache
+                    .get_or_compute("/api/contributors", win, || desk.list_contributors(win))
+                    .await
+                {
                     Ok(res) => Ok(Some(ok(res, None))),
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             }
         }
-        "get_live_telemetry" => match desk.get_live().await {
+        "get_live_telemetry" => match read_cache
+            .get_or_compute("/api/live", "", || desk.get_live())
+            .await
+        {
             Ok(live) => Ok(Some(ok(live, None))),
             Err(e) => Ok(Some(tool_err(e.message))),
         },
         "get_page_markdown" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
-            match render_markdown_for_path(desk, &origin, path).await {
+            match render_markdown_for_path_cached(desk, read_cache, &origin, path).await {
                 Ok(Some((md, canon_md))) => Ok(Some(ok(
                     json!({"path": canon_md, "tokens": estimate_markdown_tokens(&md), "markdown": md}),
                     Some(md),
@@ -1533,7 +1676,10 @@ async fn handle_single_mcp_message(
                 json!({"uri": "aiwatchdogs://llms.txt", "name": "llms.txt", "mimeType": "text/plain"}),
                 json!({"uri": "aiwatchdogs://projects", "name": "projects", "mimeType": "text/markdown"}),
             ];
-            if let Ok(mdata) = desk.list_missions().await {
+            if let Ok(mdata) = read_cache
+                .get_or_compute("/api/missions", "", || desk.list_missions())
+                .await
+            {
                 if let Some(arr) = mdata.get("missions").and_then(Value::as_array) {
                     for m in arr {
                         if let Some(slug) = m.get("slug").and_then(Value::as_str) {
@@ -1572,8 +1718,8 @@ async fn handle_single_mcp_message(
                 .unwrap_or("")
                 .trim();
             if uri == "aiwatchdogs://llms.txt" {
-                let missions = desk
-                    .list_missions()
+                let missions = read_cache
+                    .get_or_compute("/api/missions", "", || desk.list_missions())
                     .await
                     .ok()
                     .and_then(|v| v.get("missions").and_then(Value::as_array).cloned())
@@ -1588,8 +1734,9 @@ async fn handle_single_mcp_message(
                 );
             }
             if uri == "aiwatchdogs://projects" {
-                match render_projects_md(desk, base_url).await {
-                    Ok(txt) => {
+                match render_markdown_for_path_cached(desk, read_cache, base_url, "/projects").await
+                {
+                    Ok(Some((txt, _))) => {
                         return (
                             Some(jsonrpc_ok(
                                 req_id,
@@ -1598,6 +1745,7 @@ async fn handle_single_mcp_message(
                             None,
                         );
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                     }
@@ -1606,8 +1754,15 @@ async fn handle_single_mcp_message(
             if let Some(slug) = uri.strip_prefix("aiwatchdogs://projects/") {
                 let clean = slug.trim_matches('/');
                 if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
-                    match render_project_detail_md(desk, base_url, clean).await {
-                        Ok(txt) => {
+                    match render_markdown_for_path_cached(
+                        desk,
+                        read_cache,
+                        base_url,
+                        &format!("/projects/{clean}"),
+                    )
+                    .await
+                    {
+                        Ok(Some((txt, _))) => {
                             return (
                                 Some(jsonrpc_ok(
                                     req_id,
@@ -1616,6 +1771,7 @@ async fn handle_single_mcp_message(
                                 None,
                             );
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                         }
@@ -1672,7 +1828,7 @@ pub async fn handle_mcp_post(
     };
 
     if let Some(arr) = parsed.as_array() {
-        if arr.is_empty() || arr.len() > 20 {
+        if arr.is_empty() || arr.len() > MCP_MAX_BATCH_SIZE {
             let mut h = HeaderMap::new();
             h.insert(
                 "mcp-protocol-version",
@@ -1682,7 +1838,7 @@ pub async fn handle_mcp_post(
             let msg = if arr.is_empty() {
                 "Invalid Request: empty JSON-RPC batch."
             } else {
-                "Invalid Request: JSON-RPC batch exceeds maximum size of 20."
+                "Invalid Request: JSON-RPC batch exceeds maximum size of 5."
             };
             return (
                 StatusCode::BAD_REQUEST,
@@ -1842,8 +1998,8 @@ mod tests {
             handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", custom_notif).await;
         assert_eq!(resp_custom.status(), StatusCode::ACCEPTED);
 
-        // 2. Batch > 20 items must be rejected with HTTP 400 + JSON-RPC -32600 (never silently truncated)
-        let huge_batch: Vec<Value> = (0..21)
+        // 2. Batch > MCP_MAX_BATCH_SIZE (5) items must be rejected with HTTP 400 + JSON-RPC -32600
+        let huge_batch: Vec<Value> = (0..6)
             .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
             .collect();
         let huge_bytes = serde_json::to_vec(&huge_batch).expect("json");

@@ -28,6 +28,7 @@ const MAX_REDACT_OVERFETCH_PAGES: usize = 25;
 const MAX_SEEN_IDS: usize = 2000;
 const DEFAULT_GAP_TTL_SECONDS: f64 = 360.0;
 const MAX_CONNECT_TRACKER_KEYS: usize = 4096;
+const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(12);
 
 static SAFE_EVENT_TYPE_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -71,6 +72,7 @@ pub struct SSEBroker {
     tx: broadcast::Sender<Value>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     state: Arc<Mutex<BrokerState>>,
+    db_tail_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     max_subscribers: usize,
     reserved_auth_slots: usize,
     max_per_client: usize,
@@ -181,6 +183,7 @@ impl SSEBroker {
                 last_db_tail_id: 0,
                 connect_windows: HashMap::new(),
             })),
+            db_tail_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_subscribers: eff_max,
             reserved_auth_slots,
             max_per_client: eff_per,
@@ -519,14 +522,24 @@ impl SSEBroker {
             .unwrap_or(0)
     }
 
-    /// Debounced DB tail check shared across all subscribers so multi-instance events are noticed
-    /// within `db_poll_interval` without multiplying `MAX(id)` queries by subscriber count.
+    /// Debounced DB tail check shared across all subscribers with single-flight coalescing so
+    /// concurrent subscribers share one `MAX(id)` query per `db_poll_interval`.
     async fn latest_event_id_debounced(&self) -> i64 {
         let now = Instant::now();
         {
             let st = self.state.lock();
             if let Some(last) = st.last_db_tail_check {
                 if now.saturating_duration_since(last) < self.db_poll_interval {
+                    return st.last_db_tail_id;
+                }
+            }
+        }
+        let _refresh_guard = self.db_tail_refresh_lock.lock().await;
+        let now_locked = Instant::now();
+        {
+            let st = self.state.lock();
+            if let Some(last) = st.last_db_tail_check {
+                if now_locked.saturating_duration_since(last) < self.db_poll_interval {
                     return st.last_db_tail_id;
                 }
             }
@@ -553,7 +566,8 @@ impl SSEBroker {
         let capped = limit.clamp(1, MAX_FETCH_LIMIT) as i64;
         let quarantine_guard = "(e.finding_id IS NULL OR NOT EXISTS (\
             SELECT 1 FROM findings f WHERE f.id = e.finding_id \
-            AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined')))";
+            AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined' \
+                 OR COALESCE(f.editorial_status, 'none') = 'quarantined')))";
         let rows = if let Some(et) = event_type.filter(|s| !s.trim().is_empty()) {
             let sql = format!(
                 "SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible \
@@ -635,8 +649,9 @@ impl SSEBroker {
 
         let mut collected: Vec<Value> = Vec::new();
         let mut cursor = eff_since;
+        let mut hit_page_cap_with_more_rows = false;
         let read = self.db.read().await;
-        for _ in 0..MAX_REDACT_OVERFETCH_PAGES {
+        for page_idx in 0..MAX_REDACT_OVERFETCH_PAGES {
             if collected.len() >= target {
                 break;
             }
@@ -656,19 +671,28 @@ impl SSEBroker {
             if raw_count < batch_limit || collected.len() >= target {
                 break;
             }
+            if page_idx + 1 == MAX_REDACT_OVERFETCH_PAGES {
+                hit_page_cap_with_more_rows = true;
+            }
         }
 
-        let has_more = collected.len() > eff_limit;
+        let has_more = collected.len() > eff_limit || hit_page_cap_with_more_rows;
         let events: Vec<Value> = collected.into_iter().take(eff_limit).collect();
         let last_event_id = events
             .last()
             .and_then(|e| e.get("id"))
             .and_then(Value::as_i64)
             .unwrap_or(cursor);
+        let next_cursor_id = if hit_page_cap_with_more_rows || events.is_empty() {
+            cursor
+        } else {
+            last_event_id
+        };
 
         Ok(json!({
             "events": events,
             "last_event_id": last_event_id,
+            "next_cursor_id": next_cursor_id,
             "since_id": eff_since,
             "has_more": has_more,
         }))
@@ -767,17 +791,48 @@ impl SSEBroker {
                     }
                 }
 
+                async fn send_event_bounded(
+                    out_tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+                    ev: Event,
+                    deadline: Option<Instant>,
+                    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+                ) -> bool {
+                    if *shutdown_rx.borrow() || out_tx.is_closed() {
+                        return false;
+                    }
+                    let mut budget = SSE_SEND_TIMEOUT;
+                    if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return false;
+                        }
+                        budget = budget.min(rem);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => false,
+                        _ = tokio::time::sleep(budget) => false,
+                        res = out_tx.send(Ok(ev)) => res.is_ok(),
+                    }
+                }
+
                 async fn catch_up_from_db(
                     &mut self,
                     broker: &SSEBroker,
                     out_tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
                     max_events: Option<usize>,
                     max_pages: usize,
+                    deadline: Option<Instant>,
+                    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
                 ) -> bool {
                     let mut cursor = self.tracker.contiguous_id.max(self.initial_floor);
                     let batch_size = 200usize;
                     for _ in 0..max_pages {
-                        if out_tx.is_closed() || broker.is_shutting_down() {
+                        if out_tx.is_closed()
+                            || broker.is_shutting_down()
+                            || *shutdown_rx.borrow()
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
                             return false;
                         }
                         let page_res = {
@@ -824,13 +879,16 @@ impl SSEBroker {
                             let ev_type = sanitize_event_type(
                                 ev.get("type").and_then(Value::as_str).unwrap_or("whisper"),
                             );
-                            if out_tx
-                                .send(Ok(Event::default()
+                            if !Self::send_event_bounded(
+                                out_tx,
+                                Event::default()
                                     .id(self.tracker.contiguous_id.to_string())
                                     .event(ev_type)
-                                    .data(ev.to_string())))
-                                .await
-                                .is_err()
+                                    .data(ev.to_string()),
+                                deadline,
+                                shutdown_rx,
+                            )
+                            .await
                             {
                                 return false;
                             }
@@ -885,13 +943,16 @@ impl SSEBroker {
                 "subscribers": sub_count,
                 "last_event_id": sub.tracker.contiguous_id,
             });
-            if out_tx
-                .send(Ok(Event::default()
+            if !SubscriberCursor::send_event_bounded(
+                &out_tx,
+                Event::default()
                     .retry(Duration::from_secs(5))
                     .event("connected")
-                    .data(init_payload.to_string())))
-                .await
-                .is_err()
+                    .data(init_payload.to_string()),
+                deadline,
+                &mut shutdown_rx,
+            )
+            .await
             {
                 return;
             }
@@ -901,7 +962,11 @@ impl SSEBroker {
             }
 
             // Durable subscriber-local replay when client supplied since_id / Last-Event-ID
-            if since_id.is_some() && !sub.catch_up_from_db(&broker, &out_tx, max_events, 50).await {
+            if since_id.is_some()
+                && !sub
+                    .catch_up_from_db(&broker, &out_tx, max_events, 50, deadline, &mut shutdown_rx)
+                    .await
+            {
                 return;
             }
 
@@ -912,9 +977,20 @@ impl SSEBroker {
                 let now = Instant::now();
                 if let Some(dl) = deadline {
                     if now >= dl {
-                        // Drain any cross-instance or gap-pending committed DB events before reconnect.
+                        // Drain any cross-instance or gap-pending committed DB events before reconnect
+                        // with a tight bounded send budget (never stall teardown on slow clients).
+                        let drain_deadline = Instant::now().checked_add(Duration::from_secs(2));
                         if (db_poll_enabled || sub.tracker.has_gaps())
-                            && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
+                            && !sub
+                                .catch_up_from_db(
+                                    &broker,
+                                    &out_tx,
+                                    max_events,
+                                    10,
+                                    drain_deadline,
+                                    &mut shutdown_rx,
+                                )
+                                .await
                         {
                             return;
                         }
@@ -925,11 +1001,9 @@ impl SSEBroker {
                             "last_event_id": sub.tracker.contiguous_id,
                             "timestamp": utc_now_iso(),
                         });
-                        let _ = out_tx
-                            .send(Ok(Event::default()
-                                .event("reconnect")
-                                .data(rec.to_string())))
-                            .await;
+                        let _ = out_tx.try_send(Ok(Event::default()
+                            .event("reconnect")
+                            .data(rec.to_string())));
                         return;
                     }
                 }
@@ -957,11 +1031,9 @@ impl SSEBroker {
                         "last_event_id": sub.tracker.contiguous_id,
                         "timestamp": utc_now_iso(),
                     });
-                    let _ = out_tx
-                        .send(Ok(Event::default()
-                            .event("reconnect")
-                            .data(rec.to_string())))
-                        .await;
+                    let _ = out_tx.try_send(Ok(Event::default()
+                        .event("reconnect")
+                        .data(rec.to_string())));
                     return;
                 }
 
@@ -977,11 +1049,9 @@ impl SSEBroker {
                             "last_event_id": sub.tracker.contiguous_id,
                             "timestamp": utc_now_iso(),
                         });
-                        let _ = out_tx
-                            .send(Ok(Event::default()
-                                .event("reconnect")
-                                .data(rec.to_string())))
-                            .await;
+                        let _ = out_tx.try_send(Ok(Event::default()
+                            .event("reconnect")
+                            .data(rec.to_string())));
                         return;
                     }
                     res = tokio::time::timeout(wait.max(Duration::from_millis(20)), rx.recv()) => res,
@@ -1016,10 +1086,13 @@ impl SSEBroker {
                                 .and_then(Value::as_str)
                                 .unwrap_or("whisper"),
                         );
-                        if out_tx
-                            .send(Ok(frame.event(ev_type).data(event.to_string())))
-                            .await
-                            .is_err()
+                        if !SubscriberCursor::send_event_bounded(
+                            &out_tx,
+                            frame.event(ev_type).data(event.to_string()),
+                            deadline,
+                            &mut shutdown_rx,
+                        )
+                        .await
                         {
                             return;
                         }
@@ -1031,7 +1104,17 @@ impl SSEBroker {
                     }
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                         // Never silently drop lagged events: catch up cleanly from DB!
-                        if !sub.catch_up_from_db(&broker, &out_tx, max_events, 25).await {
+                        if !sub
+                            .catch_up_from_db(
+                                &broker,
+                                &out_tx,
+                                max_events,
+                                25,
+                                deadline,
+                                &mut shutdown_rx,
+                            )
+                            .await
+                        {
                             return;
                         }
                         last_db_poll = Instant::now();
@@ -1052,18 +1135,29 @@ impl SSEBroker {
                             sub.prune_suppressed_below_contiguous();
                             let db_head = broker.latest_event_id_debounced().await;
                             if (db_head > sub.tracker.contiguous_id || sub.tracker.has_gaps())
-                                && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
+                                && !sub
+                                    .catch_up_from_db(
+                                        &broker,
+                                        &out_tx,
+                                        max_events,
+                                        10,
+                                        deadline,
+                                        &mut shutdown_rx,
+                                    )
+                                    .await
                             {
                                 return;
                             }
                         }
 
                         if tick.saturating_duration_since(sub.last_keepalive) >= eff_keepalive {
-                            if out_tx
-                                .send(Ok(Event::default()
-                                    .comment(format!("keepalive {}", utc_now_iso()))))
-                                .await
-                                .is_err()
+                            if !SubscriberCursor::send_event_bounded(
+                                &out_tx,
+                                Event::default().comment(format!("keepalive {}", utc_now_iso())),
+                                deadline,
+                                &mut shutdown_rx,
+                            )
+                            .await
                             {
                                 return;
                             }

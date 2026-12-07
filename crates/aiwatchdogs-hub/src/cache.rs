@@ -19,7 +19,11 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
     "/api/graph",
     "/api/contributors",
     "/api/reading/backlog",
+    "/v1/head",
     "/v1/head/units",
+    "/v1/projects",
+    "/v1/projects/{slug}",
+    "/v1/live",
     "/v1/leaderboard",
 ];
 

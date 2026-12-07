@@ -58,12 +58,11 @@ struct Cli {
     #[arg(
         long,
         env = "AIWATCHDOGS_READ_ONLY",
-        default_value_t = false,
         num_args = 0..=1,
         default_missing_value = "true",
         value_parser = parse_flexible_bool
     )]
-    read_only: bool,
+    read_only: Option<bool>,
 
     /// Skip syncing project manifests on startup.
     #[arg(long, default_value_t = false)]
@@ -72,6 +71,10 @@ struct Cli {
     /// Generate `projects/_catalog_index.json` for fast container cold starts and exit.
     #[arg(long, default_value_t = false)]
     write_catalog_index: bool,
+
+    /// Initialize database schema and migrations cleanly, then exit 0 without binding HTTP.
+    #[arg(long, default_value_t = false)]
+    init_db_only: bool,
 }
 
 async fn shutdown_signal() {
@@ -128,13 +131,40 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if cli.init_db_only {
+        let db = aiwatchdogs_hub::db::Database::open(
+            cli.db_path.as_deref(),
+            cli.database_url.as_deref(),
+            false,
+            aiwatchdogs_hub::db::is_postgres_required(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to initialize Hub database: {e}"))?;
+        let schema_version = db
+            .read()
+            .await
+            .query_opt("SELECT MAX(version) AS v FROM schema_version", &[])
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get_i64("v"))
+            .unwrap_or(0);
+        tracing::info!(
+            backend = db.backend_name(),
+            schema_version,
+            "Initialized AI Watchdogs India Hub database schema (--init-db-only)"
+        );
+        return Ok(());
+    }
     let cfg = HubConfig {
         db_path: cli.db_path,
         database_url: cli.database_url,
         projects_dir: cli.projects_dir,
         web_dist: cli.web_dist,
         public_url: cli.public_url,
-        read_only: cli.read_only || aiwatchdogs_hub::db::is_read_only_deployment(),
+        read_only: cli
+            .read_only
+            .unwrap_or_else(aiwatchdogs_hub::db::is_read_only_deployment),
         require_postgres: aiwatchdogs_hub::db::is_postgres_required(),
         sync_projects_on_start: !cli.no_sync,
     };
@@ -221,23 +251,27 @@ mod tests {
     #[test]
     fn f118_cli_read_only_parses_both_flag_and_explicit_values() {
         let cli_default = Cli::try_parse_from(["aiwatchdogs-hub"]).expect("default parse");
-        assert!(!cli_default.read_only);
+        assert_eq!(cli_default.read_only, None);
+        assert!(!cli_default.init_db_only);
 
         let cli_flag = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only"]).expect("flag only");
-        assert!(cli_flag.read_only);
+        assert_eq!(cli_flag.read_only, Some(true));
 
         let cli_true = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=true"]).expect("true");
-        assert!(cli_true.read_only);
+        assert_eq!(cli_true.read_only, Some(true));
 
         let cli_false =
             Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=false"]).expect("false");
-        assert!(!cli_false.read_only);
+        assert_eq!(cli_false.read_only, Some(false));
 
         let cli_zero = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=0"]).expect("0");
-        assert!(!cli_zero.read_only);
+        assert_eq!(cli_zero.read_only, Some(false));
 
         let cli_one = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=1"]).expect("1");
-        assert!(cli_one.read_only);
+        assert_eq!(cli_one.read_only, Some(true));
+
+        let cli_init = Cli::try_parse_from(["aiwatchdogs-hub", "--init-db-only"]).expect("init");
+        assert!(cli_init.init_db_only);
 
         assert!(Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=maybe"]).is_err());
     }
