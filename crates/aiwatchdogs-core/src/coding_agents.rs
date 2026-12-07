@@ -100,8 +100,21 @@ fn ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+").expect("valid ws_re"))
 }
 
+const MAX_RAW_NFKC_INPUT_CHARS: usize = 2048;
+
+fn bounded_nfkc(raw: &str) -> String {
+    let mut end = raw.len();
+    for (count, (idx, _)) in raw.char_indices().enumerate() {
+        if count >= MAX_RAW_NFKC_INPUT_CHARS {
+            end = idx;
+            break;
+        }
+    }
+    raw[..end].nfkc().collect()
+}
+
 fn canonical_key(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let folded: String = stripped
         .chars()
@@ -145,7 +158,7 @@ fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> Stri
 fn email_preserving_strip_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[^A-Za-z0-9._\-\s/@+%\[\]]+").expect("valid email_preserving_strip_re")
+        Regex::new(r"[^A-Za-z0-9._\-\s@+%]+").expect("valid email_preserving_strip_re")
     })
 }
 
@@ -167,7 +180,10 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
     if cur.contains('@') {
         let email_pre = strip_preserving_redactions(&cur, email_preserving_strip_re());
         if email_pre != cur {
-            cur = scrub_pii(&email_pre);
+            let resc = scrub_pii(&email_pre);
+            if resc != email_pre {
+                cur = resc;
+            }
         }
     }
     cur = clean_preserving_redactions(&cur, underscores_to_hyphens);
@@ -188,7 +204,7 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
 /// Runs `scrub_pii` both before and after punctuation stripping (including an `@`-preserving
 /// pass) so obfuscated emails, phones, Aadhaar, and PANs can never reassemble after stripping.
 pub fn normalize_coding_agent(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
@@ -230,7 +246,7 @@ pub fn normalize_coding_agent(raw: &str) -> String {
 /// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed before
 /// and after character stripping, short (`<= 60` chars), and strictly idempotent.
 pub fn normalize_coding_agent_model(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
@@ -639,5 +655,23 @@ mod tests {
             detect_coding_agent_model_with_lookup(Some("Cl\u{0430}ude Code"), "", claude_env),
             "claude-sonnet-4"
         );
+    }
+
+    #[test]
+    fn stack01_vb_h30_bracket_and_slash_obfuscated_emails_scrubbed_and_bounded_nfkc() {
+        for raw in ["rahul.sharma[@]gmail.com", "rahul.sharma/@/gmail.com"] {
+            let a = normalize_coding_agent(raw);
+            let m = normalize_coding_agent_model(raw);
+            for (kind, out) in [("agent", &a), ("model", &m)] {
+                assert!(
+                    out.contains("[REDACTED_EMAIL]"),
+                    "VB-H30 {kind} leaked email on {raw:?} -> {out:?}"
+                );
+                assert!(!out.contains("gmail"), "{out:?}");
+            }
+        }
+        // Huge input must complete cleanly and stay bounded
+        let huge = format!("{}CustomAgent", " ".repeat(100_000));
+        let _ = normalize_coding_agent(&huge);
     }
 }
