@@ -350,6 +350,7 @@ fn collect_accessible_text(
     include_root_alt_title: bool,
     allow_hidden: bool,
     skip_form_controls: bool,
+    remaining_budget: &mut usize,
 ) -> String {
     enum AccFrame<'a> {
         Element {
@@ -362,7 +363,6 @@ fn collect_accessible_text(
 
     let mut chunks: Vec<String> = Vec::new();
     let mut collected_chars: usize = 0;
-    let mut visited_nodes: usize = 0;
     let mut stack: Vec<AccFrame<'_>> = vec![AccFrame::Element {
         elem: root,
         is_root: true,
@@ -384,7 +384,7 @@ fn collect_accessible_text(
     };
 
     while let Some(frame) = stack.pop() {
-        if collected_chars >= MAX_ACCESSIBLE_TEXT_CHARS || visited_nodes >= MAX_DOM_NODES {
+        if collected_chars >= MAX_ACCESSIBLE_TEXT_CHARS || *remaining_budget == 0 {
             break;
         }
         match frame {
@@ -397,7 +397,7 @@ fn collect_accessible_text(
                 if depth > MAX_DOM_DEPTH {
                     continue;
                 }
-                visited_nodes += 1;
+                *remaining_budget = remaining_budget.saturating_sub(1);
                 let el = elem.value();
                 if is_inert_element(el) {
                     continue;
@@ -454,7 +454,11 @@ fn collect_accessible_text(
     collapse_ws(&chunks.join(" "))
 }
 
-fn collect_anchor_label(elem: ElementRef<'_>, el: &scraper::node::Element) -> String {
+fn collect_anchor_label(
+    elem: ElementRef<'_>,
+    el: &scraper::node::Element,
+    remaining_budget: &mut usize,
+) -> String {
     enum AnchorFrame<'a> {
         Element { elem: ElementRef<'a>, depth: usize },
         Text(&'a str),
@@ -462,7 +466,6 @@ fn collect_anchor_label(elem: ElementRef<'_>, el: &scraper::node::Element) -> St
 
     let mut parts = Vec::new();
     let mut collected_chars: usize = 0;
-    let mut visited_nodes: usize = 0;
 
     let push_part = |text: &str, out: &mut Vec<String>, count: &mut usize| {
         if *count >= MAX_ANCHOR_LABEL_CHARS || text.is_empty() {
@@ -503,7 +506,7 @@ fn collect_anchor_label(elem: ElementRef<'_>, el: &scraper::node::Element) -> St
     }
 
     while let Some(frame) = stack.pop() {
-        if collected_chars >= MAX_ANCHOR_LABEL_CHARS || visited_nodes >= MAX_DOM_NODES {
+        if collected_chars >= MAX_ANCHOR_LABEL_CHARS || *remaining_budget == 0 {
             break;
         }
         match frame {
@@ -515,7 +518,7 @@ fn collect_anchor_label(elem: ElementRef<'_>, el: &scraper::node::Element) -> St
                 if depth > MAX_DOM_DEPTH {
                     continue;
                 }
-                visited_nodes += 1;
+                *remaining_budget = remaining_budget.saturating_sub(1);
                 let cel = child_el.value();
                 if is_hidden_element(cel) {
                     continue;
@@ -686,9 +689,16 @@ impl ParsedPage {
             ExitTable,
         }
 
-        let mut table_stack: Vec<Option<bool>> = Vec::new();
+        struct TableState {
+            is_layout: bool,
+            has_semantic_header: bool,
+            truncated: bool,
+        }
+
+        let mut table_stack: Vec<TableState> = Vec::new();
         let mut id_elements: HashMap<String, (ElementRef<'a>, bool, bool)> = HashMap::new();
         let mut nodes_visited: usize = 0;
+        let mut aux_node_budget: usize = MAX_DOM_NODES;
         let mut stack: Vec<WalkFrame<'a>> = vec![WalkFrame::EnterElement {
             elem: root,
             in_title: false,
@@ -700,10 +710,12 @@ impl ParsedPage {
         while let Some(frame) = stack.pop() {
             match frame {
                 WalkFrame::ExitTable => {
-                    if let Some(Some(has_sem)) = table_stack.pop() {
-                        self.table_count += 1;
-                        if has_sem {
-                            self.semantic_table_count += 1;
+                    if let Some(ts) = table_stack.pop() {
+                        if !ts.is_layout && (ts.has_semantic_header || !ts.truncated) {
+                            self.table_count += 1;
+                            if ts.has_semantic_header {
+                                self.semantic_table_count += 1;
+                            }
                         }
                     }
                 }
@@ -725,6 +737,9 @@ impl ParsedPage {
                     depth,
                 } => {
                     if depth > MAX_DOM_DEPTH || nodes_visited >= MAX_DOM_NODES {
+                        for ts in &mut table_stack {
+                            ts.truncated = true;
+                        }
                         continue;
                     }
                     nodes_visited += 1;
@@ -792,7 +807,13 @@ impl ParsedPage {
 
                     let mut label_has_text = false;
                     if tag == "label" {
-                        let lbl_text = collect_accessible_text(elem, false, elem_hidden, true);
+                        let lbl_text = collect_accessible_text(
+                            elem,
+                            false,
+                            elem_hidden,
+                            true,
+                            &mut aux_node_budget,
+                        );
                         if !lbl_text.is_empty() {
                             label_has_text = true;
                             if let Some(for_id) =
@@ -997,23 +1018,33 @@ impl ParsedPage {
                         }
                     }
 
-                    // Tables: track semantic header markup per data table (nested-table safe; ignore layout tables)
+                    // Tables: track semantic header markup per data table (nested-table safe; ignore layout tables).
+                    // Avoid pushing tables whose children cannot be inspected due to depth/node caps.
+                    let can_descend = depth < MAX_DOM_DEPTH && nodes_visited < MAX_DOM_NODES;
                     let is_table = tag == "table";
                     if is_table {
-                        let is_layout_table = el.attr("role").is_some_and(|r| {
-                            r.split_whitespace().any(|tok| {
-                                tok.eq_ignore_ascii_case("presentation")
-                                    || tok.eq_ignore_ascii_case("none")
-                            })
-                        });
-                        table_stack.push(if is_layout_table { None } else { Some(false) });
-                        stack.push(WalkFrame::ExitTable);
+                        if can_descend {
+                            let is_layout_table = el.attr("role").is_some_and(|r| {
+                                r.split_whitespace().any(|tok| {
+                                    tok.eq_ignore_ascii_case("presentation")
+                                        || tok.eq_ignore_ascii_case("none")
+                                })
+                            });
+                            table_stack.push(TableState {
+                                is_layout: is_layout_table,
+                                has_semantic_header: false,
+                                truncated: false,
+                            });
+                            stack.push(WalkFrame::ExitTable);
+                        }
                     } else if matches!(tag, "th" | "thead" | "caption")
                         || (matches!(tag, "td" | "th")
                             && el.attr("scope").is_some_and(|s| !s.trim().is_empty()))
                     {
-                        if let Some(Some(has_sem)) = table_stack.last_mut() {
-                            *has_sem = true;
+                        if let Some(ts) = table_stack.last_mut() {
+                            if !ts.is_layout {
+                                ts.has_semantic_header = true;
+                            }
                         }
                     }
 
@@ -1021,7 +1052,7 @@ impl ParsedPage {
                     if tag == "a" {
                         if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
                         {
-                            let label = collect_anchor_label(elem, el);
+                            let label = collect_anchor_label(elem, el, &mut aux_node_budget);
                             self.links.push((href.to_string(), label));
                             self.link_attrs.push(LinkAttrs {
                                 title: el.attr("title").unwrap_or("").to_string(),
@@ -1032,7 +1063,7 @@ impl ParsedPage {
                         }
                     }
 
-                    if depth < MAX_DOM_DEPTH && nodes_visited < MAX_DOM_NODES {
+                    if can_descend {
                         let children: Vec<_> = elem.children().collect();
                         for child in children.into_iter().rev() {
                             match child.value() {
@@ -1054,6 +1085,12 @@ impl ParsedPage {
                                 _ => {}
                             }
                         }
+                    } else if !table_stack.is_empty()
+                        && elem.children().any(|c| c.value().is_element())
+                    {
+                        for ts in &mut table_stack {
+                            ts.truncated = true;
+                        }
                     }
                 }
             }
@@ -1067,8 +1104,17 @@ impl ParsedPage {
             }
         }
         for ref_id in referenced_ids {
+            if aux_node_budget == 0 {
+                break;
+            }
             if let Some(&(elem, elem_hidden, is_label)) = id_elements.get(ref_id) {
-                let acc_text = collect_accessible_text(elem, true, elem_hidden, is_label);
+                let acc_text = collect_accessible_text(
+                    elem,
+                    true,
+                    elem_hidden,
+                    is_label,
+                    &mut aux_node_budget,
+                );
                 if !acc_text.is_empty() {
                     self.element_text_by_id.insert(ref_id.to_string(), acc_text);
                 }
@@ -2345,7 +2391,7 @@ impl LiveReader {
         &mut self,
         url: &str,
         limit: usize,
-    ) -> Result<(u16, HashMap<String, String>, String), &'static str> {
+    ) -> Result<(u16, HashMap<String, String>, Vec<u8>), &'static str> {
         let parsed = Url::parse(url).map_err(|_| "fetch_failed")?;
         let host = parsed
             .host_str()
@@ -2409,7 +2455,7 @@ impl LiveReader {
             }
         }
         if status != 200 {
-            return Ok((status, hdr_map, String::new()));
+            return Ok((status, hdr_map, Vec::new()));
         }
 
         for raw_ce_val in resp.headers().get_all(CONTENT_ENCODING) {
@@ -2436,8 +2482,7 @@ impl LiveReader {
             }
             raw.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&raw).into_owned();
-        Ok((200, hdr_map, body))
+        Ok((200, hdr_map, raw))
     }
 
     async fn permission(&mut self, url: &str) -> Result<(), &'static str> {
@@ -2450,7 +2495,7 @@ impl LiveReader {
 
         if !self.rules.contains_key(&host) {
             let robots_url = format!("https://{host}/robots.txt");
-            let (mut status, mut headers, mut body) =
+            let (mut status, mut headers, mut raw_body) =
                 self.request(&robots_url, MAX_PAGE_BYTES).await?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = headers.get(LOCATION.as_str()).cloned() {
@@ -2465,22 +2510,17 @@ impl LiveReader {
                     let (st2, h2, b2) = self.request(&target, MAX_PAGE_BYTES).await?;
                     status = st2;
                     headers = h2;
-                    body = b2;
+                    raw_body = b2;
                 }
             }
             if !matches!(status, 200 | 404 | 410) {
                 return Err("robots_restricted");
             }
-            if status == 200 {
-                let ct = headers
-                    .get(CONTENT_TYPE.as_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let body_no_bom = body.trim_start_matches('\u{feff}');
-                if ct.contains("html") || body_no_bom.trim_start().starts_with('<') {
-                    return Err("robots_restricted");
-                }
-            }
+            let body = if status == 200 {
+                decode_robots_txt_body(&raw_body, &headers)?
+            } else {
+                String::new()
+            };
             let parsed_rules = if status == 200 {
                 RobotsRules::parse(&body)
             } else {
@@ -2520,7 +2560,7 @@ impl LiveReader {
         let mut current = initial_url.to_string();
         for _ in 0..3 {
             self.permission(&current).await?;
-            let (status, headers, body) = self.request(&current, MAX_PAGE_BYTES).await?;
+            let (status, headers, raw_body) = self.request(&current, MAX_PAGE_BYTES).await?;
             let ct_ok = headers
                 .get(CONTENT_TYPE.as_str())
                 .map(|s| extract_content_type_medias(s))
@@ -2531,6 +2571,10 @@ impl LiveReader {
                             .all(|m| matches!(m.as_str(), "text/html" | "application/xhtml+xml"))
                 });
             if status == 200 && ct_ok {
+                if raw_body.starts_with(&[0x1f, 0x8b]) {
+                    return Err("unsupported_page");
+                }
+                let body = String::from_utf8_lossy(&raw_body).into_owned();
                 self.page_headers.insert(current.clone(), headers);
                 let parsed = tokio::task::spawn_blocking(move || ParsedPage::parse(&body))
                     .await
@@ -2551,6 +2595,25 @@ impl LiveReader {
         }
         Err("fetch_failed")
     }
+}
+
+fn decode_robots_txt_body(
+    raw: &[u8],
+    headers: &HashMap<String, String>,
+) -> Result<String, &'static str> {
+    if raw.starts_with(&[0x1f, 0x8b]) || raw.contains(&0u8) {
+        return Err("robots_restricted");
+    }
+    let body = std::str::from_utf8(raw).map_err(|_| "robots_restricted")?;
+    let ct = headers
+        .get(CONTENT_TYPE.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let body_no_bom = body.trim_start_matches('\u{feff}');
+    if ct.contains("html") || body_no_bom.trim_start().starts_with('<') {
+        return Err("robots_restricted");
+    }
+    Ok(body.to_string())
 }
 
 fn sanitize_live_timeout(timeout_secs: f64) -> Duration {
@@ -3688,5 +3751,101 @@ mod tests {
             Some("2026-11-28T00:00:00Z"),
         );
         assert_eq!(r_ts["observed_at"], json!("2026-11-28T00:00:00Z"));
+    }
+
+    #[test]
+    fn vb2_m24_table_at_max_dom_depth_or_node_cap_not_counted_as_unsemantic() {
+        // Place a compliant semantic table right at depth == MAX_DOM_DEPTH so children cannot be visited.
+        let mut html = String::from("<!doctype html><html lang=\"en\"><head><title>Deep Table Portal</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        // html(0)->body(1)->main(2) -> push 254 nested divs so <table> lands at depth 256 (MAX_DOM_DEPTH).
+        for _ in 0..254 {
+            html.push_str("<div>");
+        }
+        html.push_str("<table><thead><tr><th>Scheme</th><th>Budget</th></tr></thead><tbody><tr><td>A</td><td>10</td></tr></tbody></table>");
+        for _ in 0..254 {
+            html.push_str("</div>");
+        }
+        html.push_str("</main></body></html>");
+
+        let parsed = ParsedPage::parse(&html).expect("deep table page must parse");
+        assert_eq!(
+            parsed.table_count, 0,
+            "table at MAX_DOM_DEPTH whose children cannot be walked must not emit false-negative not_observed"
+        );
+        let obs1 = observe_html_pages(
+            "deep.gov.in",
+            &[("https://deep.gov.in/".to_string(), html, utf8_hdrs())],
+        );
+        assert_eq!(obs1["checks"]["data_table_headers"], "not_applicable");
+
+        // Also verify a table straddling MAX_DOM_DEPTH (table at 254, <th> past 256) is discarded as truncated.
+        let mut html2 = String::from("<!doctype html><html lang=\"en\"><head><title>Straddling Table Portal</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        for _ in 0..251 {
+            html2.push_str("<div>");
+        }
+        html2.push_str("<table><tbody><tr><th>Header Past Depth</th></tr></tbody></table>");
+        for _ in 0..251 {
+            html2.push_str("</div>");
+        }
+        html2.push_str("</main></body></html>");
+        let parsed2 = ParsedPage::parse(&html2).expect("straddling table page must parse");
+        assert_eq!(parsed2.table_count, 0);
+        let obs2 = observe_html_pages(
+            "deep.gov.in",
+            &[("https://deep.gov.in/".to_string(), html2, utf8_hdrs())],
+        );
+        assert_eq!(obs2["checks"]["data_table_headers"], "not_applicable");
+    }
+
+    #[test]
+    fn vb2_m25_decode_robots_txt_rejects_gzip_nul_and_invalid_utf8() {
+        let mut plain_hdrs = HashMap::new();
+        plain_hdrs.insert("content-type".to_string(), "text/plain".to_string());
+
+        // Raw gzipped bytes served without Content-Encoding: gzip must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00], &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Invalid UTF-8 bytes must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(&[0xff, 0xfe, 0x61], &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Embedded NUL byte must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(b"User-agent: *\0Disallow: /", &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Valid UTF-8 robots.txt succeeds.
+        assert_eq!(
+            decode_robots_txt_body(b"User-agent: *\nDisallow: /admin\n", &plain_hdrs),
+            Ok("User-agent: *\nDisallow: /admin\n".to_string())
+        );
+    }
+
+    #[test]
+    fn vb2_m26_nested_labels_bounded_by_shared_aux_node_budget() {
+        let mut html = String::from("<!doctype html><html lang=\"en\"><head><title>Nested Labels</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        for _ in 0..200 {
+            html.push_str("<label>");
+        }
+        for _ in 0..3_000 {
+            html.push_str("<span></span>");
+        }
+        html.push_str("Label Text");
+        for _ in 0..200 {
+            html.push_str("</label>");
+        }
+        html.push_str("</main></body></html>");
+
+        let start = Instant::now();
+        let parsed = ParsedPage::parse(&html).expect("nested label page must parse");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shared aux node budget must keep nested <label> walk fast (took {:?})",
+            start.elapsed()
+        );
+        assert!(!parsed.body.is_empty());
     }
 }

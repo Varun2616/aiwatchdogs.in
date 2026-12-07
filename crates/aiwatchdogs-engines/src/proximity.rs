@@ -18,7 +18,10 @@ use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Map, Value};
 
-use crate::registry::{first_non_blank_value, parse_rfc3339_date_ist, validate_safe_citation_url};
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const INR_CRORE: f64 = 10_000_000.0;
@@ -99,6 +102,9 @@ fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
 }
 
 fn record_is_cancelled_award(rec: &Record) -> bool {
+    if matches!(rec.get("has_award"), Some(Value::Bool(false))) {
+        return true;
+    }
     let row_status = val_to_clean_str(first_non_blank_value(
         rec,
         &[
@@ -185,7 +191,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -196,10 +206,14 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
     let neg = v < 0.0;
-    let abs_int = v.abs() as u128;
-    let s = abs_int.to_string();
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
     let grouped = insert_thousands_commas(&s);
-    if neg && abs_int > 0 {
+    if neg && abs_v > 0.0 {
         format!("-{grouped}")
     } else {
         grouped
@@ -678,7 +692,9 @@ fn run_electoral_bond_csr_disclosure(
                 Some(s)
             }
         };
-        let mut csr_total_inr = to_float(rec.get("csr_total_inr"), 0.0);
+        let mut csr_total_inr = to_float_opt(rec.get("csr_total_inr"))
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(0.0);
         let mut csr_rank = to_int_opt(rec.get("csr_rank"));
         let mut join_basis = {
             let s = norm_str(rec.get("join_basis"), "");
@@ -714,7 +730,7 @@ fn run_electoral_bond_csr_disclosure(
             {
                 matched_csr_cin = Some(m.cin.clone());
                 csr_name = Some(m.company_name.clone());
-                csr_total_inr = m.csr_total_inr;
+                csr_total_inr = clamp_nonneg_finite(m.csr_total_inr);
                 csr_rank = m.csr_rank;
                 join_basis = Some("exact_cin".to_string());
                 join_match_tier = Some("exact_cin".to_string());
@@ -758,7 +774,7 @@ fn run_electoral_bond_csr_disclosure(
                             let m = &cands[0];
                             matched_csr_cin = (!m.cin.is_empty()).then(|| m.cin.clone());
                             csr_name = (!m.company_name.is_empty()).then(|| m.company_name.clone());
-                            csr_total_inr = m.csr_total_inr;
+                            csr_total_inr = clamp_nonneg_finite(m.csr_total_inr);
                             csr_rank = m.csr_rank;
                         }
                     }
@@ -1313,7 +1329,21 @@ fn run_electoral_bond_csr_disclosure(
 
 /// M8: Corporate-Electoral-Procurement Proximity Disclosure Lead (strictly neutral framing).
 pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
-    if is_electoral_bond_ledger(records) {
+    let is_eb = is_electoral_bond_ledger(records);
+    if let Some(fail) = digest_gate_failure_engine_output(
+        "M8",
+        records,
+        ctx,
+        if is_eb {
+            "disclosed_bond_value"
+        } else {
+            "procurement_contract_value"
+        },
+    ) {
+        return Ok(fail);
+    }
+
+    if is_eb {
         return run_electoral_bond_csr_disclosure(records, ctx);
     }
 
@@ -2371,5 +2401,50 @@ mod tests {
             out_1.leads[0].citations[0].source_url,
             out_2.leads[0].citations[0].source_url
         );
+    }
+
+    #[test]
+    fn vb2_l15_l17_l10_m8_has_award_false_negative_csr_and_digest_gate() {
+        // VB2-AWD-L15: has_award: false must be skipped as cancelled/unawarded
+        let unawarded = rec(json!({
+            "vendor_name": "Fresh Shell Pvt Ltd",
+            "buyer_name": "Dept of Works",
+            "award_value_inr": 20_000_000.0,
+            "incorporation_date": "2024-01-01",
+            "award_date": "2024-01-31",
+            "has_award": false
+        }));
+        let out_unawarded = run_m8(&[unawarded], &Context::new()).unwrap();
+        assert!(
+            out_unawarded.leads.is_empty(),
+            "has_award: false must not emit vendor_incorporated_30d_before_award lead"
+        );
+
+        // VB2-AWD-L15: negative csr_total_inr in EB mode must clamp to 0.0
+        let eb_neg_csr = rec(json!({
+            "purchaser_name": "NEG CSR LTD",
+            "political_party_name": "Party Z",
+            "amount": 500_000_000.0,
+            "date_of_purchase": "2023-05-01",
+            "matched_csr_cin": "L12345MH2000PLC000001",
+            "csr_company_name": "NEG CSR LTD",
+            "csr_total_inr": -50_000_000.0,
+            "join_basis": "exact_cin"
+        }));
+        let out_eb = run_m8(std::slice::from_ref(&eb_neg_csr), &Context::new()).unwrap();
+        assert_eq!(out_eb.leads.len(), 1);
+        assert_eq!(out_eb.leads[0].anomaly_metrics["csr_total_inr"], json!(0.0));
+        assert!(!out_eb.leads[0].summary.contains("-5.00"));
+
+        // VB2-AWD-L17: round_dp and format_commas_0 extreme floats
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        assert!(!format_commas_0(1e40).starts_with("340,282,366"));
+
+        // VB2-AWD-L10: direct run_m8 enforces digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        let bad_out = run_m8(&[eb_neg_csr], &bad_ctx).unwrap();
+        assert!(bad_out.leads.is_empty());
+        assert_eq!(bad_out.unevaluable_count, 1);
     }
 }

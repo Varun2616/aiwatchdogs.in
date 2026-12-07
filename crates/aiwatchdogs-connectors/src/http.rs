@@ -1717,6 +1717,9 @@ where
                             remaining,
                             jitter_unit_f64(),
                         );
+                        if delay >= remaining {
+                            return Err(err.into_connector_error());
+                        }
                         if !delay.is_zero() {
                             tracing::debug!(
                                 url,
@@ -2913,5 +2916,101 @@ mod tests {
         .expect("transient TCP drop should be retried and succeed");
         assert_eq!(ok_drop.bytes, b"recovered");
         assert_eq!(drop_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn backoff_exceeding_remaining_deadline_short_circuits_vb2_awd_l12() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. HTTP 503 WITHOUT Retry-After under a tight total_timeout (< min 1.125s exponential backoff)
+        //    must short-circuit immediately and preserve ConnectorError::HttpStatus instead of sleeping
+        //    until deadline and returning ConnectorError::Timeout.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (addr, _h) = spawn_one_shot_http(move |_| {
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            }
+        })
+        .await;
+
+        let start = Instant::now();
+        let err = fetch_url(
+            &format!("http://{addr}/no-retry-after-503"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                total_timeout: Some(Duration::from_millis(450)),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("503 with exponential backoff >= remaining must fail fast");
+
+        assert!(
+            matches!(err, ConnectorError::HttpStatus { status: 503, .. }),
+            "expected ConnectorError::HttpStatus(503), got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "must not attempt a second request after backoff >= remaining"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(350),
+            "must short-circuit immediately instead of sleeping remaining deadline (elapsed={:?})",
+            start.elapsed()
+        );
+
+        // 2. Transient TCP drop WITHOUT Retry-After under a tight total_timeout (< 1.125s backoff)
+        //    must short-circuit and return ConnectorError::Http instead of ConnectorError::Timeout.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_hits_srv = Arc::clone(&drop_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let drop_addr = listener.local_addr().expect("addr");
+        let _drop_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                drop_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            }
+        });
+
+        let start_drop = Instant::now();
+        let err_drop = fetch_url(
+            &format!("http://{drop_addr}/transient-tight"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                total_timeout: Some(Duration::from_millis(450)),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("transient drop with backoff >= remaining must fail fast");
+        assert!(
+            matches!(err_drop, ConnectorError::Http(_)),
+            "expected ConnectorError::Http, got {err_drop:?}"
+        );
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            start_drop.elapsed() < Duration::from_millis(350),
+            "must short-circuit immediately on transient error (elapsed={:?})",
+            start_drop.elapsed()
+        );
     }
 }

@@ -14,7 +14,7 @@ use aiwatchdogs_projects::redos::is_unsafe_regex;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
-use crate::registry::first_non_blank_value;
+use crate::registry::{digest_gate_failure_engine_output, first_non_blank_value};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const RESERVED_P1_METRIC_KEYS: &[&str] = &[
@@ -278,6 +278,12 @@ fn parse_page_val(raw: Option<&Value>) -> Option<i64> {
 
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("P1", records, ctx, "budget_and_treasury_expenditure")
+    {
+        return Ok(fail);
+    }
+
     let lines: Vec<&Map<String, Value>> = ctx
         .get("budget_lines")
         .and_then(Value::as_array)
@@ -292,19 +298,56 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "threshold_pct": 10.0
         }
     ]);
-    let comp_arr = ctx
-        .get("comparisons")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .or_else(|| default_comp_val.as_array());
-    let comparisons: Vec<&Map<String, Value>> = comp_arr
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
+    let explicit_comparisons = ctx.get("comparisons").and_then(Value::as_array);
+    let comparisons: Vec<&Map<String, Value>> = match explicit_comparisons {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => default_comp_val
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+            .unwrap_or_default(),
+    };
 
     let flag_equal = ctx
         .get("flag_re_equals_be")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    if lines.is_empty()
+        || (comparisons.is_empty() && !flag_equal)
+        || (explicit_comparisons.is_some_and(|a| !a.is_empty()) && comparisons.is_empty())
+    {
+        let uneval = lines.len().max(1);
+        let reason = if lines.is_empty() {
+            "missing_budget_lines"
+        } else {
+            "invalid_comparisons"
+        };
+        let summary = if lines.is_empty() {
+            "P1 unevaluable: no valid budget_lines configured in task context.".to_string()
+        } else {
+            "P1 unevaluable: comparisons contains no valid comparison objects.".to_string()
+        };
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), Value::String("unevaluable".into()));
+        meta.insert("reason".into(), Value::String(reason.into()));
+        meta.insert("omitted_leads".into(), json!(0));
+        meta.insert("unevaluable_count".into(), json!(uneval));
+        meta.insert(
+            "amount_type".into(),
+            Value::String("budget_and_treasury_expenditure".into()),
+        );
+        meta.insert("readings".into(), Value::Array(Vec::new()));
+        meta.insert("summary".into(), Value::String(summary));
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: uneval,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: "budget_and_treasury_expenditure".into(),
+            engine_meta: meta,
+        });
+    }
     let raw_src = first_non_blank_value(ctx, &["retrieval_url", "source_url"])
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -352,12 +395,16 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
-        let rec_sha =
-            first_non_blank_value(rec, &["observed_sha256", "sha256", "secondary_sha256"])
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let sha_keys: &[&str] = if doc_role == "secondary" {
+            &["secondary_sha256", "observed_sha256", "sha256"]
+        } else {
+            &["observed_sha256", "sha256"]
+        };
+        let rec_sha = first_non_blank_value(rec, sha_keys)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if doc_role == "secondary" {
             if secondary_url.is_empty() && !rec_url.is_empty() {
                 secondary_url = rec_url.clone();
@@ -535,7 +582,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if !ok {
             unevaluable += 1;
             readings.push(json!({
-                "key": key,
+                "key": neutralize_text(&key),
                 "status": "unevaluable",
                 "reason": "printed line not found as specified"
             }));
@@ -613,12 +660,20 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
+        let safe_reading_values: BTreeMap<String, f64> = values
+            .iter()
+            .map(|(k, &v)| (figure_metric_key(&neutralize_text(k)), v))
+            .collect();
+        let safe_static_ref_figures: Vec<String> = static_ref_figures
+            .iter()
+            .map(|s| neutralize_text(s))
+            .collect();
         readings.push(json!({
-            "key": key,
+            "key": neutralize_text(&key),
             "status": "read",
-            "values": values,
+            "values": safe_reading_values,
             "unit": unit,
-            "static_reference_figures": static_ref_figures.iter().cloned().collect::<Vec<_>>(),
+            "static_reference_figures": safe_static_ref_figures,
         }));
 
         let (lead_source_url, lead_artifact_sha) = cites
@@ -648,7 +703,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 unevaluable += 1;
                 continue;
             };
-            if b_val <= 0.0 {
+            if a_val < 0.0 || b_val <= 0.0 {
                 unevaluable += 1;
                 continue;
             }
@@ -1536,5 +1591,134 @@ mod tests {
         assert_eq!(no_url_out.leads[0].artifact_sha256, None);
         assert_eq!(no_url_out.leads[0].citations[0].source_url, None);
         assert_eq!(no_url_out.leads[0].citations[0].source_sha256, None);
+    }
+
+    #[test]
+    fn vb2_h29_h30_m28_m29_l10_p1_fail_closed_and_provenance() {
+        let pri_sha = "1".repeat(64);
+        let sec_sha = "2".repeat(64);
+
+        // VB2-AWD-H29 Case A: empty budget_lines -> unevaluable_count >= 1
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "2055 Police 100.00 250.00"
+        }))
+        .unwrap();
+        let empty_lines_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": []
+        }))
+        .unwrap();
+        let out_a = run_p1(std::slice::from_ref(&rec), &empty_lines_ctx).unwrap();
+        assert!(out_a.leads.is_empty());
+        assert_eq!(out_a.cleared_count, 0);
+        assert_eq!(out_a.unevaluable_count, 1);
+        assert_eq!(out_a.engine_meta["verdict"], json!("unevaluable"));
+
+        // VB2-AWD-H29 Case B: non-object comparisons -> unevaluable_count >= 1
+        let bad_comp_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": ["invalid"]
+        }))
+        .unwrap();
+        let out_b = run_p1(std::slice::from_ref(&rec), &bad_comp_ctx).unwrap();
+        assert!(out_b.leads.is_empty());
+        assert_eq!(out_b.cleared_count, 0);
+        assert_eq!(out_b.unevaluable_count, 1);
+        assert_eq!(out_b.engine_meta["verdict"], json!("unevaluable"));
+
+        // VB2-AWD-H30: primary record carrying secondary_sha256 must NOT overwrite primary citation/lead SHA
+        let pri_with_sec_rec: Record = serde_json::from_value(json!({
+            "document": "primary",
+            "page": 1,
+            "raw_text": "2055 Police 100.00 180.00",
+            "secondary_sha256": sec_sha
+        }))
+        .unwrap();
+        let pri_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "secondary_expected_sha256": sec_sha,
+            "digest_verified": true,
+            "secondary_digest_verified": true,
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let out_h30 = run_p1(&[pri_with_sec_rec], &pri_ctx).unwrap();
+        assert_eq!(out_h30.leads.len(), 1);
+        assert_eq!(
+            out_h30.leads[0].artifact_sha256.as_deref(),
+            Some(pri_sha.as_str())
+        );
+        assert_eq!(
+            out_h30.leads[0].citations[0].source_sha256.as_deref(),
+            Some(pri_sha.as_str())
+        );
+
+        // VB2-AWD-M28: forbidden stem in figure names must be neutralized in readings[*].values so registry lint passes
+        let m28_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "budget_lines": [{
+                "key": "anti_corruption_head",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"anti_corruption_be": 1, "anti_corruption_re": 2}
+            }],
+            "comparisons": [{"a": "anti_corruption_re", "b": "anti_corruption_be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let res_m28 = crate::registry::run_engine("P1", std::slice::from_ref(&rec), &m28_ctx)
+            .expect("P1 must pass registry neutrality lint on anti_corruption figure names");
+        assert_eq!(res_m28.leads.len(), 1);
+
+        // VB2-AWD-M29: negative a_val (net of recoveries) must be unevaluable, not a >100% High lead
+        let neg_rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "2055 Police Net 100.00 -25.00"
+        }))
+        .unwrap();
+        let neg_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "police_net",
+                "page": 1,
+                "pattern": "Police Net",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let out_m29 = run_p1(&[neg_rec], &neg_ctx).unwrap();
+        assert!(out_m29.leads.is_empty());
+        assert_eq!(out_m29.unevaluable_count, 1);
+
+        // VB2-AWD-L10: direct pub fn run_p1 must enforce internal digest gate
+        let bad_digest_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "observed_sha256": sec_sha,
+            "digest_verified": false,
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }]
+        }))
+        .unwrap();
+        let out_l10 = run_p1(&[rec], &bad_digest_ctx).unwrap();
+        assert!(out_l10.leads.is_empty());
+        assert_eq!(out_l10.unevaluable_count, 1);
+        assert_eq!(out_l10.engine_meta["verdict"], json!("unevaluable"));
     }
 }

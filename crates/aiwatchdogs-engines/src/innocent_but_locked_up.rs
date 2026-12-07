@@ -24,14 +24,16 @@ use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::safety::{
-    sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
-    validate_safe_http_url_opts,
+    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
 };
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::registry::{digest_gate_failure_reason, record_is_secondary};
+use crate::registry::{
+    digest_gate_failure_reason, record_is_secondary, slice_scrubbed_char_window,
+    truncate_scrubbed_then_neutralize,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG: &str = "innocent-but-locked-up";
@@ -794,10 +796,11 @@ fn extract_explicit_release_dates(
 ) -> Vec<NaiveDate> {
     let mut found = Vec::new();
     for seg in segments {
-        for caps in EXPLICIT_RELEASE_DATE_RE.captures_iter(&seg.raw_text) {
+        let folded = strip_invisible_and_nfkc(&seg.raw_text);
+        for caps in EXPLICIT_RELEASE_DATE_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
             if is_stage_4_match_disqualified_with(
-                &seg.raw_text,
+                &folded,
                 full.start(),
                 full.end(),
                 &STAGE_4_DATED_NEGATION_RE,
@@ -925,18 +928,19 @@ fn extract_order_anchored_dates(
         }
     };
     for seg in segments {
+        let folded = strip_invisible_and_nfkc(&seg.raw_text);
         if let Some(a) = acq_dt {
-            if extract_all_dates(&seg.raw_text).contains(&a) {
+            if extract_all_dates(&folded).contains(&a) {
                 push_unique(a);
             }
         }
-        for m in STAGE_1_PASSAGE_RE.find_iter(&seg.raw_text) {
-            if is_stage_1_match_disqualified(&seg.raw_text, m.start(), m.end()) {
+        for m in STAGE_1_PASSAGE_RE.find_iter(&folded) {
+            if is_stage_1_match_disqualified(&folded, m.start(), m.end()) {
                 continue;
             }
-            let before = preceding_sentence(&seg.raw_text, m.start(), 140);
-            let after = trailing_sentence(&seg.raw_text, m.end(), 140);
-            let local = format!("{before}{}{after}", &seg.raw_text[m.start()..m.end()]);
+            let before = preceding_sentence(&folded, m.start(), 140);
+            let after = trailing_sentence(&folded, m.end(), 140);
+            let local = format!("{before}{}{after}", &folded[m.start()..m.end()]);
             for dt in extract_all_dates(&local) {
                 push_unique(dt);
             }
@@ -1017,11 +1021,12 @@ fn verify_overrun_days_in_segments(
     let order_dates = extract_order_anchored_dates(segments, acq_dt);
     let mut release_dates = extract_explicit_release_dates(segments, None);
     for seg in segments {
-        for m in STAGE_2_PASSAGE_RE.find_iter(&seg.raw_text) {
-            if is_stage_2_match_disqualified(&seg.raw_text, m.start(), m.end()) {
+        let folded = strip_invisible_and_nfkc(&seg.raw_text);
+        for m in STAGE_2_PASSAGE_RE.find_iter(&folded) {
+            if is_stage_2_match_disqualified(&folded, m.start(), m.end()) {
                 continue;
             }
-            let after = trailing_sentence(&seg.raw_text, m.end(), 120);
+            let after = trailing_sentence(&folded, m.end(), 120);
             for dt in extract_all_dates(after) {
                 if !release_dates.contains(&dt) {
                     release_dates.push(dt);
@@ -1087,9 +1092,10 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
     let tol = (comp_inr * 0.001).max(1.0);
     let matches_amount = |val: f64| val.is_finite() && (val - comp_inr).abs() <= tol;
     for seg in segments {
-        for caps in CURRENCY_AMOUNT_RE.captures_iter(&seg.raw_text) {
+        let folded = strip_invisible_and_nfkc(&seg.raw_text);
+        for caps in CURRENCY_AMOUNT_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
-            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+            if is_compensation_match_disqualified(&folded, full.start(), full.end()) {
                 continue;
             }
             let num_str = caps
@@ -1103,25 +1109,27 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
                 }
             }
         }
-        for caps in COMPENSATION_CUE_AMOUNT_RE.captures_iter(&seg.raw_text) {
+        for caps in COMPENSATION_CUE_AMOUNT_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
-            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+            let Some(num_match) = caps.get(1).or_else(|| caps.get(3)) else {
+                continue;
+            };
+            // Pass the numeric amount's start offset so intervening disqualifiers
+            // (e.g. "personal bond of") between cue word and amount are inspected.
+            if is_compensation_match_disqualified(&folded, num_match.start(), full.end()) {
                 continue;
             }
-            let num_str = caps
-                .get(1)
-                .or_else(|| caps.get(3))
-                .map(|m| m.as_str().replace(',', ""));
+            let num_str = num_match.as_str().replace(',', "");
             let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
-            if let Some(base) = num_str.and_then(|s| s.parse::<f64>().ok()) {
+            if let Ok(base) = num_str.parse::<f64>() {
                 if matches_amount(base * unit_multiplier(unit_str)) {
                     return true;
                 }
             }
         }
-        for caps in WORD_UNIT_AMOUNT_RE.captures_iter(&seg.raw_text) {
+        for caps in WORD_UNIT_AMOUNT_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
-            if is_compensation_match_disqualified(&seg.raw_text, full.start(), full.end()) {
+            if is_compensation_match_disqualified(&folded, full.start(), full.end()) {
                 continue;
             }
             if let (Some(w), Some(u)) = (caps.get(1), caps.get(2)) {
@@ -1194,20 +1202,18 @@ fn verify_stage_passage(
     // containing a non-disqualified stage passage.
     let mut best: Option<(&TextSegment, String)> = None;
     for seg in segments {
+        // Normalize PDF ligatures (fi/fl/ffi) and invisible Cf format chars (soft hyphens/ZWSP)
+        // before matching stage regexes and disqualifiers.
+        let folded = strip_invisible_and_nfkc(&seg.raw_text);
         let matched_cue = stage_re
-            .find_iter(&seg.raw_text)
+            .find_iter(&folded)
             .find(|m| match stage {
-                1 => !is_stage_1_match_disqualified(&seg.raw_text, m.start(), m.end()),
-                2 => !is_stage_2_match_disqualified(&seg.raw_text, m.start(), m.end()),
-                3 => !is_stage_3_match_disqualified(&seg.raw_text, m.start(), m.end()),
+                1 => !is_stage_1_match_disqualified(&folded, m.start(), m.end()),
+                2 => !is_stage_2_match_disqualified(&folded, m.start(), m.end()),
+                3 => !is_stage_3_match_disqualified(&folded, m.start(), m.end()),
                 4 => {
-                    !is_stage_4_match_disqualified(&seg.raw_text, m.start(), m.end())
-                        && !is_stage_4_match_pre_acquittal(
-                            &seg.raw_text,
-                            m.start(),
-                            m.end(),
-                            acq_dt,
-                        )
+                    !is_stage_4_match_disqualified(&folded, m.start(), m.end())
+                        && !is_stage_4_match_pre_acquittal(&folded, m.start(), m.end(), acq_dt)
                 }
                 _ => false,
             })
@@ -1361,6 +1367,7 @@ fn replace_alpha_bounded(src: &str, re: &Regex, replacement: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn neutral_text(text: &str) -> String {
     let s1 = strip_invisible_and_nfkc(text);
     let s2 = replace_alpha_bounded(&s1, &HELD_GUILTY_CONTEMPT_RE, "held in contempt");
@@ -1382,14 +1389,12 @@ fn clean_primary_quote_str(raw: &str, max_len: Option<usize>) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let scrubbed = scrub_pii(trimmed);
-    let redacted = sanitize_external_neutrality_text(&scrubbed);
-    let collapsed = MULTI_SPACE_RE.replace_all(&redacted, " ");
-    let final_s = collapsed.trim();
-    match max_len {
-        Some(limit) => truncate_chars_with_ellipsis(final_s, limit),
-        None => final_s.to_string(),
-    }
+    let processed = match max_len {
+        Some(limit) => truncate_scrubbed_then_neutralize(trimmed, limit, true),
+        None => sanitize_external_neutrality_text(&scrub_pii(trimmed)),
+    };
+    let collapsed = MULTI_SPACE_RE.replace_all(&processed, " ");
+    collapsed.trim().to_string()
 }
 
 fn clean_primary_quote_text(val: Option<&Value>, max_len: Option<usize>) -> String {
@@ -1409,22 +1414,13 @@ fn clean_primary_quote_text(val: Option<&Value>, max_len: Option<usize>) -> Stri
     clean_primary_quote_str(&raw, max_len)
 }
 
+#[cfg(test)]
 fn truncate_chars_with_ellipsis(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        return text.to_string();
-    }
-    let keep = max_len.saturating_sub(1).max(1);
-    let prefix = truncate_preserving_redaction_tokens(text, keep);
-    let trimmed = prefix.trim_end();
-    if trimmed.is_empty() {
-        "…".to_string()
-    } else {
-        format!("{trimmed}…")
-    }
+    truncate_scrubbed_then_neutralize(text, max_len, true)
 }
 
 fn truncate_chars(text: &str, max_len: usize) -> String {
-    truncate_preserving_redaction_tokens(text, max_len)
+    truncate_scrubbed_then_neutralize(text, max_len, false)
 }
 
 fn clean_custody_str(raw: &str, max_len: Option<usize>) -> String {
@@ -1436,13 +1432,13 @@ fn clean_custody_str(raw: &str, max_len: Option<usize>) -> String {
         return String::new();
     }
     let scrubbed = scrub_pii(trimmed);
-    let neut = neutral_text(&scrubbed);
-    let collapsed = MULTI_SPACE_RE.replace_all(&neut, " ");
-    let final_s = collapsed.trim();
-    match max_len {
-        Some(limit) => truncate_chars_with_ellipsis(final_s, limit),
-        None => final_s.to_string(),
-    }
+    let pre_neut = replace_alpha_bounded(&scrubbed, &HELD_GUILTY_CONTEMPT_RE, "held in contempt");
+    let processed = match max_len {
+        Some(limit) => truncate_scrubbed_then_neutralize(&pre_neut, limit, true),
+        None => sanitize_external_neutrality_text(&pre_neut),
+    };
+    let collapsed = MULTI_SPACE_RE.replace_all(&processed, " ");
+    collapsed.trim().to_string()
 }
 
 fn clean_custody_text(val: Option<&Value>, max_len: Option<usize>) -> String {
@@ -1481,6 +1477,10 @@ fn norm_search(text: &str) -> String {
     let ctrl = CTRL_CHARS_RE.replace_all(&qd, " ");
     let collapsed = MULTI_SPACE_RE.replace_all(&ctrl, " ");
     collapsed.trim().to_lowercase()
+}
+
+fn is_valid_evidence_token(norm_tok: &str) -> bool {
+    norm_tok.chars().count() >= 3 && norm_tok.chars().filter(|c| c.is_alphanumeric()).count() >= 2
 }
 
 fn match_token_in_norm(norm_tok: &str, norm_text: &str) -> Option<(usize, usize)> {
@@ -1968,48 +1968,35 @@ fn build_segments(pool: &[&Record], doc_role: &'static str) -> Vec<TextSegment> 
 }
 
 fn extract_verbatim_window(raw_text: &str, token: &str, window_chars: usize) -> String {
-    let c1 = CTRL_CHARS_RE.replace_all(raw_text, " ");
+    let folded = strip_invisible_and_nfkc(raw_text);
+    let c1 = CTRL_CHARS_RE.replace_all(&folded, " ");
     let compact_raw = MULTI_SPACE_RE.replace_all(&c1, " ").trim().to_string();
     if compact_raw.is_empty() {
         return String::new();
     }
-    let norm_raw = norm_search(&compact_raw);
+    // Scrub DPDP PII on the full un-sliced segment before window extraction so left-edge
+    // anchors ("S/o", "Bank A/c No.") and right-edge tokens are never bisected.
+    let scrubbed_full = scrub_pii(&compact_raw);
+    let norm_raw = norm_search(&scrubbed_full);
     let norm_tok = norm_search(token);
     let matched = if norm_tok.is_empty() {
         None
     } else {
         match_token_in_norm(&norm_tok, &norm_raw)
     };
-    let compact_chars: Vec<char> = compact_raw.chars().collect();
+    let total_chars = scrubbed_full.chars().count();
     let Some((pos_byte, _)) = matched else {
-        let prefix: String = compact_chars.iter().take(window_chars).collect();
-        return clean_primary_quote_str(&prefix, Some(window_chars));
+        return truncate_scrubbed_then_neutralize(&scrubbed_full, window_chars, true);
     };
 
     let pos_chars = norm_raw[..pos_byte].chars().count();
     let norm_len = norm_raw.chars().count().max(1);
-    let ratio = compact_chars.len() as f64 / norm_len as f64;
+    let ratio = total_chars as f64 / norm_len as f64;
     let approx_start = (pos_chars as f64 * ratio) as usize;
     let half = window_chars / 2;
-    let mut start = approx_start.saturating_sub(half);
-    let end = (start + window_chars).min(compact_chars.len());
-    if start > 0 {
-        let search_end = (start + 24).min(compact_chars.len());
-        if let Some(rel_space) = compact_chars[start..search_end]
-            .iter()
-            .position(|&c| c == ' ')
-        {
-            start += rel_space + 1;
-        }
-    }
-    let body: String = compact_chars[start.min(end)..end].iter().collect();
-    let mut snippet = body.trim().to_string();
-    if start > 0 {
-        snippet = format!("…{snippet}");
-    }
-    if end < compact_chars.len() {
-        snippet = format!("{}…", snippet.trim_end());
-    }
+    let start = approx_start.saturating_sub(half);
+    let end = (start + window_chars).min(total_chars);
+    let snippet = slice_scrubbed_char_window(&scrubbed_full, start, end);
     clean_primary_quote_str(&snippet, Some(window_chars + 16))
 }
 
@@ -2043,7 +2030,7 @@ fn verify_evidence_tokens(
     let mut missing = Vec::new();
     for tok in tokens {
         let ntok = norm_search(tok);
-        if !ntok.is_empty() && match_token_in_norm(&ntok, &combined_norm).is_some() {
+        if is_valid_evidence_token(&ntok) && match_token_in_norm(&ntok, &combined_norm).is_some() {
             matched.push(tok.clone());
             matched_pairs.push((tok.clone(), ntok));
         } else {
@@ -2411,34 +2398,39 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         ));
     }
 
-    let parse_dedup_evidence_tokens = |val: Option<&Value>| -> (Vec<String>, bool) {
+    let parse_dedup_evidence_tokens = |val: Option<&Value>| -> (Vec<String>, bool, bool) {
         let mut out = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut saw_invalid = false;
         let Some(arr) = val.and_then(|v| v.as_array()) else {
-            return (out, false);
+            return (out, false, false);
         };
         if arr.len() > MAX_EVIDENCE_TOKENS * 4 {
-            return (out, true);
+            return (out, true, false);
         }
         for item in arr {
             let Some(tok) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
             let norm = norm_search(tok);
-            if norm.is_empty() || !seen.insert(norm) {
+            if !is_valid_evidence_token(&norm) {
+                saw_invalid = true;
+                continue;
+            }
+            if !seen.insert(norm) {
                 continue;
             }
             if out.len() >= MAX_EVIDENCE_TOKENS {
-                return (out, true);
+                return (out, true, saw_invalid);
             }
             out.push(tok.to_string());
         }
-        (out, false)
+        (out, false, saw_invalid)
     };
 
-    let (custody_tokens, custody_tokens_exceeded) =
+    let (custody_tokens, custody_tokens_exceeded, custody_tokens_invalid) =
         parse_dedup_evidence_tokens(spec.get("custody_order_evidence_tokens"));
-    let (contempt_tokens, contempt_tokens_exceeded) =
+    let (contempt_tokens, contempt_tokens_exceeded, contempt_tokens_invalid) =
         parse_dedup_evidence_tokens(spec.get("contempt_or_outcome_evidence_tokens"));
 
     if custody_tokens_exceeded || contempt_tokens_exceeded {
@@ -2447,6 +2439,17 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             "too_many_evidence_tokens",
             format!(
                 "P10 unevaluable ({case_key}): at most {MAX_EVIDENCE_TOKENS} distinct custody-order and contempt/outcome evidence tokens are allowed."
+            ),
+            &case_key,
+        ));
+    }
+
+    if custody_tokens_invalid || contempt_tokens_invalid {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_evidence_tokens",
+            format!(
+                "P10 unevaluable ({case_key}): evidence tokens must contain at least 3 characters and at least 2 alphanumeric characters."
             ),
             &case_key,
         ));
@@ -2953,11 +2956,17 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         let pri_hit = custody_tokens
             .iter()
             .chain(contempt_tokens.iter())
-            .any(|t| match_token_in_norm(&norm_search(t), &pri_combined).is_some());
+            .any(|t| {
+                let nt = norm_search(t);
+                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &pri_combined).is_some()
+            });
         let sec_hit = custody_tokens
             .iter()
             .chain(contempt_tokens.iter())
-            .any(|t| match_token_in_norm(&norm_search(t), &sec_combined).is_some());
+            .any(|t| {
+                let nt = norm_search(t);
+                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &sec_combined).is_some()
+            });
         if !pri_hit || !sec_hit {
             meta.insert("primary_corroborated".into(), json!(pri_hit));
             meta.insert("secondary_corroborated".into(), json!(sec_hit));
@@ -3066,7 +3075,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 }
             }
             Some(d) if stage_2 => {
-                if verify_overrun_days_in_segments(d, &all_stage_segments, acq_dt) {
+                if derived_overrun_days.is_some_and(|derived| (d - derived).abs() > 1) {
+                    (None, false, Some(d))
+                } else if verify_overrun_days_in_segments(d, &all_stage_segments, acq_dt) {
                     (Some(d), true, None)
                 } else {
                     (None, false, Some(d))
@@ -3313,13 +3324,13 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         let domain_grounded = match overrun_mechanism.as_str() {
             "warrant_or_faster_transmission_delay" => all_stage_segments
                 .iter()
-                .any(|s| WARRANT_FASTER_CUE_RE.is_match(&s.raw_text)),
-            "statutory_commission_detention_finding" => all_stage_segments
-                .iter()
-                .any(|s| STATUTORY_COMMISSION_CUE_RE.is_match(&s.raw_text)),
-            "institutional_compliance_gap" => all_stage_segments
-                .iter()
-                .any(|s| INSTITUTIONAL_CUSTODY_CUE_RE.is_match(&s.raw_text)),
+                .any(|s| WARRANT_FASTER_CUE_RE.is_match(&strip_invisible_and_nfkc(&s.raw_text))),
+            "statutory_commission_detention_finding" => all_stage_segments.iter().any(|s| {
+                STATUTORY_COMMISSION_CUE_RE.is_match(&strip_invisible_and_nfkc(&s.raw_text))
+            }),
+            "institutional_compliance_gap" => all_stage_segments.iter().any(|s| {
+                INSTITUTIONAL_CUSTODY_CUE_RE.is_match(&strip_invisible_and_nfkc(&s.raw_text))
+            }),
             _ => false,
         };
         if !domain_grounded {
@@ -3380,9 +3391,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             acq_dt,
         )
         .verified;
-        let doc_has_stage_3 =
-            verify_stage_passage(3, true, &[], contempt_segments, contempt_page_hint, acq_dt)
-                .verified;
+        let doc_has_stage_3 = verify_stage_passage(
+            3,
+            true,
+            &[],
+            &all_stage_segments,
+            contempt_page_hint.or(order_page_hint),
+            acq_dt,
+        )
+        .verified;
         if compensation_inr.is_some_and(|c| c > 0.0) || doc_has_stage_2 || doc_has_stage_3 {
             meta.insert(
                 "contradicting_stage_2_detected".into(),
@@ -4694,6 +4711,8 @@ mod tests {
         // -> verified cleanly.
         let mut spec_d = base_spec("post_acquittal_contempt_overrun");
         spec_d.insert("is_anchor_case".into(), json!(false));
+        spec_d.insert("acquittal_order_date".into(), json!("2023-12-26"));
+        spec_d.insert("release_date".into(), json!("2024-04-03"));
         spec_d.insert("overrun_days".into(), json!(98));
         spec_d.insert("compensation_inr".into(), Value::Null);
         spec_d.insert(
@@ -5858,5 +5877,187 @@ mod tests {
         assert!(!meta_ck.contains("user@example.com"));
         assert!(!meta_sum.to_ascii_lowercase().contains("fraud"));
         assert!(!meta_sum.contains("user@example.com"));
+    }
+
+    #[test]
+    fn vb2_h26_h27_h28_h37_m44_m45_p10_fixes() {
+        // 1. VB2-AWD-H26: Punctuation / 1-char evidence tokens fail closed.
+        let mut spec_punct = base_spec("post_acquittal_contempt_overrun");
+        spec_punct.insert("custody_order_evidence_tokens".into(), json!([".", ","]));
+        spec_punct.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["a", "b"]),
+        );
+        let mut ctx_punct = Map::new();
+        ctx_punct.insert("innocent_but_locked_up".into(), Value::Object(spec_punct));
+        let recs_any = vec![make_rec(
+            "primary",
+            "Notification of holiday schedule, effective immediately across all administrative offices a b.",
+            None,
+            None,
+        )];
+        let out_punct = run_p10(&recs_any, &ctx_punct).expect("p10 h26");
+        assert_eq!(out_punct.unevaluable_count, 1);
+        assert_eq!(
+            out_punct.engine_meta.get("reason"),
+            Some(&json!("invalid_evidence_tokens"))
+        );
+
+        // 2. VB2-AWD-H27: Left-edge PII anchor scrubbed BEFORE window slicing.
+        let pad_left = "Court proceedings preamble record text for case file. ".repeat(10);
+        let pad_right = " Subsequent administrative compliance registry entry.".repeat(10);
+        let raw_pii = format!(
+            "{pad_left}Petitioner Ramesh Verma S/o Mahesh Verma, R/o House No. 14, Sector 9, Lucknow; Bank A/c No. 123456789012; Crl.A. 1234/2025 released forthwith.{pad_right}"
+        );
+        let win = extract_verbatim_window(&raw_pii, "Crl.A. 1234/2025", 220);
+        assert!(
+            !win.contains("123456789012"),
+            "bank account must be scrubbed before slicing: {win}"
+        );
+        assert!(
+            !win.contains("Mahesh Verma"),
+            "parentage PII must be scrubbed before slicing: {win}"
+        );
+
+        // 3. VB2-AWD-H28: Post-truncation neutrality prevents split statutory title or word crash.
+        let stat_str = format!(
+            "{} Prevention of Corruption Act 1988 stealth review",
+            "A".repeat(425)
+        );
+        let cleaned_quote = clean_primary_quote_str(&stat_str, Some(450));
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&cleaned_quote).is_empty(),
+            "post-truncation quote must pass BNS neutrality lint: {cleaned_quote}"
+        );
+
+        // 4. VB2-AWD-H37: PDF ligatures / soft hyphens in Stage 2/3 passages and primary-doc
+        //    Stage 3 contempt block timely_release_or_compliant false clearances.
+        let mut spec_lig = base_spec("timely_release_or_compliant");
+        spec_lig.insert("overrun_days".into(), json!(0));
+        spec_lig.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec_lig.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_lig.insert("acquittal_order_date".into(), json!("2025-05-27"));
+        spec_lig.insert("release_date".into(), json!("2025-05-27"));
+        spec_lig.insert("compensation_inr".into(), Value::Null);
+        spec_lig.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "Ghaziabad"]),
+        );
+        spec_lig.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Ghaziabad", "2025-05-27"]),
+        );
+        let mut ctx_lig = Map::new();
+        ctx_lig.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_lig.clone()),
+        );
+        let recs_lig = vec![make_rec(
+            "primary",
+            "Supreme Court order in Crl.A. 1234/2025 at Ghaziabad recorded illegal con\u{FB01}nement and issued con\u{00AD}tempt notice before prisoner was released on 2025-05-27.",
+            None,
+            None,
+        )];
+        let out_lig = run_p10(&recs_lig, &ctx_lig).expect("p10 h37 ligature");
+        assert_eq!(out_lig.cleared_count, 0);
+        assert_eq!(out_lig.unevaluable_count, 1);
+        assert_eq!(
+            out_lig.engine_meta.get("reason"),
+            Some(&json!("contradictory_compliant_spec"))
+        );
+
+        // Dual-doc where primary doc contains Stage 3 contempt notice while secondary doc is clean:
+        let mut spec_dual = spec_lig;
+        spec_dual.insert("secondary_role".into(), json!("contempt_order_document"));
+        spec_dual.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["compliance report", "Ghaziabad"]),
+        );
+        let mut ctx_dual = Map::new();
+        ctx_dual.insert("innocent_but_locked_up".into(), Value::Object(spec_dual));
+        let recs_dual = vec![
+            make_rec(
+                "primary",
+                "Supreme Court order in Crl.A. 1234/2025 at Ghaziabad initiated contempt proceedings against prison superintendent.",
+                None,
+                None,
+            ),
+            make_rec(
+                "secondary",
+                "Jail compliance report from Ghaziabad confirming administrative file closed on 2025-05-27.",
+                None,
+                None,
+            ),
+        ];
+        let out_dual = run_p10(&recs_dual, &ctx_dual).expect("p10 h37 primary stage 3");
+        assert_eq!(out_dual.cleared_count, 0);
+        assert_eq!(out_dual.unevaluable_count, 1);
+        assert_eq!(
+            out_dual.engine_meta.get("reason"),
+            Some(&json!("contradictory_compliant_spec"))
+        );
+
+        // 5. VB2-AWD-M44: Verified positive overrun_days (30) contradicting derived (release - acquittal = 2)
+        //    is rejected and must not escalate to Severity::Critical or emit contradictory overrun_window.
+        let mut spec_od = base_spec("bail_or_release_order_contempt");
+        spec_od.insert("is_anchor_case".into(), json!(false));
+        spec_od.insert("acquittal_order_date".into(), json!("2024-06-01"));
+        spec_od.insert("release_date".into(), json!("2024-06-03"));
+        spec_od.insert("overrun_days".into(), json!(30));
+        spec_od.insert("overrun_window".into(), Value::Null);
+        spec_od.insert("compensation_inr".into(), Value::Null);
+        spec_od.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_od.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Bail Order", "Ghaziabad"]),
+        );
+        spec_od.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["continued detention", "released"]),
+        );
+        let mut ctx_od = Map::new();
+        ctx_od.insert("innocent_but_locked_up".into(), Value::Object(spec_od));
+        let recs_od = vec![make_rec(
+            "primary",
+            "Bail Order at Ghaziabad dated 01-06-2024 directed immediate release; petitioner remained in continued detention until released on 03-06-2024. The State sought 30 days to file an affidavit.",
+            None,
+            None,
+        )];
+        let out_od = run_p10(&recs_od, &ctx_od).expect("p10 m44 overrun mismatch");
+        assert_eq!(out_od.leads.len(), 1);
+        let lead_od = &out_od.leads[0];
+        assert_eq!(
+            lead_od.anomaly_metrics.get("overrun_days"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            lead_od.anomaly_metrics.get("overrun_days_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(lead_od.severity, Severity::High);
+        assert!(!lead_od
+            .anomaly_metrics
+            .get("overrun_window")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("30 days"));
+
+        // 6. VB2-AWD-M45: Bail / personal bond following "costs" cue must NOT verify as compensation.
+        let bond_segs = vec![TextSegment {
+            doc_role: "primary",
+            locator: "page=1".to_string(),
+            page: Some(1),
+            raw_text: "No order as to costs; petitioner shall be released on furnishing a personal bond of Rs. 5,00,000.".to_string(),
+            norm_text: String::new(),
+        }];
+        assert!(!verify_compensation_inr_in_segments(500_000.0, &bond_segs));
+        let bond_segs2 = vec![TextSegment {
+            doc_role: "primary",
+            locator: "page=1".to_string(),
+            page: Some(1),
+            raw_text: "Costs waived, subject to furnishing a personal bond of Rs. 5,00,000 to the satisfaction of the trial court.".to_string(),
+            norm_text: String::new(),
+        }];
+        assert!(!verify_compensation_inr_in_segments(500_000.0, &bond_segs2));
     }
 }

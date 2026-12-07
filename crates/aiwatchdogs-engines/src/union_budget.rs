@@ -8,11 +8,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::registry::{first_non_blank_value, record_is_secondary};
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, record_is_secondary,
+    truncate_scrubbed_then_neutralize,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 fn format_threshold_pct(threshold: f64) -> String {
@@ -327,14 +332,10 @@ fn format_crore(value: f64) -> String {
     format!("Rs {} crore", format_commas_2dp(value))
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
-
 /// Replace BNS Sec 356 accusatory terms using the canonical neutrality sanitizer.
 pub fn neutral_text(text: &str) -> String {
     let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    sanitize_external_neutrality_text(cleaned.as_ref())
+    sanitize_external_neutrality_text(&scrub_pii(cleaned.as_ref()))
 }
 
 pub fn display_ministry(printed: &str) -> String {
@@ -389,9 +390,14 @@ pub fn entity_label(name: &str, department: &str) -> String {
         return format!("{leaf}{suffix}");
     }
     let room = MAX_ENTITY_LENGTH.saturating_sub(suffix_len + 1).max(20);
-    let prefix = truncate_chars(leaf, room);
+    let prefix = truncate_scrubbed_then_neutralize(leaf, room, false);
     let combined = format!("{}…{suffix}", prefix.trim_end());
-    truncate_chars(&combined, MAX_ENTITY_LENGTH)
+    let final_str = if combined.chars().count() <= MAX_ENTITY_LENGTH {
+        neutral_text(&combined)
+    } else {
+        truncate_scrubbed_then_neutralize(&combined, MAX_ENTITY_LENGTH, false)
+    };
+    neutral_text(&final_str)
 }
 
 fn severity_for(pct: f64, amount_crore: f64) -> Severity {
@@ -1506,6 +1512,12 @@ fn source_locator_from_citations(cites: &[Citation]) -> String {
 
 /// Run the UB1 deterministic Union Budget engine.
 pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("UB1", records, ctx, "budget_and_treasury_expenditure")
+    {
+        return Ok(fail);
+    }
+
     let spec = ctx
         .get("union_budget")
         .and_then(Value::as_object)
@@ -1733,7 +1745,11 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| est_rows[0].full_name());
-        let name = truncate_chars(&neutral_text(&raw_name), MAX_NAME_LENGTH);
+        let name = neutral_text(&truncate_scrubbed_then_neutralize(
+            &raw_name,
+            MAX_NAME_LENGTH,
+            false,
+        ));
         let entity = entity_label(&name, &department);
         let on_lines = format_numbers(&est_rows);
 
@@ -1762,12 +1778,9 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             let base = if entity.chars().count() <= max_base {
                 entity.clone()
             } else {
-                format!(
-                    "{}…",
-                    truncate_chars(&entity, max_base.saturating_sub(1)).trim_end()
-                )
+                neutral_text(&truncate_scrubbed_then_neutralize(&entity, max_base, true))
             };
-            title_entity = format!("{base}{suffix}");
+            title_entity = neutral_text(&format!("{base}{suffix}"));
         }
 
         let mut cites = make_citations(
@@ -3237,5 +3250,41 @@ mod tests {
             .citations
             .iter()
             .all(|c| c.source_sha256.is_none()));
+    }
+
+    #[test]
+    fn vb2_h28_l10_ub1_post_truncation_neutrality_and_digest_gate() {
+        // VB2-AWD-H28: truncating across "Prevention of Corruption Act" or "stealth" must still pass neutrality lint
+        let long_prefix = "A".repeat(MAX_ENTITY_LENGTH - 18);
+        let raw_statute = format!("{long_prefix} Prevention of Corruption Act 1988");
+        let lbl = entity_label(&raw_statute, "Ministry of Finance");
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&lbl).is_empty(),
+            "truncated statutory phrase must not emit forbidden BNS term, got: {lbl}"
+        );
+
+        let long_stealth = format!(
+            "{} stealth aircraft procurement",
+            "B".repeat(MAX_NAME_LENGTH - 6)
+        );
+        let truncated_name =
+            truncate_scrubbed_then_neutralize(&long_stealth, MAX_NAME_LENGTH, false);
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&truncated_name).is_empty(),
+            "truncating 'stealth' must not emit 'steal', got: {truncated_name}"
+        );
+
+        // VB2-AWD-L10: direct pub fn run_ub1 enforces internal digest gate
+        let bad_ctx: Context = serde_json::from_value(json!({
+            "expected_sha256": "a".repeat(64),
+            "observed_sha256": "b".repeat(64),
+            "digest_verified": false,
+            "union_budget": {"financial_year": "2023-24", "lines": [{"key": "1", "estimates": [{"number": "1"}]}]}
+        }))
+        .unwrap();
+        let out = run_ub1(&[], &bad_ctx).expect("run_ub1 bad digest");
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.engine_meta["verdict"], json!("unevaluable"));
     }
 }

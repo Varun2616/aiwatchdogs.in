@@ -263,10 +263,66 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
         "P8" => Some(cached_sha!(include_str!("sovereign_lies.rs"))),
         "P9" => Some(cached_sha!(include_str!("auditing_government_exams.rs"))),
         "P10" => Some(cached_sha!(include_str!("innocent_but_locked_up.rs"))),
-        "W1" => Some(cached_sha!(include_str!("gov_pages.rs"))),
-        "R1" => Some(cached_sha!(include_str!("reproduce_suite.rs"))),
+        "W1" => {
+            static W1_HASH: OnceLock<String> = OnceLock::new();
+            Some(
+                W1_HASH
+                    .get_or_init(|| {
+                        let mut hasher = Sha256::new();
+                        for (path, src) in [
+                            ("gov_pages.rs", include_str!("gov_pages.rs")),
+                            (
+                                "aiwatchdogs-verifiers/gigw_matrix.rs",
+                                include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
+                            ),
+                        ] {
+                            hasher.update(path.as_bytes());
+                            hasher.update(b"\0");
+                            hasher.update(src.as_bytes());
+                            hasher.update(b"\0");
+                        }
+                        hex::encode(hasher.finalize())
+                    })
+                    .as_str(),
+            )
+        }
+        "R1" => Some(cached_sha!(include_str!(
+            "../../aiwatchdogs-verifiers/src/reading_verifier.rs"
+        ))),
         _ => None,
     }
+}
+
+fn verifiers_source_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for (path, src) in [
+            (
+                "lib.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/lib.rs"),
+            ),
+            (
+                "gigw_matrix.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
+            ),
+            (
+                "reading_verifier.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs"),
+            ),
+            (
+                "swarm_verifier.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/swarm_verifier.rs"),
+            ),
+        ] {
+            hasher.update(path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(src.as_bytes());
+            hasher.update(b"\0");
+        }
+        hex::encode(hasher.finalize())
+    })
+    .as_str()
 }
 
 fn registry_source_sha256() -> &'static str {
@@ -333,6 +389,12 @@ pub fn is_supported_methodology(code: &str) -> bool {
     lookup_dispatchable(&norm).is_some()
 }
 
+/// Return `true` when `code` is any of the 19 cataloged methodologies (17 dispatchable + `W1` + `R1`).
+pub(crate) fn is_cataloged_methodology(code: &str) -> bool {
+    let norm = code.trim().to_ascii_uppercase();
+    lookup_catalog(&norm).is_some()
+}
+
 /// Parse an RFC 3339 timezone-aware timestamp and convert it to an Indian Standard Time (UTC+05:30)
 /// calendar date so midnight-IST timestamps serialized in UTC do not shift backward by one day.
 pub(crate) fn parse_rfc3339_date_ist(raw: &str) -> Option<NaiveDate> {
@@ -352,6 +414,142 @@ pub(crate) fn validate_safe_citation_url(raw: &str) -> Option<String> {
         return None;
     }
     validate_safe_http_url_opts(trimmed, true, false, 2048).ok()
+}
+
+/// Scrub DPDP PII on full un-sliced text, truncate without bisecting `[REDACTED_*]` tokens or
+/// alphanumeric words, and run BNS Sec 356 neutrality sanitization *after* final truncation so
+/// split statutory phrases ("Prevention of Corruption…") or words ("stealth" -> "steal") never
+/// trip `scan_forbidden_terms`.
+pub(crate) fn truncate_scrubbed_then_neutralize(
+    raw: &str,
+    max_chars: usize,
+    append_ellipsis: bool,
+) -> String {
+    let scrubbed = scrub_pii(raw);
+    if max_chars == 0 {
+        return String::new();
+    }
+    if scrubbed.chars().count() <= max_chars {
+        return sanitize_external_neutrality_text(&scrubbed);
+    }
+    let budget = if append_ellipsis && max_chars > 1 {
+        max_chars - 1
+    } else {
+        max_chars
+    };
+    let mut cut = aiwatchdogs_core::safety::truncate_preserving_redaction_tokens(&scrubbed, budget);
+    if cut.len() < scrubbed.len() {
+        let ends_alnum = cut.chars().last().is_some_and(char::is_alphanumeric);
+        let next_alnum = scrubbed[cut.len()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        if ends_alnum && next_alnum {
+            if let Some(ws_idx) = cut.rfind(|c: char| !c.is_alphanumeric()) {
+                let candidate = cut[..ws_idx].trim_end();
+                if !candidate.is_empty() && !candidate.ends_with('[') {
+                    cut = candidate.to_string();
+                }
+            }
+        }
+    }
+    if append_ellipsis {
+        let trimmed = cut.trim_end();
+        cut = format!("{trimmed}…");
+    }
+    sanitize_external_neutrality_text(&scrub_pii(&cut))
+}
+
+/// Extract a character window `[start_c..end_c]` from an already-PII-scrubbed string without
+/// bisecting `[REDACTED_*]` placeholders or alphanumeric words on either edge, then apply
+/// BNS Sec 356 neutrality sanitization *after* final slicing.
+pub(crate) fn slice_scrubbed_char_window(scrubbed: &str, start_c: usize, end_c: usize) -> String {
+    let chars: Vec<char> = scrubbed.chars().collect();
+    let total = chars.len();
+    if total == 0 {
+        return String::new();
+    }
+    let mut s = start_c.min(total);
+    let mut e = end_c.min(total);
+    if e < s {
+        e = s;
+    }
+
+    // Locate all `[REDACTED_...]` char spans so neither boundary can ever bisect one.
+    let mut redaction_spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < total {
+        if chars[i] == '[' {
+            let prefix = ['[', 'R', 'E', 'D', 'A', 'C', 'T', 'E', 'D', '_'];
+            if i + prefix.len() < total && chars[i..i + prefix.len()] == prefix {
+                let mut j = i + prefix.len();
+                while j < total
+                    && (chars[j].is_ascii_uppercase()
+                        || chars[j].is_ascii_digit()
+                        || chars[j] == '_')
+                {
+                    j += 1;
+                }
+                if j < total && chars[j] == ']' {
+                    redaction_spans.push((i, j + 1));
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    for &(rs, re) in &redaction_spans {
+        if rs < s && s < re {
+            // Prefer moving left boundary past the bisected placeholder if content remains; else include whole token.
+            s = if re < e { re } else { rs };
+        }
+        if rs < e && e < re {
+            // Never emit a truncated placeholder tail: snap end back to start of token (or end if window would empty).
+            e = if rs > s { rs } else { re };
+        }
+    }
+
+    // Avoid splitting an alphanumeric word mid-token on the left edge.
+    if s > 0 && s < e && chars[s - 1].is_alphanumeric() && chars[s].is_alphanumeric() {
+        let mut cand = s;
+        while cand < e && chars[cand].is_alphanumeric() {
+            cand += 1;
+        }
+        while cand < e && chars[cand].is_whitespace() {
+            cand += 1;
+        }
+        if cand < e
+            && !redaction_spans
+                .iter()
+                .any(|&(rs, re)| rs < cand && cand < re)
+        {
+            s = cand;
+        }
+    }
+
+    // Avoid splitting an alphanumeric word mid-token on the right edge (e.g., "stealth" -> "steal").
+    if e < total && e > s && chars[e - 1].is_alphanumeric() && chars[e].is_alphanumeric() {
+        let mut cand = e;
+        while cand > s && chars[cand - 1].is_alphanumeric() {
+            cand -= 1;
+        }
+        if cand > s
+            && !redaction_spans
+                .iter()
+                .any(|&(rs, re)| rs < cand && cand < re)
+        {
+            e = cand;
+        }
+    }
+
+    let raw_slice: String = chars[s..e].iter().collect();
+    let trimmed = raw_slice.trim();
+    let lead_ell = if s > 0 { "…" } else { "" };
+    let trail_ell = if e < total { "…" } else { "" };
+    let combined = format!("{lead_ell}{trimmed}{trail_ell}");
+    sanitize_external_neutrality_text(&scrub_pii(&combined))
 }
 
 /// Return the first non-null, non-blank-string, non-empty-array JSON value matching any key in `keys`.
@@ -511,6 +709,7 @@ pub fn get_engine_fingerprint(
     let registry_sha256 = registry_source_sha256();
     let core_sha256 = aiwatchdogs_core::source_fingerprint();
     let connectors_sha256 = aiwatchdogs_connectors::source_fingerprint();
+    let verifiers_sha256 = verifiers_source_sha256();
 
     let mut core_map = Map::new();
     core_map.insert("methodology_code".into(), Value::String(norm_code));
@@ -534,6 +733,10 @@ pub fn get_engine_fingerprint(
     core_map.insert(
         "connectors_sha256".into(),
         Value::String(connectors_sha256.to_string()),
+    );
+    core_map.insert(
+        "verifiers_sha256".into(),
+        Value::String(verifiers_sha256.to_string()),
     );
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
@@ -1032,6 +1235,75 @@ pub(crate) fn digest_gate_failure_reason(
     }
 }
 
+pub(crate) fn digest_gate_failure_reason_for_code(
+    code: &str,
+    records: &[Record],
+    ctx: &Context,
+) -> Option<&'static str> {
+    if code.eq_ignore_ascii_case("P6") {
+        let (primary_rows, secondary_pages, _) =
+            crate::parliaments_to_do_list::split_primary_and_secondary(records);
+        let mut tagged: Vec<Record> =
+            Vec::with_capacity(records.len() + primary_rows.len() + secondary_pages.len());
+        // Preserve outer wrapper SHA metadata (if a wrapper object itself carried sha256/secondary_sha256)
+        // without misclassifying untagged secondary PDF rows as primary.
+        for rec in records {
+            let is_direct_p6_row = [
+                "assuNo",
+                "oassuNo",
+                "textOfAssurance",
+                "extent",
+                "page",
+                "raw_text",
+            ]
+            .iter()
+            .any(|k| rec.contains_key(*k));
+            if !is_direct_p6_row
+                && ["observed_sha256", "sha256", "secondary_sha256"]
+                    .iter()
+                    .any(|k| rec.contains_key(*k))
+            {
+                tagged.push(rec.clone());
+            }
+        }
+        for mut pri in primary_rows {
+            pri.insert("document".into(), Value::String("primary".to_string()));
+            tagged.push(pri);
+        }
+        for mut sec in secondary_pages {
+            sec.insert("document".into(), Value::String("secondary".to_string()));
+            tagged.push(sec);
+        }
+        return digest_gate_failure_reason(&tagged, ctx);
+    }
+    digest_gate_failure_reason(records, ctx)
+}
+
+pub(crate) fn digest_gate_failure_engine_output(
+    code: &str,
+    records: &[Record],
+    ctx: &Context,
+    amount_type: &str,
+) -> Option<EngineOutput> {
+    let reason = digest_gate_failure_reason_for_code(code, records, ctx)?;
+    let uneval_count = records.len().max(1);
+    let summary = format!("{code} unevaluable: artifact SHA-256 verification failed ({reason}).");
+    let mut engine_meta = Map::new();
+    engine_meta.insert("verdict".into(), Value::String("unevaluable".to_string()));
+    engine_meta.insert("reason".into(), Value::String(reason.to_string()));
+    engine_meta.insert("unevaluable_count".into(), Value::from(uneval_count));
+    engine_meta.insert("summary".into(), Value::String(summary.clone()));
+    Some(EngineOutput {
+        leads: Vec::new(),
+        cleared_count: 0,
+        unevaluable_count: uneval_count,
+        monetary_audited_inr: 0.0,
+        omitted_leads: 0,
+        amount_type: amount_type.to_string(),
+        engine_meta,
+    })
+}
+
 /// Run one of the 17 registered deterministic civic-audit engines with fingerprint manifest,
 /// nested `as_of_date` propagation, DPDP PII scrub, BNS Sec 356 neutrality lint, and plain briefs.
 pub fn run_engine(
@@ -1044,7 +1316,7 @@ pub fn run_engine(
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
 
-    let digest_failure = digest_gate_failure_reason(records, ctx);
+    let digest_failure = digest_gate_failure_reason_for_code(&norm_code, records, ctx);
 
     let keep_secondary_url = CITATION_SECONDARY_URL_METHODS.contains(&norm_code.as_str());
     let mut effective_ctx = Context::new();
@@ -1793,15 +2065,38 @@ mod tests {
         let run_res = run_engine("M1", &[], &with_sec_obs).expect("run_engine");
         assert_eq!(run_res.script_hash, h1);
 
-        // VB-I18: W1 and R1 now have deterministic fingerprint coverage while remaining non-dispatchable
+        // VB-I18 & VB2-AWD-M27: W1 and R1 have deterministic verifier-backed fingerprint coverage
+        // while remaining non-dispatchable.
         for code in ["W1", "R1"] {
             assert!(!is_supported_methodology(code));
+            assert!(is_cataloged_methodology(code));
             let mfp = get_engine_fingerprint(code, &Context::new(), None).expect("W1/R1 fp");
             assert_eq!(
                 mfp["combined_hash"].as_str().map(str::len),
                 Some(64),
                 "{code} combined_hash must be 64-char SHA-256 hex"
             );
+            assert_eq!(
+                mfp["verifiers_sha256"].as_str(),
+                Some(verifiers_source_sha256()),
+                "{code} fingerprint must bind verifiers_sha256"
+            );
         }
+        let r1_fp = get_engine_fingerprint("R1", &Context::new(), None).expect("R1 fp");
+        let reading_verifier_sha = compute_sha256(
+            include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs").as_bytes(),
+        );
+        assert_eq!(
+            r1_fp["engine_module_sha256"].as_str(),
+            Some(reading_verifier_sha.as_str()),
+            "R1 engine_module_sha256 must hash reading_verifier.rs, not reproduce_suite.rs"
+        );
+        let w1_fp = get_engine_fingerprint("W1", &Context::new(), None).expect("W1 fp");
+        let gov_pages_only_sha = compute_sha256(include_str!("gov_pages.rs").as_bytes());
+        assert_ne!(
+            w1_fp["engine_module_sha256"].as_str(),
+            Some(gov_pages_only_sha.as_str()),
+            "W1 engine_module_sha256 must include gigw_matrix.rs alongside gov_pages.rs"
+        );
     }
 }

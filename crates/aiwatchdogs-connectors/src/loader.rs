@@ -1166,6 +1166,245 @@ fn inspect_gzip_headers_with_limits(
     (false, true)
 }
 
+fn bytes_have_pii_any_encoding(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if text_has_pii(&decode_text_bytes(bytes)) {
+        return true;
+    }
+    if bytes.contains(&0u8) {
+        if text_has_pii(&decode_utf16_le(bytes)) || text_has_pii(&decode_utf16_be(bytes)) {
+            return true;
+        }
+        let stripped: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+        if text_has_pii(&decode_text_bytes(&stripped)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_standard_binary_zip_extra_field(header_id: u16, data: &[u8]) -> bool {
+    match header_id {
+        // ZIP64 Extended Information (0x0001): up to 3x u64 + 1x u32 = 28 bytes (4-byte aligned)
+        0x0001 => data.len() <= 28 && data.len().is_multiple_of(4),
+        // NTFS timestamps (0x000a): 4B reserved + tag(0x0001) + size(0x0018) + 3x8B FILETIME = 32B
+        0x000a => data.len() == 32 && data.get(4..8) == Some(&[0x01, 0x00, 0x18, 0x00]),
+        // Extended Timestamp (0x5455 "UT"): 1B flags + 0..=3 x 4B Unix timestamps
+        0x5455 => matches!(data.len(), 1 | 5 | 9 | 13),
+        // Info-ZIP Old Unix (0x5855 "UX"): atime + mtime (+ optional uid/gid)
+        0x5855 => matches!(data.len(), 8 | 12),
+        // Info-ZIP Unix2 (0x7855 "Ux"): empty in central header or 4B uid+gid
+        0x7855 => matches!(data.len(), 0 | 4),
+        // Info-ZIP New Unix (0x7875 "ux"): [ver=1, uid_len(1..=8), uid..., gid_len(1..=8), gid...]
+        0x7875 => {
+            if data.is_empty() {
+                true
+            } else if data.len() >= 3 && data[0] == 1 {
+                let uid_len = usize::from(data[1]);
+                let gid_len_idx = 2 + uid_len;
+                if (1..=8).contains(&uid_len) && gid_len_idx < data.len() {
+                    let gid_len = usize::from(data[gid_len_idx]);
+                    (1..=8).contains(&gid_len) && gid_len_idx + 1 + gid_len == data.len()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        // Data Stream Alignment / Android APK alignment (0xa11e, 0xd935): 2B align + zero padding
+        0xa11e | 0xd935 => data.len() >= 2 && data[2..].iter().all(|&b| b == 0),
+        _ => false,
+    }
+}
+
+/// Scan raw ZIP extra-field TLV bytes for DPDP PII while preserving legitimate standard binary
+/// ZIP extra headers (`0x5455` Extended Timestamp, `0x7875` Info-ZIP Unix, `0x0001` Zip64,
+/// `0x000a` NTFS, etc.) and failing closed on malformed or opaque binary custom extra fields.
+fn scan_zip_extra_block_for_pii(extra: &[u8]) -> (bool, bool) {
+    if extra.is_empty() {
+        return (false, true);
+    }
+    if extra.len() > RAW_PII_SCAN_MAX_BYTES {
+        return (false, false);
+    }
+    if bytes_have_pii_any_encoding(extra) {
+        return (true, true);
+    }
+    let mut pos = 0usize;
+    while pos < extra.len() {
+        if extra.len() - pos < 4 {
+            return (false, false);
+        }
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let field_len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if extra.len() - pos < field_len {
+            return (false, false);
+        }
+        let data = &extra[pos..pos + field_len];
+        pos += field_len;
+
+        if bytes_have_pii_any_encoding(data) {
+            return (true, true);
+        }
+        match header_id {
+            // Info-ZIP Unicode Comment (0x6375) and Unicode Path (0x7075): [ver: u8, crc32: u32, utf8...]
+            0x6375 | 0x7075 => {
+                if data.len() < 5 {
+                    return (false, false);
+                }
+                let text_bytes = &data[5..];
+                let (has_pii, ok) = scan_text_bytes_for_pii(text_bytes, false);
+                if has_pii {
+                    return (true, true);
+                }
+                if !ok || std::str::from_utf8(text_bytes).is_err() {
+                    return (false, false);
+                }
+            }
+            _ if is_valid_standard_binary_zip_extra_field(header_id, data) => {}
+            _ => {
+                let (has_pii, ok) = scan_text_bytes_for_pii(data, false);
+                if has_pii {
+                    return (true, true);
+                }
+                if !ok || std::str::from_utf8(data).is_err() {
+                    return (false, false);
+                }
+            }
+        }
+    }
+    (false, true)
+}
+
+fn scan_zip_entry_headers_for_pii(
+    payload_bytes: &[u8],
+    entry: &zip::read::ZipFile<'_, Cursor<&[u8]>>,
+) -> (bool, bool) {
+    let (n_pii, n_ok) = scan_text_bytes_for_pii(entry.name_raw(), false);
+    if n_pii {
+        return (true, true);
+    }
+    if !n_ok {
+        return (false, false);
+    }
+
+    if !entry.comment_raw().is_empty() {
+        let (c_pii, c_ok) = scan_text_bytes_for_pii(entry.comment_raw(), false);
+        if c_pii {
+            return (true, true);
+        }
+        if !c_ok {
+            return (false, false);
+        }
+    }
+    if !entry.comment().is_empty() && text_has_pii(entry.comment()) {
+        return (true, true);
+    }
+
+    if let Some(extra) = entry.extra_data() {
+        let (e_pii, e_ok) = scan_zip_extra_block_for_pii(&extra);
+        if e_pii {
+            return (true, true);
+        }
+        if !e_ok {
+            return (false, false);
+        }
+    }
+
+    // Also inspect the raw Local File Header (filename + extra field) directly in `payload_bytes`,
+    // since `ZipArchive` reads extra fields from the central directory and skips local extras.
+    let Ok(lh_off) = usize::try_from(entry.header_start()) else {
+        return (false, false);
+    };
+    let Some(lh) = payload_bytes.get(lh_off..lh_off.saturating_add(30)) else {
+        return (false, false);
+    };
+    if lh.len() < 30 || &lh[0..4] != b"PK\x03\x04" {
+        return (false, false);
+    }
+    let lh_fname_len = u16::from_le_bytes([lh[26], lh[27]]) as usize;
+    let lh_extra_len = u16::from_le_bytes([lh[28], lh[29]]) as usize;
+    let lh_fname_start = lh_off.saturating_add(30);
+    let Some(lh_fname_end) = lh_fname_start.checked_add(lh_fname_len) else {
+        return (false, false);
+    };
+    let Some(lh_extra_end) = lh_fname_end.checked_add(lh_extra_len) else {
+        return (false, false);
+    };
+    let (Some(lh_fname), Some(lh_extra)) = (
+        payload_bytes.get(lh_fname_start..lh_fname_end),
+        payload_bytes.get(lh_fname_end..lh_extra_end),
+    ) else {
+        return (false, false);
+    };
+    let (lfn_pii, lfn_ok) = scan_text_bytes_for_pii(lh_fname, false);
+    if lfn_pii {
+        return (true, true);
+    }
+    if !lfn_ok {
+        return (false, false);
+    }
+    let (lex_pii, lex_ok) = scan_zip_extra_block_for_pii(lh_extra);
+    if lex_pii {
+        return (true, true);
+    }
+    if !lex_ok {
+        return (false, false);
+    }
+
+    // Also inspect the raw Central Directory extra field and comment slice in `payload_bytes`.
+    let Ok(cd_off) = usize::try_from(entry.central_header_start()) else {
+        return (false, false);
+    };
+    let Some(cd) = payload_bytes.get(cd_off..cd_off.saturating_add(46)) else {
+        return (false, false);
+    };
+    if cd.len() < 46 || &cd[0..4] != b"PK\x01\x02" {
+        return (false, false);
+    }
+    let cd_fname_len = u16::from_le_bytes([cd[28], cd[29]]) as usize;
+    let cd_extra_len = u16::from_le_bytes([cd[30], cd[31]]) as usize;
+    let cd_comment_len = u16::from_le_bytes([cd[32], cd[33]]) as usize;
+    let cd_fname_start = cd_off.saturating_add(46);
+    let Some(cd_extra_start) = cd_fname_start.checked_add(cd_fname_len) else {
+        return (false, false);
+    };
+    let Some(cd_comment_start) = cd_extra_start.checked_add(cd_extra_len) else {
+        return (false, false);
+    };
+    let Some(cd_comment_end) = cd_comment_start.checked_add(cd_comment_len) else {
+        return (false, false);
+    };
+    let (Some(cd_extra), Some(cd_comment)) = (
+        payload_bytes.get(cd_extra_start..cd_comment_start),
+        payload_bytes.get(cd_comment_start..cd_comment_end),
+    ) else {
+        return (false, false);
+    };
+    let (cex_pii, cex_ok) = scan_zip_extra_block_for_pii(cd_extra);
+    if cex_pii {
+        return (true, true);
+    }
+    if !cex_ok {
+        return (false, false);
+    }
+    if !cd_comment.is_empty() {
+        let (cc_pii, cc_ok) = scan_text_bytes_for_pii(cd_comment, false);
+        if cc_pii {
+            return (true, true);
+        }
+        if !cc_ok {
+            return (false, false);
+        }
+    }
+
+    (false, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_raw_payload_for_pii(
     payload_bytes: &[u8],
@@ -1261,6 +1500,7 @@ fn inspect_raw_payload_for_pii(
             let mut names: Vec<String> = Vec::with_capacity(archive.len());
             let mut name_set: HashSet<String> = HashSet::with_capacity(archive.len());
             let mut norm_name_set: HashSet<String> = HashSet::with_capacity(archive.len());
+            let mut entry_dir_flags: Vec<(bool, bool)> = Vec::with_capacity(archive.len());
             let mut is_xlsx = initial_fmt == "xlsx";
             for i in 0..archive.len() {
                 let Some(Ok(n)) = archive.name_for_index(i) else {
@@ -1282,6 +1522,19 @@ fn inspect_raw_payload_for_pii(
                     // Fail closed on duplicate/shadowing ZIP member names.
                     return (false, false);
                 }
+                let Ok(entry) = archive.by_index(i) else {
+                    return (false, false);
+                };
+                let (hdr_pii, hdr_ok) = scan_zip_entry_headers_for_pii(payload_bytes, &entry);
+                if hdr_pii {
+                    return (true, true);
+                }
+                if !hdr_ok {
+                    return (false, false);
+                }
+                let is_dir_entry = owned.ends_with('/') || entry.is_dir();
+                let has_payload = entry.size() > 0 || entry.compressed_size() > 0;
+                entry_dir_flags.push((is_dir_entry, has_payload));
                 names.push(owned);
             }
 
@@ -1289,11 +1542,8 @@ fn inspect_raw_payload_for_pii(
                 let mut shared_strings: Vec<String> = Vec::new();
                 let mut wb_bytes: Option<Vec<u8>> = None;
                 let mut rels_bytes: Option<Vec<u8>> = None;
-                for i in 0..archive.len() {
-                    let Some(Ok(raw_n)) = archive.name_for_index(i) else {
-                        return (false, false);
-                    };
-                    if raw_n.ends_with('/') {
+                for (i, &(is_dir_entry, has_payload)) in entry_dir_flags.iter().enumerate() {
+                    if is_dir_entry && !has_payload {
                         continue;
                     }
                     let Ok((member_name, data)) = read_zip_member_bounded(
@@ -1305,6 +1555,21 @@ fn inspect_raw_payload_for_pii(
                     ) else {
                         return (false, false);
                     };
+                    if is_dir_entry {
+                        let (has_pii, _) = inspect_archive_member_for_pii(
+                            &data,
+                            &member_name,
+                            max_parse_rows,
+                            max_pdf_pages,
+                            max_pdf_chars,
+                            allow_pdftotext_fallback,
+                        );
+                        if has_pii {
+                            return (true, true);
+                        }
+                        // Non-empty directory entry in XLSX: fail closed so it is never cached raw.
+                        return (false, false);
+                    }
                     let low = member_name.to_ascii_lowercase();
                     if low.ends_with(".xml")
                         || low.ends_with(".rels")
@@ -1342,7 +1607,7 @@ fn inspect_raw_payload_for_pii(
                     }
                 }
                 // Key-aware scan across EVERY worksheet (both relationship-resolved and xl/worksheets/*)
-                // using a single shared cumulative budget + materialized-byte cap!
+                // using a single shared cumulative budget + materialized-byte/cell cap!
                 let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
                 for name in &names {
                     let low = name.to_ascii_lowercase();
@@ -1366,6 +1631,7 @@ fn inspect_raw_payload_for_pii(
                 let mut sheet_scan_budget =
                     DecompressionBudget::new(ratio_root_len, scan_limit, max_compression_ratio);
                 let mut materialized_bytes: usize = 0;
+                let mut materialized_cells: usize = 0;
                 let max_materialized = scan_limit.min(DEFAULT_MAX_XLSX_MATERIALIZED_BYTES);
                 for name in &worksheet_paths {
                     let Ok((rows, _)) = read_xlsx_sheet(
@@ -1379,6 +1645,7 @@ fn inspect_raw_payload_for_pii(
                         Some(&mut sheet_scan_budget),
                         &mut materialized_bytes,
                         max_materialized,
+                        &mut materialized_cells,
                     ) else {
                         return (false, false);
                     };
@@ -1389,13 +1656,9 @@ fn inspect_raw_payload_for_pii(
                 return (false, true);
             }
 
-            // Regular ZIP archive: scan ALL non-directory members (NO __MACOSX / ._* exemptions!)
-            for i in 0..archive.len() {
-                let Some(Ok(raw_n)) = archive.name_for_index(i) else {
-                    return (false, false);
-                };
-                let raw_name = raw_n.into_owned();
-                if raw_name.ends_with('/') {
+            // Regular ZIP archive: scan ALL members (NO __MACOSX / ._* / non-empty dir exemptions!)
+            for (i, &(is_dir_entry, has_payload)) in entry_dir_flags.iter().enumerate() {
+                if is_dir_entry && !has_payload {
                     continue;
                 }
                 let Ok((mname, inner)) = read_zip_member_bounded(
@@ -1418,7 +1681,7 @@ fn inspect_raw_payload_for_pii(
                 if m_pii {
                     return (true, true);
                 }
-                if !m_ok {
+                if is_dir_entry || !m_ok {
                     return (false, false);
                 }
             }
@@ -1467,15 +1730,46 @@ fn inspect_raw_payload_for_pii(
                     return (true, true);
                 }
                 let entry_type = entry.header().entry_type();
+                let Ok(declared) = entry.header().size() else {
+                    return (false, false);
+                };
                 if entry_type.is_dir() {
-                    continue;
+                    if declared == 0 {
+                        continue;
+                    }
+                    if total_scanned.saturating_add(declared as usize) > scan_limit {
+                        return (false, false);
+                    }
+                    let rem = scan_limit.saturating_sub(total_scanned);
+                    let mut inner = Vec::new();
+                    if entry
+                        .take((rem as u64).saturating_add(1))
+                        .read_to_end(&mut inner)
+                        .is_err()
+                    {
+                        return (false, false);
+                    }
+                    total_scanned = total_scanned.saturating_add(inner.len());
+                    if total_scanned > scan_limit {
+                        return (false, false);
+                    }
+                    let (m_pii, _) = inspect_archive_member_for_pii(
+                        &inner,
+                        &name,
+                        max_parse_rows,
+                        max_pdf_pages,
+                        max_pdf_chars,
+                        allow_pdftotext_fallback,
+                    );
+                    if m_pii {
+                        return (true, true);
+                    }
+                    // Fail closed on non-empty TAR directory entries.
+                    return (false, false);
                 }
                 if !entry_type.is_file() {
                     return (false, false);
                 }
-                let Ok(declared) = entry.header().size() else {
-                    return (false, false);
-                };
                 if total_scanned.saturating_add(declared as usize) > scan_limit {
                     return (false, false);
                 }
@@ -6145,5 +6439,216 @@ mod tests {
         )
         .expect_err("ZIP with ./-shadowing member names must be rejected unconditionally");
         assert!(matches!(err_alias, ConnectorError::UnsafeArchivePath(_)));
+    }
+
+    #[test]
+    fn precache_pii_gate_nonempty_dirs_and_zip_entry_comment_extra_vb2_awd_m23() {
+        use zip::write::{FullFileOptions, SimpleFileOptions};
+
+        let scan = |bytes: &[u8], fmt: &str| -> (bool, bool) {
+            inspect_raw_payload_for_pii(
+                bytes,
+                bytes.len(),
+                fmt,
+                None,
+                None,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                DEFAULT_MAX_PARSE_ROWS,
+                DEFAULT_MAX_PDF_PAGES,
+                DEFAULT_MAX_PDF_CHARS,
+                Some(false),
+            )
+        };
+
+        // 1. Non-empty trailing-`/` ZIP entry carrying PII must be caught as `(true, true)`.
+        let mut cur_dir_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dir_pii);
+            zw.start_file("clean.csv", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"dept,amt\nhealth,100\n").unwrap();
+            zw.start_file("dir/", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"citizen email: citizen.secret@example.org\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_dir_pii.into_inner(), "zip"),
+            (true, true),
+            "non-empty trailing-/ ZIP entry containing PII must be caught"
+        );
+
+        // 2. Non-empty trailing-`/` ZIP entry without direct PII must still fail closed `(false, false)`.
+        let mut cur_dir_nonempty = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dir_nonempty);
+            zw.start_file("dir/", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"{\"bank_account\":\"12345678901\"}").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_dir_nonempty.into_inner(), "zip"),
+            (false, false),
+            "non-empty trailing-/ ZIP entry must fail closed"
+        );
+
+        // 3. Genuine empty directory entry (`size == 0 && compressed_size == 0`) with standard
+        //    binary extra fields (`0x5455` Extended Timestamp, `0x7875` Info-ZIP New Unix) must
+        //    pass cleanly `(false, true)` without false failures!
+        let mut cur_std_extra = Cursor::new(Vec::new());
+        let ux_payload = [
+            0x01u8, 0x04, 0xe8, 0x03, 0x00, 0x00, 0x04, 0xe8, 0x03, 0x00, 0x00,
+        ];
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_std_extra);
+            zw.add_directory("subdir/", SimpleFileOptions::default())
+                .unwrap();
+            let mut opts = FullFileOptions::default();
+            // Extended Timestamp (0x5455): flags=1 (mtime present) + 4B Unix timestamp containing 0x00.
+            opts.add_extra_field(0x5455, [0x01u8, 0x00, 0x10, 0x20, 0x65], false)
+                .unwrap();
+            // Write temporary unreserved ID 0x9998 then patch header ID to Info-ZIP New Unix (0x7875),
+            // since zip::ZipWriter rejects writing 0x7875 without the `unreserved` crate feature.
+            opts.add_extra_field(0x9998, ux_payload, false).unwrap();
+            zw.start_file("subdir/clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nfinance,500\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut std_extra_bytes = cur_std_extra.into_inner();
+        let needle_ux = [0x98u8, 0x99, 0x0b, 0x00];
+        let repl_ux = [0x75u8, 0x78, 0x0b, 0x00];
+        let mut patched_ux = 0usize;
+        for i in 0..=std_extra_bytes.len().saturating_sub(4) {
+            if std_extra_bytes[i..i + 4] == needle_ux {
+                std_extra_bytes[i..i + 4].copy_from_slice(&repl_ux);
+                patched_ux += 1;
+            }
+        }
+        assert!(
+            patched_ux >= 2,
+            "expected both local and central 0x7875 headers patched"
+        );
+        assert_eq!(
+            scan(&std_extra_bytes, "zip"),
+            (false, true),
+            "legitimate ZIP with empty dir and 0x5455/0x7875 extra headers must pass cleanly"
+        );
+
+        // 4. Non-empty trailing-`/` entry inside XLSX containing PII must be caught as `(true, true)`.
+        let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row></sheetData></worksheet>"#;
+        let mut cur_xlsx_dir = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_xlsx_dir);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            zw.start_file("xl/hidden/", opts).unwrap();
+            zw.write_all(b"PAN: ABCDE1234F").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_xlsx_dir.into_inner(), "xlsx"),
+            (true, true),
+            "non-empty trailing-/ entry inside XLSX containing PII must be caught"
+        );
+
+        // 5. ZIP per-entry `comment_raw()` containing PII must be caught as `(true, true)`.
+        let mut cur_comment_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_comment_pii);
+            let opts = FullFileOptions::default().with_file_comment("owner: leak.user@example.com");
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\neducation,250\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_comment_pii.into_inner(), "zip"),
+            (true, true),
+            "ZIP per-entry comment carrying email PII must be caught"
+        );
+
+        // 6. ZIP per-entry custom extra field (`0x9999`) containing PII must be caught as `(true, true)`,
+        //    and opaque non-UTF-8 binary data in a custom extra field must fail closed `(false, false)`.
+        let mut cur_extra_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_extra_pii);
+            let mut opts = FullFileOptions::default();
+            opts.add_extra_field(0x9999, b"contact: hidden.extra@example.org", false)
+                .unwrap();
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nwater,100\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_extra_pii.into_inner(), "zip"),
+            (true, true),
+            "ZIP per-entry extra_data carrying PII must be caught"
+        );
+
+        let mut cur_extra_bin = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_extra_bin);
+            let mut opts = FullFileOptions::default();
+            opts.add_extra_field(0x9999, [0xffu8, 0xfe, 0x80, 0x90, 0x00, 0xaa], false)
+                .unwrap();
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nwater,100\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_extra_bin.into_inner(), "zip"),
+            (false, false),
+            "ZIP per-entry opaque binary custom extra field must fail closed"
+        );
+
+        // 7. Non-empty TAR `EntryType::Directory` carrying PII must be caught as `(true, true)`,
+        //    while a clean empty TAR directory entry passes `(false, true)`.
+        let mut tar_dir_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_dir_pii);
+            let payload = b"hidden email: tar.dir.pii@example.com";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Directory);
+            hdr.set_size(payload.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "dir/", &payload[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_dir_pii, "tar"),
+            (true, true),
+            "non-empty TAR directory entry carrying PII must be caught"
+        );
+
+        let mut tar_dir_clean = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_dir_clean);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            tb.append_data(&mut dir_hdr, "dir/", &[][..]).unwrap();
+            let csv = b"dept,amt\nroads,99\n";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(csv.len() as u64);
+            file_hdr.set_cksum();
+            tb.append_data(&mut file_hdr, "dir/clean.csv", &csv[..])
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_dir_clean, "tar"),
+            (false, true),
+            "clean TAR with empty directory entry must pass"
+        );
     }
 }

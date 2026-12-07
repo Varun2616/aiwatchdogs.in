@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::registry::{first_non_blank_value, parse_rfc3339_date_ist, validate_safe_citation_url};
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    truncate_scrubbed_then_neutralize, validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const INR_CRORE: f64 = 10_000_000.0;
@@ -418,7 +421,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -1387,6 +1394,10 @@ fn eval_cga_monthly_accounts(
             } else {
                 0.0
             });
+        if !exposure_inr.is_finite() {
+            unevaluable_count += 1;
+            continue;
+        }
 
         let severity = if exposure_inr >= 50_000.0 * INR_CRORE {
             Severity::Critical
@@ -1539,6 +1550,11 @@ fn is_policystack_schema_row(rec: &Record) -> bool {
 
 /// M5: March Rush (Q4 > 33% or March > 15% per GFR Rule 62(3)) & >25% same-year BE/RE vs Actuals variance.
 pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M5", records, ctx, "budget_expenditure")
+    {
+        return Ok(fail);
+    }
+
     if records.is_empty() {
         let mut engine_meta = Map::new();
         engine_meta.insert(
@@ -1870,12 +1886,12 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let excess_q4 = if q4_breach {
-            (q4_inr - (alloc_inr * q4_ceiling_pct / 100.0)).max(0.0)
+            (q4_inr - (alloc_inr * (q4_ceiling_pct / 100.0))).max(0.0)
         } else {
             0.0
         };
         let excess_mar = if march_breach {
-            (march_inr - (alloc_inr * march_ceiling_pct / 100.0)).max(0.0)
+            (march_inr - (alloc_inr * (march_ceiling_pct / 100.0))).max(0.0)
         } else {
             0.0
         };
@@ -1884,6 +1900,10 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             0.0
         });
+        if !exposure_inr.is_finite() {
+            unevaluable_count += 1;
+            continue;
+        }
 
         let severity = if (march_breach && march_pct.is_some_and(|p| p >= 25.0))
             || (q4_breach && q4_pct.is_some_and(|p| p >= 45.0))
@@ -2349,7 +2369,11 @@ fn extract_linked_cag_amount(
                 if best_amount.is_none_or(|b| cand > b) {
                     best_amount = Some(cand);
                     best_kind = "table_cell_explicit";
-                    best_sentence = Some(truncate_chars(&collapse_ws(stripped), 260));
+                    best_sentence = Some(truncate_scrubbed_then_neutralize(
+                        &collapse_ws(stripped),
+                        260,
+                        false,
+                    ));
                 }
             }
         } else {
@@ -2369,7 +2393,7 @@ fn extract_linked_cag_amount(
             if best_amount.is_none_or(|b| cand > b) {
                 best_amount = Some(cand);
                 best_kind = "sentence_explicit";
-                best_sentence = Some(truncate_chars(&s, 260));
+                best_sentence = Some(truncate_scrubbed_then_neutralize(&s, 260, false));
             }
         }
     }
@@ -2582,7 +2606,7 @@ fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String,
     let head_2000 = truncate_chars(&head, 2000);
     let lower_ref = format!("{source_ref} {head_2000}").to_lowercase();
     if lower_ref.contains("government of madhya pradesh")
-        || lower_ref.contains("madhya pradesh")
+        || lower_ref.contains("/madhya-pradesh/")
         || lower_ref.contains("mp-jjm")
         || lower_ref.contains("mp_jjm")
     {
@@ -2687,11 +2711,7 @@ fn extract_paras_from_pages(
     let mut cursor: usize = 0;
 
     for (pg, _, rec) in &sorted_pages {
-        let txt = rec
-            .get("raw_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let txt = scrub_pii(rec.get("raw_text").and_then(Value::as_str).unwrap_or(""));
         let raw_src = first_nonempty_str(rec, &["source_url", "source_ref"], "");
         let page_url =
             validate_safe_citation_url(&raw_src).unwrap_or_else(|| doc_source_ref.clone());
@@ -2854,12 +2874,19 @@ fn extract_paras_from_pages(
             record.insert("report_no".into(), json!(report_no));
             record.insert(
                 "ministry_name".into(),
-                json!(neutralize_text(&truncate_chars(&hm.heading, 85))),
+                json!(truncate_scrubbed_then_neutralize(&hm.heading, 85, false)),
             );
-            record.insert("title".into(), json!(neutralize_text(&hm.heading)));
+            record.insert(
+                "title".into(),
+                json!(neutralize_text(&scrub_pii(&hm.heading))),
+            );
             record.insert(
                 "summary_text".into(),
-                json!(neutralize_text(&truncate_chars(&collapse_ws(snippet), 360))),
+                json!(truncate_scrubbed_then_neutralize(
+                    &collapse_ws(snippet),
+                    360,
+                    false
+                )),
             );
             record.insert("typology".into(), json!(typology));
             record.insert("quantified_impact_inr".into(), json!(amount_inr));
@@ -2925,6 +2952,12 @@ fn extract_paras_from_pages(
 
 /// M6: CAG Audit Para extraction and quantified observation tracker.
 pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("M6", records, ctx, "cag_quantified_impact")
+    {
+        return Ok(fail);
+    }
+
     let min_impact_inr = positive_finite_ctx(ctx, "min_impact_inr", 1.0 * INR_CRORE, None);
 
     let mut raw_pages: Vec<&Record> = Vec::new();
@@ -2955,7 +2988,9 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     for (idx, rec) in normalized_records.iter().enumerate() {
-        let impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
+        let raw_impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
+        let negative_impact = raw_impact_inr.is_some_and(|v| v < 0.0);
+        let impact_inr = raw_impact_inr.filter(|&v| v >= 0.0);
         if let Some(imp) = impact_inr {
             if imp > 0.0 {
                 add_audited_finite(&mut total_audited, imp);
@@ -2965,7 +3000,9 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let status =
             first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
         let safe_status = neutralize_text(&status);
-        let mut years_pending_val = to_float_opt(rec.get("years_pending"));
+        let raw_years_pending = to_float_opt(rec.get("years_pending"));
+        let negative_years_pending = raw_years_pending.is_some_and(|v| v < 0.0);
+        let mut years_pending_val = raw_years_pending.filter(|&v| v >= 0.0);
         let mut disposition_date = {
             let s = norm_str(rec.get("disposition_evidence_date"), "");
             if s.is_empty() {
@@ -2975,7 +3012,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         };
 
-        if years_pending_val.is_none() {
+        if years_pending_val.is_none() && !negative_years_pending {
             let ref_dt =
                 parse_date_opt(first_non_blank_value(rec, &["audit_date", "tabling_date"]));
             let follow_dt = parse_date_opt(
@@ -2994,7 +3031,13 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
-        let repeat_cycles = safe_int(rec.get("repeat_cycle_count"), 1);
+        let raw_repeat_cycles = safe_int(rec.get("repeat_cycle_count"), 1);
+        let negative_repeat_cycles = raw_repeat_cycles < 0;
+        let repeat_cycles = if negative_repeat_cycles {
+            1
+        } else {
+            raw_repeat_cycles
+        };
         let pac_atr_filed = to_bool_opt(rec.get("pac_atr_filed"));
         let default_linkage = if impact_inr.is_some_and(|v| v > 0.0) {
             "structured_record"
@@ -3042,7 +3085,11 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if triggers.is_empty() {
-            if impact_inr.is_none() && years_pending_val.is_none() {
+            if negative_impact
+                || negative_years_pending
+                || negative_repeat_cycles
+                || (impact_inr.is_none() && years_pending_val.is_none())
+            {
                 unevaluable_count += 1;
             } else {
                 cleared_count += 1;
@@ -3074,7 +3121,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let raw_excerpt = linked_sentence
             .clone()
             .unwrap_or_else(|| first_nonempty_str(rec, &["summary_text", "excerpt"], &para_title));
-        let para_excerpt = neutralize_text(&raw_excerpt);
+        let para_excerpt = neutralize_text(&scrub_pii(&raw_excerpt));
         let page_num = safe_int(rec.get("page"), 1).max(1);
 
         let exposure_val = impact_inr.filter(|&v| v > 0.0).unwrap_or(0.0);
@@ -3185,7 +3232,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     "https://cag.gov.in",
                 )),
                 page: u32::try_from(page_num).ok(),
-                excerpt: Some(truncate_chars(&para_excerpt, 240)),
+                excerpt: Some(truncate_scrubbed_then_neutralize(&raw_excerpt, 240, false)),
                 extra: cit_extra,
                 ..Default::default()
             }],
@@ -4081,5 +4128,87 @@ mod tests {
             p5.citations[0].source_url.as_deref(),
             Some("https://cag.gov.in/page5.pdf")
         );
+    }
+
+    #[test]
+    fn vb2_h27_h28_m33_l10_l16_l17_fiscal_fixes() {
+        // VB2-AWD-M33: negative impact -> unevaluable (never cleared), negative years/cycles never emitted
+        let neg_impact = rec(json!({
+            "para_id": "Para 1.1",
+            "quantified_impact_inr": -50_000_000.0
+        }));
+        let out_neg = run_m6(&[neg_impact], &Context::new()).unwrap();
+        assert_eq!(out_neg.cleared_count, 0);
+        assert_eq!(out_neg.unevaluable_count, 1);
+
+        let mixed_neg = rec(json!({
+            "para_id": "Para 1.2",
+            "quantified_impact_inr": 50_000_000.0,
+            "years_pending": -4,
+            "repeat_cycle_count": -2
+        }));
+        let out_mixed = run_m6(&[mixed_neg], &Context::new()).unwrap();
+        assert_eq!(out_mixed.leads.len(), 1);
+        assert_eq!(
+            out_mixed.leads[0].anomaly_metrics["years_pending"],
+            Value::Null
+        );
+        assert_eq!(
+            out_mixed.leads[0].anomaly_metrics["repeat_cycle_count"],
+            json!(1)
+        );
+        assert!(!out_mixed.leads[0].summary.contains("-4"));
+        assert!(!out_mixed.leads[0].summary.contains("-2"));
+
+        // VB2-AWD-L16: bare "Madhya Pradesh" in Union CAG report must NOT misattribute to State:Madhya Pradesh
+        let (_, jur_union, _) = detect_report_metadata(
+            "Report No. 5 of 2025 Union Government Audit sampled works in Bihar, Gujarat, and Madhya Pradesh.",
+            "https://cag.gov.in/union/report-5.pdf",
+        );
+        assert_eq!(jur_union, "Union of India");
+        let (_, jur_mp, _) = detect_report_metadata(
+            "Report No. 2 of 2025 Government of Madhya Pradesh Finance Accounts",
+            "https://cag.gov.in/state/madhya-pradesh.pdf",
+        );
+        assert_eq!(jur_mp, "State:Madhya Pradesh");
+
+        // VB2-AWD-H27 & H28: M6 excerpt scrubs PII before slicing AND neutralizes after truncation
+        let long_pad =
+            "Audit observed avoidable expenditure of Rs. 25.00 crore across district works "
+                .repeat(3);
+        let pii_and_statute_rec = rec(json!({
+            "para_id": "Para 3.1",
+            "quantified_impact_inr": 250_000_000.0,
+            "summary_text": format!("{long_pad}Prevention of Corruption Act 1988 and Aadhaar 2345 6789 0124")
+        }));
+        let res_m6 = crate::registry::run_engine("M6", &[pii_and_statute_rec], &Context::new())
+            .expect("M6 must pass registry neutrality & PII lint even when statutory phrase crosses 240-char boundary");
+        assert_eq!(res_m6.leads.len(), 1);
+        let cit_exc = res_m6.leads[0].citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap_or("");
+        assert!(!cit_exc.contains("2345 6789"));
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(cit_exc).is_empty());
+
+        // VB2-AWD-L17: round_dp overflow guard & M5 q4 ceiling arithmetic without overflow
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        let huge_m5 = rec(json!({
+            "entity_name": "Dept Extreme",
+            "be_inr": 1e307_f64,
+            "q4_spend_inr": 5e306_f64,
+            "actual_inr": 1e307_f64,
+            "fiscal_year": "2024-25"
+        }));
+        let out_m5_big = run_m5(&[huge_m5], &Context::new()).unwrap();
+        assert_eq!(out_m5_big.leads.len(), 1);
+        assert!(out_m5_big.leads[0].monetary_exposure_inr > 0.0);
+        assert!(out_m5_big.leads[0].monetary_exposure_inr.is_finite());
+
+        // VB2-AWD-L10: direct run_m5 and run_m6 enforce internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        assert_eq!(run_m5(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m6(&[], &bad_ctx).unwrap().unevaluable_count, 1);
     }
 }
