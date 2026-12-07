@@ -14,9 +14,10 @@
 }
 
 .container.treasury-page {
-  max-width: 1180px;
-  padding-top: clamp(30px, 4.2vw, 60px);
-  padding-bottom: 0;
+  max-width: calc(1180px + 2 * clamp(18px, 4vw, 60px) + var(--safe-left) + var(--safe-right));
+  margin-inline: auto;
+  padding: clamp(30px, 4.2vw, 60px) calc(clamp(18px, 4vw, 60px) + var(--safe-right)) 0
+    calc(clamp(18px, 4vw, 60px) + var(--safe-left));
 }
 
 .container.pulse-page,
@@ -197,10 +198,6 @@
 }
 
 /* Pattern 5: plain pages that use the shared head directly (Ledger, 404). */
-.treasury-page {
-  max-width: 1180px;
-}
-
 .treasury-page .page-head {
   padding-bottom: 0;
   margin-bottom: 24px;

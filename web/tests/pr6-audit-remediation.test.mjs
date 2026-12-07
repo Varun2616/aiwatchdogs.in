@@ -525,6 +525,14 @@ test('VF-H09, VF-H10, VF-H11: WCAG 2.1 AA contrast, CSS cascade order, and scope
   const projCss = readWeb('src/styles/projects.css');
   assert.doesNotMatch(projCss, /\.pv-p7-section-card\s+table\s+td\s*\{/);
   assert.match(projCss, /\.pv-ub-leads-table\s+td\[data-label\]::before/);
+
+  // VF-M35: .container.treasury-page centers cleanly and avoids ultrawide border-box collapse
+  const pagesCss = readWeb('src/styles/pages.css');
+  const treasuryBlock = pagesCss.match(/\.container\.treasury-page\s*\{([^}]*)\}/);
+  assert.ok(treasuryBlock, 'Expected .container.treasury-page block in pages.css');
+  assert.match(treasuryBlock[1], /margin-inline:\s*auto/);
+  assert.match(treasuryBlock[1], /max-width:\s*calc\(1180px\s*\+/);
+  assert.doesNotMatch(pagesCss, /(?:^|\n)\.treasury-page\s*\{\s*max-width:\s*1180px;\s*\}/);
 });
 
 /* ============================================================================
