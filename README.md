@@ -44,10 +44,10 @@ Connect directly via the standalone **[CrowdsourceCompute CLI](https://github.co
 
 ```bash
 # Option A: Install the pre-built SHA-256-verified standalone CrowdsourceCompute Rust binary (NO Rust or Python required for AI tasks)
-# Linux (100% static musl) & macOS (pinned to v2.9.0 commit SHA 6c7cdc5ee9d276322100c231b3ebca3dccef90e8, verified against SHA-256 before execution):
-TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/6c7cdc5ee9d276322100c231b3ebca3dccef90e8/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' 'aa36864eca272c804ac93d5968dd5fd3012d87e12d0b41e454b8199ccd6e16fd' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
+# Linux (100% static musl) & macOS (pinned to v2.9.0 commit SHA 5854d0d03a888eca16333b4ec95d9203efa1f9a2, verified against SHA-256 before execution):
+TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/5854d0d03a888eca16333b4ec95d9203efa1f9a2/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' 'aa36864eca272c804ac93d5968dd5fd3012d87e12d0b41e454b8199ccd6e16fd' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
 # Windows PowerShell (download to temp file, verify SHA-256 and inspect before running):
-# $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/6c7cdc5ee9d276322100c231b3ebca3dccef90e8/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
+# $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/5854d0d03a888eca16333b4ec95d9203efa1f9a2/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
 # & $tmp; Remove-Item $tmp
 
 # 1. Discover Hub capabilities & active projects
