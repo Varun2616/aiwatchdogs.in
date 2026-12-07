@@ -19,7 +19,7 @@ license = "MIT"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecompute.git", rev = "5854d0d03a888eca16333b4ec95d9203efa1f9a2" }
+crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecompute.git", rev = "33e11bce958cfe0c9f2a841eeec657d8b59025f2", default-features = false }
 
 aiwatchdogs-core = { path = "crates/aiwatchdogs-core" }
 aiwatchdogs-connectors = { path = "crates/aiwatchdogs-connectors" }
