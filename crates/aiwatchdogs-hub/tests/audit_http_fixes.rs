@@ -2746,6 +2746,7 @@ async fn w2_h11_h12_h13_h14_m12_ub1_quarantine_editorial_releases_and_archived()
                ('t-ub1-1516', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 1516', 'inst', 'completed', 'clean_bot', ?, ?, ?, ?), \
                ('t-ub1-2526', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 2526', 'inst', 'queued', NULL, ?, ?, ?, NULL), \
                ('t-ub1-quar', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 Quar', 'inst', 'quarantined', 'quar_only_bot', '{}', ?, ?, ?), \
+               ('t-ub1-edq', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 Editorial Quar', 'inst', 'completed', 'quar_only_bot', '{}', ?, ?, ?), \
                ('t-auto-1', 'm-auto', 'sebi-consultation-reports', 'S1', 'audit', 'Auto 1', 'inst', 'completed', 'clean_bot', '{}', ?, ?, ?), \
                ('t-arch-1', 'm-arch', 'archived-proj', 'P1', 'audit', 'Arch 1', 'inst', 'completed', 'clean_bot', '{}', ?, ?, ?), \
                ('t-rel-ok', 'm-auto', 'sebi-consultation-reports', 'S1', 'audit', 'Rel Ok', 'inst', 'queued', NULL, '{}', ?, ?, NULL)",
@@ -2772,6 +2773,9 @@ async fn w2_h11_h12_h13_h14_m12_ub1_quarantine_editorial_releases_and_archived()
                 DbValue::from(now_iso.as_str()),
                 DbValue::from(now_iso.as_str()),
                 DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
             ],
         )
         .await
@@ -2779,14 +2783,14 @@ async fn w2_h11_h12_h13_h14_m12_ub1_quarantine_editorial_releases_and_archived()
 
         // Findings:
         // - f-ub1-ok: normal verified finding
-        // - f-ub1-edq: quarantined=0, status='verified', editorial_status='quarantined' (VB2-AWD-H12)
+        // - f-ub1-edq: quarantined=0, status='verified', editorial_status='quarantined' on dedicated task t-ub1-edq (VB2-AWD-H12 + TASK_NOT_QUARANTINED_SQL)
         // - f-ub1-demo: is_demo_sample=1 (VB2-AWD-H12)
         // - f-arch-1: on archived mission + draft RTI (VB2-AWD-M12)
         tx.execute(
             "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, editorial_status, quarantined, is_demo_sample, monetary_exposure_inr, anomaly_metrics_json, submitted_by, created_at) \
              VALUES \
                ('f-ub1-ok', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/1.pdf', 'UB1 Clean Finding', 'Clean summary', 'MoF', 'verified', 'none', 0, 0, 50000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
-               ('f-ub1-edq', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/2.pdf', 'SECRET_EDITORIAL_QUARANTINED', 'Secret body', 'MoF', 'verified', 'quarantined', 0, 0, 99000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
+               ('f-ub1-edq', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-edq', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/2.pdf', 'SECRET_EDITORIAL_QUARANTINED', 'Secret body', 'MoF', 'verified', 'quarantined', 0, 0, 99000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
                ('f-ub1-demo', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/3.pdf', 'Demo Sample UB1', 'Demo body', 'MoF', 'verified', 'none', 0, 1, 88000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
                ('f-arch-1', 'm-arch', 'archived-proj', 't-arch-1', 'P1', 'budget', 'Union', '2023-24', 'high', 'P1', 'https://indiabudget.gov.in/4.pdf', 'ARCHIVED_MISSION_FINDING', 'Archived body', 'MoF', 'verified', 'none', 0, 0, 77000000.0, '{}', 'clean_bot', ?)",
             &[

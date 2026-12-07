@@ -2591,10 +2591,11 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
         ],
     )
     .await;
+    let has_heap_scan_t = eqp_swarm.split('|').any(|seg| seg.trim() == "SCAN t");
     assert!(
         (eqp_swarm.contains("COVERING INDEX idx_tasks_mission_stamp_v44")
             || eqp_swarm.contains("COVERING INDEX idx_tasks_status_updated_desc_v44"))
-            && !eqp_swarm.contains("SCAN t"),
+            && !has_heap_scan_t,
         "expected covering index scan on tasks for /api/swarm/live (no heap SCAN t), got: {eqp_swarm}"
     );
     let eqp_live_pv = explain_plan(
