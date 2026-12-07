@@ -172,16 +172,20 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     };
 
     load(true);
-    const pollId = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      load(false);
-    }, 45_000);
+    // Avoid 45s polling on heavyweight individual contributor profile pages (`/a/:handle`);
+    // keep live polling strictly on the leaderboard view.
+    const pollId = trimmedHandle
+      ? null
+      : window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          load(false);
+        }, 45_000);
 
     return () => {
       cancelled = true;
       reqSeqRef.current += 1;
       activeController?.abort();
-      window.clearInterval(pollId);
+      if (pollId !== null) window.clearInterval(pollId);
     };
   }, [handle, windowMode, refreshTick, retryTick, navigate]);
 

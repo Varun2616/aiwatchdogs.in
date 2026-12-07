@@ -16,6 +16,7 @@ import {
 } from '../utils';
 
 interface FindingsPageProps {
+  initialMissions?: MissionItem[];
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
 }
@@ -236,7 +237,11 @@ function PulseItem({
   );
 }
 
-export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps) {
+export function FindingsPage({
+  initialMissions,
+  onSelectFinding,
+  refreshTick,
+}: FindingsPageProps) {
   const { pathname, search: urlSearch, hash, navigate } = useRouter();
   const [status, setStatus] = useState(() => parseStatusParam(urlSearch));
   const [topic, setTopic] = useState(() => parseMissionParam(urlSearch));
@@ -384,6 +389,10 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   }, [defaultView, refreshTick]);
 
   useEffect(() => {
+    if (initialMissions && initialMissions.length > 0 && refreshTick === 0) {
+      setProjects(projectTrends(initialMissions));
+      return;
+    }
     let cancelled = false;
     api
       .getMissions()
@@ -397,7 +406,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
     return () => {
       cancelled = true;
     };
-  }, [refreshTick]);
+  }, [initialMissions, refreshTick]);
 
   // Debounce syncing typed search query into the shareable URL.
   useEffect(() => {

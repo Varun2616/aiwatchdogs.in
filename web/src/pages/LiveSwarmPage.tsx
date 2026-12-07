@@ -266,10 +266,12 @@ export function LiveSwarmPage({
     };
 
     load(true);
+    // App.tsx already refreshes `/api/swarm/live` every 45s on `/live`; poll `/api/live`
+    // (model breakdown & verification feed) every 90s to avoid redundant overlapping requests.
     const pollId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       load(false);
-    }, 45_000);
+    }, 90_000);
 
     return () => {
       cancelled = true;

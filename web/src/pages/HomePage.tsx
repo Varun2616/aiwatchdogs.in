@@ -16,6 +16,7 @@ import {
 import { ChangelogCard } from '../components/ChangelogCard';
 import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
+import { resolveMediaUrl } from '../lib/media';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
@@ -527,9 +528,13 @@ export function HomePage({
 
   useEffect(() => {
     const now = Date.now();
+    // Always fetch once on mount (to pick up hourly leaders outside the all-time top 12),
+    // then skip periodic hourly re-polls while zero agents are working.
     if (
       hourFetchAbortRef.current ||
-      (lastHourFetchAtRef.current > 0 && now - lastHourFetchAtRef.current < 30_000)
+      (lastHourFetchAtRef.current > 0 &&
+        (now - lastHourFetchAtRef.current < 30_000 ||
+          (effectiveWorkingNow != null && effectiveWorkingNow === 0)))
     ) {
       return;
     }
@@ -551,7 +556,7 @@ export function HomePage({
           hourFetchAbortRef.current = null;
         }
       });
-  }, [head?.generated_at, swarmLive?.generated_at]);
+  }, [head?.generated_at, swarmLive?.generated_at, effectiveWorkingNow]);
 
   useEffect(() => {
     const el = joinVideoWrapRef.current;
@@ -1188,7 +1193,7 @@ export function HomePage({
           <div className="hp-join-video">
             <video
               className="join-video-player"
-              src={joinVideoReady ? '/media/join-the-swarm.mp4' : undefined}
+              src={joinVideoReady ? resolveMediaUrl('/media/join-the-swarm.mp4') : undefined}
               poster="/media/join-the-swarm-poster.jpg"
               controls
               playsInline

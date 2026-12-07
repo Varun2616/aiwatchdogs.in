@@ -417,11 +417,18 @@ function AppShell() {
     }
   }, []);
 
-  // Initial head + live swarm telemetry load once on mount
+  // Initial head load once on mount; only fetch `/api/swarm/live` on live routes (`/` or `/live`),
+  // since non-live routes derive footer live counts directly from `head`.
   useEffect(() => {
     fetchHead();
-    fetchSwarmLive();
-  }, [fetchHead, fetchSwarmLive]);
+  }, [fetchHead]);
+
+  useEffect(() => {
+    if (!needsLiveUpdates) return;
+    if (lastSwarmAttemptAtRef.current == null) {
+      void fetchSwarmLive();
+    }
+  }, [needsLiveUpdates, fetchSwarmLive]);
 
   // Sync finding drawer with ?finding=... query parameter or direct /findings/:id URL,
   // and clear it when route/search changes without a finding param (e.g. browser Back).
@@ -587,7 +594,11 @@ function AppShell() {
     if (cleanPath === '/projects' || cleanPath === '/missions') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <MissionsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
+          <MissionsPage
+            initialMissions={head?.missions}
+            onSelectFinding={handleSelectFinding}
+            refreshTick={refreshTick}
+          />
         </Suspense>
       );
     }
@@ -609,7 +620,11 @@ function AppShell() {
     if (cleanPath === '/findings' || matchSingleSegment(cleanPath, '/findings/') !== null) {
       return (
         <Suspense fallback={<PageFallback />}>
-          <FindingsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
+          <FindingsPage
+            initialMissions={head?.missions}
+            onSelectFinding={handleSelectFinding}
+            refreshTick={refreshTick}
+          />
         </Suspense>
       );
     }
@@ -663,7 +678,7 @@ function AppShell() {
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <BriefPage onOpenJoin={() => setJoinOpen(true)} />
+          <BriefPage initialMissions={head?.missions} onOpenJoin={() => setJoinOpen(true)} />
         </Suspense>
       );
     }

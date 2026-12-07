@@ -81,6 +81,7 @@ style-src-attr 'unsafe-inline'; \
 img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com \
 https://github.com https://avatars.githubusercontent.com; \
 font-src 'self'; \
+media-src 'self' https://media.aiwatchdogs.in; \
 connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com \
 https://*.analytics.google.com https://www.googletagmanager.com; \
 object-src 'none'; \
@@ -1573,7 +1574,7 @@ async fn api_mission_detail(
         return Err(HubError::not_found(format!("Project '{slug}' not found.")));
     }
     let canon_slug = state.desk.resolve_slug(clean_slug);
-    let fl = q.findings_limit.map(|n| n.clamp(1, 500));
+    let fl = q.findings_limit.map(|n| n.clamp(1, 100));
     let fo = q.findings_offset.min(50_000);
     let tl = q.tasks_limit.map(|n| n.clamp(1, 1000));
     let to = q.tasks_offset.min(50_000);

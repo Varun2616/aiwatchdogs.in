@@ -171,11 +171,17 @@ export function parseListingSourceParam(search: string): ListingSourceFilter {
 
 interface MissionsPageProps {
   slug?: string;
+  initialMissions?: MissionItem[];
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
 }
 
-export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPageProps) {
+export function MissionsPage({
+  slug,
+  initialMissions,
+  onSelectFinding,
+  refreshTick,
+}: MissionsPageProps) {
   const { pathname, search, hash, navigate } = useRouter();
   const toast = useToast();
 
@@ -271,6 +277,13 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     } else {
       setDetail(null);
       setResolvedForSlug(null);
+      if (initialMissions && initialMissions.length > 0 && refreshTick === 0 && retryTick === 0) {
+        setMissions(initialMissions);
+        setLoading(false);
+        return () => {
+          cancelled = true;
+        };
+      }
       api
         .getMissions()
         .then((list) => {
@@ -289,7 +302,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     return () => {
       cancelled = true;
     };
-  }, [slug, refreshTick, retryTick, navigate]);
+  }, [slug, initialMissions, refreshTick, retryTick, navigate]);
 
   useEffect(() => {
     setTaskFilterRequest(null);

@@ -2754,9 +2754,9 @@ impl DeskService {
         tasks_offset: usize,
     ) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
-        let f_lim = findings_limit.unwrap_or(100).clamp(1, 500) as i64;
+        let f_lim = findings_limit.unwrap_or(50).clamp(1, 100) as i64;
         let f_off = findings_offset.min(50_000) as i64;
-        let t_lim = tasks_limit.unwrap_or(200).clamp(1, 1000) as i64;
+        let explicit_tasks_limit = tasks_limit.map(|n| n.clamp(1, 1000) as i64);
         let t_off = tasks_offset.min(50_000) as i64;
 
         let read = self.db.read().await;
@@ -2830,6 +2830,14 @@ impl DeskService {
             .await?
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
+        // For large projects (>200 tasks) where the SPA switches to server-paged `/tasks`,
+        // trim default inline task rows from 200 -> 25 (still seeding the initial picker fallback
+        // and preserving `tasks_truncated = true` & `tasks_total`).
+        let t_lim = match explicit_tasks_limit {
+            Some(lim) => lim,
+            None if t_total > 200 => 25,
+            None => 200,
+        };
         let t_rows = read
             .query_all(
                 &format!(
@@ -3618,7 +3626,6 @@ impl DeskService {
 
         Ok(json!({
             "findings": items,
-            "items": items,
             "total": total,
             "limit": eff_limit,
             "offset": eff_offset,
@@ -4055,7 +4062,6 @@ impl DeskService {
             "counts_by_cause": counts_by_cause,
             "projects": projects,
             "entries": entries,
-            "items": entries,
         }))
     }
 
@@ -4205,6 +4211,11 @@ impl DeskService {
                 "week" | "7d" => (sweek, cweek),
                 _ => (r.get_i64("compute_score"), r.get_i64("tasks_completed")),
             };
+            // On 1-hour leaderboard polls, omit contributors with zero hourly activity so quiet
+            // hours return a tiny payload (<1 KB) instead of serializing 500 inactive rows (~160 KB).
+            if matches!(window, "hour" | "1h") && wscore <= 0 && wchecks <= 0 {
+                continue;
+            }
             let (h_pts, h_chk) = hourly_map
                 .get(&h_key)
                 .cloned()
@@ -6739,5 +6750,79 @@ mod tests {
             .get_str("version_stamp")
         };
         assert_ne!(cached_stamp_1, cached_stamp_2);
+    }
+
+    #[tokio::test]
+    async fn pr3_payload_slimming_omits_duplicate_items_filters_quiet_hour_and_caps_large_missions()
+    {
+        let (db, desk) = make_desk().await;
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-quiet', 'quiet_agent', 'Quiet', 'custom', 'm', 'tok-q', 500, 10, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('mis-big', 'big-proj', 'Big Project', 'desc', 'budget', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            for i in 0..205 {
+                tx.execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                     VALUES (?, 'mis-big', 'big-proj', 'M1', 'anomaly_scan', ?, 'inst', 'queued', ?, ?)",
+                    &[
+                        DbValue::from(format!("tsk-big-{i:04}")),
+                        DbValue::from(format!("Task {i}")),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+
+        // 1. `/api/findings` and `/api/graveyard` omit duplicate `items` alias
+        let findings = desk
+            .list_findings(&FindingListParams {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("list_findings");
+        assert!(findings.get("findings").is_some());
+        assert!(findings.get("items").is_none());
+
+        let graveyard = desk
+            .list_graveyard(None, None, 10, 0)
+            .await
+            .expect("list_graveyard");
+        assert!(graveyard.get("entries").is_some());
+        assert!(graveyard.get("items").is_none());
+
+        // 2. `/api/contributors?window=hour` omits 0-activity contributors while keeping total
+        let hour = desk.list_contributors("hour").await.expect("hour");
+        assert_eq!(hour["total"], json!(1));
+        assert_eq!(hour["contributors"].as_array().unwrap().len(), 0);
+        let all = desk.list_contributors("all").await.expect("all");
+        assert_eq!(all["contributors"].as_array().unwrap().len(), 1);
+
+        // 3. Large mission (>200 tasks) trims default inline tasks to 25 while preserving tasks_total & tasks_truncated
+        let detail = desk
+            .get_mission_detail("big-proj", None, 0, None, 0)
+            .await
+            .expect("big mission detail");
+        assert_eq!(detail["tasks_total"], json!(205));
+        assert_eq!(detail["tasks_listed"], json!(25));
+        assert_eq!(detail["tasks_truncated"], json!(true));
+        assert_eq!(detail["tasks"].as_array().unwrap().len(), 25);
     }
 }

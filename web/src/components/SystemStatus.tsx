@@ -10,6 +10,8 @@ const LABEL: Record<Status, string> = {
 };
 
 const RECHECK_MS = 60_000;
+const HEALTHY_RECHECK_MS = 180_000;
+const VISIBILITY_MIN_GAP_MS = 60_000;
 const HEALTH_TIMEOUT_MS = 10_000;
 
 /**
@@ -25,6 +27,8 @@ export function SystemStatus() {
     let seq = 0;
     let appliedSeq = 0;
     let timer: number | null = null;
+    let lastCheckAt = 0;
+    let lastStatus: Status = 'checking';
     const activeControllers = new Set<AbortController>();
 
     const clearScheduled = () => {
@@ -34,18 +38,20 @@ export function SystemStatus() {
       }
     };
 
-    const scheduleNext = () => {
+    const scheduleNext = (nextStatus: Status) => {
       clearScheduled();
       if (cancelled || document.visibilityState === 'hidden') return;
+      const delay = nextStatus === 'ok' ? HEALTHY_RECHECK_MS : RECHECK_MS;
       timer = window.setTimeout(() => {
         timer = null;
         void check();
-      }, RECHECK_MS);
+      }, delay);
     };
 
     const check = async () => {
       if (cancelled || document.visibilityState === 'hidden') return;
       clearScheduled();
+      lastCheckAt = Date.now();
       const controller = new AbortController();
       activeControllers.add(controller);
       const reqId = ++seq;
@@ -54,27 +60,32 @@ export function SystemStatus() {
         timedOut = true;
         controller.abort();
       }, HEALTH_TIMEOUT_MS);
+      let outcome: Status = lastStatus;
       try {
         const res = await fetch('/health', {
           headers: { Accept: 'application/json' },
           signal: controller.signal,
         });
         const body = (await res.json()) as { status?: string };
+        outcome = res.ok && body.status === 'ok' ? 'ok' : 'degraded';
         if (!cancelled && reqId > appliedSeq) {
           appliedSeq = reqId;
-          setStatus(res.ok && body.status === 'ok' ? 'ok' : 'degraded');
+          lastStatus = outcome;
+          setStatus(outcome);
         }
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError' && !timedOut) return;
+        outcome = 'unreachable';
         if (!cancelled && reqId > appliedSeq) {
           appliedSeq = reqId;
-          setStatus('unreachable');
+          lastStatus = outcome;
+          setStatus(outcome);
         }
       } finally {
         window.clearTimeout(timeoutId);
         activeControllers.delete(controller);
         if (!cancelled && reqId === seq) {
-          scheduleNext();
+          scheduleNext(outcome);
         }
       }
     };
@@ -82,8 +93,10 @@ export function SystemStatus() {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         clearScheduled();
-      } else {
+      } else if (Date.now() - lastCheckAt >= VISIBILITY_MIN_GAP_MS) {
         void check();
+      } else {
+        scheduleNext(lastStatus);
       }
     };
 

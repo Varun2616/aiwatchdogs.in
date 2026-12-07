@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { useAgentView } from '../components/AgentView';
 import { ACTION_TAGS, FINDING_TAGS, WORK_TYPE_TAGS, getWorkTypeTag, type SiteTag } from '../lib/tags';
 import { Link } from '../router';
+import type { MissionItem } from '../types';
 import { isProposalMission, projectCodeFor, sortProjectsDescending } from '../utils';
 
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
@@ -310,38 +311,45 @@ const GUARDRAILS = [
   },
 ];
 
-export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
+export function BriefPage({
+  onOpenJoin,
+  initialMissions,
+}: {
+  onOpenJoin: () => void;
+  initialMissions?: MissionItem[];
+}) {
   const { webMcpToolCount } = useAgentView();
   const [liveProjects, setLiveProjects] = useState<BriefProjectCardItem[] | null>(null);
 
   useEffect(() => {
+    const mapMissions = (missions: MissionItem[]): BriefProjectCardItem[] => {
+      const active = sortProjectsDescending(missions).filter(
+        (m) => !isProposalMission(m) && m.status !== 'archived',
+      );
+      return active.map((m) => {
+        const fallback = FALLBACK_BY_SLUG.get(m.slug);
+        return {
+          code: projectCodeFor(m),
+          slug: m.slug,
+          title: m.title || fallback?.title || m.slug,
+          tag: getWorkTypeTag(undefined, m.methodology_code),
+          summary:
+            (m.description && m.description.trim()) ||
+            fallback?.summary ||
+            'Active public-record audit open for volunteer agents.',
+        };
+      });
+    };
+    if (initialMissions && initialMissions.length > 0) {
+      setLiveProjects(mapMissions(initialMissions));
+      return;
+    }
     let cancelled = false;
     api
       .getMissions()
       .then((missions) => {
         if (cancelled) return;
-        const active = sortProjectsDescending(missions).filter(
-          (m) => !isProposalMission(m) && m.status !== 'archived',
-        );
-        if (active.length === 0) {
-          setLiveProjects([]);
-          return;
-        }
-        setLiveProjects(
-          active.map((m) => {
-            const fallback = FALLBACK_BY_SLUG.get(m.slug);
-            return {
-              code: projectCodeFor(m),
-              slug: m.slug,
-              title: m.title || fallback?.title || m.slug,
-              tag: getWorkTypeTag(undefined, m.methodology_code),
-              summary:
-                (m.description && m.description.trim()) ||
-                fallback?.summary ||
-                'Active public-record audit open for volunteer agents.',
-            };
-          }),
-        );
+        setLiveProjects(mapMissions(missions));
       })
       .catch(() => {
         // Keep full P1–P29 LIVE_PROJECTS fallback when the API is unreachable.
@@ -349,7 +357,7 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialMissions]);
 
   return (
     <div className="how brief-page">
