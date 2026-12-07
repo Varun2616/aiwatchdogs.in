@@ -1596,13 +1596,15 @@ pub fn parse_rss_with_base(
                 };
                 let txt = e.decode().map(|c| c.into_owned()).unwrap_or_default();
                 match tag.as_str() {
-                    "title" if *is_unprefixed => title.push_str(&txt),
+                    // VB2-AWD-M15 / HR-13: Accept both unprefixed and `atom:`-prefixed title,
+                    // published, and updated elements while excluding foreign prefixes (media:/dc:).
+                    "title" if *is_atom_or_default => title.push_str(&txt),
                     "link" if *is_atom_or_default && !current_link_has_href => {
                         current_link_text.push_str(&txt);
                     }
                     "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
-                    "published" if *is_unprefixed => atom_published.push_str(&txt),
-                    "updated" if *is_unprefixed => atom_updated.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
@@ -1619,13 +1621,13 @@ pub fn parse_rss_with_base(
                     String::new()
                 };
                 match tag.as_str() {
-                    "title" if *is_unprefixed => title.push_str(&txt),
+                    "title" if *is_atom_or_default => title.push_str(&txt),
                     "link" if *is_atom_or_default && !current_link_has_href => {
                         current_link_text.push_str(&txt);
                     }
                     "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
-                    "published" if *is_unprefixed => atom_published.push_str(&txt),
-                    "updated" if *is_unprefixed => atom_updated.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
@@ -1637,7 +1639,7 @@ pub fn parse_rss_with_base(
                 let raw_cdata = String::from_utf8_lossy(&e).into_owned();
                 match tag.as_str() {
                     // CDATA in RSS titles frequently contains inline HTML tags/entities.
-                    "title" if *is_unprefixed => {
+                    "title" if *is_atom_or_default => {
                         let stripped = tag_re().replace_all(&raw_cdata, " ");
                         let numeric = decode_numeric_html_entities(&stripped);
                         let named = decode_named_html_entities_except_amp(&numeric);
@@ -1647,8 +1649,8 @@ pub fn parse_rss_with_base(
                         current_link_text.push_str(&raw_cdata);
                     }
                     "pubdate" if *is_unprefixed => rss_pub_date.push_str(&raw_cdata),
-                    "published" if *is_unprefixed => atom_published.push_str(&raw_cdata),
-                    "updated" if *is_unprefixed => atom_updated.push_str(&raw_cdata),
+                    "published" if *is_atom_or_default => atom_published.push_str(&raw_cdata),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&raw_cdata),
                     _ => {}
                 }
             }
@@ -4063,6 +4065,16 @@ async fn queue_release_tasks_inner(
             &[],
         )
         .await?;
+    // VB2-AWD-L06 / HR-16: Exclude feeds whose dedicated auto-project mission is archived BEFORE
+    // fair-share candidate selection so archived auto-projects never burn per-scan task budget slots.
+    let archived_slug_rows = tx
+        .query_all("SELECT slug FROM missions WHERE status = 'archived'", &[])
+        .await?;
+    let archived_mission_slugs: HashSet<String> = archived_slug_rows
+        .into_iter()
+        .map(|r| r.get_str("slug"))
+        .collect();
+
     let mut raw_candidates: Vec<QueueCandidate> = Vec::new();
     for r in new_rows {
         let fid = r.get_str("feed_id");
@@ -4070,8 +4082,12 @@ async fn queue_release_tasks_inner(
         if is_manual_only_release(&fid, &url, has_datagovin_key) {
             continue;
         }
-        let is_auto = find_feed(&fid).is_some_and(|f| f.auto_project.is_some());
-        if !is_auto && just_released_mission_id.is_none() {
+        let auto_slug = find_feed(&fid).and_then(|f| f.auto_project.as_ref().map(|p| p.slug));
+        if let Some(slug) = auto_slug {
+            if archived_mission_slugs.contains(slug) {
+                continue;
+            }
+        } else if just_released_mission_id.is_none() {
             continue;
         }
         raw_candidates.push(QueueCandidate {
@@ -4105,7 +4121,12 @@ async fn queue_release_tasks_inner(
         let seed_limit_per_feed = AUTO_PROJECT_BOOTSTRAP_SEED_PER_FEED.min(per_feed_cap);
         let unseeded_feeds: Vec<&'static str> = FEEDS
             .iter()
-            .filter(|f| f.auto_project.is_some() && !already_seeded_feeds.contains(f.id))
+            .filter(|f| {
+                f.auto_project
+                    .as_ref()
+                    .is_some_and(|p| !archived_mission_slugs.contains(p.slug))
+                    && !already_seeded_feeds.contains(f.id)
+            })
             .map(|f| f.id)
             .collect();
         let mut bootstrap_candidates: Vec<QueueCandidate> = Vec::new();
@@ -5302,29 +5323,43 @@ pub async fn list_releases(
     let eff_offset = offset.min(50_000) as i64;
     let read = db.read().await;
 
-    let mut clauses = vec!["r.status != ?".to_string()];
-    let mut params: Vec<DbValue> = vec![DbValue::from(NON_ENGLISH_STATUS)];
-    if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+    // VB2-AWD-M16 / HR-14: Use literal `r.status != 'non_english'` (matching NON_ENGLISH_STATUS)
+    // so SQLite & PostgreSQL query planners can use partial expression indexes defined with
+    // `WHERE status != 'non_english'` instead of full table scans + temp B-tree sorts.
+    let mut clauses = vec![format!("r.status != '{NON_ENGLISH_STATUS}'")];
+    let mut params: Vec<DbValue> = Vec::new();
+    // VB2-AWD-H04: Normalize category/feed case defensively in the DB layer as well.
+    let norm_cat = category
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_fid = feed_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref cat) = norm_cat {
         clauses.push("r.category = ?".to_string());
-        params.push(DbValue::from(cat));
+        params.push(DbValue::from(cat.as_str()));
     }
-    if let Some(fid) = feed_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref fid) = norm_fid {
         clauses.push("r.feed_id = ?".to_string());
-        params.push(DbValue::from(fid));
+        params.push(DbValue::from(fid.as_str()));
     }
     let where_sql = clauses.join(" AND ");
 
-    // VB-L33: Compute filtered total via `COUNT(*) OVER()` on the page query so the common
-    // path avoids a redundant full-table count query (falling back only when offset >= total).
+    // VB-L33 / VB2-AWD-H14 (HR-06): Compute filtered total via `COUNT(*) OVER()` on the page
+    // query, and filter joined tasks through `TASK_NOT_QUARANTINED_SQL` while suppressing
+    // `task_id`/`task_status` on quarantined or `manual_only` releases so public UI never displays
+    // quarantined task IDs or mislabels them as "Queued for audit".
     let mut page_params = params.clone();
     page_params.push(DbValue::Int(eff_limit));
     page_params.push(DbValue::Int(eff_offset));
     let query_sql = format!(
         "SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
-         r.first_seen_at, r.status, r.task_id, t.status AS task_status, \
+         r.first_seen_at, r.status, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN r.task_id ELSE NULL END AS task_id, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN t.status ELSE NULL END AS task_status, \
          COUNT(*) OVER() AS total_count \
          FROM release_items r \
-         LEFT JOIN tasks t ON t.id = r.task_id \
+         LEFT JOIN tasks t ON t.id = r.task_id AND {TASK_NOT_QUARANTINED_SQL} \
          WHERE {where_sql} \
          ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC \
          LIMIT ? OFFSET ?"
@@ -5362,8 +5397,11 @@ pub async fn list_releases(
 
     let cat_rows = read
         .query_all(
-            "SELECT category, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY category",
-            &[DbValue::from(NON_ENGLISH_STATUS)],
+            &format!(
+                "SELECT category, COUNT(*) AS c FROM release_items \
+                 WHERE status != '{NON_ENGLISH_STATUS}' GROUP BY category"
+            ),
+            &[],
         )
         .await?;
     let cat_counts: HashMap<String, i64> = cat_rows
@@ -5449,13 +5487,13 @@ pub async fn atom_entries(db: &Database, limit: usize) -> Result<Vec<FeedEntry>,
     let read = db.read().await;
     let rows = read
         .query_all(
-            "SELECT id, category, title, url, publisher, published_at, first_seen_at \
-             FROM release_items WHERE status != ? \
-             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC LIMIT ?",
-            &[
-                DbValue::from(NON_ENGLISH_STATUS),
-                DbValue::Int(limit.clamp(1, 200) as i64),
-            ],
+            &format!(
+                "SELECT id, category, title, url, publisher, published_at, first_seen_at \
+                 FROM release_items WHERE status != '{NON_ENGLISH_STATUS}' \
+                 ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id DESC \
+                 LIMIT ?"
+            ),
+            &[DbValue::Int(limit.clamp(1, 200) as i64)],
         )
         .await?;
     Ok(rows
@@ -7380,5 +7418,116 @@ mod tests {
         assert!(delivery["discord"]["next_attempt_at"].as_str().is_some());
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w2_l06_m15_archived_auto_project_budget_and_atom_prefixed_rss() {
+        // VB2-AWD-M15 (HR-13): `atom:`-prefixed Atom feeds must parse title/published/updated
+        // cleanly while continuing to ignore foreign prefixes (`media:`, `dc:`).
+        let feed = &FEEDS[0];
+        let atom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"
+           xmlns:media="http://search.yahoo.com/mrss/"
+           xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <atom:title>Feed Root Title</atom:title>
+  <atom:entry>
+    <atom:title>Prefixed Atom Annual Audit Report &amp; Data</atom:title>
+    <media:title>Foreign Media Title</media:title>
+    <dc:title>Foreign DC Title</dc:title>
+    <atom:link rel="alternate" href="/reports/2026/audit-prefixed.pdf"/>
+    <atom:published>2026-12-02T10:15:00Z</atom:published>
+  </atom:entry>
+  <atom:entry>
+    <atom:title>Prefixed Atom Updated Only</atom:title>
+    <atom:link href="https://pib.gov.in/PressReleasePage.aspx?PRID=999111"/>
+    <atom:updated>2026-12-03T08:00:00Z</atom:updated>
+  </atom:entry>
+</atom:feed>"#;
+        let parsed = parse_rss_with_base(atom_xml, "https://pib.gov.in/feed.xml", feed)
+            .expect("parse atom:-prefixed feed");
+        assert_eq!(parsed.len(), 2, "HR-13: both atom:entry items must parse");
+        assert_eq!(parsed[0].title, "Prefixed Atom Annual Audit Report & Data");
+        assert_eq!(
+            parsed[0].url,
+            "https://pib.gov.in/reports/2026/audit-prefixed.pdf"
+        );
+        assert_eq!(
+            parsed[0].published_at.as_deref(),
+            Some("2026-12-02T10:15:00Z")
+        );
+        assert_eq!(parsed[1].title, "Prefixed Atom Updated Only");
+        assert_eq!(
+            parsed[1].published_at.as_deref(),
+            Some("2026-12-03T08:00:00Z")
+        );
+
+        // VB2-AWD-L06 (HR-16): Archived auto-project feeds must be excluded BEFORE fair-share
+        // candidate budget selection so active feeds receive the full scan_cap budget.
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            // Archive `sebi-consultation-reports` auto-project mission.
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, created_at) \
+                 VALUES ('m-sebi-arch', 'sebi-consultation-reports', 'Archived SEBI', 'd', 'disclosure', 'S1', 'Union', 'SEBI', 'archived', 'auto', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            // Insert 3 newer `new` items for the archived feed + 3 items for an active auto-project feed.
+            for i in 1..=3 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sebi-consultation-reports', 'dataset', ?, ?, 'SEBI', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sebi-arch-{i}")),
+                        DbValue::from(format!("Archived SEBI Report {i}")),
+                        DbValue::from(format!("https://www.sebi.gov.in/reports/arch-{i}.pdf")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sansad-ls-questions', 'dataset', ?, ?, 'Lok Sabha', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sansad-act-{i}")),
+                        DbValue::from(format!("Active Sansad Question {i}")),
+                        DbValue::from(format!("https://sansad.in/ls/q/act-{i}.pdf")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        // With scan_cap = 3 and per_feed_cap = 3, ALL 3 slots must go to `sansad-ls-questions`,
+        // zero slots wasted on archived `sebi-consultation-reports`.
+        let queued = queue_release_tasks_inner(&db, 50, 3, 3, false)
+            .await
+            .expect("queue_release_tasks_inner");
+        assert_eq!(
+            queued["queued_count"],
+            json!(3),
+            "HR-16: active feed must receive full scan_cap=3 without budget lost to archived auto-project: {queued}"
+        );
+        let queued_feeds: Vec<&str> = queued["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["feed_id"].as_str())
+            .collect();
+        assert_eq!(
+            queued_feeds,
+            vec![
+                "sansad-ls-questions",
+                "sansad-ls-questions",
+                "sansad-ls-questions"
+            ]
+        );
     }
 }

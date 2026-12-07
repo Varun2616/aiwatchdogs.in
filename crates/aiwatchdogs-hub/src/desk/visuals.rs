@@ -391,6 +391,55 @@ fn format_p9_audit_window_label(
     }
 }
 
+fn canonical_p9_disruption_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cancelled_after_conduct" => Some("cancelled_after_conduct"),
+        "cancelled_before_conduct" => Some("cancelled_before_conduct"),
+        "postponed" => Some("postponed"),
+        "rescheduled" => Some("rescheduled"),
+        "delayed" => Some("delayed"),
+        "partial_reexam_or_glitch" => Some("partial_reexam_or_glitch"),
+        "flawless_conduct" => Some("flawless_conduct"),
+        _ => None,
+    }
+}
+
+fn canonical_p9_reason_category(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paper_integrity_compromise" => Some("paper_integrity_compromise"),
+        "technical_or_cbt_glitch" => Some("technical_or_cbt_glitch"),
+        "administrative_or_logistical" => Some("administrative_or_logistical"),
+        "election_or_calendar_clash" => Some("election_or_calendar_clash"),
+        "judicial_or_policy_review" => Some("judicial_or_policy_review"),
+        "weather_or_disaster" => Some("weather_or_disaster"),
+        "none_flawless" => Some("none_flawless"),
+        _ => None,
+    }
+}
+
+fn p9_disruption_severity_rank(dtype: &str) -> u8 {
+    match dtype {
+        "cancelled_after_conduct" => 7,
+        "cancelled_before_conduct" => 6,
+        "postponed" => 5,
+        "rescheduled" => 4,
+        "delayed" => 3,
+        "partial_reexam_or_glitch" => 2,
+        "flawless_conduct" => 0,
+        _ => 1,
+    }
+}
+
+fn canonical_p10_chain_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full_4_stage_chain" => Some("full_4_stage_chain"),
+        "partial_3_stage" => Some("partial_3_stage"),
+        "institutional_record" => Some("institutional_record"),
+        "compliant_control" => Some("compliant_control"),
+        _ => None,
+    }
+}
+
 fn derive_p10_chain_status(mech: &str, s1: bool, s2: bool, s3: bool, s4: bool) -> &'static str {
     if mech == "timely_release_or_compliant" {
         "compliant_control"
@@ -447,15 +496,22 @@ async fn load_visual_corpus(
         })
         .collect();
 
+    // VB2-AWD-C02: Exclude findings belonging to retired manifest tasks so removed tasks never
+    // leak into published_leads/verified/visual metrics even if legacy finding rows remain.
     let f_rows = read
         .query_all(
-            "SELECT id, task_id, entity_name, jurisdiction, title, summary, status, severity, \
-             fiscal_year, rule_triggered, source_url, monetary_exposure_inr, anomaly_metrics_json \
-             FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-             AND status != 'quarantined' \
-             AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
-             AND COALESCE(is_demo_sample, 0) = 0 \
-             ORDER BY COALESCE(monetary_exposure_inr, 0) DESC, created_at ASC",
+            "SELECT f.id, f.task_id, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
+             f.severity, f.fiscal_year, f.rule_triggered, f.source_url, f.monetary_exposure_inr, \
+             f.anomaly_metrics_json \
+             FROM findings f \
+             WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 \
+             AND f.status != 'quarantined' \
+             AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+             AND COALESCE(f.is_demo_sample, 0) = 0 \
+             AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
+                 SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+             )) \
+             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC",
             &[DbValue::from(mid)],
         )
         .await?;
@@ -2036,12 +2092,16 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "sovereign_lies"))
             .unwrap_or(&Value::Null);
+        // VB2-AWD-L05 / HR-15: Share P8 task-loop canonical default bucket keys.
         let jlevel = jopt_str(&f.metrics, "jurisdiction_level")
-            .unwrap_or_else(|| jstr(t_spec, "jurisdiction_level"));
+            .or_else(|| jopt_str(t_spec, "jurisdiction_level"))
+            .unwrap_or_else(|| "union".to_string());
         let mech = jopt_str(&f.metrics, "walkback_mechanism")
-            .unwrap_or_else(|| jstr(t_spec, "walkback_mechanism"));
+            .or_else(|| jopt_str(t_spec, "walkback_mechanism"))
+            .unwrap_or_else(|| "midstream_benefit_cut".to_string());
         let cat = jopt_str(&f.metrics, "scheme_category")
-            .unwrap_or_else(|| jstr(t_spec, "scheme_category"));
+            .or_else(|| jopt_str(t_spec, "scheme_category"))
+            .unwrap_or_else(|| "welfare_health_public_services".to_string());
         let jur = jopt_str(&f.metrics, "jurisdiction")
             .or_else(|| jopt_str(t_spec, "jurisdiction"))
             .unwrap_or_else(|| f.jurisdiction.clone());
@@ -2135,7 +2195,8 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                 "revised_metric": jopt_str(&f.metrics, "revised_metric").or_else(|| jopt_str(t_spec, "revised_metric")),
                 "metric_unit": jopt_str(&f.metrics, "metric_unit").or_else(|| jopt_str(t_spec, "metric_unit")),
                 "affected_group": jopt_str(&f.metrics, "affected_group").or_else(|| jopt_str(t_spec, "affected_group")),
-                "is_sgb_anchor": jbool(&f.metrics, "is_sgb_anchor"),
+                // VB2-AWD-M13 / HR-11: Enforce `is_trusted_anchor_case` on P8 `top_leads`.
+                "is_sgb_anchor": is_trusted_anchor_case(t_spec, f, "is_sgb_anchor"),
                 "monetary_exposure_inr": f.exposure_inr,
                 "flagged_inr_cr": round2(f.exposure_inr / 1e7),
                 "source_url": src_url,
@@ -2527,6 +2588,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     let mut auth_name_to_key: HashMap<String, String> = HashMap::new();
     let mut completed_tasks = 0i64;
     let mut headline = P9Agg::default();
+    let mut cohort_primary_dtype: HashMap<String, (u8, String)> = HashMap::new();
     let mut by_disruption: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_level: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_auth_type: BTreeMap<String, P9Agg> = BTreeMap::new();
@@ -2580,27 +2642,34 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             .unwrap_or_else(|| "central_testing_agency".to_string());
         let ecat =
             jopt_str(spec, "exam_category").unwrap_or_else(|| "board_and_other_public".to_string());
-        // WV-17: Reconcile live finding/cleared verdicts into headline & breakdowns.
+        // WV-17 / VB2-AWD-M14 (HR-12): Reconcile live verdicts into headline & breakdowns ONLY
+        // when the finding is verified (or cleared) AND uses a canonical bucket key, so unverified
+        // `peer_review`/`raw_lead` findings cannot distort headline disruption metrics or inject
+        // arbitrary breakdown buckets.
         let active_f = c
             .by_task_id
             .get(&t.id)
             .and_then(|&idx| c.active_findings.get(idx));
+        let verified_active_f = active_f.filter(|f| is_verified_finding_status(&f.status));
         let cleared_f = c
             .cleared_by_task_id
             .get(&t.id)
             .and_then(|&idx| c.cleared_findings.get(idx));
-        let dtype = active_f
+        let dtype = verified_active_f
             .and_then(|f| jopt_str(&f.metrics, "disruption_type"))
+            .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
             .or_else(|| {
                 cleared_f.map(|cf| {
                     jopt_str(&cf.metrics, "disruption_type")
+                        .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
                         .unwrap_or_else(|| "flawless_conduct".to_string())
                 })
             })
             .or_else(|| jopt_str(spec, "disruption_type"))
             .unwrap_or_else(|| "delayed".to_string());
-        let rcat = active_f
+        let rcat = verified_active_f
             .and_then(|f| jopt_str(&f.metrics, "disruption_reason_category"))
+            .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
             .or_else(|| jopt_str(spec, "disruption_reason_category"))
             .unwrap_or_else(|| "administrative_or_logistical".to_string());
         // HD-16: Do not fabricate exam_year = 2024 when absent; omit missing year from by_year.
@@ -2609,19 +2678,39 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 .or_else(|| jopt_str(spec, "actual_or_event_date"))
                 .and_then(|d| d.get(0..4).and_then(|s| s.parse::<i64>().ok()))
         });
-        let cand = active_f
-            .filter(|f| is_verified_finding_status(&f.status))
-            .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
-            .filter(|&n| (1..=MAX_EXAM_CANDIDATES).contains(&n))
-            .or_else(|| jopt_i64(spec, "affected_candidates_count").filter(|&n| n >= 0))
-            .or_else(|| {
-                active_f
-                    .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
-                    .filter(|&n| n >= 0)
-            })
-            .unwrap_or(0)
-            .clamp(0, MAX_EXAM_CANDIDATES);
+        // VB2-AWD-C02 & VB2-AWD-M14 (HR-12): Honor explicit manifest `affected_candidates_count: null`
+        // (never letting stale pre-correction finding metrics override a cleared manifest figure),
+        // prefer curated manifest counts, and only fall back to verified finding metrics when the
+        // manifest omits the key entirely (never accepting unverified `peer_review`/`raw_lead` counts).
+        let spec_explicitly_clears_cand = spec
+            .as_object()
+            .and_then(|m| m.get("affected_candidates_count"))
+            .is_some_and(Value::is_null);
+        let cand = if spec_explicitly_clears_cand {
+            0
+        } else {
+            jopt_i64(spec, "affected_candidates_count")
+                .filter(|&n| n >= 0)
+                .or_else(|| {
+                    verified_active_f
+                        .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
+                        .filter(|&n| (1..=MAX_EXAM_CANDIDATES).contains(&n))
+                })
+                .unwrap_or(0)
+        }
+        .clamp(0, MAX_EXAM_CANDIDATES);
         let cohort_key = p9_cohort_dedup_key(spec, &t.id, eyear);
+        if cand > 0 {
+            let rank = p9_disruption_severity_rank(&dtype);
+            cohort_primary_dtype
+                .entry(cohort_key.clone())
+                .and_modify(|cur| {
+                    if rank > cur.0 || (rank == cur.0 && dtype < cur.1) {
+                        *cur = (rank, dtype.clone());
+                    }
+                })
+                .or_insert_with(|| (rank, dtype.clone()));
+        }
         if t.status == "completed" {
             completed_tasks += 1;
         }
@@ -2770,16 +2859,34 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "auditing_government_exams"))
             .unwrap_or(&Value::Null);
-        let dtype = jopt_str(&f.metrics, "disruption_type")
-            .unwrap_or_else(|| jstr(t_spec, "disruption_type"));
+        // VB2-AWD-L05 / HR-15 & HR-12: Share task-loop canonical defaults and avoid letting
+        // unverified finding metrics override curated disruption/reason classifications.
+        let is_verified_f = is_verified_finding_status(&f.status);
+        let dtype = is_verified_f
+            .then(|| {
+                jopt_str(&f.metrics, "disruption_type")
+                    .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
+            })
+            .flatten()
+            .or_else(|| jopt_str(t_spec, "disruption_type"))
+            .unwrap_or_else(|| "delayed".to_string());
         let jlevel = jopt_str(&f.metrics, "jurisdiction_level")
-            .unwrap_or_else(|| jstr(t_spec, "jurisdiction_level"));
+            .or_else(|| jopt_str(t_spec, "jurisdiction_level"))
+            .unwrap_or_else(|| "union".to_string());
         let atype = jopt_str(&f.metrics, "authority_type")
-            .unwrap_or_else(|| jstr(t_spec, "authority_type"));
-        let ecat =
-            jopt_str(&f.metrics, "exam_category").unwrap_or_else(|| jstr(t_spec, "exam_category"));
-        let rcat = jopt_str(&f.metrics, "disruption_reason_category")
-            .unwrap_or_else(|| jstr(t_spec, "disruption_reason_category"));
+            .or_else(|| jopt_str(t_spec, "authority_type"))
+            .unwrap_or_else(|| "central_testing_agency".to_string());
+        let ecat = jopt_str(&f.metrics, "exam_category")
+            .or_else(|| jopt_str(t_spec, "exam_category"))
+            .unwrap_or_else(|| "board_and_other_public".to_string());
+        let rcat = is_verified_f
+            .then(|| {
+                jopt_str(&f.metrics, "disruption_reason_category")
+                    .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
+            })
+            .flatten()
+            .or_else(|| jopt_str(t_spec, "disruption_reason_category"))
+            .unwrap_or_else(|| "administrative_or_logistical".to_string());
         let eyear = jopt_i64(&f.metrics, "exam_year")
             .or_else(|| jopt_i64(t_spec, "exam_year"))
             .or_else(|| {
@@ -2830,11 +2937,23 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             .or_else(|| jopt_i64(t_spec, "delay_days"))
             .or_else(|| jopt_i64(&f.metrics, "delay_days"))
             .map(|d| d.clamp(0, 36_500));
-        let lead_affected = jopt_i64(&f.metrics, "affected_candidates_count")
-            .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
-            .or_else(|| jopt_i64(t_spec, "affected_candidates_count"))
-            .or_else(|| jopt_i64(&f.metrics, "affected_candidates_count"))
-            .map(|n| n.clamp(0, MAX_EXAM_CANDIDATES));
+        let lead_spec_explicitly_null = t_spec
+            .as_object()
+            .and_then(|m| m.get("affected_candidates_count"))
+            .is_some_and(Value::is_null);
+        let lead_affected = if lead_spec_explicitly_null {
+            None
+        } else {
+            jopt_i64(t_spec, "affected_candidates_count")
+                .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
+                .or_else(|| {
+                    is_verified_f
+                        .then(|| jopt_i64(&f.metrics, "affected_candidates_count"))
+                        .flatten()
+                        .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
+                })
+                .map(|n| n.clamp(0, MAX_EXAM_CANDIDATES))
+        };
 
         leads.push(json!({
             "finding_id": f.id,
@@ -2859,7 +2978,12 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             "disruption_reason_category": rcat,
             "signal_category": jstr(&f.metrics, "signal_category"),
             "rule_triggered": f.rule_triggered,
-            "students_took_exam_before_cancellation": jbool(&f.metrics, "students_took_exam_before_cancellation"),
+            // VB2-AWD-L05 / HR-15: Fall back to `t_spec` when finding metrics omit boolean flag.
+            "students_took_exam_before_cancellation": f
+                .metrics
+                .get("students_took_exam_before_cancellation")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| jbool(t_spec, "students_took_exam_before_cancellation")),
             "schedule_summary": jopt_str(&f.metrics, "schedule_summary").or_else(|| jopt_str(t_spec, "schedule_summary")),
             "schedule_document_ref": jopt_str(&f.metrics, "schedule_document_ref").or_else(|| jopt_str(t_spec, "schedule_document_ref")),
             "outcome_summary": jopt_str(&f.metrics, "outcome_summary").or_else(|| jopt_str(t_spec, "outcome_summary")),
@@ -2953,9 +3077,22 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         "partial_reexam_or_glitch": headline.partial_glitch,
         "documented_affected_candidates_total": headline.affected_candidates_total(),
     });
+    // VF-W2-M10 alignment: Attribute each deduplicated cohort's candidates once to its highest-
+    // severity disruption type so `sum(by_disruption_type[*].documented_affected_candidates)`
+    // equals `headline_counts.documented_affected_candidates_total` identically to `coverage.json`.
+    let mut primary_disruption_cands: HashMap<String, i64> = HashMap::new();
+    for (cohort_key, &max_cand) in &headline.cohort_candidates {
+        if let Some((_, primary_dt)) = cohort_primary_dtype.get(cohort_key) {
+            let entry = primary_disruption_cands
+                .entry(primary_dt.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(max_cand);
+        }
+    }
     let disruption_out: serde_json::Map<String, Value> = by_disruption
         .into_iter()
         .map(|(k, b)| {
+            let attributed_cands = primary_disruption_cands.get(&k).copied().unwrap_or(0);
             (
                 k.clone(),
                 json!({
@@ -2965,7 +3102,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                     "leads": b.leads,
                     "cleared": b.cleared,
                     "pct": pct_of(b.tasks, headline.tasks),
-                    "documented_affected_candidates": b.affected_candidates_total(),
+                    "documented_affected_candidates": attributed_cands,
                 }),
             )
         })
@@ -3124,6 +3261,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         "documents_url": c.documents_url,
         "coverage_url": c.coverage_url,
         "headline_counts": headline_counts,
+        "disruption_candidate_attribution": "primary_highest_severity_cohort",
         "by_disruption_type": disruption_out,
         "by_jurisdiction_level": level_out,
         "by_authority_type": auth_types_out,
@@ -3247,9 +3385,12 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             .by_task_id
             .get(&t.id)
             .and_then(|&idx| c.active_findings.get(idx));
-        // WV-15: Seed by_chain_status from task stage structure & compliant_control, reconciled with live findings.
-        let task_chain = active_f
+        // WV-15 / VB2-AWD-M14 (HR-12): Seed by_chain_status from task stage structure &
+        // compliant_control; only allow verified findings with canonical chain_status keys to override.
+        let verified_active_f = active_f.filter(|f| is_verified_finding_status(&f.status));
+        let task_chain = verified_active_f
             .and_then(|f| jopt_str(&f.metrics, "chain_status"))
+            .and_then(|s| canonical_p10_chain_status(&s).map(ToString::to_string))
             .unwrap_or_else(|| {
                 if is_cleared_task {
                     "compliant_control".to_string()
@@ -3318,7 +3459,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "year": yr_num,
                 "document_ref": doc_ref,
                 "overrun_mechanism": mech,
-                "stages_verified_count": active_f
+                "stages_verified_count": verified_active_f
                     .and_then(|f| jopt_i64(&f.metrics, "stages_verified_count"))
                     .unwrap_or(stages_cnt),
                 "chain_status": task_chain,
@@ -3400,8 +3541,11 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "innocent_but_locked_up"))
             .unwrap_or(&Value::Null);
+        // VB2-AWD-L05 / HR-15 & HR-12: Share P10 task-loop canonical default bucket keys and
+        // restrict orphan `by_chain` updates to verified findings with canonical chain_status.
         let pcat = jopt_str(&f.metrics, "portal_category")
-            .unwrap_or_else(|| jstr(t_spec, "portal_category"));
+            .or_else(|| jopt_str(t_spec, "portal_category"))
+            .unwrap_or_else(|| "court_portal".to_string());
         let yr_val = f
             .metrics
             .get("year")
@@ -3416,11 +3560,19 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                     .or_else(|| v.as_str().map(String::from))
             })
             .unwrap_or_else(|| f.fiscal_year.clone());
-        let ctier =
-            jopt_str(&f.metrics, "court_tier").unwrap_or_else(|| jstr(t_spec, "court_tier"));
+        let ctier = jopt_str(&f.metrics, "court_tier")
+            .or_else(|| jopt_str(t_spec, "court_tier"))
+            .unwrap_or_else(|| "high_court".to_string());
         let mech = jopt_str(&f.metrics, "overrun_mechanism")
-            .unwrap_or_else(|| jstr(t_spec, "overrun_mechanism"));
-        let cstat = jopt_str(&f.metrics, "chain_status").unwrap_or_default();
+            .or_else(|| jopt_str(t_spec, "overrun_mechanism"))
+            .unwrap_or_else(|| "post_acquittal_contempt_overrun".to_string());
+        let cstat = is_verified_finding_status(&f.status)
+            .then(|| {
+                jopt_str(&f.metrics, "chain_status")
+                    .and_then(|s| canonical_p10_chain_status(&s).map(ToString::to_string))
+            })
+            .flatten()
+            .unwrap_or_default();
         if !cstat.is_empty() && !c.task_by_id.contains_key(&f.task_id) {
             *by_chain.entry(cstat.clone()).or_insert(0) += 1;
         }

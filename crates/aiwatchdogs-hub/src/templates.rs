@@ -93,7 +93,7 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "16534dc2fcbafaec541e7d261a5a98316d6b2a61";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f9e32ee90471c875fd59fcc11e586c7ac4edf914";
 pub const CSC_INSTALL_COMMIT: &str = "33e11bce958cfe0c9f2a841eeec657d8b59025f2";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/33e11bce958cfe0c9f2a841eeec657d8b59025f2/scripts/install.sh";
@@ -534,6 +534,11 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     };
     let pinned_rev = resolve_pinned_git_rev();
     let min_cli_ver = crate::HUB_VERSION;
+    let mcp_line = if crate::agent_access::is_mcp_http_enabled() {
+        format!("  |  MCP: {hub}/mcp")
+    } else {
+        String::new()
+    };
 
     format!(
         r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
@@ -728,7 +733,7 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 ================================================================================
 - Discovery: {hub}/.well-known/crowdsourcecompute.json  |  Desk v1: {hub}/v1/head
 - Dashboard: {hub}/  |  Projects: {hub}/projects  |  Findings: {hub}/findings
-- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt  |  MCP: {hub}/mcp
+- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt{mcp_line}
 "#
     )
 }
@@ -834,6 +839,13 @@ pub fn render_sitemap_xml(
 /// Render `/llms.txt` index for AI agents and crawlers.
 pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
     let origin = normalize_base_url(base_url);
+    let mcp_bullet = if crate::agent_access::is_mcp_http_enabled() {
+        format!(
+            "- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)\n"
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
         r#"# AI Watchdogs · India
 
@@ -851,8 +863,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 3-of-3 quorum, and RTI Act 2005 handoff
 - [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm
 - [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card
-- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)
-- [Atom Feed]({origin}/feed.atom): Public state changes feed
+{mcp_bullet}- [Atom Feed]({origin}/feed.atom): Public state changes feed
 
 ## Active Audit Projects
 "#

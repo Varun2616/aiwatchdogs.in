@@ -4,7 +4,8 @@
 
 use crate::agent_access::{
     build_link_header, estimate_markdown_tokens, handle_mcp_post, is_mcp_http_enabled,
-    markdown_response, prefers_markdown, render_back_md, render_brief_md, render_changelog_md,
+    markdown_response, markdown_response_with_cdn_policy, prefers_markdown,
+    query_requests_markdown, render_back_md, render_brief_md, render_changelog_md,
     render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
     render_how_it_works_md, render_index_md, render_leaderboard_md, render_live_md,
     render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
@@ -1110,14 +1111,26 @@ async fn api_releases(
 ) -> Result<Response, HubError> {
     let lim = q.limit.clamp(1, 200);
     let off = q.offset.min(50_000);
+    // VB2-AWD-H04: Canonicalize case before both DB queries and ReadCache key construction so
+    // mixed-case tokens (e.g. `?category=REGULATORY`) can never poison lowercase cache entries.
+    let norm_category = q
+        .category
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_feed = q
+        .feed
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let cacheable = off <= 2000
-        && is_cacheable_query_token(q.category.as_deref(), 48)
-        && is_cacheable_query_token(q.feed.as_deref(), 64);
+        && is_cacheable_query_token(norm_category.as_deref(), 48)
+        && is_cacheable_query_token(norm_feed.as_deref(), 64);
     let compute = || async {
         let mut data = releases::list_releases(
             &state.db,
-            q.category.as_deref(),
-            q.feed.as_deref(),
+            norm_category.as_deref(),
+            norm_feed.as_deref(),
             lim,
             off,
         )
@@ -1131,14 +1144,8 @@ async fn api_releases(
     let data = if cacheable {
         let key = format!(
             "{}:{}:{lim}:{off}",
-            q.category
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default(),
-            q.feed
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default()
+            norm_category.as_deref().unwrap_or(""),
+            norm_feed.as_deref().unwrap_or("")
         );
         state
             .read_cache
@@ -1798,7 +1805,7 @@ async fn api_mission_tasks(
             q.limit.clamp(1, MAX_TASK_PAGE),
         )
         .await?;
-    let cc = if q.status == "open" {
+    let cc = if q.status.trim().eq_ignore_ascii_case("open") {
         "no-store"
     } else {
         DETAIL_READ_CACHE
@@ -1906,24 +1913,38 @@ async fn api_project_leaderboard(
     Query(q): Query<ProjectLeaderboardQuery>,
 ) -> Result<Response, HubError> {
     let lim = q.limit.clamp(1, 100);
-    let val = if is_cacheable_query_token(Some(&slug), 96)
-        && is_cacheable_query_token(Some(&q.window), 16)
-    {
-        let key = format!(
-            "{}:{}:{lim}",
-            state.desk.resolve_slug(&slug),
-            q.window.trim().to_ascii_lowercase()
-        );
+    // VB2-AWD-H04: Canonicalize and allowlist `window` before DB queries and ReadCache key so
+    // `?window=TODAY` cannot poison lowercase `today` cache entries with all-time scores.
+    let norm_win = q.window.trim().to_ascii_lowercase();
+    let eff_win = match norm_win.as_str() {
+        "10m" => "10m",
+        "hour" | "1h" => "hour",
+        "today" => "today",
+        "24h" => "24h",
+        "week" | "7d" => "week",
+        "all" | "" => "all",
+        _ => {
+            return Err(HubError::unprocessable(format!(
+                "window '{}' invalid; use one of: 10m, hour, today, 24h, week, all",
+                q.window
+            )));
+        }
+    };
+    let canon_slug = state.desk.resolve_slug(&slug);
+    let val = if is_cacheable_query_token(Some(&slug), 96) {
+        let key = format!("{canon_slug}:{eff_win}:{lim}");
         state
             .read_cache
             .get_or_compute("/api/missions/:slug/leaderboard", &key, || {
-                state.desk.get_project_leaderboard(&slug, &q.window, lim)
+                state
+                    .desk
+                    .get_project_leaderboard(&canon_slug, eff_win, lim)
             })
             .await?
     } else {
         state
             .desk
-            .get_project_leaderboard(&slug, &q.window, lim)
+            .get_project_leaderboard(&canon_slug, eff_win, lim)
             .await?
     };
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
@@ -1964,22 +1985,41 @@ async fn api_findings(
             ));
         }
     }
-    let voted = q.sort.as_deref() == Some("top") || q.min_score.is_some();
+    // VB2-AWD-H04: Normalize all filter/sort/mix tokens before invoking DB queries AND before
+    // ReadCache key construction so mixed-case params (`?pillar=BUDGET`, `?sort=TOP`, `?mix=PROJECTS`)
+    // never cache empty or unsorted payloads under canonical lowercase cache keys.
+    let norm_lower_opt = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    let norm_status = norm_lower_opt(&q.status);
+    let norm_pillar = norm_lower_opt(&q.pillar);
+    let norm_methodology = q
+        .methodology
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let norm_mission = norm_lower_opt(&q.mission).map(|m| state.desk.resolve_slug(&m));
+    let norm_mix = norm_lower_opt(&q.mix);
+    let norm_sort = norm_lower_opt(&q.sort);
+
+    let voted = norm_sort.as_deref() == Some("top") || q.min_score.is_some();
     let cc = if voted {
         PUBLIC_READ_CACHE
     } else {
         DETAIL_READ_CACHE
     };
     let params = FindingListParams {
-        status: q.status.clone(),
-        pillar: q.pillar.clone(),
-        methodology: q.methodology.clone(),
-        mission: q.mission.clone(),
+        status: norm_status,
+        pillar: norm_pillar,
+        methodology: norm_methodology,
+        mission: norm_mission,
         search: q.search.clone(),
         limit: q.limit.clamp(1, 100),
         offset: q.offset.min(50_000),
-        mix: q.mix.clone(),
-        sort: q.sort.clone(),
+        mix: norm_mix,
+        sort: norm_sort,
         min_score: q.min_score.map(|v| v.clamp(-1_000_000, 1_000_000)),
         day: q.date.clone(),
     };
@@ -2008,21 +2048,20 @@ async fn api_findings(
     let val = if !cacheable_query {
         state.desk.list_findings(&params).await?
     } else {
-        let norm_tok = |opt: &Option<String>| -> String {
-            opt.as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default()
-        };
         let key = format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}",
-            norm_tok(&params.status),
-            norm_tok(&params.pillar),
-            norm_tok(&params.methodology),
-            norm_tok(&params.mission),
+            params.status.as_deref().unwrap_or(""),
+            params.pillar.as_deref().unwrap_or(""),
+            params
+                .methodology
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default(),
+            params.mission.as_deref().unwrap_or(""),
             params.limit,
             params.offset,
-            norm_tok(&params.mix),
-            norm_tok(&params.sort),
+            params.mix.as_deref().unwrap_or(""),
+            params.sort.as_deref().unwrap_or(""),
             params.min_score,
             params.day
         );
@@ -2052,24 +2091,20 @@ async fn api_findings_calendar(
             "month must be a valid calendar month matching YYYY-MM (01..=12).",
         ));
     }
-    let clean_mission = q
+    let clean_mission_owned = q
         .mission
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|m| state.desk.resolve_slug(&m));
+    let clean_mission = clean_mission_owned.as_deref();
     let cacheable_mission = clean_mission.is_none_or(|m| {
         m.len() <= 96
             && m.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     });
     let val = if cacheable_mission {
-        let key = format!(
-            "{}:{}",
-            q.month,
-            clean_mission
-                .map(|m| m.to_ascii_lowercase())
-                .unwrap_or_default()
-        );
+        let key = format!("{}:{}", q.month, clean_mission.unwrap_or_default());
         state
             .read_cache
             .get_or_compute("/api/findings/calendar", &key, || {
@@ -2267,8 +2302,9 @@ async fn api_contributors(
     State(state): State<HubState>,
     Query(q): Query<ContributorsQuery>,
 ) -> Result<Response, HubError> {
-    let win = match q.window.as_str() {
-        "all" | "week" | "today" | "hour" => q.window.as_str(),
+    let win_norm = q.window.trim().to_ascii_lowercase();
+    let win = match win_norm.as_str() {
+        "all" | "week" | "today" | "hour" => win_norm.as_str(),
         _ => {
             return Err(HubError::unprocessable(
                 "window must be all, week, today, or hour.",
@@ -3729,13 +3765,15 @@ async fn mcp_get(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     if !is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    if prefers_markdown(header_str(&headers, "accept")) {
-        return markdown_response(render_mcp_markdown(&base), "/mcp");
+    let explicit_md = query_requests_markdown(uri.query());
+    if explicit_md || prefers_markdown(header_str(&headers, "accept")) {
+        return markdown_response_with_cdn_policy(render_mcp_markdown(&base), "/mcp", explicit_md);
     }
     let mut h = HeaderMap::new();
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
@@ -4687,9 +4725,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         }
     }
 
-    // Content negotiation: `Accept: text/markdown`
+    // Content negotiation: explicit `?_fmt=md` query parameter (distinct CDN cache key) or
+    // `Accept: text/markdown` / `text/x-markdown` header (shared CDN caching disabled on
+    // header-only negotiation to prevent Cloudflare HTML/Markdown cache poisoning — VB2-AWD-C03).
     let md_alt = resolve_spa_markdown_path(norm_path);
-    if md_alt.is_some() && prefers_markdown(header_str(&headers, "accept")) {
+    let explicit_md_query = query_requests_markdown(req.uri().query());
+    if md_alt.is_some() && (explicit_md_query || prefers_markdown(header_str(&headers, "accept"))) {
         match render_markdown_for_path_cached(
             &state.desk,
             &state.read_cache,
@@ -4699,7 +4740,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         .await
         {
             Ok(Some((md_text, canon_md))) => {
-                return markdown_response(md_text, &canon_md);
+                return markdown_response_with_cdn_policy(md_text, &canon_md, explicit_md_query);
             }
             Ok(None) => {}
             Err(e) => return e.into_response(),

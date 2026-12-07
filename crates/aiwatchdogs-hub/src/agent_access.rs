@@ -101,6 +101,26 @@ pub fn prefers_markdown(accept_header: Option<&str>) -> bool {
     (mq - hq).abs() < f64::EPSILON && mi < hi
 }
 
+/// Return `true` when the raw URL query string explicitly requests Markdown via `?_fmt=md`
+/// (or `?_fmt=markdown`), enabling separate CDN cache keys for Markdown content negotiation
+/// alongside `Accept: text/markdown` / `text/x-markdown` (`VB2-AWD-C03`).
+pub fn query_requests_markdown(raw_query: Option<&str>) -> bool {
+    let Some(q) = raw_query else {
+        return false;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("_fmt") {
+                let val = v.trim();
+                if val.eq_ignore_ascii_case("md") || val.eq_ignore_ascii_case("markdown") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn build_link_header(md_path: Option<&str>) -> String {
     let mut parts = vec!["</llms.txt>; rel=\"describedby\"; type=\"text/plain\"".to_string()];
     if let Some(mp) = md_path {
@@ -121,6 +141,20 @@ pub fn build_link_header(md_path: Option<&str>) -> String {
 }
 
 pub fn markdown_response(content: String, md_path: &str) -> Response {
+    markdown_response_with_cdn_policy(content, md_path, true)
+}
+
+/// Build a Markdown response with explicit CDN caching control.
+///
+/// Direct `*.md` paths and `?_fmt=md` URLs occupy distinct edge cache keys (`allow_cdn_cache = true`).
+/// Header-only `Accept: text/markdown` responses on shared HTML/JSON URLs MUST disable shared CDN
+/// caching (`allow_cdn_cache = false`) so CDNs that ignore `Vary: Accept` (e.g. Cloudflare Free)
+/// can never poison human HTML routes with raw Markdown (`VB2-AWD-C03`).
+pub fn markdown_response_with_cdn_policy(
+    content: String,
+    md_path: &str,
+    allow_cdn_cache: bool,
+) -> Response {
     let tokens = estimate_markdown_tokens(&content).to_string();
     let link = build_link_header(Some(md_path));
     let mut headers = HeaderMap::new();
@@ -135,15 +169,30 @@ pub fn markdown_response(content: String, md_path: &str) -> Response {
     if let Ok(v) = HeaderValue::from_str(&link) {
         headers.insert(header::LINK, v);
     }
-    let cache_control = if md_path == "/live.md" {
-        "public, max-age=5, s-maxage=10, stale-while-revalidate=30"
+    if allow_cdn_cache {
+        let cache_control = if md_path == "/live.md" {
+            "public, max-age=5, s-maxage=10, stale-while-revalidate=30"
+        } else {
+            "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+        };
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
     } else {
-        "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
-    };
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control),
-    );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache, no-store, must-revalidate"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("cdn-cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("cloudflare-cdn-cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+    }
     (StatusCode::OK, headers, content).into_response()
 }
 
@@ -1449,23 +1498,21 @@ async fn call_mcp_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(25)
                 .clamp(1, 100) as usize;
+            let norm_lower = |key: &str| -> Option<String> {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            };
             let params = FindingListParams {
-                status: args
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                pillar: args
-                    .get("pillar")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                status: norm_lower("status"),
+                pillar: norm_lower("pillar"),
                 methodology: args
                     .get("methodology")
                     .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                mission: args
-                    .get("mission")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty()),
+                mission: norm_lower("mission"),
                 search: args
                     .get("search")
                     .and_then(Value::as_str)
@@ -1477,14 +1524,34 @@ async fn call_mcp_tool(
                 .search
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
-            let res = if has_search {
+            // VB2-AWD-M03: Enforce canonical ASCII token bounds before caching in ReadCache so
+            // arbitrarily large or unvalidated MCP filter strings cannot cause heap amplification
+            // or dynamic-partition cache eviction (matching router.rs::api_findings).
+            let is_cacheable_token = |opt: &Option<String>, max_len: usize| -> bool {
+                opt.as_deref().is_none_or(|s| {
+                    let t = s.trim();
+                    t.len() <= max_len
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            };
+            let cacheable = !has_search
+                && is_cacheable_token(&params.status, 32)
+                && is_cacheable_token(&params.pillar, 32)
+                && is_cacheable_token(&params.methodology, 16)
+                && is_cacheable_token(&params.mission, 96);
+            let res = if !cacheable {
                 desk.list_findings(&params).await
             } else {
                 let cache_key = format!(
                     "s={}|p={}|m={}|ms={}|l={}",
                     params.status.as_deref().unwrap_or(""),
                     params.pillar.as_deref().unwrap_or(""),
-                    params.methodology.as_deref().unwrap_or(""),
+                    params
+                        .methodology
+                        .as_deref()
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default(),
                     params.mission.as_deref().unwrap_or(""),
                     params.limit,
                 );
@@ -1498,12 +1565,25 @@ async fn call_mcp_tool(
             }
         }
         "get_leaderboard" => {
-            let win = args.get("window").and_then(Value::as_str).unwrap_or("all");
-            if !matches!(win, "all" | "hour" | "today" | "week" | "10m" | "24h") {
-                return Ok(Some(tool_err(format!(
-                    "Invalid leaderboard window: '{win}'"
-                ))));
-            }
+            let win_owned = args
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let win = match win_owned.as_str() {
+                "all" | "" => "all",
+                "hour" | "1h" => "hour",
+                "today" => "today",
+                "week" | "7d" => "week",
+                "10m" => "10m",
+                "24h" => "24h",
+                _ => {
+                    return Ok(Some(tool_err(format!(
+                        "Invalid leaderboard window: '{win_owned}'"
+                    ))));
+                }
+            };
             if let Some(pslug) = args
                 .get("project_slug")
                 .and_then(Value::as_str)
@@ -1515,13 +1595,22 @@ async fn call_mcp_tool(
                 }
                 let canon = desk.resolve_slug(pslug);
                 let cache_key = format!("{win}:{canon}");
+                // VB2-AWD-M02: Compute limit=200 matching `/v1/leaderboard?project=...` so MCP
+                // calls never poison the shared ReadCache entry with a 50-row truncated slice,
+                // then slice `contributors` to 50 in-memory for the MCP response.
                 match read_cache
                     .get_or_compute("/v1/leaderboard/project", &cache_key, || {
-                        desk.get_project_leaderboard(&canon, win, 50)
+                        desk.get_project_leaderboard(&canon, win, 200)
                     })
                     .await
                 {
-                    Ok(res) => Ok(Some(ok(res, None))),
+                    Ok(mut res) => {
+                        if let Some(arr) = res.get_mut("contributors").and_then(Value::as_array_mut)
+                        {
+                            arr.truncate(50);
+                        }
+                        Ok(Some(ok(res, None)))
+                    }
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             } else {

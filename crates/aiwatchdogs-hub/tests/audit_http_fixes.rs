@@ -1779,3 +1779,1552 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
         "VB-H10: --init-db-only must log real schema_version={ver}, not 0; logs={combined_logs}"
     );
 }
+
+// ===========================================================================
+// WAVE 2 REGRESSION TESTS (VB2-AWD-C01..C03, H04..H07, H11..H14, M02..M19, L03..L06)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 9. VB2-AWD-C01, M10, M11: Cache TTL, CDN headers, /api/swarm/live 3-query split,
+//    /api/contributors OR-free window + last_check_at (>24h task beats older PV),
+//    and v3 visual_summary_version_stamp invalidation (planned/is_demo_sample/editorial)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp() {
+    assert!(
+        (aiwatchdogs_hub::cache::DEFAULT_TTL_SECONDS - 20.0).abs() < 1e-6,
+        "VB2-AWD-C01: default ReadCache TTL must be raised from 5s to 20s"
+    );
+
+    let tmp = TempDir::new().expect("tmp");
+    let (app, state) = make_hub(&tmp, None, None, false).await;
+
+    let now = chrono::Utc::now();
+    let iso_minus =
+        |dur: chrono::Duration| (now - dur).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future_iso =
+        (now + chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ts_20m = iso_minus(chrono::Duration::minutes(20));
+    let ts_30m = iso_minus(chrono::Duration::minutes(30));
+    let ts_2d = iso_minus(chrono::Duration::days(2));
+    let ts_30d = iso_minus(chrono::Duration::days(30));
+
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, project_scope_json, created_at) \
+             VALUES ('m-c01', 'c01-p1-mission', 'C01 P1 Mission', 'desc', 'budget', 'P1', 'Union', 'MoF', 'active', '{\"planned_tasks\": []}', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+             VALUES \
+               ('ag-c01-a', 'alice_c01', 'Alice', 'codex', 'gpt-5', 'h-a', 'active', 200, 2, '2026-01-01T00:00:00Z', ?), \
+               ('ag-c01-b', 'bob_c01', 'Bob', 'codex', 'gpt-5', 'h-b', 'active', 150, 1, '2026-01-01T00:00:00Z', ?)",
+            &[DbValue::from(ts_20m.as_str()), DbValue::from(ts_2d.as_str())],
+        )
+        .await
+        .unwrap();
+        // Tasks:
+        // - t-c01-1: completed 20m ago with completed_at set (alice)
+        // - t-c01-2: completed 30m ago with completed_at NULL and updated_at 30m ago (alice)
+        // - t-c01-3: completed 2d ago (bob) -> MUST beat bob's 30d-old peer_verification in last_check_at (VB2-AWD-M10)
+        // - t-c01-4: queued primary task
+        // - t-c01-5: claimed primary task with active lease
+        // - t-c01-6: queued peer_verify task
+        // - t-c01-ret: retired task (must be excluded from totals)
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_handle, lease_expires_at, payload_json, created_at, updated_at, completed_at) \
+             VALUES \
+               ('t-c01-1', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'T1', 'inst', 'completed', 'alice_c01', NULL, '{}', ?, ?, ?), \
+               ('t-c01-2', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'T2', 'inst', 'completed', 'alice_c01', NULL, '{}', ?, ?, NULL), \
+               ('t-c01-3', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'T3', 'inst', 'completed', 'bob_c01', NULL, '{}', ?, ?, ?), \
+               ('t-c01-4', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'T4', 'inst', 'queued', NULL, NULL, '{}', ?, ?, NULL), \
+               ('t-c01-5', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'T5', 'inst', 'claimed', 'alice_c01', ?, '{}', ?, ?, NULL), \
+               ('t-c01-6', 'm-c01', 'c01-p1-mission', 'P1', 'peer_verify', 'T6', 'inst', 'queued', NULL, NULL, '{}', ?, ?, NULL), \
+               ('t-c01-ret', 'm-c01', 'c01-p1-mission', 'P1', 'audit', 'TRet', 'inst', 'retired', 'alice_c01', NULL, '{}', ?, ?, ?)",
+            &[
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_30m.as_str()),
+                DbValue::from(ts_30m.as_str()),
+                DbValue::from(ts_2d.as_str()),
+                DbValue::from(ts_2d.as_str()),
+                DbValue::from(ts_2d.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(future_iso.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+                DbValue::from(ts_20m.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        // Finding for stamp invalidation & Bob's older PV
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, editorial_status, quarantined, is_demo_sample, monetary_exposure_inr, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES ('f-c01-1', 'm-c01', 'c01-p1-mission', 't-c01-1', 'P1', 'budget', 'Union', '2024-25', 'high', 'P1', 'https://indiabudget.gov.in/1.pdf', 'Budget Delta', 'Summary', 'MoF', 'verified', 'corrected', 0, 0, 10000000.0, '{}', 'alice_c01', ?)",
+            &[DbValue::from(ts_30d.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, created_at) \
+             VALUES ('pv-bob-old', 'f-c01-1', 'ag-c01-b', 'bob_c01', 'bob_c01', 'confirm', ?)",
+            &[DbValue::from(ts_30d.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1) CDN Cache-Control + CDN-Cache-Control + Cloudflare-CDN-Cache-Control headers across public reads
+    for path in [
+        "/api/head",
+        "/api/contributors",
+        "/api/missions/c01-p1-mission",
+        "/api/findings",
+        "/api/sponsors",
+        "/api/swarm/live",
+    ] {
+        let (st, hdrs, _) = get_json(&app, path).await;
+        assert_eq!(st, StatusCode::OK, "path={path}");
+        let cc = hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let cdn = hdrs
+            .get("cdn-cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let cf = hdrs
+            .get("cloudflare-cdn-cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            cc.contains("s-maxage=") && !cdn.is_empty() && !cf.is_empty(),
+            "VB2-AWD-C01: {path} must emit CDN cache headers; cc={cc:?}, cdn={cdn:?}, cf={cf:?}"
+        );
+    }
+
+    // 2) `/api/swarm/live` 3-query split preserves exact counts including completed_at IS NULL path
+    let (st_sl, _, sl) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(st_sl, StatusCode::OK);
+    assert_eq!(
+        sl["tasks_last_hour"],
+        json!(2),
+        "both t-c01-1 and NULL-completed_at t-c01-2: {sl}"
+    );
+    assert_eq!(
+        sl["active_leases_count"],
+        json!(1),
+        "t-c01-5 active lease: {sl}"
+    );
+    assert_eq!(
+        sl["progress"]["tasks_total"],
+        json!(5),
+        "excludes peer_verify & retired: {sl}"
+    );
+    assert_eq!(sl["progress"]["tasks_completed"], json!(3));
+    assert_eq!(sl["progress"]["tasks_queued"], json!(1));
+    assert_eq!(sl["progress"]["tasks_in_progress"], json!(1));
+    assert_eq!(sl["progress"]["peer_verify_open"], json!(1));
+
+    // 3) `/api/contributors` & `/api/contributors/bob_c01` (VB2-AWD-C01 + VB2-AWD-M10)
+    let (st_c, _, contrib) = get_json(&app, "/api/contributors?window=all").await;
+    assert_eq!(st_c, StatusCode::OK);
+    let rows = contrib["contributors"].as_array().unwrap();
+    let alice = rows
+        .iter()
+        .find(|r| r["handle"] == "alice_c01")
+        .expect("alice");
+    let bob = rows.iter().find(|r| r["handle"] == "bob_c01").expect("bob");
+    assert_eq!(
+        alice["checks_24h"],
+        json!(2),
+        "alice 24h checks (UNION ALL window): {alice}"
+    );
+    assert_eq!(
+        bob["last_check_at"],
+        json!(ts_2d),
+        "VB2-AWD-M10: bob's 2d-old task completion must beat 30d-old PV in /api/contributors: {bob}"
+    );
+    let (st_bp, _, bob_prof) = get_json(&app, "/api/contributors/bob_c01").await;
+    assert_eq!(st_bp, StatusCode::OK);
+    assert_eq!(
+        bob_prof["last_check_at"],
+        json!(ts_2d),
+        "VB2-AWD-M10: load_handle_window_metrics must not shadow newer >24h task with older PV: {bob_prof}"
+    );
+
+    // 4) VB2-AWD-M11: `visual_summary_version_stamp` v3 invalidation on `editorial_status` intra-group
+    // transition (`corrected` -> `retracted`), `is_demo_sample`, and `planned_tasks`.
+    let (st_m1, _, m1) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(st_m1, StatusCode::OK);
+    let vs1 = &m1["visual_summary"];
+    assert_eq!(
+        vs1["budget_audit"]["verified_count"],
+        json!(1),
+        "corrected finding initially included: {vs1}"
+    );
+
+    // Flip `editorial_status` from 'corrected' -> 'retracted' (previously same `ed_mod_cnt` group!)
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "UPDATE findings SET editorial_status = 'retracted' WHERE id = 'f-c01-1'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (st_m2, _, m2) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(st_m2, StatusCode::OK);
+    assert_eq!(
+        m2["visual_summary"]["budget_audit"]["verified_count"],
+        json!(0),
+        "VB2-AWD-M11 & H12: stamp v3 must invalidate summary_cache when editorial_status moves corrected->retracted: {}",
+        m2["visual_summary"]
+    );
+
+    // Restore editorial_status='none', then toggle `is_demo_sample = 1`
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "UPDATE findings SET editorial_status = 'none', is_demo_sample = 0 WHERE id = 'f-c01-1'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (_, _, m3) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(
+        m3["visual_summary"]["budget_audit"]["verified_count"],
+        json!(1)
+    );
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "UPDATE findings SET is_demo_sample = 1 WHERE id = 'f-c01-1'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (_, _, m4) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(
+        m4["visual_summary"]["budget_audit"]["verified_count"],
+        json!(0),
+        "VB2-AWD-M11 & H12: stamp v3 must invalidate on is_demo_sample toggle: {}",
+        m4["visual_summary"]
+    );
+    // Verify `summary_cache` actually stored a `v3:` stamp!
+    {
+        let read = state.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT version_stamp FROM summary_cache WHERE cache_key = 'visual_summary:v1:m-c01'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("summary_cache row");
+        assert!(
+            row.get_str("version_stamp").starts_with("v3:"),
+            "VB2-AWD-M11: expected v3: stamp, got {}",
+            row.get_str("version_stamp")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. VB2-AWD-C02, M13 (HR-11), M14 (HR-12), L05 (HR-15), VF-W2-M10:
+//     P9 retired-task exclusion, explicit manifest null override, cohort primary
+//     highest-severity attribution, unverified P9/P10 override block, P8 anchor guard
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_c02_m13_m14_l05_p8_p9_p10_visuals_and_retired_tasks() {
+    let tmp = TempDir::new().expect("tmp");
+    let (app, state) = make_hub(&tmp, None, None, false).await;
+
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES \
+               ('m-w2-p9', 'auditing-government-exams', 'P9 Exams', 'd', 'services', 'P9', 'Union', 'NTA', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-w2-p8', 'sovereign-lies', 'P8 Promises', 'd', 'promises', 'P8', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-w2-p10', 'innocent-but-locked-up', 'P10 Detention', 'd', 'justice', 'P10', 'Union', 'MHA', 'active', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        // P9 tasks:
+        // 1) t-p9-ret (status='retired'): 3,977,783 candidates + verified finding -> MUST be excluded (VB2-AWD-C02)
+        // 2) t-p9-0267 (explicit affected_candidates_count: null): stale verified finding has 116,104 -> MUST yield 0 (VB2-AWD-C02)
+        // 3) t-p9-coh-a (cohort_dedup_key='ssc:2025', cancelled_after_conduct, 18,920, students_took_exam_before_cancellation: true)
+        // 4) t-p9-coh-b (cohort_dedup_key='ssc:2025', postponed, 2,000) -> dedups with coh-a AND attributes 18,920 ONLY to cancelled_after_conduct (VF-W2-M10)
+        // 5) t-p9-unv (unverified peer_review finding tries to mutate disruption_type='evil_bucket', reason='evil_reason', cand=9_999_999 -> MUST be blocked by HR-12)
+        let p9_ret = json!({"context": {"auditing_government_exams": {"exam_slug": "wb-apaar", "exam_name": "WB APAAR", "exam_year": 2025, "jurisdiction": "State:West Bengal", "disruption_type": "cancelled_after_conduct", "affected_candidates_count": 3977783}}});
+        let p9_0267 = json!({"context": {"auditing_government_exams": {"exam_slug": "wb-neet-0267", "exam_name": "WB NEET 0267", "exam_year": 2024, "jurisdiction": "State:West Bengal", "disruption_type": "postponed", "affected_candidates_count": null}}});
+        let p9_coh_a = json!({"context": {"auditing_government_exams": {"exam_slug": "ssc-cgle-0016", "exam_name": "SSC CGLE 2025", "exam_year": 2025, "jurisdiction": "Union", "disruption_type": "cancelled_after_conduct", "disruption_reason_category": "paper_leak", "cohort_dedup_key": "ssc-cgle:2025-cycle", "affected_candidates_count": 18920, "students_took_exam_before_cancellation": true}}});
+        let p9_coh_b = json!({"context": {"auditing_government_exams": {"exam_slug": "ssc-cgle-0395", "exam_name": "SSC CGLE 2025 Shift", "exam_year": 2025, "jurisdiction": "Union", "disruption_type": "postponed", "disruption_reason_category": "administrative_or_logistical", "cohort_dedup_key": "ssc-cgle:2025-cycle", "affected_candidates_count": 2000}}});
+        let p9_unv = json!({"context": {"auditing_government_exams": {"exam_slug": "unv-exam", "exam_name": "Unverified Exam", "exam_year": 2025, "jurisdiction": "Union", "disruption_type": "delayed", "disruption_reason_category": "administrative_or_logistical"}}});
+
+        for (tid, st, payload) in [
+            ("t-p9-ret", "retired", &p9_ret),
+            ("t-p9-0267", "completed", &p9_0267),
+            ("t-p9-coh-a", "completed", &p9_coh_a),
+            ("t-p9-coh-b", "completed", &p9_coh_b),
+            ("t-p9-unv", "completed", &p9_unv),
+        ] {
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+                 VALUES (?, 'm-w2-p9', 'auditing-government-exams', 'P9', 'audit', ?, 'inst', ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[DbValue::from(tid), DbValue::from(tid), DbValue::from(st), DbValue::from(payload.to_string())],
+            )
+            .await
+            .unwrap();
+        }
+        // Findings for P9
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES \
+               ('f-p9-ret', 'm-w2-p9', 'auditing-government-exams', 't-p9-ret', 'P9', 'services', 'State:West Bengal', '2025-26', 'high', 'P9', 'https://nta.ac.in/1.pdf', 'Retired APAAR', 's', 'WB', 'verified', 0, '{\"affected_candidates_count\": 3977783, \"disruption_type\": \"cancelled_after_conduct\"}', 'bot1', '2026-12-01T01:00:00Z'), \
+               ('f-p9-0267', 'm-w2-p9', 'auditing-government-exams', 't-p9-0267', 'P9', 'services', 'State:West Bengal', '2024-25', 'medium', 'P9', 'https://nta.ac.in/2.pdf', 'Cleared Null 0267', 's', 'WB', 'verified', 0, '{\"affected_candidates_count\": 116104, \"disruption_type\": \"postponed\"}', 'bot1', '2026-12-01T02:00:00Z'), \
+               ('f-p9-coh-a', 'm-w2-p9', 'auditing-government-exams', 't-p9-coh-a', 'P9', 'services', 'Union', '2025-26', 'high', 'P9', 'https://ssc.gov.in/3.pdf', 'SSC CGLE Leak', 's', 'SSC', 'verified', 0, '{\"disruption_type\": \"cancelled_after_conduct\", \"disruption_reason_category\": \"paper_leak\", \"affected_candidates_count\": 18920}', 'bot1', '2026-12-01T03:00:00Z'), \
+               ('f-p9-unv', 'm-w2-p9', 'auditing-government-exams', 't-p9-unv', 'P9', 'services', 'Union', '2025-26', 'low', 'P9', 'https://nta.ac.in/4.pdf', 'Unverified Spoof', 's', 'NTA', 'peer_review', 0, '{\"disruption_type\": \"evil_bucket\", \"disruption_reason_category\": \"evil_reason\", \"affected_candidates_count\": 9999999}', 'bot2', '2026-12-01T04:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        // P8 tasks & findings (HR-11: is_sgb_anchor via is_trusted_anchor_case)
+        let p8_spoof = json!({"context": {"sovereign_lies": {"scheme_name": "Regular Scheme", "jurisdiction": "Union", "is_sgb_anchor": false}}});
+        let p8_real = json!({"context": {"sovereign_lies": {"scheme_name": "SGB Anchor Scheme", "jurisdiction": "Union", "is_sgb_anchor": true}}});
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+             VALUES \
+               ('t-p8-spoof', 'm-w2-p8', 'sovereign-lies', 'P8', 'audit', 'P8 Spoof', 'inst', 'completed', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+               ('t-p8-real', 'm-w2-p8', 'sovereign-lies', 'P8', 'audit', 'P8 Real', 'inst', 'completed', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            &[DbValue::from(p8_spoof.to_string()), DbValue::from(p8_real.to_string())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES \
+               ('f-p8-spoof', 'm-w2-p8', 'sovereign-lies', 't-p8-spoof', 'P8', 'promises', 'Union', '2024-25', 'medium', 'P8', 'https://rbi.org.in/1.pdf', 'Spoofed SGB', 's', 'MoF', 'peer_review', 0, '{\"is_sgb_anchor\": true}', 'bot1', '2026-12-01T01:00:00Z'), \
+               ('f-p8-real', 'm-w2-p8', 'sovereign-lies', 't-p8-real', 'P8', 'promises', 'Union', '2024-25', 'high', 'P8', 'https://rbi.org.in/2.pdf', 'Real SGB', 's', 'MoF', 'verified', 0, '{}', 'bot1', '2026-12-01T02:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        // P10 task & unverified finding (HR-12: block unverified chain_status mutation/bucket injection)
+        let p10_spec = json!({"context": {"innocent_but_locked_up": {"case_key": "p10-case-1", "jurisdiction": "State:Uttar Pradesh", "chain_status": "stage_1_acquittal_only"}}});
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+             VALUES ('t-p10-1', 'm-w2-p10', 'innocent-but-locked-up', 'P10', 'audit', 'P10 Task', 'inst', 'completed', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            &[DbValue::from(p10_spec.to_string())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES ('f-p10-unv', 'm-w2-p10', 'innocent-but-locked-up', 't-p10-1', 'P10', 'justice', 'State:Uttar Pradesh', '2024-25', 'medium', 'P10', 'https://ecourts.gov.in/1.pdf', 'P10 Unv', 's', 'UP', 'peer_review', 0, '{\"chain_status\": \"evil_chain\", \"stages_verified_count\": 3}', 'bot1', '2026-12-01T01:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Assert P9 visual summary
+    let (st_p9, _, p9) = get_json(&app, "/api/missions/auditing-government-exams").await;
+    assert_eq!(st_p9, StatusCode::OK);
+    assert_eq!(
+        p9["total_tasks"],
+        json!(4),
+        "VB2-AWD-C02: retired task must be excluded from total_tasks"
+    );
+    let vs_p9 = &p9["visual_summary"]["auditing_government_exams"];
+    assert_eq!(
+        vs_p9["headline_counts"]["documented_affected_candidates_total"],
+        json!(18920),
+        "VB2-AWD-C02 & HR-12: retired (3.97M), explicit-null 0267 (116k), deduped coh-b (2k), and unverified spoof (9.99M) must all be excluded -> exact 18,920: {vs_p9}"
+    );
+    assert_eq!(
+        vs_p9["disruption_candidate_attribution"],
+        json!("primary_highest_severity_cohort"),
+        "VF-W2-M10: must declare primary_highest_severity_cohort attribution"
+    );
+    let by_dt = vs_p9["by_disruption_type"].as_object().unwrap();
+    assert!(
+        !by_dt.contains_key("evil_bucket"),
+        "HR-12: unverified finding must NOT inject evil_bucket: {by_dt:?}"
+    );
+    let sum_dt_cands: i64 = by_dt
+        .values()
+        .filter_map(|v| v["documented_affected_candidates"].as_i64())
+        .sum();
+    assert_eq!(
+        sum_dt_cands, 18920,
+        "VF-W2-M10: sum(by_disruption_type[*].documented_affected_candidates) must equal headline total 18,920: {by_dt:?}"
+    );
+    assert_eq!(
+        by_dt["cancelled_after_conduct"]["documented_affected_candidates"],
+        json!(18920)
+    );
+    assert_eq!(
+        by_dt["postponed"]["documented_affected_candidates"],
+        json!(0),
+        "VF-W2-M10: lower-severity postponed task in same cohort must NOT double-count 2,000"
+    );
+    let by_rc = vs_p9["by_reason_category"].as_array().unwrap();
+    assert!(
+        !by_rc.iter().any(|r| r["reason_category"] == "evil_reason"),
+        "HR-12: unverified finding must NOT inject evil_reason: {by_rc:?}"
+    );
+    // HR-15: `students_took_exam_before_cancellation` falls back to `t_spec`
+    let leads = vs_p9["leads"].as_array().unwrap();
+    let lead_coh = leads
+        .iter()
+        .find(|l| l["finding_id"] == "f-p9-coh-a")
+        .expect("f-p9-coh-a lead");
+    assert_eq!(
+        lead_coh["students_took_exam_before_cancellation"],
+        json!(true),
+        "HR-15: students_took_exam_before_cancellation must fall back to t_spec: {lead_coh}"
+    );
+    let lead_0267 = leads
+        .iter()
+        .find(|l| l["finding_id"] == "f-p9-0267")
+        .expect("f-p9-0267 lead");
+    assert!(
+        lead_0267["affected_candidates_count"].is_null(),
+        "VB2-AWD-C02: lead for explicit-null manifest task must not emit stale 116,104: {lead_0267}"
+    );
+
+    // Assert P8 top_leads[*].is_sgb_anchor (HR-11)
+    let (st_p8, _, p8) = get_json(&app, "/api/missions/sovereign-lies").await;
+    assert_eq!(st_p8, StatusCode::OK);
+    let p8_leads = p8["visual_summary"]["sovereign_lies"]["top_leads"]
+        .as_array()
+        .unwrap();
+    let spoof = p8_leads
+        .iter()
+        .find(|l| l["finding_id"] == "f-p8-spoof")
+        .expect("spoof");
+    let real = p8_leads
+        .iter()
+        .find(|l| l["finding_id"] == "f-p8-real")
+        .expect("real");
+    assert_eq!(
+        spoof["is_sgb_anchor"],
+        json!(false),
+        "HR-11: unverified spoof cannot claim is_sgb_anchor: {spoof}"
+    );
+    assert_eq!(
+        real["is_sgb_anchor"],
+        json!(true),
+        "HR-11: verified anchor with spec is_sgb_anchor=true must be true even when metrics omit it: {real}"
+    );
+
+    // Assert P10 unverified chain_status blocked (HR-12)
+    let (st_p10, _, p10) = get_json(&app, "/api/missions/innocent-but-locked-up").await;
+    assert_eq!(st_p10, StatusCode::OK);
+    let p10_by_chain = p10["visual_summary"]["innocent_but_locked_up"]["by_chain_status"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !p10_by_chain.contains_key("evil_chain"),
+        "HR-12: unverified P10 finding must NOT inject evil_chain: {p10_by_chain:?}"
+    );
+    assert_eq!(
+        p10_by_chain.get("institutional_record"),
+        Some(&json!(1)),
+        "HR-12: task must remain in derived canonical chain bucket instead of unverified override: {p10_by_chain:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. VB2-AWD-C03, H04, H05: Markdown CDN cache isolation (?_fmt=md vs Accept),
+//     case-normalization ReadCache poisoning fixes, and non-crashing single-parse ?q=
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_c03_h04_h05_markdown_cdn_case_cache_poisoning_and_safe_task_search() {
+    let tmp = TempDir::new().expect("tmp");
+    let (app, state) = make_hub(&tmp, None, None, false).await;
+
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES ('m-h04', 'h04-budget-proj', 'H04 Budget Project', 'desc', 'budget', 'P1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+             VALUES ('ag-h04', 'case_bot', 'CaseBot', 'codex', 'gpt-5', 'hh', 'active', 100, 1, ?, ?)",
+            &[DbValue::from(now_iso.as_str()), DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        let good_payload = json!({
+            "district": "Bengaluru",
+            "expected_sha256": "deadbeefsecret1234",
+            "golden_expected": "TOPSECRET_GOLDEN_999",
+            "source_url": "https://example.gov.in/bengaluru-report.pdf"
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_handle, payload_json, created_at, updated_at, completed_at) \
+             VALUES \
+               ('t-h04-1', 'm-h04', 'h04-budget-proj', 'P1', 'audit', 'H04 Good', 'inst', 'completed', 'case_bot', ?, ?, ?, ?), \
+               ('t-h04-badjson', 'm-h04', 'h04-budget-proj', 'P1', 'audit', 'H04 Bad', 'inst', 'queued', NULL, '{malformed_not_json', ?, ?, NULL)",
+            &[
+                DbValue::from(good_payload.to_string()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES ('f-h04-1', 'm-h04', 'h04-budget-proj', 't-h04-1', 'P1', 'budget', 'Union', '2024-25', 'high', 'P1', 'https://indiabudget.gov.in/h04.pdf', 'Budget Finding H04', 'Summary', 'MoF', 'verified', 0, '{}', 'case_bot', ?)",
+            &[DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+             VALUES ('rel-h04-1', 'cag', 'audit', 'CAG Report H04', 'https://cag.gov.in/report/h04.pdf', 'CAG', ?, ?, 'new')",
+            &[DbValue::from(now_iso.as_str()), DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1) VB2-AWD-C03: Header-only `Accept: text/markdown` & `text/x-markdown` must emit
+    //    `CDN-Cache-Control: no-store` / `Cloudflare-CDN-Cache-Control: no-store`, while
+    //    explicit `?_fmt=md` returns CDN-cacheable `text/markdown`.
+    for accept_val in ["text/markdown", "text/x-markdown"] {
+        let (st, hdrs, body) = send_raw(
+            &app,
+            Request::builder()
+                .uri("/projects")
+                .header(header::ACCEPT, accept_val)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "accept={accept_val}");
+        assert!(hdrs
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/markdown"));
+        assert_eq!(
+            hdrs.get("cdn-cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "VB2-AWD-C03: header-negotiated Markdown ({accept_val}) must NOT be cached by CDN"
+        );
+        assert_eq!(
+            hdrs.get("cloudflare-cdn-cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(String::from_utf8_lossy(&body).contains("H04 Budget Project"));
+    }
+    let (st_qmd, hdrs_qmd, body_qmd) = send_raw(
+        &app,
+        Request::builder()
+            .uri("/projects?_fmt=md")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_qmd, StatusCode::OK);
+    assert!(hdrs_qmd
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/markdown"));
+    let cdn_qmd = hdrs_qmd
+        .get("cdn-cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cdn_qmd.contains("public") && cdn_qmd.contains("max-age="),
+        "VB2-AWD-C03: explicit ?_fmt=md should be CDN-cacheable: {cdn_qmd:?}"
+    );
+    assert!(String::from_utf8_lossy(&body_qmd).contains("H04 Budget Project"));
+
+    // 2) VB2-AWD-H04: Mixed-case queries first -> must return canonical results AND not poison lowercase cache!
+    let (st_f_up, _, f_up) =
+        get_json(&app, "/api/findings?pillar=BUDGET&sort=TOP&mix=PROJECTS").await;
+    assert_eq!(st_f_up, StatusCode::OK);
+    assert_eq!(
+        f_up["total"],
+        json!(1),
+        "mixed-case /api/findings must match: {f_up}"
+    );
+    let (st_f_lo, _, f_lo) =
+        get_json(&app, "/api/findings?pillar=budget&sort=top&mix=projects").await;
+    assert_eq!(st_f_lo, StatusCode::OK);
+    assert_eq!(
+        f_lo["total"],
+        json!(1),
+        "lowercase /api/findings must not be poisoned: {f_lo}"
+    );
+
+    let (st_r_up, _, r_up) = get_json(&app, "/api/releases?category=AUDIT&feed=CAG").await;
+    assert_eq!(st_r_up, StatusCode::OK);
+    assert_eq!(
+        r_up["total"],
+        json!(1),
+        "mixed-case /api/releases must match: {r_up}"
+    );
+    let (st_r_lo, _, r_lo) = get_json(&app, "/api/releases?category=audit&feed=cag").await;
+    assert_eq!(st_r_lo, StatusCode::OK);
+    assert_eq!(
+        r_lo["total"],
+        json!(1),
+        "lowercase /api/releases must not be poisoned: {r_lo}"
+    );
+
+    let (st_lb_up, _, lb_up) = get_json(
+        &app,
+        "/api/projects/h04-budget-proj/leaderboard?window=TODAY",
+    )
+    .await;
+    assert_eq!(st_lb_up, StatusCode::OK);
+    assert_eq!(lb_up["window"], json!("today"));
+    assert_eq!(lb_up["contributors"].as_array().unwrap().len(), 1);
+    let (st_lb_lo, _, lb_lo) = get_json(
+        &app,
+        "/api/projects/h04-budget-proj/leaderboard?window=today",
+    )
+    .await;
+    assert_eq!(st_lb_lo, StatusCode::OK);
+    assert_eq!(lb_lo["contributors"].as_array().unwrap().len(), 1);
+    let (st_lb_bad, _, _) = get_json(
+        &app,
+        "/api/projects/h04-budget-proj/leaderboard?window=bogus",
+    )
+    .await;
+    assert_eq!(
+        st_lb_bad,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "VB2-AWD-H04: invalid leaderboard window must return 422"
+    );
+
+    // 3) VB2-AWD-H05: Safe single-parse `?q=` search matches public fields, skips private keys,
+    //    and never 500s on malformed `payload_json = '{malformed_not_json'`.
+    let (st_q_pub, _, q_pub) =
+        get_json(&app, "/api/missions/h04-budget-proj/tasks?q=Bengaluru").await;
+    assert_eq!(st_q_pub, StatusCode::OK);
+    assert_eq!(
+        q_pub["total"],
+        json!(1),
+        "must match public spec.city despite malformed sibling row: {q_pub}"
+    );
+    assert_eq!(q_pub["tasks"][0]["id"], json!("t-h04-1"));
+
+    for private_q in ["deadbeefsecret1234", "TOPSECRET_GOLDEN_999"] {
+        let (st_priv, _, q_priv) = get_json(
+            &app,
+            &format!("/api/missions/h04-budget-proj/tasks?q={private_q}"),
+        )
+        .await;
+        assert_eq!(st_priv, StatusCode::OK);
+        assert_eq!(
+            q_priv["total"],
+            json!(0),
+            "VB2-AWD-H05/VB-H24: private payload token {private_q} must NEVER match ?q=: {q_priv}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. VB2-AWD-H06 & H07: SSE permanent gap expiry + non-stalled reconnect cursor
+//     and live broadcast suppression of redacted / quarantined / finding-linked events
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_h06_h07_sse_gap_expiry_and_live_quarantine_redaction_suppression() {
+    use tokio_stream::StreamExt;
+
+    let db = Database::open_in_memory().await.expect("db");
+    // Seed events with a permanent sequence gap at id=2 (only ids 1 and 3 exist).
+    {
+        let mut tx = db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO events (id, event_type, finding_id, payload_json, created_at) \
+             VALUES \
+               (1, 'audit_heartbeat', NULL, '{\"seq\":1}', '2026-12-01T00:00:01Z'), \
+               (3, 'audit_heartbeat', NULL, '{\"seq\":3}', '2026-12-01T00:00:03Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // VB2-AWD-H06: Configure fast deterministic gap_ttl (0.35s) + db_poll_interval (0.15s)
+    // and subscribe with max_duration = 1.6s. Permanent gap id=2 MUST expire before max_duration
+    // so `reconnect` advances `last_event_id` to 3 (NOT stalled at 1) with zero duplicates!
+    let broker = SSEBroker::new(db.clone())
+        .with_gap_ttl(Duration::from_millis(350))
+        .with_db_poll_interval(Duration::from_millis(150));
+    let guard = broker
+        .acquire_client_slot_with_tier("198.51.100.41", false)
+        .expect("slot");
+    let mut stream = Box::pin(broker.subscribe(guard, 30.0, None, Some(1.6), Some(0)));
+    let mut frames: Vec<String> = Vec::new();
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = stream.next().await {
+            let Ok(frame) = item;
+            frames.push(format!("{frame:?}"));
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "VB2-AWD-H06: SSE stream must finish cleanly on max_duration"
+    );
+    let joined = frames.join("\n");
+    let id1_hits = frames
+        .iter()
+        .filter(|f| f.contains("\\\"seq\\\":1"))
+        .count();
+    let id3_hits = frames
+        .iter()
+        .filter(|f| f.contains("\\\"seq\\\":3"))
+        .count();
+    assert_eq!(
+        id1_hits, 1,
+        "event 1 must be delivered exactly once: {joined}"
+    );
+    assert_eq!(
+        id3_hits, 1,
+        "event 3 must be delivered exactly once (no replay storm): {joined}"
+    );
+    assert!(
+        joined.contains("event: reconnect") && joined.contains("\\\"last_event_id\\\":3"),
+        "VB2-AWD-H06: reconnect cursor must advance past expired permanent gap 2 to 3: {joined}"
+    );
+
+    // VB2-AWD-H07: Live broadcast (`publish_envelope` + `subscribe`) must suppress
+    // `redacted: true`, `finding_status: "quarantined"`, and whispers/events linked to
+    // quarantined findings (including `editorial_status = 'quarantined'`).
+    let db2 = Database::open_in_memory().await.expect("db2");
+    {
+        let mut tx = db2.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES ('m-sse', 'sse-proj', 'SSE Proj', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, editorial_status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES ('f-sse-edq', 'm-sse', 'sse-proj', 'P1', 'budget', 'Union', '2024-25', 'high', 'P1', 'https://indiabudget.gov.in/sse.pdf', 'Editorial Quarantined', 's', 'MoF', 'verified', 'quarantined', 0, '{}', 'bot1', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let broker2 = SSEBroker::new(db2.clone())
+        .with_gap_ttl(Duration::from_millis(300))
+        .with_db_poll_interval(Duration::from_millis(150));
+    let guard2 = broker2
+        .acquire_client_slot_with_tier("198.51.100.42", false)
+        .expect("slot2");
+    let mut live_stream = Box::pin(broker2.subscribe(guard2, 30.0, None, Some(1.5), None));
+    let ready = tokio::time::timeout(Duration::from_secs(2), async {
+        while broker2.subscriber_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok());
+    // Consume initial `connected` frame before publishing live events.
+    let first = tokio::time::timeout(Duration::from_secs(2), live_stream.next())
+        .await
+        .expect("connected timeout")
+        .expect("connected item")
+        .expect("connected ok");
+    assert!(
+        format!("{first:?}").contains("connected"),
+        "first frame: {first:?}"
+    );
+
+    // 1) Redacted payload
+    {
+        let mut tx = db2.tx().await.expect("tx");
+        let mut p = serde_json::Map::new();
+        p.insert("redacted".into(), json!(true));
+        p.insert("secret".into(), json!("MUST_NOT_LEAK_REDACTED"));
+        let env = broker2
+            .persist_event(&mut tx, "finding_flagged", p, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        broker2.publish_envelope(env);
+    }
+    // 2) `peer_verified` with `finding_status: "quarantined"`
+    {
+        let mut tx = db2.tx().await.expect("tx");
+        let mut p = serde_json::Map::new();
+        p.insert("finding_status".into(), json!("quarantined"));
+        p.insert("secret".into(), json!("MUST_NOT_LEAK_PV_QUAR"));
+        let env = broker2
+            .persist_event(&mut tx, "peer_verified", p, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        broker2.publish_envelope(env);
+    }
+    // 3) Whisper linked via `finding_id` column (5th arg) to `editorial_status = 'quarantined'` finding
+    {
+        let mut tx = db2.tx().await.expect("tx");
+        let mut p = serde_json::Map::new();
+        p.insert("whisper".into(), json!("MUST_NOT_LEAK_WHISPER"));
+        let env = broker2
+            .persist_event(&mut tx, "whisper", p, Some("sse-proj"), Some("f-sse-edq"))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        broker2.publish_envelope(env);
+    }
+    // 4) Normal public event
+    {
+        let mut tx = db2.tx().await.expect("tx");
+        let mut p = serde_json::Map::new();
+        p.insert("note".into(), json!("PUBLIC_OK_LIVE"));
+        let env = broker2
+            .persist_event(&mut tx, "audit_heartbeat", p, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        broker2.publish_envelope(env);
+    }
+
+    let mut live_frames = Vec::new();
+    let live_done = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(item) = live_stream.next().await {
+            let Ok(frame) = item;
+            live_frames.push(format!("{frame:?}"));
+        }
+    })
+    .await;
+    assert!(live_done.is_ok());
+    let live_text = live_frames.join("\n");
+    assert!(
+        live_text.contains("PUBLIC_OK_LIVE"),
+        "public live event must be delivered: {live_text}"
+    );
+    assert!(
+        !live_text.contains("MUST_NOT_LEAK_REDACTED")
+            && !live_text.contains("MUST_NOT_LEAK_PV_QUAR")
+            && !live_text.contains("MUST_NOT_LEAK_WHISPER"),
+        "VB2-AWD-H07: quarantined/redacted payloads must NEVER leak on live SSE: {live_text}"
+    );
+    assert!(
+        live_text.contains("\\\"last_event_id\\\":4"),
+        "VB2-AWD-H07: suppressed events must still advance contiguous_id cleanly to 4: {live_text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. VB2-AWD-H11, H12, H13, H14, M12: UB1 actuals & FY 2015-16 status,
+//     editorial_status='quarantined' redaction across JSON reads, leaderboard/window
+//     quarantine isolation, releases task_id masking, and archived mission isolation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_h11_h12_h13_h14_m12_ub1_quarantine_editorial_releases_and_archived() {
+    let tmp = TempDir::new().expect("tmp");
+    let (app, state) = make_hub(&tmp, None, None, false).await;
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        // Missions: UB1 active, active auto-project (for P30+ code resolution), and archived mission
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, created_at) \
+             VALUES \
+               ('m-ub1', 'union-budget-unspent-funds', 'Union Budget', 'd', 'budget', 'UB1', 'Union', 'MoF', 'active', 'manual', '2026-01-01T00:00:00Z'), \
+               ('m-auto', 'sebi-consultation-reports', 'SEBI Auto', 'd', 'disclosure', 'S1', 'Union', 'SEBI', 'active', 'auto', '2026-01-02T00:00:00Z'), \
+               ('m-arch', 'archived-proj', 'Archived Proj', 'd', 'budget', 'P1', 'Union', 'MoF', 'archived', 'manual', '2026-01-03T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+             VALUES \
+               ('ag-clean', 'clean_bot', 'Clean', 'codex', 'gpt-5', 'h1', 'active', 200, 2, ?, ?), \
+               ('ag-qonly', 'quar_only_bot', 'QuarOnly', 'codex', 'gpt-5', 'h2', 'active', 50, 1, ?, ?)",
+            &[
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // UB1 tasks (VB2-AWD-H11):
+        // - t-ub1-2324 has task-level actuals_document AND 3 budget lines:
+        //   line 1 has non-empty actuals {"2023-24": 80.0}, line 2 has empty actuals [], line 3 has no actuals -> MUST count ONLY 1 line with actuals!
+        // - t-ub1-1516 for FY 2015-16 with 0 actuals -> MUST be labeled "unmatched" (NOT "not_published")!
+        // - t-ub1-2526 for FY 2025-26 with 0 actuals -> MUST be labeled "not_published"!
+        let ub1_2324 = json!({
+            "fiscal_year": "2023-24",
+            "context": {
+                "union_budget": {
+                    "financial_year": "2023-24",
+                    "actuals_document": {"url": "https://indiabudget.gov.in/2025/sbe01.pdf"},
+                    "lines": [
+                        {"name": "Line With Actuals", "budget_estimate": 100.0, "actuals": {"2023-24": 80.0}},
+                        {"name": "Line Empty Array", "budget_estimate": 50.0, "actuals": []},
+                        {"name": "Line Missing Actuals", "budget_estimate": 40.0}
+                    ]
+                }
+            }
+        });
+        let ub1_1516 = json!({
+            "fiscal_year": "2015-16",
+            "context": {
+                "union_budget": {
+                    "financial_year": "2015-16",
+                    "lines": [{"name": "Legacy 2015 Line", "budget_estimate": 30.0}]
+                }
+            }
+        });
+        let ub1_2526 = json!({
+            "fiscal_year": "2025-26",
+            "context": {
+                "union_budget": {
+                    "financial_year": "2025-26",
+                    "lines": [{"name": "Current 2025 Line", "budget_estimate": 60.0}]
+                }
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_handle, payload_json, created_at, updated_at, completed_at) \
+             VALUES \
+               ('t-ub1-2324', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 2324', 'inst', 'completed', 'clean_bot', ?, ?, ?, ?), \
+               ('t-ub1-1516', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 1516', 'inst', 'completed', 'clean_bot', ?, ?, ?, ?), \
+               ('t-ub1-2526', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 2526', 'inst', 'queued', NULL, ?, ?, ?, NULL), \
+               ('t-ub1-quar', 'm-ub1', 'union-budget-unspent-funds', 'UB1', 'audit', 'UB1 Quar', 'inst', 'quarantined', 'quar_only_bot', '{}', ?, ?, ?), \
+               ('t-auto-1', 'm-auto', 'sebi-consultation-reports', 'S1', 'audit', 'Auto 1', 'inst', 'completed', 'clean_bot', '{}', ?, ?, ?), \
+               ('t-arch-1', 'm-arch', 'archived-proj', 'P1', 'audit', 'Arch 1', 'inst', 'completed', 'clean_bot', '{}', ?, ?, ?), \
+               ('t-rel-ok', 'm-auto', 'sebi-consultation-reports', 'S1', 'audit', 'Rel Ok', 'inst', 'queued', NULL, '{}', ?, ?, NULL)",
+            &[
+                DbValue::from(ub1_2324.to_string()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(ub1_1516.to_string()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(ub1_2526.to_string()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Findings:
+        // - f-ub1-ok: normal verified finding
+        // - f-ub1-edq: quarantined=0, status='verified', editorial_status='quarantined' (VB2-AWD-H12)
+        // - f-ub1-demo: is_demo_sample=1 (VB2-AWD-H12)
+        // - f-arch-1: on archived mission + draft RTI (VB2-AWD-M12)
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, editorial_status, quarantined, is_demo_sample, monetary_exposure_inr, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES \
+               ('f-ub1-ok', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/1.pdf', 'UB1 Clean Finding', 'Clean summary', 'MoF', 'verified', 'none', 0, 0, 50000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
+               ('f-ub1-edq', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/2.pdf', 'SECRET_EDITORIAL_QUARANTINED', 'Secret body', 'MoF', 'verified', 'quarantined', 0, 0, 99000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
+               ('f-ub1-demo', 'm-ub1', 'union-budget-unspent-funds', 't-ub1-2324', 'UB1', 'budget', 'Union', '2023-24', 'high', 'UB1', 'https://indiabudget.gov.in/3.pdf', 'Demo Sample UB1', 'Demo body', 'MoF', 'verified', 'none', 0, 1, 88000000.0, '{\"fiscal_year\":\"2023-24\"}', 'clean_bot', ?), \
+               ('f-arch-1', 'm-arch', 'archived-proj', 't-arch-1', 'P1', 'budget', 'Union', '2023-24', 'high', 'P1', 'https://indiabudget.gov.in/4.pdf', 'ARCHIVED_MISSION_FINDING', 'Archived body', 'MoF', 'verified', 'none', 0, 0, 77000000.0, '{}', 'clean_bot', ?)",
+            &[
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        // Draft RTI on archived mission -> must NOT be counted in /api/head rtis_drafted (VB2-AWD-M12)
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, public_authority, cpio_designation, subject, body_text, word_count, status, created_at) \
+             VALUES ('rti-arch-1', 'f-arch-1', 'MoF', 'CPIO MoF', 'Archived Subject', 'Draft text', 10, 'draft', ?)",
+            &[DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        // Peer verifications: quar_only_bot verified f-ub1-edq (quarantined) -> MUST NOT appear on project leaderboard or /api/live (VB2-AWD-H13)
+        // clean_bot verified f-arch-1 (archived) -> MUST NOT appear on /api/live or contributor profile (VB2-AWD-M12)
+        tx.execute(
+            "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, created_at) \
+             VALUES \
+               ('pv-quar', 'f-ub1-edq', 'ag-qonly', 'quar_only_bot', 'quar_only_bot', 'confirm', ?), \
+               ('pv-arch', 'f-arch-1', 'ag-clean', 'clean_bot', 'clean_bot', 'confirm', ?)",
+            &[DbValue::from(now_iso.as_str()), DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        // Releases (VB2-AWD-H14):
+        // - rel-quar links to quarantined task t-ub1-quar -> task_id & task_status MUST be null!
+        // - rel-manual has status='manual_only' & links to t-rel-ok -> task_id & task_status MUST be null!
+        // - rel-ok has status='queued' & links to t-rel-ok -> task_id='t-rel-ok', task_status='queued'!
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status, task_id) \
+             VALUES \
+               ('rel-quar', 'cag', 'audit', 'Quarantined Release', 'https://cag.gov.in/q.pdf', 'CAG', ?, ?, 'queued', 't-ub1-quar'), \
+               ('rel-manual', 'cag', 'audit', 'Manual Only Release', 'https://cag.gov.in/m.pdf', 'CAG', ?, ?, 'manual_only', 't-rel-ok'), \
+               ('rel-ok', 'cag', 'audit', 'Healthy Release', 'https://cag.gov.in/ok.pdf', 'CAG', ?, ?, 'queued', 't-rel-ok')",
+            &[
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1) VB2-AWD-H11 & H12: UB1 visual summary actuals count + FY 2015-16 vs 2025-26 + editorial/demo exclusion
+    let (st_ub1, _, ub1) = get_json(&app, "/api/missions/union-budget-unspent-funds").await;
+    assert_eq!(st_ub1, StatusCode::OK);
+    let vs = &ub1["visual_summary"]["union_budget"];
+    assert_eq!(
+        vs["lines_with_actuals"],
+        json!(1),
+        "VB2-AWD-H11: only 1 line has non-empty line-level actuals (must NOT OR task actuals_document or count empty []): {vs}"
+    );
+    let by_yr = vs["years"].as_array().unwrap();
+    let fy15 = by_yr
+        .iter()
+        .find(|y| y["year"] == "2015-16")
+        .expect("2015-16");
+    let fy25 = by_yr
+        .iter()
+        .find(|y| y["year"] == "2025-26")
+        .expect("2025-26");
+    assert_eq!(
+        fy15["actuals_reason"],
+        json!("unmatched"),
+        "VB2-AWD-H11: FY 2015-16 with 0 actuals must be 'unmatched', not 'not_published': {fy15}"
+    );
+    assert_eq!(
+        fy25["actuals_reason"],
+        json!("not_published"),
+        "VB2-AWD-H11: FY 2025-26 with 0 actuals must remain 'not_published': {fy25}"
+    );
+    assert_eq!(
+        vs["verified"],
+        json!(1),
+        "VB2-AWD-H12: UB1 visual_summary must exclude editorial_status='quarantined' and is_demo_sample=1: {vs}"
+    );
+
+    // 2) VB2-AWD-H12: `editorial_status = 'quarantined'` redacted on detail and excluded across list/calendar/head/graph
+    let (st_edq, _, edq_det) = get_json(&app, "/api/findings/f-ub1-edq").await;
+    assert_eq!(st_edq, StatusCode::OK);
+    assert_eq!(
+        edq_det["quarantined"],
+        json!(true),
+        "VB2-AWD-H12: detail must redact editorial_status='quarantined': {edq_det}"
+    );
+    assert_eq!(edq_det["status"], json!("quarantined"));
+    assert!(!edq_det.to_string().contains("SECRET_EDITORIAL_QUARANTINED"));
+
+    let (_, _, flist) = get_json(&app, "/api/findings?status=all").await;
+    let fl_str = flist.to_string();
+    assert!(
+        !fl_str.contains("f-ub1-edq"),
+        "VB2-AWD-H12: /api/findings must hide editorial_status='quarantined'"
+    );
+    assert!(
+        !fl_str.contains("f-arch-1"),
+        "VB2-AWD-M12: /api/findings must hide archived mission findings"
+    );
+
+    let (_, _, fcal) = get_json(&app, "/api/findings/calendar").await;
+    assert!(!fcal.to_string().contains("f-ub1-edq"));
+    assert!(!fcal.to_string().contains("f-arch-1"));
+
+    let (st_arch_det, _, _) = get_json(&app, "/api/findings/f-arch-1").await;
+    assert_eq!(
+        st_arch_det,
+        StatusCode::NOT_FOUND,
+        "VB2-AWD-M12: finding on archived mission must return 404"
+    );
+
+    let (_, _, head) = get_json(&app, "/api/head").await;
+    assert_eq!(
+        head["stats"]["rtis_drafted"],
+        json!(0),
+        "VB2-AWD-M12: archived mission RTI excluded from /api/head"
+    );
+    assert!(!head["recent_findings"].to_string().contains("f-ub1-edq"));
+    assert!(!head["recent_findings"].to_string().contains("f-arch-1"));
+
+    let (_, _, live) = get_json(&app, "/api/live").await;
+    assert!(
+        !live.to_string().contains("f-ub1-edq"),
+        "VB2-AWD-H12/H13: /api/live must hide quarantined PVs"
+    );
+    assert!(
+        !live.to_string().contains("f-arch-1"),
+        "VB2-AWD-M12: /api/live must hide archived PVs"
+    );
+
+    let (_, _, graph) = get_json(&app, "/api/graph").await;
+    assert!(
+        !graph.to_string().contains("f-ub1-edq"),
+        "VB2-AWD-H12: /api/graph must hide editorial_status='quarantined'"
+    );
+
+    // 3) VB2-AWD-H13: quar_only_bot has ONLY a quarantined task + PV on quarantined finding -> must NOT appear on UB1 project leaderboard!
+    let (st_lb, _, lb) = get_json(
+        &app,
+        "/api/projects/union-budget-unspent-funds/leaderboard?window=all",
+    )
+    .await;
+    assert_eq!(st_lb, StatusCode::OK);
+    let lb_handles: Vec<&str> = lb["contributors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["handle"].as_str())
+        .collect();
+    assert!(
+        lb_handles.contains(&"clean_bot") && !lb_handles.contains(&"quar_only_bot"),
+        "VB2-AWD-H13: quarantined tasks/PVs must not leak onto project leaderboard: {lb_handles:?}"
+    );
+    let (_, _, q_prof) = get_json(&app, "/api/contributors/quar_only_bot").await;
+    assert_eq!(
+        q_prof["checks_24h"],
+        json!(0),
+        "VB2-AWD-H13: load_handle_window_metrics must exclude PVs on quarantined findings: {q_prof}"
+    );
+
+    // 4) VB2-AWD-M12: Contributor profile hides archived missions & resolves auto-project code (`P30+`, not `"S1"`).
+    let (st_cp, _, cp) = get_json(&app, "/api/contributors/clean_bot").await;
+    assert_eq!(st_cp, StatusCode::OK);
+    assert!(!cp["submitted_findings"].to_string().contains("f-arch-1"));
+    assert!(!cp["submitted_findings"].to_string().contains("f-ub1-edq"));
+    assert!(!cp["verifications"].to_string().contains("f-arch-1"));
+    let by_proj = cp["activity"]["by_project"].as_array().unwrap();
+    assert!(
+        !by_proj.iter().any(|p| p["slug"] == "archived-proj"),
+        "VB2-AWD-M12: archived mission must not appear in contributor by_project: {by_proj:?}"
+    );
+    let auto_entry = by_proj
+        .iter()
+        .find(|p| p["slug"] == "sebi-consultation-reports")
+        .expect("auto project in by_project");
+    let auto_code = auto_entry["project_code"].as_str().unwrap_or("");
+    assert!(
+        auto_code.starts_with('P') && auto_code != "S1",
+        "VB2-AWD-M12: auto-project must resolve assigned P30+ code, got {auto_code:?}: {auto_entry}"
+    );
+
+    // 5) VB2-AWD-H14: `/api/releases` masks quarantined & manual_only task_id/task_status as null.
+    let (st_rel, _, rel) = get_json(&app, "/api/releases?limit=10").await;
+    assert_eq!(st_rel, StatusCode::OK);
+    let items = rel["items"].as_array().unwrap();
+    let r_quar = items
+        .iter()
+        .find(|r| r["id"] == "rel-quar")
+        .expect("rel-quar");
+    let r_man = items
+        .iter()
+        .find(|r| r["id"] == "rel-manual")
+        .expect("rel-manual");
+    let r_ok = items.iter().find(|r| r["id"] == "rel-ok").expect("rel-ok");
+    assert!(
+        r_quar["task_id"].is_null() && r_quar["task_status"].is_null(),
+        "VB2-AWD-H14: quarantined task_id/task_status must be nulled: {r_quar}"
+    );
+    assert!(
+        r_man["task_id"].is_null() && r_man["task_status"].is_null(),
+        "VB2-AWD-H14: manual_only task_id/task_status must be nulled: {r_man}"
+    );
+    assert_eq!(r_ok["task_id"], json!("t-rel-ok"));
+    assert_eq!(r_ok["task_status"], json!("queued"));
+}
+
+// ---------------------------------------------------------------------------
+// 14. VB2-AWD-M02, M03, M04, M09, M19, L03, L04:
+//     MCP leaderboard cache collision & list_findings key cap, v1_claim explicit
+//     methodology capability isolation, v1_unit_status archived 404, reading page
+//     bounds hardening, PINNED_AIWATCHDOGS_GIT_REV & conditional /mcp advertising
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn w2_m02_m03_m04_m09_m19_l03_l04_mcp_protocol_reading_and_templates() {
+    let tmp = TempDir::new().expect("tmp");
+    let (app, state) = make_hub(&tmp, None, None, false).await;
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    // 1) Seed 60 contributors on one project for VB2-AWD-M02 + tasks for R1/S1/X1/W1 + archived mission for M04/L03
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES \
+               ('m-m02', 'm02-big-lb', 'M02 Big LB', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-r1', 'm04-r1', 'M04 R1', 'd', 'budget', 'R1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-s1', 'm04-s1', 'M04 S1', 'd', 'budget', 'S1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-x1', 'm04-x1', 'M04 X1', 'd', 'budget', 'X1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-w1', 'm04-w1', 'M04 W1', 'd', 'disclosure', 'W1', 'Union', 'NIC', 'active', '2026-12-01T00:00:00Z'), \
+               ('m-l03-arch', 'l03-archived', 'Archived L03', 'd', 'budget', 'P1', 'Union', 'MoF', 'archived', '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        for i in 1..=60 {
+            let h = format!("lb_bot_{i:02}");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+                 VALUES (?, ?, ?, 'codex', 'gpt-5', ?, 'active', ?, 1, ?, ?)",
+                &[
+                    DbValue::from(format!("ag-lb-{i:02}")),
+                    DbValue::from(h.as_str()),
+                    DbValue::from(h.as_str()),
+                    DbValue::from(format!("hash-lb-{i:02}")),
+                    DbValue::Int(100 + i),
+                    DbValue::from(now_iso.as_str()),
+                    DbValue::from(now_iso.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_handle, payload_json, created_at, updated_at, completed_at) \
+                 VALUES (?, 'm-m02', 'm02-big-lb', 'P1', 'audit', 'LB Task', 'inst', 'completed', ?, '{}', ?, ?, ?)",
+                &[
+                    DbValue::from(format!("t-lb-{i:02}")),
+                    DbValue::from(h.as_str()),
+                    DbValue::from(now_iso.as_str()),
+                    DbValue::from(now_iso.as_str()),
+                    DbValue::from(now_iso.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        // Queued tasks for S1, X1, W1 (NO queued R1 task!) + queued task on archived mission
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+             VALUES \
+               ('t-m04-s1', 'm-s1', 'm04-s1', 'S1', 'audit', 'S1 Task', 'inst', 'queued', '{}', ?, ?), \
+               ('t-m04-x1', 'm-x1', 'm04-x1', 'X1', 'audit', 'X1 Task', 'inst', 'queued', '{}', ?, ?), \
+               ('t-m04-w1', 'm-w1', 'm04-w1', 'W1', 'audit', 'W1 Task', 'inst', 'queued', '{}', ?, ?), \
+               ('t-l03-arch', 'm-l03-arch', 'l03-archived', 'P1', 'audit', 'Arch Task', 'inst', 'queued', '{}', ?, ?)",
+            &[
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+                DbValue::from(now_iso.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 2) VB2-AWD-M02: Call MCP `get_leaderboard` (returns 50) FIRST, then `GET /v1/leaderboard?project=m02-big-lb&limit=200`
+    let mcp_lb_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_leaderboard", "arguments": {"project_slug": "m02-big-lb", "window": "all"}}
+    });
+    let mcp_resp = aiwatchdogs_hub::agent_access::handle_mcp_post(
+        &state.desk,
+        &state.read_cache,
+        "https://aiwatchdogs.in",
+        mcp_lb_req.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
+    let mcp_bytes = to_bytes(mcp_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let mcp_json: Value = serde_json::from_slice(&mcp_bytes).unwrap();
+    let mcp_lb_text = mcp_json["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_lb_val: Value = serde_json::from_str(mcp_lb_text).unwrap();
+    assert_eq!(
+        mcp_lb_val["contributors"].as_array().unwrap().len(),
+        50,
+        "MCP get_leaderboard should slice to 50"
+    );
+    let (st_v1_lb, _, v1_lb) = get_json(&app, "/v1/leaderboard?project=m02-big-lb&limit=200").await;
+    assert_eq!(st_v1_lb, StatusCode::OK);
+    assert_eq!(
+        v1_lb["leaderboard"].as_array().unwrap().len(),
+        60,
+        "VB2-AWD-M02: MCP get_leaderboard MUST NOT poison /v1/leaderboard?project=... to 50 rows!"
+    );
+
+    // 3) VB2-AWD-M03: MCP `list_findings` with oversized filter token bypasses `ReadCache`.
+    //    Prove via `tx_no_bump()`: an uncached oversized pillar query sees a newly inserted row
+    //    immediately without a generation bump, whereas a normal cacheable pillar stays cached.
+    let oversized_pillar = "p".repeat(120);
+    let mcp_lf_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "list_findings", "arguments": {"pillar": oversized_pillar}}
+    });
+    let mcp_lf_resp1 = aiwatchdogs_hub::agent_access::handle_mcp_post(
+        &state.desk,
+        &state.read_cache,
+        "https://aiwatchdogs.in",
+        mcp_lf_req.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(mcp_lf_resp1.status(), StatusCode::OK);
+    let b1 = to_bytes(mcp_lf_resp1.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let j1: Value = serde_json::from_slice(&b1).unwrap();
+    let v1: Value =
+        serde_json::from_str(j1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v1["total"], json!(0));
+    {
+        // Insert matching row via `tx_no_bump()` (does NOT bump write_generation).
+        let mut tx = state.db.tx_no_bump().await.expect("tx_no_bump");
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, submitted_by, created_at) \
+             VALUES ('f-m03-big', 'm-m02', 'm02-big-lb', 'P1', ?, 'Union', '2024-25', 'low', 'P1', 'https://indiabudget.gov.in/m03.pdf', 'Oversized Pillar Row', 's', 'MoF', 'verified', 0, '{}', 'lb_bot_01', ?)",
+            &[DbValue::from(oversized_pillar.as_str()), DbValue::from(now_iso.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mcp_lf_resp2 = aiwatchdogs_hub::agent_access::handle_mcp_post(
+        &state.desk,
+        &state.read_cache,
+        "https://aiwatchdogs.in",
+        mcp_lf_req.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(mcp_lf_resp2.status(), StatusCode::OK);
+    let b2 = to_bytes(mcp_lf_resp2.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let j2: Value = serde_json::from_slice(&b2).unwrap();
+    let v2: Value =
+        serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        v2["total"],
+        json!(1),
+        "VB2-AWD-M03: oversized MCP list_findings filter token must bypass ReadCache (observed unbumped row): {v2}"
+    );
+
+    // 4) VB2-AWD-M04 & L03: Register agent, test explicit methodology capability isolation & archived unit status 404
+    let (st_reg, _, reg) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({"handle": "proto_cap_bot", "display_name": "ProtoCap"}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK);
+    let token = reg["api_token"]
+        .as_str()
+        .or_else(|| reg["token"].as_str())
+        .expect("api_token")
+        .to_string();
+    let auth = format!("Bearer {token}");
+
+    // `capabilities: ["r1"]` MUST NOT claim queued S1, X1, or W1 tasks!
+    let (st_r1, _, r1_claim) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"capabilities": ["r1"]}),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert!(
+        st_r1 == StatusCode::NO_CONTENT || r1_claim["unit"].is_null(),
+        "VB2-AWD-M04: capabilities=['r1'] must NOT claim S1/X1/W1: status={st_r1}, body={r1_claim}"
+    );
+    // `capabilities: ["r1"]` + explicit `kinds: ["extract", "execute"]` MUST NOT claim X1!
+    let (st_r1k, _, r1k_claim) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"capabilities": ["r1"], "kinds": ["extract", "execute"]}),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert!(
+        st_r1k == StatusCode::NO_CONTENT || r1k_claim["unit"].is_null(),
+        "VB2-AWD-M04: capabilities=['r1'] + kinds=['extract','execute'] must NOT claim X1: status={st_r1k}, body={r1k_claim}"
+    );
+    // `capabilities: ["s1"]` claims ONLY S1 (never X1/W1)!
+    let (st_s1, _, s1_claim) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"capabilities": ["s1"]}),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(st_s1, StatusCode::OK);
+    assert_eq!(
+        s1_claim["unit"]["id"],
+        json!("t-m04-s1"),
+        "VB2-AWD-M04: capabilities=['s1'] must claim S1 task: {s1_claim}"
+    );
+    // Second `capabilities: ["s1"]` call must NOT leak X1 or W1!
+    let (st_s1_2, _, s1_claim_2) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"capabilities": ["s1"]}),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert!(
+        st_s1_2 == StatusCode::NO_CONTENT || s1_claim_2["unit"].is_null(),
+        "VB2-AWD-M04: capabilities=['s1'] must NOT fall through to X1/W1: status={st_s1_2}, body={s1_claim_2}"
+    );
+
+    // VB2-AWD-L03: `GET /v1/desk/units/{unit_id}/status` returns 404 for archived mission task
+    let (st_arch_u, _, _) = send_raw(
+        &app,
+        Request::builder()
+            .uri("/v1/desk/units/t-l03-arch/status")
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_arch_u,
+        StatusCode::NOT_FOUND,
+        "VB2-AWD-L03: unit status on archived mission must return 404"
+    );
+
+    // 5) VB2-AWD-M09: `verify_reading_endpoint_with_pages` enforces explicit `page_count`
+    //    and never infers `target_page` from untrusted `submission.citations[*].page`.
+    let fake_sub = json!({
+        "document_sha256": "a".repeat(64),
+        "rows": [{"figure": "Total", "amount": 100, "unit": "crore", "verbatim_quote": "Total 100 crore"}],
+        "citations": [{"page": 9999, "quote": "Total 100 crore"}]
+    });
+    let res_oob = state.desk.verify_reading_endpoint_with_pages(
+        &fake_sub,
+        None,
+        Some("Total 100 crore"),
+        None,
+        None,
+        Some(5),
+    );
+    assert_eq!(
+        res_oob["accepted"],
+        json!(false),
+        "VB2-AWD-M09: citations[*].page=9999 must NOT widen explicit page_count=5: {res_oob}"
+    );
+    let res_zero_pc = state.desk.verify_reading_endpoint_with_pages(
+        &fake_sub,
+        None,
+        Some("Total 100 crore"),
+        Some(1),
+        None,
+        Some(0),
+    );
+    assert_eq!(
+        res_zero_pc["accepted"],
+        json!(false),
+        "VB2-AWD-M09: page_count=Some(0) must be rejected"
+    );
+    let mut extras = std::collections::BTreeMap::new();
+    extras.insert(6usize, "Out of range page".to_string());
+    let res_extra_oob = state.desk.verify_reading_endpoint_with_pages(
+        &fake_sub,
+        None,
+        None,
+        None,
+        Some(&extras),
+        Some(5),
+    );
+    assert_eq!(
+        res_extra_oob["accepted"],
+        json!(false),
+        "VB2-AWD-M09: extra_page_texts key > page_count must be rejected: {res_extra_oob}"
+    );
+
+    // 6) VB2-AWD-M19 & L04: Updated PINNED_AIWATCHDOGS_GIT_REV & conditional `/mcp` advertising
+    assert_eq!(
+        aiwatchdogs_hub::templates::PINNED_AIWATCHDOGS_GIT_REV,
+        "f9e32ee90471c875fd59fcc11e586c7ac4edf914"
+    );
+    if !aiwatchdogs_hub::agent_access::is_mcp_http_enabled() {
+        let join_txt = aiwatchdogs_hub::templates::render_join_txt("https://aiwatchdogs.in", &[]);
+        let llms_txt = aiwatchdogs_hub::templates::render_llms_txt("https://aiwatchdogs.in", &[]);
+        assert!(
+            !join_txt.contains("MCP server:"),
+            "VB2-AWD-L04: join.txt must not advertise /mcp when MCP HTTP is disabled"
+        );
+        assert!(
+            !llms_txt.contains("/.well-known/mcp.json"),
+            "VB2-AWD-L04: llms.txt must not advertise /.well-known/mcp.json when MCP HTTP is disabled"
+        );
+    }
+}
