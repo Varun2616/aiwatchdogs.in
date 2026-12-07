@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "container",
-  "ignoreCommand": "if [ \"$VERCEL_GIT_COMMIT_REF\" != \"main\" ]; then exit 0; fi; case \"$VERCEL_GIT_COMMIT_MESSAGE\" in *\"[vercel skip]\"*|*\"[skip ci]\"*) exit 0 ;; esac; if git rev-parse --verify HEAD^ >/dev/null 2>&1; then if git diff --quiet HEAD^ HEAD -- crates/aiwatchdogs-core crates/aiwatchdogs-projects crates/aiwatchdogs-verifiers crates/aiwatchdogs-hub web/src web/public web/index.html web/package.json web/package-lock.json web/vite.config.ts projects Cargo.toml Cargo.lock Dockerfile.vercel vercel.json; then exit 0; fi; fi; exit 1",
+  "ignoreCommand": "case \"$VERCEL_GIT_COMMIT_REF\" in main) exit 1 ;; *) exit 0 ;; esac",
   "fluid": true,
   "regions": [
     "sin1"

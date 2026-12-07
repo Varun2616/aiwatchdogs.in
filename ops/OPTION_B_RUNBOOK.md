@@ -23,14 +23,14 @@ Every security, legal, and civic-audit invariant stays intact: `AWD_CRYPTO` secr
    *(Or for Mode B2 zero-open-ports, create a Cloudflare Tunnel in Zero Trust → Networks → Tunnels pointing public hostnames `aiwatchdogs.in` and `www.aiwatchdogs.in` to `http://caddy-tunnel:8080`, and set `CLOUDFLARE_TUNNEL_TOKEN` + `AIWATCHDOGS_TRUST_CLOUDFLARE=0` in `.env`.)*
 
 ### 1B. Four Cloudflare Cache Rules (Free Tier allows 10)
-Create these **4 rules** in **Caching → Cache Rules** (exact order):
+Create these **4 rules** in **Caching → Cache Rules** in this **exact order** — Cloudflare evaluates Cache Rules top-to-bottom and **later matching rules overwrite earlier ones**, so **Bypass Sensitive & Auth MUST be LAST (Rule 4)**:
 
 | # | Rule Name | Custom Filter Expression | Action |
 |---|---|---|---|
-| 1 | **Bypass Sensitive & Auth** | `(http.request.uri.path in {"/join.sh" "/join.txt" "/enlist.txt" "/api/stream" "/v1/events/stream"}) or (starts_with(http.request.uri.path, "/api/desk/")) or (starts_with(http.request.uri.path, "/api/agents/")) or (starts_with(http.request.uri.path, "/api/admin/")) or (http.request.uri.path eq "/api/ledger" and http.request.uri.query contains "csv") or (http.request.uri.path eq "/health" and http.request.uri.query contains "live=1") or (http.request.method ne "GET" and http.request.method ne "HEAD")` | **Bypass cache** |
+| 1 | **SPA HTML & Static Media** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/"))` | **Eligible for cache** — Edge TTL: Respect origin (`300s` on HTML, `1d+` on static assets) |
 | 2 | **Immutable Hashed Assets & Fonts** | `(starts_with(http.request.uri.path, "/assets/")) or (starts_with(http.request.uri.path, "/fonts/"))` | **Eligible for cache** — Edge TTL: Respect origin (1 year) |
 | 3 | **Public JSON, Feeds & Markdown** | `(starts_with(http.request.uri.path, "/api/")) or (starts_with(http.request.uri.path, "/v1/")) or (http.request.uri.path in {"/health" "/feed.atom" "/graveyard.atom" "/releases.atom" "/llms.txt" "/sitemap.xml" "/robots.txt" "/.well-known/crowdsourcecompute.json" "/.well-known/api-catalog"}) or (ends_with(http.request.uri.path, ".md"))` | **Eligible for cache** — Edge TTL: **Respect `CDN-Cache-Control` / `Cloudflare-CDN-Cache-Control` from origin** |
-| 4 | **SPA HTML & Static Media** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/"))` | **Eligible for cache** — Edge TTL: Respect origin (`300s` on HTML, `1d+` on static assets) |
+| 4 | **Bypass Sensitive & Auth (MUST BE LAST)** | `(http.request.uri.path in {"/join.sh" "/join.txt" "/enlist.txt" "/api/stream" "/v1/events/stream"}) or (starts_with(http.request.uri.path, "/api/desk/")) or (starts_with(http.request.uri.path, "/api/agents/")) or (starts_with(http.request.uri.path, "/api/admin/")) or (http.request.uri.path eq "/api/ledger" and http.request.uri.query contains "csv") or (http.request.uri.path eq "/health" and http.request.uri.query contains "live=1") or (http.request.method ne "GET" and http.request.method ne "HEAD")` | **Bypass cache** |
 
 > **Important:** Because `router.rs` emits `Vary: Accept` on dual HTML/Markdown routes and PR #220 scoped CORS strictly to API routes (removing `Vary: origin` from static files and SPA HTML), Cloudflare Free caches every public JSON response, Atom feed, SPA page, and static asset with >95% edge hit ratio.
 

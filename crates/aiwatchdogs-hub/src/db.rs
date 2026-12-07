@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 40;
+pub const LATEST_SCHEMA_VERSION: i64 = 41;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -620,6 +620,11 @@ CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
 CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id);
 CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_summary_cover ON tasks(mission_id, status, task_type, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status);
+CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_cover ON tasks(LOWER(claimed_by_handle), status, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
 "#;
 
 const V38_INDEX_STMTS: &[&str] = &[
@@ -636,6 +641,14 @@ const V40_INDEX_STMTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id)",
     "CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at)",
+];
+
+const V41_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_summary_cover ON tasks(mission_id, status, task_type, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status)",
+    "CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_cover ON tasks(LOWER(claimed_by_handle), status, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
 ];
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -864,7 +877,8 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if current_ver == 37 || current_ver == 38 || current_ver == 39 {
+                if current_ver == 37 || current_ver == 38 || current_ver == 39 || current_ver == 40
+                {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -881,27 +895,32 @@ impl Database {
                         apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up)
                             .await?;
                     }
-                    tx.execute(
-                        "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS etag TEXT",
-                        &[],
-                    )
-                    .await?;
-                    tx.execute(
-                        "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS last_modified TEXT",
-                        &[],
-                    )
-                    .await?;
-                    for stmt in V40_INDEX_STMTS {
+                    if current_ver < 40 {
+                        tx.execute(
+                            "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS etag TEXT",
+                            &[],
+                        )
+                        .await?;
+                        tx.execute(
+                            "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS last_modified TEXT",
+                            &[],
+                        )
+                        .await?;
+                        for stmt in V40_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                        apply_v40_timestamp_normalization_migration(&mut tx).await?;
+                    }
+                    for stmt in V41_INDEX_STMTS {
                         tx.execute(stmt, &[]).await?;
                     }
-                    apply_v40_timestamp_normalization_migration(&mut tx).await?;
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v40_sargable_timestamps_indexes_and_release_etags"),
-                            DbValue::from("rust-schema-v40"),
+                            DbValue::from("v41_sqlite_head_covering_indexes"),
+                            DbValue::from("rust-schema-v41"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1086,8 +1105,8 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v40_sargable_timestamps_indexes_and_release_etags"),
-                DbValue::from("rust-schema-v40"),
+                DbValue::from("v41_sqlite_head_covering_indexes"),
+                DbValue::from("rust-schema-v41"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2971,7 +2990,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 40);
+        assert_eq!(LATEST_SCHEMA_VERSION, 41);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3756,8 +3775,16 @@ mod tests {
             "idx_release_items_feed_id",
             "idx_release_items_queued_at",
             "idx_tasks_mission_status_type_completed",
+            "idx_tasks_mission_summary_cover",
+            "idx_findings_task_quar_cover",
+            "idx_findings_rti_cover",
+            "idx_rti_drafts_finding_status",
+            "idx_tasks_lower_claimed_models_cover",
         ] {
-            assert!(idx_names.contains(expected), "missing v40 index {expected}");
+            assert!(
+                idx_names.contains(expected),
+                "missing v40/v41 index {expected}"
+            );
         }
     }
 }
