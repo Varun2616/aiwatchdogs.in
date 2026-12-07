@@ -1,0 +1,97 @@
+# Option B (Mode B2) Private Caddy Reverse Proxy behind `cloudflared` Tunnel (Zero Open Host Ports)
+#
+# Use with `docker-compose.prod.yml --profile tunnel` and:
+#   AIWATCHDOGS_TRUST_PROXY=1
+#   AIWATCHDOGS_TRUSTED_PROXY_IPS=172.28.0.250
+#   AIWATCHDOGS_TRUST_CLOUDFLARE=0
+#
+# Because traffic only enters Caddy over the private Docker `backend` bridge from the authenticated
+# `cloudflared` connector, Caddy promotes `CF-Connecting-IP` into `X-Real-IP` for Hub rate-limiting
+# and IPv6 /64 hashing.
+
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 315s
+		}
+	}
+}
+
+:8080 {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://www.googletagmanager.com/gtag/js; script-src-attr 'none'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://github.com https://avatars.githubusercontent.com; font-src 'self'; media-src 'self' https://media.aiwatchdogs.in; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+		Cross-Origin-Opener-Policy "same-origin"
+		?Cross-Origin-Resource-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		-Server
+	}
+
+	@public_cross_origin_assets path_regexp ^/(?:og-[^/]+\.(?:png|jpg|jpeg|webp)|logo[^/]*\.(?:png|svg)|favicon\.(?:svg|ico)|apple-touch-icon[^/]*\.png|agents/[^/]+\.(?:svg|png))$
+	header @public_cross_origin_assets {
+		defer
+		Cross-Origin-Resource-Policy "cross-origin"
+	}
+
+	@sse_streams path /api/stream /v1/events/stream
+	handle @sse_streams {
+		reverse_proxy hub:8000 {
+			flush_interval -1
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up -CF-Connecting-IP
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+			transport http {
+				dial_timeout 5s
+				read_timeout 315s
+			}
+		}
+	}
+
+	handle /api/releases/scan {
+		request_body {
+			max_size 2MB
+		}
+		encode zstd gzip
+		reverse_proxy hub:8000 {
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up -CF-Connecting-IP
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 190s
+			}
+		}
+	}
+
+	handle {
+		request_body {
+			max_size 2MB
+		}
+		encode zstd gzip
+		reverse_proxy hub:8000 {
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up -CF-Connecting-IP
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 65s
+			}
+		}
+	}
+}

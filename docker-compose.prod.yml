@@ -1,0 +1,150 @@
+# Option B Production Overlay — Cloudflare Free + Single Hardened India NVMe VPS
+#
+# Mode B1 (Recommended — Cloudflare 15-yr Origin CA Full (Strict) + UFW restricted to Cloudflare CIDRs):
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls pull
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls up -d
+#
+# Mode B2 (Zero open inbound firewall ports via Cloudflare Tunnel):
+#   AIWATCHDOGS_TRUST_CLOUDFLARE=0 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel up -d
+
+services:
+  hub:
+    image: ${AIWATCHDOGS_IMAGE:-ghcr.io/aiwatchdogsindia/aiwatchdogs-hub:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.vps
+    mem_limit: 1024m
+    cpus: "1.5"
+    environment:
+      AIWATCHDOGS_ENV: production
+      AIWATCHDOGS_SINGLE_NODE: ${AIWATCHDOGS_SINGLE_NODE:-1}
+      AIWATCHDOGS_SQLITE_SYNCHRONOUS: ${AIWATCHDOGS_SQLITE_SYNCHRONOUS:-FULL}
+      AIWATCHDOGS_SQLITE_READ_CONNECTIONS: ${AIWATCHDOGS_SQLITE_READ_CONNECTIONS:-4}
+      AIWATCHDOGS_REQUIRE_POSTGRES: 0
+      DATABASE_URL: ""
+      POSTGRES_URL: ""
+      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-1}
+      AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.28.0.250}
+      AIWATCHDOGS_TRUST_CLOUDFLARE: ${AIWATCHDOGS_TRUST_CLOUDFLARE:-1}
+      AIWATCHDOGS_ENABLE_SSE: ${AIWATCHDOGS_ENABLE_SSE:-1}
+      AIWATCHDOGS_ENABLE_MCP: ${AIWATCHDOGS_ENABLE_MCP:-1}
+
+  caddy:
+    volumes:
+      - ./ops/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro
+      - ${CF_ORIGIN_CERT_DIR:-./ops/certs}:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Mode B2 private Caddy listener behind cloudflared (zero public TCP/UDP ports exposed)
+  caddy-tunnel:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: aiwatchdogs-caddy-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    user: "1000:1000"
+    networks:
+      backend:
+        ipv4_address: 172.28.0.250
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    pids_limit: 256
+    mem_limit: 192m
+    cpus: "0.75"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    volumes:
+      - ./ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      caddy-init:
+        condition: service_completed_successfully
+      hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.2.0@sha256:404528c1cd63c3eb882c257ae524919e4376115e6fe57befca8d603656a91a4c
+    container_name: aiwatchdogs-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    networks:
+      - backend
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 128
+    mem_limit: 96m
+    cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      caddy-tunnel:
+        condition: service_healthy
+
+  # Continuous SQLite WAL replication to Cloudflare R2 (15s RPO, <175K Class A PUTs/mo -> $0/mo R2 free tier)
+  litestream:
+    image: litestream/litestream:0.5.9@sha256:58e338ede90c193d5f880348170cd6d80164bbc35220906a3c360271e7317f71
+    container_name: aiwatchdogs-litestream
+    profiles: ["tls", "prod", "tunnel"]
+    restart: unless-stopped
+    # Matches UID/GID 1000 (`aiwatchdogs`) in Dockerfile.vps so Litestream can read 0600 WAL files non-root.
+    user: "1000:1000"
+    command: ["replicate", "-config", "/etc/litestream.yml"]
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    pids_limit: 64
+    mem_limit: 64m
+    cpus: "0.25"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      LITESTREAM_R2_BUCKET: ${LITESTREAM_R2_BUCKET:-}
+      LITESTREAM_R2_PATH: ${LITESTREAM_R2_PATH:-prod/aiwatchdogs.db}
+      LITESTREAM_R2_ENDPOINT: ${LITESTREAM_R2_ENDPOINT:-}
+      LITESTREAM_ACCESS_KEY_ID: ${LITESTREAM_ACCESS_KEY_ID:-}
+      LITESTREAM_SECRET_ACCESS_KEY: ${LITESTREAM_SECRET_ACCESS_KEY:-}
+    volumes:
+      - aiwatchdogs_data:/app/data
+      - ./ops/litestream.yml:/etc/litestream.yml:ro
+    depends_on:
+      hub:
+        condition: service_healthy
+
+  release-scheduler:
+    profiles: ["tls", "prod", "tunnel", "scheduler"]
+    environment:
+      RELEASE_SCAN_INTERVAL_SECONDS: ${RELEASE_SCAN_INTERVAL_SECONDS:-3600}

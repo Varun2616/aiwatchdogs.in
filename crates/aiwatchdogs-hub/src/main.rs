@@ -68,6 +68,10 @@ struct Cli {
     /// Skip syncing project manifests on startup.
     #[arg(long, default_value_t = false)]
     no_sync: bool,
+
+    /// Generate `projects/_catalog_index.json` for fast container cold starts and exit.
+    #[arg(long, default_value_t = false)]
+    write_catalog_index: bool,
 }
 
 async fn shutdown_signal() {
@@ -110,6 +114,20 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
+    if cli.write_catalog_index {
+        let projects_dir = cli
+            .projects_dir
+            .unwrap_or_else(aiwatchdogs_projects::default_projects_dir);
+        let idx = aiwatchdogs_projects::write_catalog_index(&projects_dir)
+            .map_err(|e| anyhow::anyhow!("Failed to write catalog index: {e}"))?;
+        tracing::info!(
+            projects_dir = %projects_dir.display(),
+            headers = idx.headers.len(),
+            fingerprint = %idx.fingerprint_hex,
+            "Wrote projects/_catalog_index.json"
+        );
+        return Ok(());
+    }
     let cfg = HubConfig {
         db_path: cli.db_path,
         database_url: cli.database_url,
