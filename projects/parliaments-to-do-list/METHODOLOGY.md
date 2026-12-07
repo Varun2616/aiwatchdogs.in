@@ -17,9 +17,10 @@ Track **1,000 formal ministerial assurances** across **56 Union Ministries** in 
 - **Original Promise:** (a) to (c) The process for preparation of Detailed Project Report (DPR) for development of NH-11 from Jhunjhunu to Fatehpur to four- lanes has been initiated in January, 2026. Based on the outcome of the DPR, this stretch would be considered for upgradation to four- lanes subject to traffic requirements and synergy with PM Gati Shakti National Master Plan (NMP).
 - **Follow-Up Status:** No Implementation Statement has been laid on the Table of the Lok Sabha as of 2026-11-27; Digital Sansad still lists SQ-18/07/544 as PENDING (239 days elapsed since 2026-04-02).
 
-## Corpus Coverage (`1000` Tasks, SHA-256 Pinned)
-- **Lok Sabha (18th LS, Sessions 1–7):** `546` assurances (with official Digital Sansad Question & Answer PDFs pinned as `secondary_url` where published)
-- **Rajya Sabha (Sessions 260–271):** `454` assurances (with official Implementation Report PDFs `irUrl` pinned as `secondary_url` for `FIMP` assurances)
+## Corpus Coverage (`1000` Tasks, `1,690` Unique SHA-256-Pinned Official Documents)
+- **Pinned Documents:** `1,690` unique official Digital Sansad URLs (`1,000` primary assurance JSON payloads + `690` secondary PDFs: `544` Lok Sabha Question & Answer PDFs + `146` Rajya Sabha Implementation Report PDFs)
+- **Lok Sabha (18th LS, Sessions 1–7):** `546` assurances (with `544` official Digital Sansad Question & Answer PDFs pinned as `secondary_url` where published)
+- **Rajya Sabha (Sessions 260–271):** `454` assurances (with `146` official Implementation Report PDFs `irUrl` pinned as `secondary_url` for `FIMP` assurances)
 - **Recorded Status Breakdown:** `Pending`: `578` · `Fully Implemented`: `388` · `Partly Implemented`: `2` · `Dropped`: `32`
 - **Deterministic Dry-Run (`as_of_date=2026-11-27`):** `959` leads · `41` cleared · `0` unevaluable
 
