@@ -2791,6 +2791,23 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
 mod tests {
     use super::*;
 
+    /// Open a local SQLite test DB while holding `test_env::ENV_LOCK` and clearing ambient
+    /// Postgres environment variables so concurrent env-mutating tests (such as `audit_01`
+    /// setting `DATABASE_URL`) cannot race `Database::open` into dialing Postgres.
+    async fn open_test_sqlite_db(path: &Path, read_only: bool) -> Database {
+        let _guard = crate::test_env::EnvGuard::set(&[
+            ("DATABASE_URL", None),
+            ("POSTGRES_URL", None),
+            ("AIWATCHDOGS_POSTGRES_URL", None),
+            ("AIWATCHDOGS_REQUIRE_POSTGRES", None),
+            ("VERCEL", None),
+            ("VERCEL_ENV", None),
+        ]);
+        Database::open(Some(path), None, read_only, false)
+            .await
+            .expect("open db")
+    }
+
     #[test]
     fn recognizes_production_db_paths() {
         assert!(is_known_production_db_path(Path::new("/app/data/hub.db")));
@@ -2811,9 +2828,7 @@ mod tests {
     async fn a_u3_reconcile_legacy_version_findings_migrates_pre_v3_and_requeues_parent() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("legacy_a_u3.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -2894,9 +2909,7 @@ mod tests {
     async fn f013_reconcile_clamps_required_quorum_to_default_3() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("f013_quorum.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3008,9 +3021,7 @@ mod tests {
     async fn f100_reconcile_legacy_version_decrements_mission_and_agent_completed_counts() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("f100_counts.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3082,9 +3093,7 @@ mod tests {
     async fn cl09_reconcile_matches_hub_quorum_retraction_tiebreaker_cancel_and_rti_hold() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("cl09_reconcile.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3555,9 +3564,7 @@ mod tests {
     async fn audit_13_stale_votes_excluded_from_reconcile_and_quorum() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_13_stale.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3772,9 +3779,7 @@ mod tests {
     ) {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_15_retire.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3884,9 +3889,7 @@ mod tests {
     {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_16_legacy.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -3989,9 +3992,7 @@ mod tests {
     async fn audit_33_verified_statuses_and_settled_verified_at_preservation() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_33.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -4189,9 +4190,7 @@ mod tests {
     async fn audit_34_quarantine_retraction_clawback_and_verified_rti_draft_side_effects() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_34.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -4444,9 +4443,7 @@ mod tests {
     async fn audit_35_requeued_peer_verify_metadata_and_no_throwaway_slots_on_legacy_requeue() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("audit_35.db");
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("open db");
+        let db = open_test_sqlite_db(&db_path, false).await;
         let now = utc_now_iso();
         let current_m1_rs = current_engine_rulesets_map()
             .get("M1")
@@ -4591,7 +4588,11 @@ mod tests {
         let _guard = crate::test_env::EnvGuard::set(&[
             ("AIWATCHDOGS_ALLOW_DESTRUCTIVE", Some("1")),
             ("AIWATCHDOGS_REQUIRE_POSTGRES", None),
+            ("DATABASE_URL", None),
+            ("POSTGRES_URL", None),
+            ("AIWATCHDOGS_POSTGRES_URL", None),
             ("VERCEL", None),
+            ("VERCEL_ENV", None),
         ]);
         let dry = run_reconcile_command(ReconcileOptions {
             db_path: Some(db_path.clone()),
