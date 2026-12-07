@@ -160,7 +160,7 @@ jobs:
             echo "ERROR: invalid IMAGE_REF '${IMAGE_REF}'" >&2
             exit 1
           fi
-          if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._\[\]-]+$ ]]; then
+          if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
             echo "ERROR: invalid GH_ACTOR '${GH_ACTOR}'" >&2
             exit 1
           fi

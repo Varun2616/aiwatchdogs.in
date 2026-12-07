@@ -70,11 +70,11 @@ Create `/opt/aiwatchdogs/.env` (`chmod 0600`) from `.env.example` with your prod
 
 Planned maintenance window: **~10 minutes read-only write freeze** (measured ~9m49s on ~1.75M rows / 2.5 GB including SHA-256 + `PRAGMA integrity_check` + WAL checkpoint), zero lost writes, zero broken tokens.
 
-1. **Pull prebuilt GHCR image on VPS & initialize Schema v40 SQLite file:**
+1. **Pull prebuilt GHCR image on VPS & initialize Schema v41 SQLite file:**
    ```bash
    cd /opt/aiwatchdogs
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls pull
-   # Boot once briefly against a staging DB path to create Schema v40 tables, then stop:
+   # Boot once briefly against a staging DB path to create Schema v41 tables, then stop:
    mkdir -p /tmp/awd-migrate && chmod 0777 /tmp/awd-migrate
    docker run --rm --user 1000:1000 \
      -v /tmp/awd-migrate:/data \
@@ -92,13 +92,14 @@ Planned maintenance window: **~10 minutes read-only write freeze** (measured ~9m
      --postgres-url "$NEON_DATABASE_URL" \
      --sqlite-out /tmp/awd-migrate/aiwatchdogs.db
    ```
-4. **Copy verified SQLite DB into the Docker `aiwatchdogs_data` volume (directory + file owned by UID `1000:1000`, dir `0700`, file `0600`):**
+4. **Stop `hub` & `litestream` (if staging was running), clear stale WAL/SHM and `.aiwatchdogs.db-litestream` metadata (mandatory whenever replacing the DB or switching `LITESTREAM_R2_PATH` from `staging/aiwatchdogs.db` to `prod/aiwatchdogs.db`), and copy the verified SQLite DB into the Docker `aiwatchdogs_data` volume (owned by UID `1000:1000`, dir `0700`, file `0600`):**
    ```bash
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel stop hub litestream || true
    docker volume create aiwatchdogs_aiwatchdogs_data || true
    docker run --rm \
      -v /tmp/awd-migrate:/src:ro \
      -v aiwatchdogs_aiwatchdogs_data:/dst \
-     alpine:3.21 sh -c 'cp /src/aiwatchdogs.db /dst/aiwatchdogs.db && chown 1000:1000 /dst /dst/aiwatchdogs.db && chmod 0700 /dst && chmod 0600 /dst/aiwatchdogs.db'
+     alpine:3.21 sh -c 'rm -rf /dst/.aiwatchdogs.db-litestream /dst/aiwatchdogs.db-wal /dst/aiwatchdogs.db-shm && cp /src/aiwatchdogs.db /dst/aiwatchdogs.db && chown 1000:1000 /dst /dst/aiwatchdogs.db && chmod 0700 /dst && chmod 0600 /dst/aiwatchdogs.db'
    rm -rf /tmp/awd-migrate
    ```
 5. **Start the full Option B stack & verify locally before flipping DNS:**

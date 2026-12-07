@@ -124,14 +124,16 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     pids_limit: 64
-    mem_limit: 64m
-    cpus: "0.25"
+    # Measured 186.7 MiB peak RAM uploading a 1.2 GB LTX snapshot (2.5 GB SQLite DB) to R2; 64m OOM-kills.
+    mem_limit: 384m
+    cpus: "0.5"
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
     environment:
+      GOMEMLIMIT: 300MiB
       LITESTREAM_R2_BUCKET: ${LITESTREAM_R2_BUCKET:-}
       LITESTREAM_R2_PATH: ${LITESTREAM_R2_PATH:-prod/aiwatchdogs.db}
       LITESTREAM_R2_ENDPOINT: ${LITESTREAM_R2_ENDPOINT:-}
