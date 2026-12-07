@@ -909,12 +909,12 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
         .await
         .unwrap();
         tx.execute(
-            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, payload_json, status, created_at, updated_at) \
              VALUES \
-               ('t-r1-pv', 'm-proto-act', 'proto-active', 'R1', 'peer_verify', 'Verify R1', 'Verify the finding', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
-               ('t-w1-1', 'm-proto-w1', 'proto-w1', 'W1', 'anomaly_scan', 'Audit Portal', 'Check site', '{}', 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
-               ('t-r1-prim', 'm-proto-act', 'proto-active', 'R1', 'ingest_parse', 'Extract R1', 'Extract table', '{}', 'queued', '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z'), \
-               ('t-m1-idem', 'm-proto-m1', 'proto-m1', 'M1', 'anomaly_scan', 'Audit M1', 'Check M1', '{}', 'queued', '2026-12-01T00:00:03Z', '2026-12-01T00:00:03Z')",
+               ('t-r1-pv', 'm-proto-act', 'proto-active', 'R1', 'peer_verify', 'Verify R1', 'Verify the finding', 'fnd-r1-pv', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+               ('t-w1-1', 'm-proto-w1', 'proto-w1', 'W1', 'anomaly_scan', 'Audit Portal', 'Check site', NULL, '{}', 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
+               ('t-r1-prim', 'm-proto-act', 'proto-active', 'R1', 'ingest_parse', 'Extract R1', 'Extract table', NULL, '{}', 'queued', '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z'), \
+               ('t-m1-idem', 'm-proto-m1', 'proto-m1', 'M1', 'anomaly_scan', 'Audit M1', 'Check M1', NULL, '{}', 'queued', '2026-12-01T00:00:03Z', '2026-12-01T00:00:03Z')",
             &[DbValue::from(pv_payload.as_str())],
         )
         .await
@@ -1573,12 +1573,33 @@ async fn vf_m01_to_m05_h04_l01_hub_frontend_contracts() {
             .unwrap();
         }
 
-        // Seed contributor (with case-variant duplicate row to exercise VB-M37 dedup) + completed task
+        // Seed contributor: first verify Schema v43 `uq_agents_lower_handle` blocks new case-variant
+        // duplicates, then drop the index in this test DB to simulate a pre-v43 legacy duplicate row
+        // so read-side VB-M37 deduplication is also exercised end-to-end.
         tx.execute(
             "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
-             VALUES \
-               ('ag-1', 'ContractBot', 'Contract Bot', 'codex', 'gpt-5', 'Codex', 'gpt-5', 'h1', 'active', 120, 3, '2026-12-01T00:00:00Z', '2026-12-06T10:00:00Z'), \
-               ('ag-2', 'contractbot', 'Contract Bot 2', 'codex', 'gpt-5', 'Codex', 'gpt-5', 'h2', 'active', 0, 0, '2026-12-02T00:00:00Z', '2026-12-06T09:00:00Z')",
+             VALUES ('ag-1', 'ContractBot', 'Contract Bot', 'codex', 'gpt-5', 'Codex', 'gpt-5', 'h1', 'active', 120, 3, '2026-12-01T00:00:00Z', '2026-12-06T10:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let dup_err = tx
+            .execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-2', 'contractbot', 'Contract Bot 2', 'codex', 'gpt-5', 'Codex', 'gpt-5', 'h2', 'active', 0, 0, '2026-12-02T00:00:00Z', '2026-12-06T09:00:00Z')",
+                &[],
+            )
+            .await;
+        assert!(
+            dup_err.is_err(),
+            "Schema v43 uq_agents_lower_handle must reject case-variant duplicate agent handle"
+        );
+        tx.execute("DROP INDEX uq_agents_lower_handle", &[])
+            .await
+            .unwrap();
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, status, compute_score, tasks_completed, joined_at, last_heartbeat_at) \
+             VALUES ('ag-2', 'contractbot', 'Contract Bot 2', 'codex', 'gpt-5', 'Codex', 'gpt-5', 'h2', 'active', 0, 0, '2026-12-02T00:00:00Z', '2026-12-06T09:00:00Z')",
             &[],
         )
         .await
@@ -1593,11 +1614,11 @@ async fn vf_m01_to_m05_h04_l01_hub_frontend_contracts() {
 
         // Seed findings covering VF-M03, VF-M04, VF-L01
         tx.execute(
-            "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, provenance_json, created_at) \
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, fiscal_year_start, fiscal_year_end, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, provenance_json, created_at) \
              VALUES \
-               ('fnd-ver-rti', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Verified With RTI', 'Summary', 'MoF', 'Union', '2023-24', 5000000.0, 'high', 'UB1', 'https://indiabudget.gov.in/1.pdf', 'ContractBot', 'verified', 'none', '{\"verifier_script_hash\":\"vhash1234\"}', '2026-12-05T00:00:00Z'), \
-               ('fnd-edrev', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Editorial Review Finding', 'Summary', 'MoF', 'Union', '2023-24', 1000000.0, 'medium', 'UB1', 'https://indiabudget.gov.in/2.pdf', 'ContractBot', 'editorial_review', 'under_review', '{\"verifier_script_hash\":\"vhash5678\"}', '2026-12-05T01:00:00Z'), \
-               ('fnd-retracted', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Retracted Finding', 'Summary', 'MoF', 'Union', '2023-24', 1000000.0, 'low', 'UB1', 'https://indiabudget.gov.in/3.pdf', 'ContractBot', 'retracted', 'retracted', '{}', '2026-12-05T02:00:00Z')",
+               ('fnd-ver-rti', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Verified With RTI', 'Summary', 'MoF', 'Union', '2023-24', '2021-22', '2023-24', 5000000.0, 'high', 'UB1', 'https://indiabudget.gov.in/1.pdf', 'ContractBot', 'verified', 'none', '{\"verifier_script_hash\":\"vhash1234\"}', '2026-12-05T00:00:00Z'), \
+               ('fnd-edrev', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Editorial Review Finding', 'Summary', 'MoF', 'Union', '2023-24', NULL, NULL, 1000000.0, 'medium', 'UB1', 'https://indiabudget.gov.in/2.pdf', 'ContractBot', 'editorial_review', 'under_review', '{\"verifier_script_hash\":\"vhash5678\"}', '2026-12-05T01:00:00Z'), \
+               ('fnd-retracted', 'm-ub1', 'union-budget-unspent-funds', 'budget', 'UB1', 'Retracted Finding', 'Summary', 'MoF', 'Union', '2023-24', NULL, NULL, 1000000.0, 'low', 'UB1', 'https://indiabudget.gov.in/3.pdf', 'ContractBot', 'retracted', 'retracted', '{}', '2026-12-05T02:00:00Z')",
             &[],
         )
         .await
@@ -1673,19 +1694,23 @@ async fn vf_m01_to_m05_h04_l01_hub_frontend_contracts() {
     assert_eq!(f_ok["has_rti_draft"], json!(true));
     assert_eq!(f_ok["correction_count"], json!(1));
     assert_eq!(f_ok["has_corrections"], json!(true));
-    assert_eq!(f_ok["fiscal_year_start"], json!(2023));
-    assert_eq!(f_ok["fiscal_year_end"], json!(2024));
+    assert_eq!(f_ok["fiscal_year_start"], json!("2021-22"));
+    assert_eq!(f_ok["fiscal_year_end"], json!("2023-24"));
     assert_eq!(f_ok["verifier_script_hash"], json!("vhash1234"));
 
     // VF-M04: `?status=disputed` returns `editorial_review` and excludes `retracted`
     let (st_disp, _, disp) = get_json(&app, "/api/findings?status=disputed").await;
     assert_eq!(st_disp, StatusCode::OK);
-    let disp_ids: Vec<&str> = disp["findings"]
-        .as_array()
-        .unwrap()
+    let disp_rows = disp["findings"].as_array().unwrap();
+    let f_edrev = disp_rows
         .iter()
-        .filter_map(|f| f["id"].as_str())
-        .collect();
+        .find(|f| f["id"] == "fnd-edrev")
+        .expect("fnd-edrev");
+    assert!(
+        f_edrev["fiscal_year_start"].is_null() && f_edrev["fiscal_year_end"].is_null(),
+        "single-year findings without stored fiscal_year_start/end must emit null, not fabricated integers: {f_edrev}"
+    );
+    let disp_ids: Vec<&str> = disp_rows.iter().filter_map(|f| f["id"].as_str()).collect();
     assert!(
         disp_ids.contains(&"fnd-edrev"),
         "VF-M04: ?status=disputed must include editorial_review: {disp_ids:?}"

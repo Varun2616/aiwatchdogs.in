@@ -11,54 +11,6 @@ const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
     (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count";
 
-fn parse_fiscal_year_bounds(raw: &str) -> (Option<i64>, Option<i64>) {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("FY")
-        .trim_start_matches("fy")
-        .trim_start_matches("Fy")
-        .trim();
-    if cleaned.is_empty() {
-        return (None, None);
-    }
-    let parts: Vec<&str> = cleaned
-        .split(['-', '–', '—', '/'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let Some(start) = parts
-        .first()
-        .and_then(|s| s.get(..4).or(Some(*s)))
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&y| (1900..=2200).contains(&y))
-    else {
-        return (None, None);
-    };
-    let end = if let Some(raw_end) = parts.get(1) {
-        if raw_end.len() == 4 {
-            raw_end
-                .parse::<i64>()
-                .ok()
-                .filter(|&y| (1900..=2200).contains(&y))
-        } else if raw_end.len() == 2 {
-            raw_end.parse::<i64>().ok().map(|yy| {
-                let century = (start / 100) * 100;
-                let cand = century + yy;
-                if cand < start {
-                    cand + 100
-                } else {
-                    cand
-                }
-            })
-        } else {
-            None
-        }
-    } else {
-        Some(start)
-    };
-    (Some(start), end)
-}
-
 async fn read_canonical_project_json(
     projects_dir: &std::path::Path,
     canon_slug: &str,
@@ -304,7 +256,20 @@ impl DeskService {
         let status_str = row.get_str("status");
         let editorial_str = row.get_str("editorial_status");
         let fiscal_year_str = row.get_str("fiscal_year");
-        let (fy_start, fy_end) = parse_fiscal_year_bounds(&fiscal_year_str);
+        let anomaly_metrics_val = loads_json(
+            row.get_opt_str("anomaly_metrics_json").as_deref(),
+            json!({}),
+        );
+        let fy_start = row
+            .get_opt_str("fiscal_year_start")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| json_val_str_nonempty(&anomaly_metrics_val, "fiscal_year_start"));
+        let fy_end = row
+            .get_opt_str("fiscal_year_end")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| json_val_str_nonempty(&anomaly_metrics_val, "fiscal_year_end"));
         let provenance_val = loads_json(row.get_opt_str("provenance_json").as_deref(), json!({}));
         let agent_trace_val = loads_json(row.get_opt_str("agent_trace_json").as_deref(), json!({}));
         let verifier_script_hash = json_val_str_nonempty(&provenance_val, "verifier_script_hash")
@@ -335,7 +300,7 @@ impl DeskService {
             "monetary_exposure_inr": exp_inr,
             "monetary_exposure_inr_cr": exp_cr,
             "severity": row.get_str("severity"),
-            "anomaly_metrics": loads_json(row.get_opt_str("anomaly_metrics_json").as_deref(), json!({})),
+            "anomaly_metrics": anomaly_metrics_val,
             "rule_triggered": row.get_str("rule_triggered"),
             "engine_version": row.get_str("engine_version"),
             "ruleset_version": row.get_str("ruleset_version"),
