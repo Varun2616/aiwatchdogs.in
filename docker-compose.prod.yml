@@ -107,7 +107,7 @@ services:
 
   # Continuous SQLite WAL replication to Cloudflare R2 (15s RPO, <175K Class A PUTs/mo -> $0/mo R2 free tier)
   litestream:
-    image: litestream/litestream:0.5.9@sha256:58e338ede90c193d5f880348170cd6d80164bbc35220906a3c360271e7317f71
+    image: litestream/litestream:0.5.19@sha256:d079dc4d93507f3ac8c7b6a34ede85433056002eacc463f401dc5624e7fff25c
     container_name: aiwatchdogs-litestream
     profiles: ["tls", "prod", "tunnel"]
     restart: unless-stopped

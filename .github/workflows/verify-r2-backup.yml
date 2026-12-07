@@ -1,7 +1,7 @@
 name: Verify R2 Litestream Backup Restore
 
 # Weekly automated disaster-recovery drill: restores the latest SQLite WAL backup from
-# Cloudflare R2 using the digest-pinned Litestream v0.5.9 image and validates SQLite
+# Cloudflare R2 using the digest-pinned Litestream v0.5.19 image and validates SQLite
 # `PRAGMA integrity_check` + `PRAGMA foreign_key_check`.
 
 on:

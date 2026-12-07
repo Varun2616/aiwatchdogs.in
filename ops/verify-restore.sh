@@ -3,7 +3,7 @@
 # Litestream -> Cloudflare R2 Disaster Recovery Verification Drill
 # ==============================================================================
 # Restores the latest SQLite WAL backup from Cloudflare R2 into an isolated temp
-# directory using the digest-pinned Litestream v0.5.9 image, verifies SQLite
+# directory using the digest-pinned Litestream v0.5.19 image, verifies SQLite
 # B-tree integrity, foreign-key integrity, and non-zero core table counts, and
 # optionally alerts Discord on failure.
 #
@@ -18,7 +18,7 @@
 # ==============================================================================
 set -euo pipefail
 
-LITESTREAM_IMAGE="litestream/litestream:0.5.9@sha256:58e338ede90c193d5f880348170cd6d80164bbc35220906a3c360271e7317f71"
+LITESTREAM_IMAGE="litestream/litestream:0.5.19@sha256:d079dc4d93507f3ac8c7b6a34ede85433056002eacc463f401dc5624e7fff25c"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d -t awd-restore-drill-XXXXXX)"
 

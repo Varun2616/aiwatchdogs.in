@@ -1,14 +1,20 @@
-# Litestream v0.5+ continuous SQLite WAL replication to Cloudflare R2
+# Litestream v0.5.19+ continuous SQLite WAL replication to Cloudflare R2
 #
-# Cost guardrail:
-#   Default `sync-interval: 1s` emits up to 2.59M Class A PUTs/month (~$7-$11/mo on R2).
-#   `sync-interval: 15s` bounds worst-case Class A PUTs to <= 173K/month (<= 17% of R2's
-#   1M/month Free Tier), yielding $0.00/mo continuous backups with 15-second RPO.
+# Cost guardrails (R2 Free Tier: 10 GB storage, 1M Class A PUTs/mo, $0 egress):
+#   - `sync-interval: 15s` bounds worst-case Class A PUTs to <= 173K/month (<= 17% of Free Tier)
+#     with 15-second RPO.
+#   - Top-level `snapshot:` (native v0.5 config) takes one daily L9 snapshot (~1.2 GB compressed
+#     for a 2.5 GB DB) and retains 72h (~3.6 GB total, comfortably within the 10 GB Free Tier).
+#   - `checkpoint-interval: 5m` avoids frequent PASSIVE checkpoints on large WAL databases.
+
+snapshot:
+  interval: 24h
+  retention: 72h
 
 dbs:
   - path: /app/data/aiwatchdogs.db
     monitor-interval: 1s
-    checkpoint-interval: 1m
+    checkpoint-interval: 5m
     replica:
       type: s3
       bucket: ${LITESTREAM_R2_BUCKET}
@@ -19,6 +25,3 @@ dbs:
       access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
       secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
       sync-interval: 15s
-      snapshot-interval: 24h
-      retention: 168h
-      retention-check-interval: 1h
