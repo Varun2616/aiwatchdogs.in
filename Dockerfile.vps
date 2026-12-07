@@ -18,7 +18,8 @@ RUN npm ci
 COPY web/index.html web/vite.config.ts web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json ./
 COPY web/src/ ./src/
 COPY web/public/ ./public/
-RUN npm run build
+RUN npm run build \
+    && if [ -n "${VITE_MEDIA_BASE_URL}" ]; then rm -f /app/web/dist/media/*.mp4; fi
 
 # Stage 2: Build native Rust release binary (`aiwatchdogs-hub` only) with cached dependencies
 FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
@@ -75,6 +76,12 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub \
     && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
 
+# Stage runtime projects directory and strip non-runtime documentation before copying
+# into the final image (keeps runtime manifests, coverage.json, documents.csv, batches, matrices).
+COPY projects/ /app/projects-runtime/
+RUN rm -f /app/projects-runtime/README.md /app/projects-runtime/_template.json \
+    && find /app/projects-runtime -type f -name 'METHODOLOGY.md' -delete
+
 # Stage 3: Minimal non-root (UID/GID 1000 matching Litestream sidecar), zero-Python VPS runtime
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -102,7 +109,7 @@ ENV AIWATCHDOGS_ENV=production \
     RUST_LOG=info,aiwatchdogs_hub=info,sqlx=warn
 
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
-COPY --chown=root:root projects/ /app/projects/
+COPY --from=rust-builder --chown=root:root /app/projects-runtime /app/projects
 RUN /usr/local/bin/aiwatchdogs-hub --projects-dir /app/projects --write-catalog-index
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
@@ -113,6 +120,6 @@ USER aiwatchdogs
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD sh -c 'curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${AIWATCHDOGS_PORT:-8000}/health?live=1" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
-CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--port", "8000", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]
+CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

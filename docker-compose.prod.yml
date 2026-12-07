@@ -1,13 +1,90 @@
 # Option B Production Overlay — Cloudflare Free + Single Hardened India NVMe VPS
 #
-# Mode B1 (Recommended — Cloudflare 15-yr Origin CA Full (Strict) + UFW restricted to Cloudflare CIDRs):
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls pull
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls up -d
+# Mode B2 (Recommended Primary Default — Zero open inbound firewall ports via Cloudflare Tunnel):
+#   docker compose --env-file .env --env-file .env.release -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel pull
+#   docker compose --env-file .env --env-file .env.release -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel up -d
+#   (Set CLOUDFLARE_TUNNEL_TOKEN and AIWATCHDOGS_TRUST_CLOUDFLARE=0 in .env; eliminates Docker/UFW bypass,
+#    IPv6 bridge gateway IP collapse, Origin CA key management, and monthly Cloudflare CIDR cron risk.)
 #
-# Mode B2 (Zero open inbound firewall ports via Cloudflare Tunnel):
-#   AIWATCHDOGS_TRUST_CLOUDFLARE=0 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel up -d
+# Mode B1 (Hardened Secondary Option — Cloudflare 15-yr Origin CA Full (Strict) on TCP/UDP 443 only
+#   with DOCKER-USER iptables/ip6tables + UFW CIDR enforcement, no AAAA origin record, userland-proxy=false):
+#   docker compose --env-file .env --env-file .env.release -f docker-compose.yml -f docker-compose.prod.yml --profile tls pull
+#   docker compose --env-file .env --env-file .env.release -f docker-compose.yml -f docker-compose.prod.yml --profile tls up -d
 
 services:
+  # One-shot data-dir ownership initializer so `litestream-restore` (UID 1000) can restore cleanly
+  # onto a brand-new empty Docker volume during disaster recovery before `hub` starts.
+  data-init:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: aiwatchdogs-data-init
+    restart: "no"
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: "0.25"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    entrypoint: ["sh", "-c", "chown 1000:1000 /app/data && chmod 0700 /app/data"]
+    volumes:
+      - aiwatchdogs_data:/app/data
+
+  # Pre-start disaster-recovery restore gate: on an empty volume, restores the latest R2 snapshot + WAL
+  # BEFORE `hub` boots (preventing empty-DB initialization from overwriting/racing against replication).
+  # Exits 0 immediately if `/app/data/aiwatchdogs.db` already exists or if no R2 replica exists yet.
+  litestream-restore:
+    image: litestream/litestream:0.5.19@sha256:d079dc4d93507f3ac8c7b6a34ede85433056002eacc463f401dc5624e7fff25c
+    container_name: aiwatchdogs-litestream-restore
+    restart: "no"
+    user: "1000:1000"
+    command:
+      - restore
+      - -if-db-not-exists
+      - -if-replica-exists
+      - -config
+      - /etc/litestream.yml
+      - /app/data/aiwatchdogs.db
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    pids_limit: 64
+    mem_limit: 384m
+    cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      GOMEMLIMIT: 300MiB
+      LITESTREAM_R2_BUCKET: ${LITESTREAM_R2_BUCKET:-}
+      LITESTREAM_R2_PATH: ${LITESTREAM_R2_PATH:-prod/aiwatchdogs.db}
+      LITESTREAM_R2_ENDPOINT: ${LITESTREAM_R2_ENDPOINT:-}
+      LITESTREAM_ACCESS_KEY_ID: ${LITESTREAM_ACCESS_KEY_ID:-}
+      LITESTREAM_SECRET_ACCESS_KEY: ${LITESTREAM_SECRET_ACCESS_KEY:-}
+    volumes:
+      - aiwatchdogs_data:/app/data
+      - ./ops/litestream.yml:/etc/litestream.yml:ro
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+
   hub:
     image: ${AIWATCHDOGS_IMAGE:-ghcr.io/aiwatchdogsindia/aiwatchdogs-hub:latest}
     build:
@@ -20,6 +97,10 @@ services:
       AIWATCHDOGS_SINGLE_NODE: ${AIWATCHDOGS_SINGLE_NODE:-1}
       AIWATCHDOGS_SQLITE_SYNCHRONOUS: ${AIWATCHDOGS_SQLITE_SYNCHRONOUS:-FULL}
       AIWATCHDOGS_SQLITE_READ_CONNECTIONS: ${AIWATCHDOGS_SQLITE_READ_CONNECTIONS:-4}
+      # Disable SQLite's default 1000-page auto-checkpoint so Litestream owns 5m WAL checkpoints
+      # cleanly without checkpoint contention or forced full L9 re-snapshots on restarts.
+      AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT: ${AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT:-0}
+      CSC_SQLITE_WAL_AUTOCHECKPOINT: ${CSC_SQLITE_WAL_AUTOCHECKPOINT:-0}
       AIWATCHDOGS_REQUIRE_POSTGRES: 0
       DATABASE_URL: ""
       POSTGRES_URL: ""
@@ -28,15 +109,19 @@ services:
       AIWATCHDOGS_TRUST_CLOUDFLARE: ${AIWATCHDOGS_TRUST_CLOUDFLARE:-1}
       AIWATCHDOGS_ENABLE_SSE: ${AIWATCHDOGS_ENABLE_SSE:-1}
       AIWATCHDOGS_ENABLE_MCP: ${AIWATCHDOGS_ENABLE_MCP:-1}
+    depends_on:
+      litestream-restore:
+        condition: service_completed_successfully
 
+  # Mode B1 secondary option: Cloudflare 15-yr Origin CA certs stored outside git tree (/etc/aiwatchdogs/certs).
   caddy:
     volumes:
       - ./ops/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro
-      - ${CF_ORIGIN_CERT_DIR:-./ops/certs}:/etc/caddy/certs:ro
+      - ${CF_ORIGIN_CERT_DIR:-/etc/aiwatchdogs/certs}:/etc/caddy/certs:ro
       - caddy_data:/data
       - caddy_config:/config
 
-  # Mode B2 private Caddy listener behind cloudflared (zero public TCP/UDP ports exposed)
+  # Mode B2 (recommended): Private Caddy listener behind cloudflared (zero public host ports exposed)
   caddy-tunnel:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: aiwatchdogs-caddy-tunnel
@@ -82,7 +167,7 @@ services:
     container_name: aiwatchdogs-cloudflared
     profiles: ["tunnel"]
     restart: unless-stopped
-    command: ["tunnel", "--no-autoupdate", "run"]
+    command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:2000", "run"]
     networks:
       - backend
       - edge
@@ -101,11 +186,17 @@ services:
         max-file: "5"
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:2000", "ready"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
     depends_on:
       caddy-tunnel:
         condition: service_healthy
 
-  # Continuous SQLite WAL replication to Cloudflare R2 (15s RPO, <175K Class A PUTs/mo -> $0/mo R2 free tier)
+  # Continuous SQLite WAL replication to Cloudflare R2 (15s RPO, ~205K worst-case Class A ops/mo -> $0/mo R2 free tier)
   litestream:
     image: litestream/litestream:0.5.19@sha256:d079dc4d93507f3ac8c7b6a34ede85433056002eacc463f401dc5624e7fff25c
     container_name: aiwatchdogs-litestream
@@ -142,6 +233,12 @@ services:
     volumes:
       - aiwatchdogs_data:/app/data
       - ./ops/litestream.yml:/etc/litestream.yml:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /metrics HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200 OK'"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     depends_on:
       hub:
         condition: service_healthy

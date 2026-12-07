@@ -34,6 +34,11 @@
 		-Server
 	}
 
+	@www host www.aiwatchdogs.in
+	handle @www {
+		redir https://aiwatchdogs.in{uri} permanent
+	}
+
 	@public_cross_origin_assets path_regexp ^/(?:og-[^/]+\.(?:png|jpg|jpeg|webp)|logo[^/]*\.(?:png|svg)|favicon\.(?:svg|ico)|apple-touch-icon[^/]*\.png|agents/[^/]+\.(?:svg|png))$
 	header @public_cross_origin_assets {
 		defer

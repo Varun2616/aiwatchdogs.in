@@ -15,7 +15,8 @@ RUN npm ci
 COPY web/index.html web/vite.config.ts web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json ./
 COPY web/src/ ./src/
 COPY web/public/ ./public/
-RUN npm run build
+RUN npm run build \
+    && if [ -n "${VITE_MEDIA_BASE_URL}" ]; then rm -f /app/web/dist/media/*.mp4; fi
 
 # Stage 2: Build native Rust release binary (aiwatchdogs-hub) with cached dependencies
 FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
@@ -95,14 +96,16 @@ ENV AIWATCHDOGS_ENV=production \
 
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
 
-# Run as unprivileged non-root user while preserving ability to bind default PORT=80 on Vercel
-# Container Runtime (and honoring any $PORT override). /tmp remains writable for ephemeral cache.
-RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
+# Run as unprivileged non-root user (UID/GID 1000) while preserving ability to bind default PORT=80
+# on Vercel Container Runtime (and honoring any $PORT override). /tmp remains writable for ephemeral cache.
+RUN groupadd --gid 1000 aiwatchdogs \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin aiwatchdogs \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/aiwatchdogs-hub \
     && apt-get purge -y --auto-remove libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chown=root:root projects/ /app/projects/
+RUN /usr/local/bin/aiwatchdogs-hub --projects-dir /app/projects --write-catalog-index
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
 COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
