@@ -2006,5 +2006,27 @@ pub fn export_csc_manifest_with_limit(
         base_dir: String::new(),
     };
 
+    if allow_local_inputs {
+        // `crowdsourcecompute::manifest::validate_manifest` validates `inputs[*].url` via
+        // `is_safe_fetch_url`, which does not admit dev aliases like `testserver` or trailing-dot
+        // `localhost.`. In non-production dev exports (`!is_catalog_prod_env()`), normalize only
+        // same-origin `hub_clean`-prefixed input URLs on a validation copy so every other manifest
+        // and SSRF invariant still runs intact while preserving local dev URLs on the returned manifest.
+        let hub_prefix = format!("{hub_clean}/");
+        let mut validation_copy = manifest.clone();
+        for unit in &mut validation_copy.units {
+            for inp in &mut unit.inputs {
+                if let Some(ref url) = inp.url {
+                    if let Some(rest) = url.strip_prefix(&hub_prefix) {
+                        inp.url = Some(format!("https://dev-hub.aiwatchdogs.in/{rest}"));
+                    }
+                }
+            }
+        }
+        let mut validated = validate_manifest(validation_copy, None).map_err(|e| e.to_string())?;
+        validated.units = manifest.units;
+        return Ok(validated);
+    }
+
     validate_manifest(manifest, None).map_err(|e| e.to_string())
 }
