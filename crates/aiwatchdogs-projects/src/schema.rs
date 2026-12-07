@@ -5935,50 +5935,48 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         ));
     }
 
+    // Enforce strict VF-M09 (P10 contempt chronology) and VF-M10 (P9 delayed non-zero delay_days)
+    // rules directly during standard manifest validation now that P9/P10 manifests are remediated.
+    let proj_method = data.get("methodology_code").and_then(Value::as_str);
+    if let Some(tasks) = data.get("tasks").and_then(Value::as_array) {
+        for (i, task_val) in tasks.iter().enumerate() {
+            let Some(task) = task_val.as_object() else {
+                continue;
+            };
+            let code = task
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .or(proj_method);
+            let ctx = task
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("context"))
+                .and_then(Value::as_object);
+            if code == Some(AUDITING_GOVERNMENT_EXAMS_METHODOLOGY) {
+                if let Some(spec) = ctx
+                    .and_then(|c| c.get("auditing_government_exams"))
+                    .and_then(Value::as_object)
+                {
+                    let prefix = format!("tasks[{i}].payload.context.auditing_government_exams");
+                    validate_p9_delayed_nonzero(spec, &prefix, &mut errors);
+                }
+            } else if code == Some(INNOCENT_BUT_LOCKED_UP_METHODOLOGY) {
+                if let Some(spec) = ctx
+                    .and_then(|c| c.get("innocent_but_locked_up"))
+                    .and_then(Value::as_object)
+                {
+                    let prefix = format!("tasks[{i}].payload.context.innocent_but_locked_up");
+                    validate_p10_contempt_chronology(spec, &prefix, &mut errors);
+                }
+            }
+        }
+    }
+
     errors
 }
 
 /// Strict project manifest validation including `VF-M09` (P10 contempt chronology) and `VF-M10`
-/// (P9 `delayed` non-zero `delay_days`) rules in addition to [`validate_project`].
+/// (P9 `delayed` non-zero `delay_days`) rules (now enforced directly by [`validate_project`]).
 pub fn validate_project_strict(value: &Value, filename_stem: Option<&str>) -> Vec<String> {
-    let mut errors = validate_project(value, filename_stem);
-    let Some(data) = value.as_object() else {
-        return errors;
-    };
-    let proj_method = data.get("methodology_code").and_then(Value::as_str);
-    let Some(tasks) = data.get("tasks").and_then(Value::as_array) else {
-        return errors;
-    };
-    for (i, task_val) in tasks.iter().enumerate() {
-        let Some(task) = task_val.as_object() else {
-            continue;
-        };
-        let code = task
-            .get("methodology_code")
-            .and_then(Value::as_str)
-            .or(proj_method);
-        let ctx = task
-            .get("payload")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("context"))
-            .and_then(Value::as_object);
-        if code == Some(AUDITING_GOVERNMENT_EXAMS_METHODOLOGY) {
-            if let Some(spec) = ctx
-                .and_then(|c| c.get("auditing_government_exams"))
-                .and_then(Value::as_object)
-            {
-                let prefix = format!("tasks[{i}].payload.context.auditing_government_exams");
-                validate_p9_delayed_nonzero(spec, &prefix, &mut errors);
-            }
-        } else if code == Some(INNOCENT_BUT_LOCKED_UP_METHODOLOGY) {
-            if let Some(spec) = ctx
-                .and_then(|c| c.get("innocent_but_locked_up"))
-                .and_then(Value::as_object)
-            {
-                let prefix = format!("tasks[{i}].payload.context.innocent_but_locked_up");
-                validate_p10_contempt_chronology(spec, &prefix, &mut errors);
-            }
-        }
-    }
-    errors
+    validate_project(value, filename_stem)
 }
