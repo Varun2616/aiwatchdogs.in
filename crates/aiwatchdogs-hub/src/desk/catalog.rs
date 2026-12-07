@@ -14,8 +14,11 @@ impl DeskService {
             return 0;
         }
         // VE-08(1): Load ALL non-archived project headers (`active`, `paused`, `needs_data`)
+        // using `_catalog_index.json` when fresh (0 manifest reads) or single-pass scan fallback,
         // and preserve canonical project code defaults so fast-path hydration never drops aliases/codes.
-        let headers = list_project_headers(projects_dir);
+        let headers = try_fingerprint_and_headers(projects_dir)
+            .map(|(_, h)| h)
+            .unwrap_or_else(|_| list_project_headers(projects_dir));
         let mut new_aliases = HashMap::new();
         let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
             .iter()
@@ -47,8 +50,10 @@ impl DeskService {
         }
 
         // D-79: Fail closed if projects_dir is unreadable instead of treating it as an empty catalog!
-        let fp_hex = match try_files_fingerprint(projects_dir) {
-            Ok(fp) => fp,
+        // Compute BOTH fingerprint and lightweight headers in ONE pass (or via `_catalog_index.json`
+        // with zero manifest reads) so fast-path hydration never rescans 68+ MiB of manifests.
+        let (fp_hex, headers) = match try_fingerprint_and_headers(projects_dir) {
+            Ok(pair) => pair,
             Err(err) => {
                 self.record_catalog_sync_error(&err);
                 return Err(HubError::internal(err));
@@ -97,7 +102,6 @@ impl DeskService {
         };
 
         if already_synced {
-            let headers = list_project_headers(projects_dir);
             {
                 let mut new_aliases = HashMap::new();
                 let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES

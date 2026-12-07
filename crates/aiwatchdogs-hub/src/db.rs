@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 39;
+pub const LATEST_SCHEMA_VERSION: i64 = 40;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -523,7 +523,9 @@ CREATE TABLE IF NOT EXISTS release_feed_status (
     last_ok_at TEXT,
     last_error TEXT,
     last_new_count INTEGER NOT NULL DEFAULT 0,
-    total_items INTEGER NOT NULL DEFAULT 0
+    total_items INTEGER NOT NULL DEFAULT 0,
+    etag TEXT,
+    last_modified TEXT
 );
 
 CREATE TABLE IF NOT EXISTS github_verification_challenges (
@@ -615,6 +617,9 @@ CREATE INDEX IF NOT EXISTS idx_findings_task_id ON findings(task_id) WHERE task_
 CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined';
 CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle));
 CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
+CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id);
+CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at);
 "#;
 
 const V38_INDEX_STMTS: &[&str] = &[
@@ -625,6 +630,12 @@ const V38_INDEX_STMTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined'",
     "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle))",
     "CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle))",
+];
+
+const V40_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id)",
+    "CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at)",
 ];
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -758,6 +769,8 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
         "alert_delivery_json",
         "TEXT NOT NULL DEFAULT '{}'",
     ),
+    ("release_feed_status", "etag", "TEXT"),
+    ("release_feed_status", "last_modified", "TEXT"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -851,7 +864,7 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if current_ver == 37 || current_ver == 38 {
+                if current_ver == 37 || current_ver == 38 || current_ver == 39 {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -859,21 +872,36 @@ impl Database {
                         }
                         apply_v38_live_swarm_remediation_migration(&mut tx, &now_up).await?;
                     }
+                    if current_ver < 39 {
+                        tx.execute(
+                            "ALTER TABLE missions ADD COLUMN IF NOT EXISTS listing_source TEXT NOT NULL DEFAULT 'manual'",
+                            &[],
+                        )
+                        .await?;
+                        apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up)
+                            .await?;
+                    }
                     tx.execute(
-                        "ALTER TABLE missions ADD COLUMN IF NOT EXISTS listing_source TEXT NOT NULL DEFAULT 'manual'",
+                        "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS etag TEXT",
                         &[],
                     )
                     .await?;
-                    apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up).await?;
+                    tx.execute(
+                        "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS last_modified TEXT",
+                        &[],
+                    )
+                    .await?;
+                    for stmt in V40_INDEX_STMTS {
+                        tx.execute(stmt, &[]).await?;
+                    }
+                    apply_v40_timestamp_normalization_migration(&mut tx).await?;
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from(
-                                "v39_clear_legacy_attributed_peer_verify_author_exclusions",
-                            ),
-                            DbValue::from("rust-schema-v39"),
+                            DbValue::from("v40_sargable_timestamps_indexes_and_release_etags"),
+                            DbValue::from("rust-schema-v40"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1036,14 +1064,30 @@ impl Database {
             let now_v39 = utc_now_iso();
             apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_v39).await?;
         }
+        // v40 idempotent performance migration:
+        // - Normalize legacy `+00:00` UTC suffixes on `tasks.lease_expires_at` and
+        //   `tasks.available_at` to canonical `Z` so indexed range predicates avoid full-table
+        //   `REPLACE(...)` scans.
+        // - Ensure `V40_INDEX_STMTS` and conditional HTTP `etag` / `last_modified` columns on
+        //   `release_feed_status`.
+        let already_v40 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 40 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v40 {
+            apply_v40_timestamp_normalization_migration(&mut tx).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v39_clear_legacy_attributed_peer_verify_author_exclusions"),
-                DbValue::from("rust-schema-v39"),
+                DbValue::from("v40_sargable_timestamps_indexes_and_release_etags"),
+                DbValue::from("rust-schema-v40"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2458,6 +2502,24 @@ async fn backfill_source_release_task_ids(tx: &mut DbTx<'_>) -> Result<(), DbErr
     Ok(())
 }
 
+/// Normalize legacy `+00:00` UTC timestamp suffixes on `tasks.lease_expires_at` and
+/// `tasks.available_at` to canonical `Z` so direct indexed comparisons remain exact.
+async fn apply_v40_timestamp_normalization_migration(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE tasks SET lease_expires_at = REPLACE(lease_expires_at, '+00:00', 'Z') \
+         WHERE lease_expires_at LIKE '%+00:00'",
+        &[],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks SET available_at = REPLACE(available_at, '+00:00', 'Z') \
+         WHERE available_at LIKE '%+00:00'",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {
     if tx.is_postgres() {
         let rows = tx
@@ -2909,7 +2971,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 39);
+        assert_eq!(LATEST_SCHEMA_VERSION, 40);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3614,5 +3676,88 @@ mod tests {
             ls, "manual",
             "v39 must ensure missions.listing_source defaults to 'manual'"
         );
+    }
+
+    #[tokio::test]
+    async fn v39_to_v40_upgrade_normalizes_timestamps_and_adds_indexes_and_etag_cols() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 40) };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v39.db");
+        {
+            let v39_sql: String = SCHEMA_V29_SQL
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.starts_with("etag TEXT")
+                        && !t.starts_with("last_modified TEXT")
+                        && !t.contains("idx_release_items_feed_id")
+                        && !t.contains("idx_release_items_queued_at")
+                        && !t.contains("idx_tasks_mission_status_type_completed")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace(
+                    "total_items INTEGER NOT NULL DEFAULT 0,\n);",
+                    "total_items INTEGER NOT NULL DEFAULT 0\n);",
+                );
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw v39 sqlite");
+            conn.execute_batch(&v39_sql).expect("init v39 schema");
+            conn.execute_batch(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (39, 'v39_clear_legacy_attributed_peer_verify_author_exclusions', 'rust-schema-v39', '2026-12-06T00:00:00Z');
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v40', 'v40-proj', 'V40 Test', 'desc', 'budget', 'M1', 'Union of India', 'MoF', '2026-12-06T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, lease_expires_at, available_at, created_at, updated_at)
+                   VALUES ('tsk-v40-ts', 'mis-v40', 'v40-proj', 'M1', 'anomaly_scan', 'Legacy +00:00 task', 'inst', 'claimed', '2026-12-06T12:00:00+00:00', '2026-12-06T11:30:00+00:00', '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z');",
+            )
+            .expect("seed v39 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v39 -> v40");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+
+        let read = db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT lease_expires_at, available_at FROM tasks WHERE id = 'tsk-v40-ts'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("migrated task");
+        assert_eq!(row.get_str("lease_expires_at"), "2026-12-06T12:00:00Z");
+        assert_eq!(row.get_str("available_at"), "2026-12-06T11:30:00Z");
+
+        // Verify etag / last_modified columns exist on release_feed_status
+        let feed_cols: HashSet<String> = read
+            .query_all("PRAGMA table_info(release_feed_status)", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("name"))
+            .collect();
+        assert!(feed_cols.contains("etag"), "missing etag: {feed_cols:?}");
+        assert!(
+            feed_cols.contains("last_modified"),
+            "missing last_modified: {feed_cols:?}"
+        );
+
+        // Verify all 3 v40 indexes exist
+        let idx_names: HashSet<String> = read
+            .query_all("SELECT name FROM sqlite_master WHERE type = 'index'", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("name"))
+            .collect();
+        for expected in [
+            "idx_release_items_feed_id",
+            "idx_release_items_queued_at",
+            "idx_tasks_mission_status_type_completed",
+        ] {
+            assert!(idx_names.contains(expected), "missing v40 index {expected}");
+        }
     }
 }

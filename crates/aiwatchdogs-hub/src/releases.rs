@@ -740,6 +740,40 @@ pub struct FeedScanResult {
     pub items: Vec<ReleaseItem>,
     pub error: Option<String>,
     pub skipped: bool,
+    pub not_modified: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FeedConditionalHeaders {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+enum ConditionalFetchResult {
+    NotModified {
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Modified {
+        bytes: Vec<u8>,
+        final_url: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+fn sanitize_http_validator(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty()
+        || s.len() > 256
+        || s.bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 static TAG_RE: OnceLock<Regex> = OnceLock::new();
@@ -2486,6 +2520,38 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
     secrets: &[&str],
     allowed_hosts: Option<&[&str]>,
 ) -> Result<(Vec<u8>, String), String> {
+    match fetch_url_ssrf_safe_conditional(
+        initial_url,
+        max_bytes,
+        timeout,
+        max_redirects,
+        require_https,
+        allow_private,
+        secrets,
+        allowed_hosts,
+        None,
+    )
+    .await?
+    {
+        ConditionalFetchResult::Modified {
+            bytes, final_url, ..
+        } => Ok((bytes, final_url)),
+        ConditionalFetchResult::NotModified { .. } => Err("Unexpected HTTP 304".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_url_ssrf_safe_conditional(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+    allowed_hosts: Option<&[&str]>,
+    cond: Option<&FeedConditionalHeaders>,
+) -> Result<ConditionalFetchResult, String> {
     let mut current_url = initial_url.to_string();
 
     for hop in 0..=max_redirects {
@@ -2500,8 +2566,16 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
             }
         }
         let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
-        let mut resp = client
-            .get(parsed.clone())
+        let mut req = client.get(parsed.clone());
+        if let Some(c) = cond {
+            if let Some(ref etag) = c.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(ref lm) = c.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+            }
+        }
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("Fetch failed: {}", sanitize_reqwest_error(e, secrets)))?;
@@ -2523,6 +2597,24 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
                 .map_err(|_| "Invalid redirect Location URL".to_string())?;
             current_url = next_url.to_string();
             continue;
+        }
+
+        let resp_etag = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let resp_lm = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok()),
+        );
+
+        if status == 304 && cond.is_some() {
+            return Ok(ConditionalFetchResult::NotModified {
+                etag: resp_etag.or_else(|| cond.and_then(|c| c.etag.clone())),
+                last_modified: resp_lm.or_else(|| cond.and_then(|c| c.last_modified.clone())),
+            });
         }
 
         if !resp.status().is_success() {
@@ -2550,7 +2642,12 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
             }
             buf.extend_from_slice(&chunk);
         }
-        return Ok((buf, parsed.to_string()));
+        return Ok(ConditionalFetchResult::Modified {
+            bytes: buf,
+            final_url: parsed.to_string(),
+            etag: resp_etag,
+            last_modified: resp_lm,
+        });
     }
 
     Err(format!("Too many redirects (max {max_redirects})"))
@@ -2622,11 +2719,60 @@ fn parse_feed_body(
 /// tight per-request timeouts (`FEED_FETCH_TIMEOUT_SECS`), SSRF-safe DNS-pinned per-hop redirect
 /// validation, bounded streaming reads, and credential-redacted error recording.
 pub async fn scan_feeds() -> Vec<FeedScanResult> {
+    scan_feeds_with_conditions(&HashMap::new()).await
+}
+
+/// Same as `scan_feeds`, pre-loading stored `ETag` / `Last-Modified` validators from
+/// `release_feed_status` so unchanged single-URL feeds short-circuit via HTTP `304 Not Modified`.
+pub async fn scan_feeds_with_db(db: &Database) -> Vec<FeedScanResult> {
+    let mut cond_map: HashMap<String, FeedConditionalHeaders> = HashMap::new();
+    {
+        let read = db.read().await;
+        if let Ok(rows) = read
+            .query_all(
+                "SELECT feed_id, etag, last_modified, last_ok_at, total_items \
+                 FROM release_feed_status",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let has_baseline =
+                    r.get_opt_str("last_ok_at").is_some() && r.get_i64("total_items") > 0;
+                if !has_baseline {
+                    continue;
+                }
+                let etag = sanitize_http_validator(r.get_opt_str("etag").as_deref());
+                let last_modified =
+                    sanitize_http_validator(r.get_opt_str("last_modified").as_deref());
+                if etag.is_some() || last_modified.is_some() {
+                    cond_map.insert(
+                        r.get_str("feed_id"),
+                        FeedConditionalHeaders {
+                            etag,
+                            last_modified,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    scan_feeds_with_conditions(&cond_map).await
+}
+
+async fn scan_feeds_with_conditions(
+    conditions: &HashMap<String, FeedConditionalHeaders>,
+) -> Vec<FeedScanResult> {
     let sem = Arc::new(tokio::sync::Semaphore::new(FEED_SCAN_CONCURRENCY));
     let mut join_set = tokio::task::JoinSet::new();
     for (idx, feed) in FEEDS.iter().enumerate() {
         let sem_c = Arc::clone(&sem);
-        join_set.spawn(async move { (idx, scan_single_feed(feed, sem_c).await) });
+        let cond = if feed.extra_urls.is_empty() {
+            conditions.get(feed.id).cloned()
+        } else {
+            None
+        };
+        join_set.spawn(async move { (idx, scan_single_feed(feed, sem_c, cond).await) });
     }
 
     let mut ordered: Vec<(usize, FeedScanResult)> = Vec::with_capacity(FEEDS.len());
@@ -2642,6 +2788,7 @@ pub async fn scan_feeds() -> Vec<FeedScanResult> {
 async fn scan_single_feed(
     feed: &'static ReleaseFeed,
     sem: Arc<tokio::sync::Semaphore>,
+    cond: Option<FeedConditionalHeaders>,
 ) -> FeedScanResult {
     let mut urls = resolve_feed_urls(feed);
     let mut api_key_secret = String::new();
@@ -2651,9 +2798,8 @@ async fn scan_single_feed(
         if trimmed.is_empty() {
             return FeedScanResult {
                 feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: None,
                 skipped: true,
+                ..Default::default()
             };
         }
         api_key_secret = trimmed.to_string();
@@ -2666,12 +2812,75 @@ async fn scan_single_feed(
             } else {
                 return FeedScanResult {
                     feed_id: feed.id.to_string(),
-                    items: Vec::new(),
                     error: Some("Invalid configured feed URL".to_string()),
-                    skipped: false,
+                    ..Default::default()
                 };
             }
         }
+    }
+
+    // Fast path for single-URL feeds: supports HTTP 304 Not Modified and captures ETag / Last-Modified.
+    if urls.len() == 1 {
+        let page_url = urls.remove(0);
+        let _permit = sem.acquire_owned().await;
+        let secrets: Vec<&str> = if api_key_secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![api_key_secret.as_str()]
+        };
+        return match fetch_url_ssrf_safe_conditional(
+            &page_url,
+            MAX_FEED_BYTES,
+            Duration::from_secs(FEED_FETCH_TIMEOUT_SECS),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &secrets,
+            Some(feed.hosts),
+            cond.as_ref(),
+        )
+        .await
+        {
+            Ok(ConditionalFetchResult::NotModified {
+                etag,
+                last_modified,
+            }) => FeedScanResult {
+                feed_id: feed.id.to_string(),
+                not_modified: true,
+                etag,
+                last_modified,
+                ..Default::default()
+            },
+            Ok(ConditionalFetchResult::Modified {
+                bytes,
+                final_url,
+                etag,
+                last_modified,
+            }) => match parse_feed_body(feed, &bytes, &final_url) {
+                Ok(mut items) => {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    items.retain(|it| seen.insert(it.url.clone()));
+                    items.truncate(MAX_ITEMS_PER_FEED);
+                    FeedScanResult {
+                        feed_id: feed.id.to_string(),
+                        items,
+                        etag,
+                        last_modified,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => FeedScanResult {
+                    feed_id: feed.id.to_string(),
+                    error: Some(redact_release_secrets(&e, &secrets)),
+                    ..Default::default()
+                },
+            },
+            Err(e) => FeedScanResult {
+                feed_id: feed.id.to_string(),
+                error: Some(redact_release_secrets(&e, &secrets)),
+                ..Default::default()
+            },
+        };
     }
 
     let api_key_arc = Arc::new(api_key_secret);
@@ -2741,27 +2950,29 @@ async fn scan_single_feed(
         FeedScanResult {
             feed_id: feed.id.to_string(),
             items: combined,
-            error: None,
-            skipped: false,
+            ..Default::default()
         }
     } else {
         FeedScanResult {
             feed_id: feed.id.to_string(),
-            items: Vec::new(),
             error: first_err.or_else(|| Some("No feed URLs configured".to_string())),
-            skipped: false,
+            ..Default::default()
         }
     }
 }
 
 /// Store scanned feed items with 0-item bootstrap guard: the first successful scan with >0 items
 /// records a baseline (`baseline = true`) and emits zero alerts so new feeds never flood channels.
+///
+/// Batches URL existence checks and inserts, aggregates per-feed totals in one grouped query,
+/// persists conditional HTTP validators (`etag`/`last_modified`), and only bumps `ReadCache`
+/// generation when new items or feed status changes occurred.
 pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<Value, DbError> {
     let now = utc_now_iso();
     let mut new_items: Vec<Value> = Vec::new();
     let mut feed_summaries: Vec<Value> = Vec::new();
 
-    let mut tx = db.tx().await?;
+    let mut tx = db.tx_no_bump().await?;
     if tx.is_postgres() {
         tx.query_opt(
             "SELECT pg_advisory_xact_lock(?)",
@@ -2770,27 +2981,75 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         .await?;
     }
 
+    // Pre-load all existing feed statuses in a single round-trip instead of N per-feed queries.
+    struct ExistingFeedMeta {
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        prev_etag: Option<String>,
+        prev_last_modified: Option<String>,
+    }
+    let existing_rows = tx
+        .query_all(
+            "SELECT feed_id, last_ok_at, last_error, total_items, etag, last_modified \
+             FROM release_feed_status",
+            &[],
+        )
+        .await?;
+    let mut existing_by_feed: HashMap<String, ExistingFeedMeta> =
+        HashMap::with_capacity(existing_rows.len());
+    for r in existing_rows {
+        existing_by_feed.insert(
+            r.get_str("feed_id"),
+            ExistingFeedMeta {
+                prev_ok: r.get_opt_str("last_ok_at").is_some(),
+                prev_total: r.get_i64("total_items"),
+                prev_error: r.get_opt_str("last_error"),
+                prev_etag: r.get_opt_str("etag"),
+                prev_last_modified: r.get_opt_str("last_modified"),
+            },
+        );
+    }
+
+    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates.
+    let mut seen_urls_in_tx: HashSet<String> = HashSet::new();
+    let mut any_mutated = false;
+
+    struct PendingOkFeed<'a> {
+        res: &'a FeedScanResult,
+        is_bootstrap: bool,
+        inserted_for_feed: i64,
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    }
+    let mut ok_feeds: Vec<PendingOkFeed<'_>> = Vec::with_capacity(results.len());
+    let mut needs_count_refresh = false;
+
     for res in results {
         if res.skipped {
             continue;
         }
-        let existing_status = tx
-            .query_opt(
-                "SELECT last_ok_at, total_items FROM release_feed_status WHERE feed_id = ?",
-                &[DbValue::from(res.feed_id.as_str())],
-            )
-            .await?;
-        let prev_total = existing_status
-            .as_ref()
-            .map(|r| r.get_i64("total_items"))
-            .unwrap_or(0);
-        let prev_ok = existing_status
-            .as_ref()
-            .and_then(|r| r.get_opt_str("last_ok_at"))
-            .is_some();
+        let meta = existing_by_feed.get(&res.feed_id);
+        let prev_total = meta.map(|m| m.prev_total).unwrap_or(0);
+        let prev_ok = meta.map(|m| m.prev_ok).unwrap_or(false);
+        let prev_error = meta.and_then(|m| m.prev_error.clone());
+        let eff_etag = res
+            .etag
+            .clone()
+            .or_else(|| meta.and_then(|m| m.prev_etag.clone()));
+        let eff_lm = res
+            .last_modified
+            .clone()
+            .or_else(|| meta.and_then(|m| m.prev_last_modified.clone()));
 
         if let Some(ref err) = res.error {
             let safe_err = redact_release_secrets(err, &[]);
+            if prev_error.as_deref() != Some(safe_err.as_str()) {
+                any_mutated = true;
+            }
             tx.execute(
                 "INSERT INTO release_feed_status (feed_id, last_checked_at, last_error, last_new_count, total_items) \
                  VALUES (?, ?, ?, 0, ?) \
@@ -2813,85 +3072,219 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             continue;
         }
 
+        if res.not_modified && prev_ok && prev_total > 0 {
+            if prev_error.is_some() {
+                any_mutated = true;
+            }
+            ok_feeds.push(PendingOkFeed {
+                res,
+                is_bootstrap: false,
+                inserted_for_feed: 0,
+                prev_ok,
+                prev_total,
+                prev_error,
+                etag: eff_etag,
+                last_modified: eff_lm,
+            });
+            continue;
+        }
+
         // 0-item bootstrap guard: never mark baseline established until a feed actually returns >= 1 item!
         let is_bootstrap = (!prev_ok) || (prev_total == 0);
-        let mut inserted_for_feed = 0i64;
+        let status_val = if is_bootstrap { "baseline" } else { "new" };
+
+        // Deduplicate items within this feed & transaction before querying DB.
+        let mut unique_items: Vec<&ReleaseItem> = Vec::with_capacity(res.items.len());
+        let mut local_seen: HashSet<&str> = HashSet::with_capacity(res.items.len());
         for item in &res.items {
-            let status_val = if is_bootstrap { "baseline" } else { "new" };
-            let affected = tx
-                .execute(
-                    "INSERT INTO release_items \
-                     (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO NOTHING",
-                    &[
-                        DbValue::from(item.id.as_str()),
-                        DbValue::from(item.feed_id.as_str()),
-                        DbValue::from(item.category.as_str()),
-                        DbValue::from(item.title.as_str()),
-                        DbValue::from(item.url.as_str()),
-                        DbValue::from(item.publisher.as_str()),
-                        DbValue::from(item.published_at.as_deref()),
-                        DbValue::from(now.as_str()),
-                        DbValue::from(status_val),
-                    ],
-                )
-                .await?;
-            if affected > 0 {
-                inserted_for_feed += 1;
-                if !is_bootstrap {
-                    new_items.push(json!({
-                        "id": item.id,
-                        "feed_id": item.feed_id,
-                        "category": item.category,
-                        "title": item.title,
-                        "url": item.url,
-                        "publisher": item.publisher,
-                        "published_at": item.published_at,
-                        "first_seen_at": now,
-                    }));
+            if !seen_urls_in_tx.contains(&item.url) && local_seen.insert(item.url.as_str()) {
+                unique_items.push(item);
+            }
+        }
+
+        // Batch-check existing URLs in chunks of 100 so steady-state scans execute 0 INSERTs.
+        let mut existing_urls: HashSet<String> = HashSet::new();
+        for chunk in unique_items.chunks(100) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT url FROM release_items WHERE url IN ({ph})");
+            let params: Vec<DbValue> = chunk
+                .iter()
+                .map(|it| DbValue::from(it.url.as_str()))
+                .collect();
+            let rows = tx.query_all(&sql, &params).await?;
+            for r in rows {
+                existing_urls.insert(r.get_str("url"));
+            }
+        }
+
+        let to_insert: Vec<&ReleaseItem> = unique_items
+            .into_iter()
+            .filter(|it| !existing_urls.contains(&it.url))
+            .collect();
+
+        let mut inserted_for_feed = 0i64;
+        for chunk in to_insert.chunks(50) {
+            let row_tuples = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "INSERT INTO release_items \
+                 (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES {row_tuples} ON CONFLICT(url) DO NOTHING"
+            );
+            let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 9);
+            for item in chunk {
+                params.push(DbValue::from(item.id.as_str()));
+                params.push(DbValue::from(item.feed_id.as_str()));
+                params.push(DbValue::from(item.category.as_str()));
+                params.push(DbValue::from(item.title.as_str()));
+                params.push(DbValue::from(item.url.as_str()));
+                params.push(DbValue::from(item.publisher.as_str()));
+                params.push(DbValue::from(item.published_at.as_deref()));
+                params.push(DbValue::from(now.as_str()));
+                params.push(DbValue::from(status_val));
+            }
+            let affected = tx.execute(&sql, &params).await?;
+            if affected == chunk.len() as u64 {
+                for item in chunk {
+                    seen_urls_in_tx.insert(item.url.clone());
+                    inserted_for_feed += 1;
+                    if !is_bootstrap {
+                        new_items.push(json!({
+                            "id": item.id,
+                            "feed_id": item.feed_id,
+                            "category": item.category,
+                            "title": item.title,
+                            "url": item.url,
+                            "publisher": item.publisher,
+                            "published_at": item.published_at,
+                            "first_seen_at": now,
+                        }));
+                    }
+                }
+            } else if affected > 0 {
+                // Rare conflict fallback: verify which chunk rows were inserted with this timestamp.
+                let ph = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let check_sql = format!(
+                    "SELECT url FROM release_items WHERE first_seen_at = ? AND url IN ({ph})"
+                );
+                let mut check_params = Vec::with_capacity(chunk.len() + 1);
+                check_params.push(DbValue::from(now.as_str()));
+                for item in chunk {
+                    check_params.push(DbValue::from(item.url.as_str()));
+                }
+                let inserted_urls: HashSet<String> = tx
+                    .query_all(&check_sql, &check_params)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.get_str("url"))
+                    .collect();
+                for item in chunk {
+                    if inserted_urls.contains(&item.url) {
+                        seen_urls_in_tx.insert(item.url.clone());
+                        inserted_for_feed += 1;
+                        if !is_bootstrap {
+                            new_items.push(json!({
+                                "id": item.id,
+                                "feed_id": item.feed_id,
+                                "category": item.category,
+                                "title": item.title,
+                                "url": item.url,
+                                "publisher": item.publisher,
+                                "published_at": item.published_at,
+                                "first_seen_at": now,
+                            }));
+                        }
+                    }
                 }
             }
         }
 
-        let cnt_row = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM release_items WHERE feed_id = ? AND status != ?",
-                &[
-                    DbValue::from(res.feed_id.as_str()),
-                    DbValue::from(NON_ENGLISH_STATUS),
-                ],
-            )
-            .await?;
-        let new_total = cnt_row.map(|r| r.get_i64("c")).unwrap_or(0);
-        let eff_last_ok = if new_total > 0 || prev_ok {
+        if inserted_for_feed > 0 || prev_total == 0 || !prev_ok {
+            needs_count_refresh = true;
+        }
+        if inserted_for_feed > 0 || prev_error.is_some() {
+            any_mutated = true;
+        }
+
+        ok_feeds.push(PendingOkFeed {
+            res,
+            is_bootstrap,
+            inserted_for_feed,
+            prev_ok,
+            prev_total,
+            prev_error,
+            etag: eff_etag,
+            last_modified: eff_lm,
+        });
+    }
+
+    // One grouped COUNT(*) query across all feeds instead of 25 sequential full-table scans.
+    let feed_counts: HashMap<String, i64> = if needs_count_refresh {
+        tx.query_all(
+            "SELECT feed_id, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY feed_id",
+            &[DbValue::from(NON_ENGLISH_STATUS)],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get_str("feed_id"), r.get_i64("c")))
+        .collect()
+    } else {
+        HashMap::new()
+    };
+
+    for pf in ok_feeds {
+        let new_total = if needs_count_refresh {
+            feed_counts.get(&pf.res.feed_id).copied().unwrap_or(0)
+        } else {
+            pf.prev_total
+        };
+        if new_total != pf.prev_total || pf.prev_error.is_some() {
+            any_mutated = true;
+        }
+        let eff_last_ok = if new_total > 0 || pf.prev_ok {
             Some(now.as_str())
         } else {
             None
         };
         tx.execute(
-            "INSERT INTO release_feed_status (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO release_feed_status \
+             (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items, etag, last_modified) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?) \
              ON CONFLICT(feed_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, \
              last_ok_at = COALESCE(excluded.last_ok_at, release_feed_status.last_ok_at), \
-             last_error = NULL, last_new_count = excluded.last_new_count, total_items = excluded.total_items",
+             last_error = NULL, last_new_count = excluded.last_new_count, \
+             total_items = excluded.total_items, \
+             etag = COALESCE(excluded.etag, release_feed_status.etag), \
+             last_modified = COALESCE(excluded.last_modified, release_feed_status.last_modified)",
             &[
-                DbValue::from(res.feed_id.as_str()),
+                DbValue::from(pf.res.feed_id.as_str()),
                 DbValue::from(now.as_str()),
                 DbValue::from(eff_last_ok),
-                DbValue::Int(if is_bootstrap { 0 } else { inserted_for_feed }),
+                DbValue::Int(if pf.is_bootstrap { 0 } else { pf.inserted_for_feed }),
                 DbValue::Int(new_total),
+                DbValue::from(pf.etag.as_deref()),
+                DbValue::from(pf.last_modified.as_deref()),
             ],
         )
         .await?;
         feed_summaries.push(json!({
-            "feed_id": res.feed_id,
+            "feed_id": pf.res.feed_id,
             "ok": true,
-            "baseline": is_bootstrap,
-            "new": if is_bootstrap { 0 } else { inserted_for_feed },
+            "baseline": pf.is_bootstrap,
+            "not_modified": pf.res.not_modified,
+            "new": if pf.is_bootstrap { 0 } else { pf.inserted_for_feed },
             "total": new_total,
         }));
     }
 
+    if any_mutated {
+        tx.mark_mutated();
+    }
     tx.commit().await?;
     Ok(json!({
         "scanned_at": now,
@@ -3660,11 +4053,26 @@ struct AlertDeliveryConfig {
 /// - non-overwriting `COALESCE(*_notified_at, ?)` updates (committed timestamps can never be clobbered),
 /// - independent per-channel fair FIFO retry scheduling with exponential backoff & dead-letter cap,
 /// - SSRF-safe DNS-pinned HTTP POSTs with redirects disabled and credential-stripped error records.
+fn resolve_discord_webhook_url_from<F>(mut get_env: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for key in [
+        "AIWATCHDOGS_DISCORD_WEBHOOK_URL",
+        "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK",
+    ] {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
-    let discord_url = std::env::var("AIWATCHDOGS_DISCORD_WEBHOOK_URL")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let discord_url = resolve_discord_webhook_url_from(|k| std::env::var(k).ok());
     let tg_token = std::env::var("AIWATCHDOGS_TELEGRAM_BOT_TOKEN")
         .unwrap_or_default()
         .trim()
@@ -4461,6 +4869,7 @@ mod tests {
                 items: vec![],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4475,6 +4884,7 @@ mod tests {
                 items: vec![item],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4498,6 +4908,7 @@ mod tests {
                 items: vec![item2],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4548,6 +4959,7 @@ mod tests {
                         .into(),
                 ),
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -6030,5 +6442,93 @@ mod tests {
             json!(2),
             "scan_cap=2 + per_feed_cap=1 must cap total queued cleanly: {res2}"
         );
+    }
+
+    #[tokio::test]
+    async fn pr2_store_results_304_no_bump_and_discord_webhook_fallback() {
+        // Discord webhook fallback: primary var wins, fallback to AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK works.
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" =>
+                    Some("https://discord.com/api/webhooks/1/primary".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/1/primary"
+        );
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" => Some("   ".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/2/fallback"
+        );
+
+        let db = Database::open_in_memory().await.expect("db");
+        let item = ReleaseItem {
+            id: ReleaseItem::compute_id("https://cag.gov.in/en/audit-report/details/777"),
+            feed_id: "cag".into(),
+            category: "audit".into(),
+            title: "Union Government Audit Report No. 7 of 2026".into(),
+            url: "https://cag.gov.in/en/audit-report/details/777".into(),
+            publisher: "CAG".into(),
+            published_at: Some("2026-12-01T00:00:00Z".into()),
+        };
+
+        // Baseline scan stores etag/last_modified and bumps generation
+        let gen0 = db.write_generation();
+        let r1 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item.clone()],
+                etag: Some("\"etag-cag-1\"".into()),
+                last_modified: Some("Mon, 01 Dec 2026 00:00:00 GMT".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("baseline");
+        assert_eq!(r1["new_count"], json!(0));
+        assert!(db.write_generation() > gen0);
+
+        // Steady-state 304 Not Modified preserves total & validators WITHOUT bumping ReadCache generation!
+        let gen1 = db.write_generation();
+        let r304 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                not_modified: true,
+                etag: Some("\"etag-cag-1\"".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("304");
+        assert_eq!(r304["new_count"], json!(0));
+        assert_eq!(r304["feeds"][0]["not_modified"], json!(true));
+        assert_eq!(r304["feeds"][0]["total"], json!(1));
+        assert_eq!(
+            db.write_generation(),
+            gen1,
+            "unchanged 304 release scan must not invalidate ReadCache"
+        );
+
+        // Duplicate-item scan with 0 new rows also preserves generation
+        let r_dup = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item],
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("dup");
+        assert_eq!(r_dup["new_count"], json!(0));
+        assert_eq!(db.write_generation(), gen1);
     }
 }

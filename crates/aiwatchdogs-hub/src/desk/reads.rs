@@ -353,7 +353,7 @@ impl DeskService {
              LEFT JOIN tasks t ON t.id = ai.current_task_id AND t.status = 'claimed' \
                AND t.claimed_by_agent_id = ai.agent_id \
                AND (ai.current_lease_id IS NULL OR ai.current_lease_id = '' OR t.lease_id = ai.current_lease_id) \
-               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+               AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
              WHERE a.status != 'revoked' AND ai.status = 'active' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
              ORDER BY ai.last_heartbeat_at DESC, ai.instance_id ASC"
@@ -494,7 +494,7 @@ impl DeskService {
              LEFT JOIN agent_instances ai ON ai.instance_id = t.instance_id AND ai.agent_id = t.claimed_by_agent_id \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
              WHERE t.status = 'claimed' AND a.status != 'revoked' \
-               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?){lease_handle_filter} \
+               AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?){lease_handle_filter} \
              ORDER BY COALESCE(t.lease_started_at, t.updated_at) ASC, t.id ASC"
         );
         let lease_rows = read.query_all(&lease_sql, &lease_params).await?;
@@ -616,7 +616,7 @@ impl DeskService {
              FROM agents a \
              LEFT JOIN tasks t ON t.id = a.current_task_id AND t.status = 'claimed' \
                AND t.claimed_by_agent_id = a.id \
-               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+               AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
              WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ? \
                AND NOT EXISTS (SELECT 1 FROM agent_instances ai WHERE ai.agent_id = a.id){leg_handle_filter} \
              ORDER BY a.last_heartbeat_at DESC"
@@ -1513,6 +1513,178 @@ impl DeskService {
             }
         }
         Ok(out)
+    }
+
+    async fn visual_summary_version_stamp(
+        read: &crate::db::DbRead<'_>,
+        mission: &Value,
+        mid: &str,
+    ) -> Result<String, DbError> {
+        let task_row = read
+            .query_opt(
+                "SELECT COUNT(*) AS cnt, \
+                 COALESCE(MAX(updated_at), '') AS max_upd, \
+                 COALESCE(MAX(completed_at), '') AS max_comp \
+                 FROM tasks WHERE mission_id = ?",
+                &[DbValue::from(mid)],
+            )
+            .await?;
+        let finding_row = read
+            .query_opt(
+                "SELECT COUNT(*) AS cnt, \
+                 COALESCE(SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END), 0) AS ver_cnt, \
+                 COALESCE(SUM(CASE WHEN COALESCE(quarantined, 0) = 1 OR status = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt, \
+                 COALESCE(MAX(created_at), '') AS max_cr \
+                 FROM findings WHERE mission_id = ?",
+                &[DbValue::from(mid)],
+            )
+            .await?;
+        let pv_row = read
+            .query_opt(
+                "SELECT COUNT(*) AS cnt, \
+                 COALESCE(SUM(COALESCE(pv.stale, 0)), 0) AS stale_cnt, \
+                 COALESCE(MAX(pv.created_at), '') AS max_cr \
+                 FROM peer_verifications pv \
+                 JOIN findings f ON f.id = pv.finding_id \
+                 WHERE f.mission_id = ?",
+                &[DbValue::from(mid)],
+            )
+            .await?;
+        let corr_cnt = read
+            .query_opt(
+                "SELECT COUNT(*) AS cnt FROM finding_corrections fc \
+                 JOIN findings f ON f.id = fc.finding_id \
+                 WHERE f.mission_id = ?",
+                &[DbValue::from(mid)],
+            )
+            .await?
+            .map(|r| r.get_i64("cnt"))
+            .unwrap_or(0);
+
+        let t_cnt = task_row.as_ref().map(|r| r.get_i64("cnt")).unwrap_or(0);
+        let t_upd = task_row
+            .as_ref()
+            .map(|r| r.get_str("max_upd"))
+            .unwrap_or_default();
+        let t_comp = task_row
+            .as_ref()
+            .map(|r| r.get_str("max_comp"))
+            .unwrap_or_default();
+
+        let f_cnt = finding_row.as_ref().map(|r| r.get_i64("cnt")).unwrap_or(0);
+        let f_ver = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("ver_cnt"))
+            .unwrap_or(0);
+        let f_quar = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("quar_cnt"))
+            .unwrap_or(0);
+        let f_cr = finding_row
+            .as_ref()
+            .map(|r| r.get_str("max_cr"))
+            .unwrap_or_default();
+
+        let pv_cnt = pv_row.as_ref().map(|r| r.get_i64("cnt")).unwrap_or(0);
+        let pv_stale = pv_row.as_ref().map(|r| r.get_i64("stale_cnt")).unwrap_or(0);
+        let pv_cr = pv_row
+            .as_ref()
+            .map(|r| r.get_str("max_cr"))
+            .unwrap_or_default();
+
+        let m_tot = mission
+            .get("total_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let m_done = mission
+            .get("completed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let m_cl = mission
+            .get("claimed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let m_q = mission
+            .get("queued_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let m_pvo = mission
+            .get("peer_checks_open")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let m_pvd = mission
+            .get("peer_checks_done")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        Ok(format!(
+            "v1:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_pvo}/{m_pvd}|t={t_cnt}/{t_upd}/{t_comp}|f={f_cnt}/{f_ver}/{f_quar}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}"
+        ))
+    }
+
+    async fn load_or_build_visual_summary_on_read(
+        &self,
+        read: &crate::db::DbRead<'_>,
+        mission: &Value,
+        mid: &str,
+        canon_slug: &str,
+    ) -> Result<(Value, Option<(String, String, Value)>), HubError> {
+        let cache_key = format!("visual_summary:v1:{mid}");
+        let stamp = Self::visual_summary_version_stamp(read, mission, mid).await?;
+        if let Some(row) = read
+            .query_opt(
+                "SELECT version_stamp, payload_json FROM summary_cache WHERE cache_key = ?",
+                &[DbValue::from(cache_key.as_str())],
+            )
+            .await?
+        {
+            if row.get_str("version_stamp") == stamp {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&row.get_str("payload_json")) {
+                    if parsed.is_object() {
+                        return Ok((parsed, None));
+                    }
+                }
+            }
+        }
+        let computed = self
+            .build_visual_summary(read, mission, mid, canon_slug)
+            .await?;
+        let pending_write = if self.db.is_read_only() {
+            None
+        } else {
+            Some((cache_key, stamp, computed.clone()))
+        };
+        Ok((computed, pending_write))
+    }
+
+    async fn persist_summary_cache(&self, cache_key: &str, version_stamp: &str, payload: &Value) {
+        if self.db.is_read_only() {
+            return;
+        }
+        let Ok(mut tx) = self.db.tx_no_bump().await else {
+            return;
+        };
+        let now = utc_now_iso();
+        let payload_json = dumps_json(payload);
+        let res = tx
+            .execute(
+                "INSERT INTO summary_cache (cache_key, version_stamp, payload_json, updated_at) \
+                 VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(cache_key) DO UPDATE SET \
+                   version_stamp = excluded.version_stamp, \
+                   payload_json = excluded.payload_json, \
+                   updated_at = excluded.updated_at",
+                &[
+                    DbValue::from(cache_key),
+                    DbValue::from(version_stamp),
+                    DbValue::from(payload_json.as_str()),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await;
+        if res.is_ok() {
+            let _ = tx.commit().await;
+        }
     }
 
     async fn build_visual_summary(
@@ -2678,8 +2850,8 @@ impl DeskService {
             .map(Self::serialize_mission_task_row)
             .collect();
 
-        let visual_summary = self
-            .build_visual_summary(&read, &mission, mid, &canon)
+        let (visual_summary, pending_summary_write) = self
+            .load_or_build_visual_summary_on_read(&read, &mission, mid, &canon)
             .await?;
 
         let mut lbs = self
@@ -2759,6 +2931,10 @@ impl DeskService {
                 .unwrap_or_else(|| json!([])),
         );
         out.insert("visual_summary".into(), visual_summary);
+        if let Some((cache_key, version_stamp, payload)) = pending_summary_write {
+            self.persist_summary_cache(&cache_key, &version_stamp, &payload)
+                .await;
+        }
         Ok(Value::Object(out))
     }
 
@@ -5183,8 +5359,8 @@ impl DeskService {
                      COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_total, \
                      COALESCE(SUM(CASE WHEN t.status = 'completed' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_done, \
                      COALESCE(SUM(CASE WHEN t.status = 'queued' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_queued, \
-                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND t.task_type != 'peer_verify' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
-                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
+                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND t.task_type != 'peer_verify' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
+                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
                      COALESCE(SUM(CASE WHEN t.status IN ('queued', 'claimed') AND t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open, \
                      COALESCE(SUM(CASE WHEN t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS last_hour \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
@@ -5937,13 +6113,56 @@ impl DeskService {
     }
 
     pub async fn get_project_summary(&self, slug: &str, key: &str) -> Result<Value, HubError> {
-        let detail = self
-            .get_mission_detail(slug, Some(50), 0, Some(50), 0)
+        let canon = self.resolve_slug(slug);
+        let read = self.db.read().await;
+        let single_sql = format!(
+            "{} LIMIT 1",
+            Self::mission_summary_select_sql("m.slug = ? AND m.status != 'archived'")
+        );
+        let mission_row = read
+            .query_opt(&single_sql, &[DbValue::from(canon.as_str())])
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+        let row_ls = mission_row
+            .get_opt_str("listing_source")
+            .unwrap_or_else(|| "manual".to_string());
+        let row_scope = loads_json(
+            mission_row.get_opt_str("project_scope_json").as_deref(),
+            json!({}),
+        );
+        let resolved_auto_code = if row_ls.trim().eq_ignore_ascii_case("auto") {
+            Some(
+                self.resolve_project_code_for_mission_on_read(
+                    &read,
+                    &mission_row.get_str("slug"),
+                    &row_ls,
+                    &row_scope,
+                    &mission_row.get_str("methodology_code"),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let mission =
+            self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
+        let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
+        let f_total = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM findings \
+                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                &[DbValue::from(mid)],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let (visual_summary, pending_summary_write) = self
+            .load_or_build_visual_summary_on_read(&read, &mission, mid, &canon)
             .await?;
-        let visual_summary = detail
-            .get("visual_summary")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        if let Some((cache_key, version_stamp, payload)) = pending_summary_write {
+            self.persist_summary_cache(&cache_key, &version_stamp, &payload)
+                .await;
+        }
         // WV-08: Extract the domain-specific sub-object `visual_summary[key]` cleanly instead of
         // duplicating the outer mission envelope under `obj[key]`.
         let inner = visual_summary
@@ -5951,19 +6170,16 @@ impl DeskService {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let mut obj = Map::new();
-        obj.insert("slug".into(), json!(self.resolve_slug(slug)));
+        obj.insert("slug".into(), json!(canon));
         obj.insert(
             "total_tasks".into(),
-            detail.get("total_tasks").cloned().unwrap_or(json!(0)),
+            mission.get("total_tasks").cloned().unwrap_or(json!(0)),
         );
         obj.insert(
             "completed_tasks".into(),
-            detail.get("completed_tasks").cloned().unwrap_or(json!(0)),
+            mission.get("completed_tasks").cloned().unwrap_or(json!(0)),
         );
-        obj.insert(
-            "findings_total".into(),
-            detail.get("findings_total").cloned().unwrap_or(json!(0)),
-        );
+        obj.insert("findings_total".into(), json!(f_total));
         obj.insert("visual_summary".into(), visual_summary);
         obj.insert(key.to_string(), inner);
         Ok(Value::Object(obj))
@@ -6437,5 +6653,91 @@ mod tests {
                 .any(|m| m["coding_agent"] == json!("Gemini CLI") && m["agents"] == json!(1)),
             "SQL-aggregated model_breakdown must include registered 0-task agent models: {mb:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pr2_summary_cache_persists_hits_and_invalidates_on_mission_mutation() {
+        let (db, desk) = make_desk().await;
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('mis-sc', 'sc-proj', 'Summary Cache Test', 'desc', 'budget', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, created_at, updated_at) \
+                 VALUES ('tsk-sc-1', 'mis-sc', 'sc-proj', 'M1', 'anomaly_scan', 'T1', 'inst', 'queued', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        // First call populates `summary_cache` without bumping DB write_generation.
+        let gen0 = db.write_generation();
+        let sum1 = desk
+            .get_project_summary("sc-proj", "m1")
+            .await
+            .expect("summary 1");
+        assert_eq!(sum1["total_tasks"], json!(1));
+        assert_eq!(sum1["completed_tasks"], json!(0));
+        assert_eq!(
+            db.write_generation(),
+            gen0,
+            "summary_cache writeback must use tx_no_bump"
+        );
+
+        let cached_stamp_1 = {
+            let read = db.read().await;
+            read.query_opt(
+                "SELECT version_stamp FROM summary_cache WHERE cache_key = 'visual_summary:v1:mis-sc'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("summary_cache row must be persisted")
+            .get_str("version_stamp")
+        };
+
+        // Second call hits the cached row identically.
+        let sum2 = desk
+            .get_project_summary("sc-proj", "m1")
+            .await
+            .expect("summary 2");
+        assert_eq!(sum2["visual_summary"], sum1["visual_summary"]);
+
+        // Mutating task completion invalidates the version_stamp and recomputes fresh counts.
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "UPDATE tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = 'tsk-sc-1'",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let sum3 = desk
+            .get_project_summary("sc-proj", "m1")
+            .await
+            .expect("summary 3");
+        assert_eq!(sum3["completed_tasks"], json!(1));
+        let cached_stamp_2 = {
+            let read = db.read().await;
+            read.query_opt(
+                "SELECT version_stamp FROM summary_cache WHERE cache_key = 'visual_summary:v1:mis-sc'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("version_stamp")
+        };
+        assert_ne!(cached_stamp_1, cached_stamp_2);
     }
 }

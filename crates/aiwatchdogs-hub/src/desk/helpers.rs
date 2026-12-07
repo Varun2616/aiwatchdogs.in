@@ -666,7 +666,7 @@ pub(super) async fn retire_superseded_idle_instances_on_tx(
                  SELECT 1 FROM tasks t \
                  WHERE t.claimed_by_agent_id = ai.agent_id \
                    AND t.status = 'claimed' \
-                   AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+                   AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                    AND (t.instance_id = ai.instance_id \
                         OR (t.id = ai.current_task_id \
                             AND (ai.current_lease_id IS NULL OR t.lease_id = ai.current_lease_id))) \
@@ -965,7 +965,7 @@ pub(super) async fn repoint_agent_instance_on_tx(
             .query_opt(
                 "SELECT id, lease_id FROM tasks \
                  WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
-                   AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                   AND (lease_expires_at IS NULL OR lease_expires_at > ?) \
                  ORDER BY lease_started_at DESC, id DESC LIMIT 1",
                 &[
                     DbValue::from(aid.as_str()),

@@ -517,7 +517,7 @@ fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), H
                 "min_version": MIN_CLIENT_VERSION,
                 "upgrade_url": format!("{}/join.txt", normalize_base_url(base_url)),
             })),
-            headers: Vec::new(),
+            headers: vec![("Retry-After".to_string(), "3600".to_string())],
         }),
         Ok(false) => Ok(()),
     }

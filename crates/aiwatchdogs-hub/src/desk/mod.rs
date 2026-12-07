@@ -36,8 +36,8 @@ use aiwatchdogs_core::usage::{merge_usage_layers, public_usage, tokens_used, Usa
 use aiwatchdogs_engines::{gigw_matrix, reading_verifier, swarm_verifier};
 use aiwatchdogs_projects::{
     filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_project_headers,
-    project_mission_id, project_task_id, try_files_fingerprint, try_load_projects, ub_line_keys,
-    CANONICAL_PROJECT_CODES,
+    project_mission_id, project_task_id, try_fingerprint_and_headers, try_load_projects,
+    ub_line_keys, CANONICAL_PROJECT_CODES,
 };
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use parking_lot::RwLock;
@@ -167,6 +167,7 @@ pub struct DeskService {
     slug_aliases: Arc<RwLock<HashMap<String, String>>>,
     project_codes: Arc<RwLock<HashMap<String, String>>>,
     catalog_health: Arc<RwLock<CatalogHealth>>,
+    single_node_limiter: Arc<crate::InMemoryRateLimiter>,
 }
 
 impl DeskService {
@@ -182,6 +183,7 @@ impl DeskService {
             slug_aliases: Arc::new(RwLock::new(HashMap::new())),
             project_codes: Arc::new(RwLock::new(codes)),
             catalog_health: Arc::new(RwLock::new(CatalogHealth::default())),
+            single_node_limiter: Arc::new(crate::InMemoryRateLimiter::new()),
         }
     }
 

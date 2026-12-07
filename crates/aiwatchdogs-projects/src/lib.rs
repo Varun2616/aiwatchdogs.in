@@ -9,8 +9,9 @@ pub use catalog::{
     canonical_project_code, default_projects_dir, export_csc_manifest,
     export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers,
     list_project_headers, load_projects, project_codes_by_slug, project_paths, slug_aliases,
-    try_files_fingerprint, try_load_projects, try_project_paths, CatalogLoadResult,
-    InvalidProjectFile, ProjectFile, ProjectHeader, AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+    try_files_fingerprint, try_fingerprint_and_headers, try_load_projects, try_project_paths,
+    write_catalog_index, CatalogIndex, CatalogIndexFileMeta, CatalogLoadResult, InvalidProjectFile,
+    ProjectFile, ProjectHeader, AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG, CATALOG_INDEX_FILENAME,
     GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG, INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
     ONE_ROAD_TWO_BILLS_PROJECT_SLUG, ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
     ONLY_ONE_BID_PROJECT_SLUG, PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG, POLICE_FINANCES_PROJECT_SLUG,
@@ -2026,5 +2027,58 @@ mod tests {
         assert_eq!(loaded14.valid[0].slug(), "normal-proj");
         assert_eq!(loaded14.invalid.len(), 1);
         assert_eq!(loaded14.invalid[0].filename, "oversized-proj.json");
+    }
+
+    #[test]
+    fn catalog_index_matches_fingerprint_headers_and_invalidates_on_change() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+        fs::write(
+            pdir.join("alpha-proj.json"),
+            make_valid_project("alpha-proj", "M5", "active").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("beta-proj.json"),
+            make_valid_project("beta-proj", "M5", "paused").to_string(),
+        )
+        .unwrap();
+
+        let direct_fp = try_files_fingerprint(pdir).expect("direct fp");
+        let direct_headers = list_project_headers(pdir);
+
+        // Single-pass without index matches direct helpers identically.
+        let (sp_fp, sp_headers) = try_fingerprint_and_headers(pdir).expect("single pass");
+        assert_eq!(sp_fp, direct_fp);
+        assert_eq!(sp_headers, direct_headers);
+
+        // Build `_catalog_index.json`; it must be ignored by try_project_paths and reused cleanly.
+        let written = write_catalog_index(pdir).expect("write index");
+        assert_eq!(written.fingerprint_hex, direct_fp);
+        assert_eq!(written.headers, direct_headers);
+        assert!(pdir.join(CATALOG_INDEX_FILENAME).is_file());
+        assert_eq!(try_project_paths(pdir).unwrap().len(), 2);
+
+        let (idx_fp, idx_headers) = try_fingerprint_and_headers(pdir).expect("from index");
+        assert_eq!(idx_fp, direct_fp);
+        assert_eq!(idx_headers, direct_headers);
+
+        // Mutating a manifest file size immediately invalidates the stale index and recomputes.
+        let mut updated = make_valid_project("alpha-proj", "M5", "active");
+        updated["title"] = json!("Updated Public Audit Check Title With Different Length");
+        fs::write(pdir.join("alpha-proj.json"), updated.to_string()).unwrap();
+
+        let (recomputed_fp, recomputed_headers) =
+            try_fingerprint_and_headers(pdir).expect("recompute after edit");
+        assert_ne!(recomputed_fp, direct_fp);
+        assert_eq!(recomputed_fp, try_files_fingerprint(pdir).unwrap());
+        assert_eq!(
+            recomputed_headers
+                .iter()
+                .find(|h| h.slug == "alpha-proj")
+                .unwrap()
+                .title,
+            "Updated Public Audit Check Title With Different Length"
+        );
     }
 }

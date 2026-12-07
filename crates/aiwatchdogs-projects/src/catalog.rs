@@ -229,6 +229,29 @@ impl CatalogLoadResult {
     }
 }
 
+/// Prebuilt lightweight catalog index filename inside `projects/` (leading `_` is skipped by
+/// `try_project_paths`, avoiding ~68 MiB full manifest reads during fast-path Hub cold starts).
+pub const CATALOG_INDEX_FILENAME: &str = "_catalog_index.json";
+
+/// File metadata used to validate that a prebuilt `_catalog_index.json` matches the on-disk
+/// manifest directory via `stat()` without re-reading manifest bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogIndexFileMeta {
+    pub name: String,
+    pub len: u64,
+    #[serde(default)]
+    pub mtime_secs: Option<i64>,
+}
+
+/// Prebuilt fingerprint + header index written at build time (`_catalog_index.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogIndex {
+    pub version: u32,
+    pub fingerprint_hex: String,
+    pub files: Vec<CatalogIndexFileMeta>,
+    pub headers: Vec<ProjectHeader>,
+}
+
 /// Lightweight project header extracted without loading full task payloads into memory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectHeader {
@@ -708,7 +731,11 @@ struct RawHeaderDoc {
 
 fn read_header_file(path: &Path) -> Option<ProjectHeader> {
     let raw_bytes = read_regular_manifest_bytes_bounded(path).ok()?;
-    let raw: RawHeaderDoc = serde_json::from_slice(&raw_bytes).ok()?;
+    parse_header_from_bytes(path, &raw_bytes)
+}
+
+fn parse_header_from_bytes(path: &Path, raw_bytes: &[u8]) -> Option<ProjectHeader> {
+    let raw: RawHeaderDoc = serde_json::from_slice(raw_bytes).ok()?;
 
     let slug = raw
         .slug
@@ -833,15 +860,8 @@ fn sort_project_headers(headers: &mut [ProjectHeader]) {
     });
 }
 
-/// Return lightweight headers for all non-archived projects (`status != "archived"`) in
-/// `projects_dir`, preserving `paused` and `needs_data` project codes and `formerly` aliases
-/// consistently with full catalog sync (`VE-08`).
-pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
-    let mut headers: Vec<ProjectHeader> = project_paths(projects_dir)
-        .iter()
-        .filter_map(|p| read_header_file(p))
-        .filter(|h| h.status != "archived")
-        .collect();
+fn finalize_project_headers(mut headers: Vec<ProjectHeader>) -> Vec<ProjectHeader> {
+    headers.retain(|h| h.status != "archived");
 
     // Cross-file conflict hygiene: strip duplicate project_codes and conflicting/hijacking
     // `formerly` aliases so fast-path hydration cannot be poisoned by colliding manifests.
@@ -873,6 +893,174 @@ pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
 
     sort_project_headers(&mut headers);
     headers
+}
+
+fn collect_manifest_file_meta(paths: &[PathBuf]) -> Vec<CatalogIndexFileMeta> {
+    paths
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let meta = fs::symlink_metadata(path).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime_secs = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            CatalogIndexFileMeta {
+                name,
+                len,
+                mtime_secs,
+            }
+        })
+        .collect()
+}
+
+fn try_load_fresh_catalog_index(
+    projects_dir: &Path,
+    paths: &[PathBuf],
+) -> Option<(String, Vec<ProjectHeader>)> {
+    let idx_path = projects_dir.join(CATALOG_INDEX_FILENAME);
+    if !is_regular_non_symlink_file(&idx_path) {
+        return None;
+    }
+    let bytes = read_regular_manifest_bytes_bounded(&idx_path).ok()?;
+    let idx: CatalogIndex = serde_json::from_slice(&bytes).ok()?;
+    if idx.version != 1 || idx.fingerprint_hex.len() != 64 {
+        return None;
+    }
+    let live_meta = collect_manifest_file_meta(paths);
+    if idx.files.len() != live_meta.len() {
+        return None;
+    }
+    for (recorded, live) in idx.files.iter().zip(live_meta.iter()) {
+        if recorded.name != live.name || recorded.len != live.len {
+            return None;
+        }
+        if let (Some(rm), Some(lm)) = (recorded.mtime_secs, live.mtime_secs) {
+            if rm != lm {
+                return None;
+            }
+        }
+    }
+    Some((idx.fingerprint_hex, finalize_project_headers(idx.headers)))
+}
+
+/// Compute BOTH the exact manifest SHA-256 fingerprint (`try_files_fingerprint`) and lightweight
+/// non-archived project headers (`list_project_headers`) in a single disk pass, or in ~0.2 ms with
+/// zero manifest reads when a fresh `_catalog_index.json` is present.
+pub fn try_fingerprint_and_headers(
+    projects_dir: &Path,
+) -> Result<(String, Vec<ProjectHeader>), String> {
+    let paths = try_project_paths(projects_dir)?;
+    if let Some(cached) = try_load_fresh_catalog_index(projects_dir, &paths) {
+        return Ok(cached);
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"files-v2:");
+    let mut headers: Vec<ProjectHeader> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match read_regular_manifest_bytes_bounded(path) {
+            Ok(bytes) => {
+                let file_hash = compute_sha256(&bytes);
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(file_hash.as_bytes());
+                if let Some(h) = parse_header_from_bytes(path, &bytes) {
+                    headers.push(h);
+                }
+            }
+            Err(err) => {
+                let meta_len = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+                let err_tag = if err.contains("exceeds maximum") || err.contains("exceeded maximum")
+                {
+                    "oversized"
+                } else if err.contains("symlink") || err.contains("non-regular") {
+                    "non-regular"
+                } else {
+                    "read-error"
+                };
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(b":invalid:");
+                buf.extend_from_slice(err_tag.as_bytes());
+                buf.extend_from_slice(&meta_len.to_be_bytes());
+            }
+        }
+    }
+    Ok((compute_sha256(&buf), finalize_project_headers(headers)))
+}
+
+/// Generate and write `_catalog_index.json` inside `projects_dir` so container cold starts can
+/// validate the catalog fingerprint and hydrate project headers via `stat()` + a ~15 KB JSON read.
+pub fn write_catalog_index(projects_dir: &Path) -> Result<CatalogIndex, String> {
+    let paths = try_project_paths(projects_dir)?;
+    let files = collect_manifest_file_meta(&paths);
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"files-v2:");
+    let mut headers: Vec<ProjectHeader> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match read_regular_manifest_bytes_bounded(path) {
+            Ok(bytes) => {
+                let file_hash = compute_sha256(&bytes);
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(file_hash.as_bytes());
+                if let Some(h) = parse_header_from_bytes(path, &bytes) {
+                    headers.push(h);
+                }
+            }
+            Err(err) => {
+                let meta_len = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+                let err_tag = if err.contains("exceeds maximum") || err.contains("exceeded maximum")
+                {
+                    "oversized"
+                } else if err.contains("symlink") || err.contains("non-regular") {
+                    "non-regular"
+                } else {
+                    "read-error"
+                };
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(b":invalid:");
+                buf.extend_from_slice(err_tag.as_bytes());
+                buf.extend_from_slice(&meta_len.to_be_bytes());
+            }
+        }
+    }
+    let index = CatalogIndex {
+        version: 1,
+        fingerprint_hex: compute_sha256(&buf),
+        files,
+        headers: finalize_project_headers(headers),
+    };
+    let serialized = serde_json::to_vec_pretty(&index)
+        .map_err(|e| format!("Failed to serialize catalog index: {e}"))?;
+    let idx_path = projects_dir.join(CATALOG_INDEX_FILENAME);
+    fs::write(&idx_path, serialized)
+        .map_err(|e| format!("Failed to write {}: {e}", idx_path.display()))?;
+    Ok(index)
+}
+
+/// Return lightweight headers for all non-archived projects (`status != "archived"`) in
+/// `projects_dir`, preserving `paused` and `needs_data` project codes and `formerly` aliases
+/// consistently with full catalog sync (`VE-08`).
+pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
+    let headers: Vec<ProjectHeader> = project_paths(projects_dir)
+        .iter()
+        .filter_map(|p| read_header_file(p))
+        .collect();
+    finalize_project_headers(headers)
 }
 
 /// Return lightweight headers for all active projects in `projects_dir`, sorted by sequential

@@ -60,6 +60,23 @@ impl DeskService {
             entry.1 += 1;
         }
 
+        // Single-node VPS mode (`AIWATCHDOGS_SINGLE_NODE=1`): enforce the exact same fixed-window
+        // limits in-process to eliminate ~50% of SQLite write transactions and WAL lock contention.
+        if crate::is_single_node_mode() {
+            let mut exceeded_err: Option<HubError> = None;
+            for (key, (limit, cost)) in &aggregated {
+                if let Err(err) = self.single_node_limiter.check(key, *limit, win, *cost) {
+                    if exceeded_err.is_none() {
+                        exceeded_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = exceeded_err {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         let mut tx = self.db.tx_no_bump().await?;
         let mut exceeded = false;
         for (key, (limit, cost)) in &aggregated {
@@ -1204,7 +1221,7 @@ impl DeskService {
                     "SELECT id, lease_id FROM tasks \
                      WHERE claimed_by_agent_id = ? AND status = 'claimed' \
                        AND (instance_id = ? OR lease_id = ?) \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                       AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
                     &[
                         DbValue::from(aid.as_str()),
                         DbValue::from(iid.as_str()),
@@ -1217,7 +1234,7 @@ impl DeskService {
                 tx.query_all(
                     "SELECT id, lease_id FROM tasks \
                      WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                       AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
                     &[
                         DbValue::from(aid.as_str()),
                         DbValue::from(iid.as_str()),
@@ -1281,7 +1298,7 @@ impl DeskService {
                 .query_all(
                     "SELECT id, lease_id FROM tasks \
                      WHERE claimed_by_agent_id = ? AND instance_id IS NULL AND status = 'claimed' \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                       AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
                     &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
                 )
                 .await?;

@@ -149,6 +149,8 @@ impl HubError {
         err.error_code = Some("upgrade_required".to_string());
         err.headers
             .push(("Upgrade".to_string(), upgrade_header.into()));
+        err.headers
+            .push(("Retry-After".to_string(), "3600".to_string()));
         err
     }
 

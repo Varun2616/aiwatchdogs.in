@@ -14,7 +14,7 @@ use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
     ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams, MAX_TASK_PAGE,
 };
-use crate::feed::{feed_entries, graveyard_feed_entries, render_atom, FeedEntry};
+use crate::feed::{feed_entries, graveyard_feed_entries, render_atom};
 use crate::protocol::{
     protocol_error_response, protocol_headers, protocol_router, v1_version_guard_middleware,
 };
@@ -835,14 +835,7 @@ async fn health(State(state): State<HubState>, Query(query): Query<HealthQuery>)
     json_with_cache(status, payload, cc)
 }
 
-fn atom_response(
-    base_url: &str,
-    path: &str,
-    title: &str,
-    page: &str,
-    entries: &[FeedEntry],
-) -> Response {
-    let xml = render_atom(entries, base_url, path, title, page);
+fn atom_xml_response(xml: String) -> Response {
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -882,16 +875,7 @@ async fn feed_atom(
         .as_str()
         .unwrap_or("")
         .to_string();
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
-    );
-    Ok((StatusCode::OK, h, xml).into_response())
+    Ok(atom_xml_response(xml))
 }
 
 async fn graveyard_atom(
@@ -920,16 +904,7 @@ async fn graveyard_atom(
         .as_str()
         .unwrap_or("")
         .to_string();
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
-    );
-    Ok((StatusCode::OK, h, xml).into_response())
+    Ok(atom_xml_response(xml))
 }
 
 async fn project_feed_atom(
@@ -975,16 +950,7 @@ async fn project_feed_atom(
         .as_str()
         .unwrap_or("")
         .to_string();
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
-    );
-    Ok((StatusCode::OK, h, xml).into_response())
+    Ok(atom_xml_response(xml))
 }
 
 // ===========================================================================
@@ -1013,6 +979,15 @@ fn require_release_scan_auth(headers: &HeaderMap) -> Result<(), HubError> {
     Ok(())
 }
 
+fn is_cacheable_query_token(opt: Option<&str>, max_len: usize) -> bool {
+    opt.is_none_or(|s| {
+        let t = s.trim();
+        t.len() <= max_len
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    })
+}
+
 async fn api_releases_scan_post(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -1033,7 +1008,7 @@ async fn api_releases_scan_post(
     // Serialize overlapping scan runs on this instance (combined with DB advisory locks &
     // atomic per-channel in-flight claims in releases.rs for multi-instance deployments).
     let _scan_guard = release_scan_lock().lock().await;
-    let scan_results = releases::scan_feeds().await;
+    let scan_results = releases::scan_feeds_with_db(&state.db).await;
     let mut summary = releases::store_results(&state.db, &scan_results).await?;
     let new_count = summary
         .get("new_items")
@@ -1084,18 +1059,45 @@ async fn api_releases(
     State(state): State<HubState>,
     Query(q): Query<ReleasesQuery>,
 ) -> Result<Response, HubError> {
-    let mut data = releases::list_releases(
-        &state.db,
-        q.category.as_deref(),
-        q.feed.as_deref(),
-        q.limit.clamp(1, 200),
-        q.offset.min(50_000),
-    )
-    .await?;
-    let feeds = releases::feed_statuses(&state.db, true).await?;
-    if let Some(obj) = data.as_object_mut() {
-        obj.insert("feeds".into(), json!(feeds));
-    }
+    let lim = q.limit.clamp(1, 200);
+    let off = q.offset.min(50_000);
+    let cacheable = off <= 2000
+        && is_cacheable_query_token(q.category.as_deref(), 48)
+        && is_cacheable_query_token(q.feed.as_deref(), 64);
+    let compute = || async {
+        let mut data = releases::list_releases(
+            &state.db,
+            q.category.as_deref(),
+            q.feed.as_deref(),
+            lim,
+            off,
+        )
+        .await?;
+        let feeds = releases::feed_statuses(&state.db, true).await?;
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("feeds".into(), json!(feeds));
+        }
+        Ok::<Value, HubError>(data)
+    };
+    let data = if cacheable {
+        let key = format!(
+            "{}:{}:{lim}:{off}",
+            q.category
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+            q.feed
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        );
+        state
+            .read_cache
+            .get_or_compute("/api/releases", &key, compute)
+            .await?
+    } else {
+        compute().await?
+    };
     Ok(json_with_cache(StatusCode::OK, data, PUBLIC_READ_CACHE))
 }
 
@@ -1104,15 +1106,28 @@ async fn releases_atom(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
-    let entries = releases::atom_entries(&state.db, 40).await?;
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(atom_response(
-        &base,
-        "/releases.atom",
-        "AI Watchdogs India: new government releases",
-        "/releases",
-        &entries,
-    ))
+    let xml = state
+        .read_cache
+        .get_or_compute("/releases.atom", &base, || {
+            let db = state.db.clone();
+            let base_c = base.clone();
+            async move {
+                let entries = releases::atom_entries(&db, 40).await?;
+                Ok::<Value, HubError>(Value::String(render_atom(
+                    &entries,
+                    &base_c,
+                    "/releases.atom",
+                    "AI Watchdogs India: new government releases",
+                    "/releases",
+                )))
+            }
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(atom_xml_response(xml))
 }
 
 // ===========================================================================
@@ -1784,8 +1799,12 @@ async fn api_mission_static_data_file(
 
 async fn api_sovereign_lies_summary(State(state): State<HubState>) -> Result<Response, HubError> {
     let val = state
-        .desk
-        .get_project_summary(SOVEREIGN_LIES_PROJECT_SLUG, "sovereign_lies")
+        .read_cache
+        .get_or_compute("/api/projects/sovereign-lies/summary", "", || {
+            state
+                .desk
+                .get_project_summary(SOVEREIGN_LIES_PROJECT_SLUG, "sovereign_lies")
+        })
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
@@ -1794,10 +1813,16 @@ async fn api_auditing_government_exams_summary(
     State(state): State<HubState>,
 ) -> Result<Response, HubError> {
     let val = state
-        .desk
-        .get_project_summary(
-            AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
-            "auditing_government_exams",
+        .read_cache
+        .get_or_compute(
+            "/api/projects/auditing-government-exams/summary",
+            "",
+            || {
+                state.desk.get_project_summary(
+                    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+                    "auditing_government_exams",
+                )
+            },
         )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
@@ -1807,11 +1832,13 @@ async fn api_innocent_but_locked_up_summary(
     State(state): State<HubState>,
 ) -> Result<Response, HubError> {
     let val = state
-        .desk
-        .get_project_summary(
-            INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
-            "innocent_but_locked_up",
-        )
+        .read_cache
+        .get_or_compute("/api/projects/innocent-but-locked-up/summary", "", || {
+            state.desk.get_project_summary(
+                INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
+                "innocent_but_locked_up",
+            )
+        })
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
@@ -1829,10 +1856,27 @@ async fn api_project_leaderboard(
     Path(slug): Path<String>,
     Query(q): Query<ProjectLeaderboardQuery>,
 ) -> Result<Response, HubError> {
-    let val = state
-        .desk
-        .get_project_leaderboard(&slug, &q.window, q.limit.clamp(1, 100))
-        .await?;
+    let lim = q.limit.clamp(1, 100);
+    let val = if is_cacheable_query_token(Some(&slug), 96)
+        && is_cacheable_query_token(Some(&q.window), 16)
+    {
+        let key = format!(
+            "{}:{}:{lim}",
+            state.desk.resolve_slug(&slug),
+            q.window.trim().to_ascii_lowercase()
+        );
+        state
+            .read_cache
+            .get_or_compute("/api/missions/:slug/leaderboard", &key, || {
+                state.desk.get_project_leaderboard(&slug, &q.window, lim)
+            })
+            .await?
+    } else {
+        state
+            .desk
+            .get_project_leaderboard(&slug, &q.window, lim)
+            .await?
+    };
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
 
@@ -2042,8 +2086,21 @@ async fn api_finding_detail(
     State(state): State<HubState>,
     Path(finding_id): Path<String>,
 ) -> Result<Response, HubError> {
-    let mut val = state.desk.get_finding_detail(&finding_id).await?;
-    annotate_editorial_hold_rti(&mut val);
+    let val = if is_cacheable_query_token(Some(&finding_id), 96) {
+        let fid = finding_id.clone();
+        state
+            .read_cache
+            .get_or_compute("/api/findings/:id", &fid, || async {
+                let mut v = state.desk.get_finding_detail(&finding_id).await?;
+                annotate_editorial_hold_rti(&mut v);
+                Ok::<Value, HubError>(v)
+            })
+            .await?
+    } else {
+        let mut v = state.desk.get_finding_detail(&finding_id).await?;
+        annotate_editorial_hold_rti(&mut v);
+        v
+    };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
@@ -2088,15 +2145,37 @@ async fn api_graveyard(
     State(state): State<HubState>,
     Query(q): Query<GraveyardQuery>,
 ) -> Result<Response, HubError> {
-    let val = state
-        .desk
-        .list_graveyard(
-            q.cause.as_deref(),
-            q.project.as_deref(),
-            q.limit.clamp(1, 100),
-            q.offset.min(50_000),
-        )
-        .await?;
+    let lim = q.limit.clamp(1, 100);
+    let off = q.offset.min(50_000);
+    let val = if off <= 2000
+        && is_cacheable_query_token(q.cause.as_deref(), 48)
+        && is_cacheable_query_token(q.project.as_deref(), 96)
+    {
+        let key = format!(
+            "{}:{}:{lim}:{off}",
+            q.cause
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+            q.project
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+        );
+        state
+            .read_cache
+            .get_or_compute("/api/graveyard", &key, || {
+                state
+                    .desk
+                    .list_graveyard(q.cause.as_deref(), q.project.as_deref(), lim, off)
+            })
+            .await?
+    } else {
+        state
+            .desk
+            .list_graveyard(q.cause.as_deref(), q.project.as_deref(), lim, off)
+            .await?
+    };
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
 
@@ -2159,12 +2238,25 @@ async fn api_contributor_profile(
     State(state): State<HubState>,
     Path(handle): Path<String>,
 ) -> Result<Response, HubError> {
-    let val = state.desk.get_contributor_profile(&handle).await?;
+    let val = if is_cacheable_query_token(Some(&handle), 64) {
+        let key = handle.trim().to_ascii_lowercase();
+        state
+            .read_cache
+            .get_or_compute("/api/contributors/:handle", &key, || {
+                state.desk.get_contributor_profile(&handle)
+            })
+            .await?
+    } else {
+        state.desk.get_contributor_profile(&handle).await?
+    };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
 async fn api_sponsors(State(state): State<HubState>) -> Result<Response, HubError> {
-    let val = state.desk.list_sponsors().await?;
+    let val = state
+        .read_cache
+        .get_or_compute("/api/sponsors", "", || state.desk.list_sponsors())
+        .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
@@ -2438,15 +2530,24 @@ async fn api_ledger(
     if q.fmt.eq_ignore_ascii_case("csv") {
         return Ok(stream_ledger_csv_response(&state.desk));
     }
-    let val = state
-        .desk
-        .get_ledger(q.limit.clamp(1, 2000), q.offset)
-        .await?;
+    let lim = q.limit.clamp(1, 2000);
+    let val = if q.offset <= 2000 {
+        let key = format!("{lim}:{}", q.offset);
+        state
+            .read_cache
+            .get_or_compute("/api/ledger", &key, || state.desk.get_ledger(lim, q.offset))
+            .await?
+    } else {
+        state.desk.get_ledger(lim, q.offset).await?
+    };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
 async fn api_sources(State(state): State<HubState>) -> Result<Response, HubError> {
-    let val = state.desk.list_sources().await?;
+    let val = state
+        .read_cache
+        .get_or_compute("/api/sources", "", || state.desk.list_sources())
+        .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 

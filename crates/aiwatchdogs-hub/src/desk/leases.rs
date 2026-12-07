@@ -11,7 +11,7 @@ pub(super) const POISON_PILL_INDEPENDENT_REPORTERS: usize = 3;
 /// on one task before blocking the entire handle (prevents infinite model-rotation cooldown dodging).
 pub(super) const MAX_ACTIVE_COOLDOWNS_PER_HANDLE_PER_TASK: usize = 3;
 /// Minimum interval (seconds) between lightweight idle-poll heartbeat DB refreshes on 204 claims.
-pub(super) const IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 15;
+pub(super) const IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 45;
 
 /// Progressive exponential cooldown (seconds) for transient releases and lease expiries:
 /// 10m -> 20m -> 40m -> 80m -> 160m -> 320m -> 640m -> 24h cap.
@@ -794,7 +794,7 @@ impl DeskService {
                      lease_expires_at, handle_cooldowns_json, attempt_count, retry_count, last_release_note \
                      FROM tasks \
                      WHERE status = 'claimed' AND lease_expires_at IS NOT NULL \
-                     AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
+                     AND lease_expires_at <= ? \
                      ORDER BY lease_expires_at ASC, id ASC \
                      LIMIT ?{lock_clause}"
                 ),
@@ -927,7 +927,7 @@ impl DeskService {
                      FROM tasks \
                      WHERE claimed_by_agent_id = ? AND status = 'claimed' \
                      AND lease_expires_at IS NOT NULL \
-                     AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
+                     AND lease_expires_at <= ? \
                      ORDER BY lease_expires_at ASC, id ASC{lock_clause}"
                 ),
                 &[DbValue::from(agent_id), DbValue::from(now)],
@@ -1333,7 +1333,7 @@ impl DeskService {
                  FROM tasks t \
                  JOIN missions m ON m.id = t.mission_id \
                  WHERE t.status = 'queued' AND m.status = 'active' \
-                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND (t.available_at IS NULL OR t.available_at <= ?) \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
             );
             let mut base_params = vec![DbValue::from(now.as_str())];
@@ -1844,21 +1844,21 @@ impl DeskService {
         let agg_sql = format!(
             "SELECT \
                 COUNT(*) AS total_open, \
-                SUM(CASE WHEN t.available_at IS NOT NULL AND REPLACE(t.available_at, '+00:00', 'Z') > ? THEN 1 ELSE 0 END) AS delayed_backoff, \
-                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                SUM(CASE WHEN t.available_at IS NOT NULL AND t.available_at > ? THEN 1 ELSE 0 END) AS delayed_backoff, \
+                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR t.available_at <= ?) \
                     AND (f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
                          AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
                          AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified')) \
                     THEN 1 ELSE 0 END) AS peer_verify_ready, \
-                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                SUM(CASE WHEN t.task_type = 'peer_verify' AND (t.available_at IS NULL OR t.available_at <= ?) \
                     AND (f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
                          AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
                          AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified')) \
                     AND (? = '' OR LOWER(COALESCE(f.submitted_by, '')) != ?) \
                     AND (? = '' OR NOT EXISTS (SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = t.target_finding_id AND LOWER(pv.verifier_handle) = ? AND COALESCE(pv.stale, 0) = 0)) \
                     THEN 1 ELSE 0 END) AS peer_verify_other_author_ready, \
-                SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS ai_swarm_ready, \
-                SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) NOT IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS det_ready \
+                SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR t.available_at <= ?) THEN 1 ELSE 0 END) AS ai_swarm_ready, \
+                SUM(CASE WHEN t.task_type != 'peer_verify' AND UPPER(t.methodology_code) NOT IN ('S1', 'R1', 'X1') AND (t.available_at IS NULL OR t.available_at <= ?) THEN 1 ELSE 0 END) AS det_ready \
              FROM tasks t \
              JOIN missions m ON m.id = t.mission_id \
              LEFT JOIN findings f ON f.id = t.target_finding_id \
@@ -1907,7 +1907,7 @@ impl DeskService {
                  JOIN missions m ON m.id = t.mission_id \
                  JOIN findings f ON f.id = t.target_finding_id \
                  WHERE t.status = 'queued' AND m.status = 'active' AND t.task_type = 'peer_verify'{mission_filter_sql} \
-                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND (t.available_at IS NULL OR t.available_at <= ?) \
                  AND COALESCE(f.quarantined, 0) = 0 \
                  AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
                  AND LOWER(COALESCE(f.editorial_status, '')) NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
@@ -2000,7 +2000,7 @@ impl DeskService {
                  JOIN missions m ON m.id = t.mission_id \
                  LEFT JOIN findings f ON f.id = t.target_finding_id \
                  WHERE t.status = 'queued' AND m.status = 'active'{mission_filter_sql} \
-                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND (t.available_at IS NULL OR t.available_at <= ?) \
                  AND (t.task_type != 'peer_verify' OR ( \
                      f.id IS NOT NULL AND COALESCE(f.quarantined, 0) = 0 \
                      AND LOWER(COALESCE(f.status, '')) NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'disputed', 'cleared', 'resolved_explained') \
@@ -2050,7 +2050,7 @@ impl DeskService {
                  FROM tasks t JOIN missions m ON m.id = t.mission_id \
                  WHERE t.status = 'queued' AND m.status = 'active'{mission_filter_sql} \
                  AND t.task_type != 'peer_verify' AND UPPER(t.methodology_code) IN ('R1', 'X1') \
-                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND (t.available_at IS NULL OR t.available_at <= ?) \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  LIMIT 200"
             );
@@ -2375,7 +2375,7 @@ impl DeskService {
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
                  LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
                  WHERE t.target_finding_id = ? AND t.status = 'claimed' \
-                 AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?)",
+                 AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?)",
                 &[DbValue::from(finding_id), DbValue::from(now)],
             )
             .await
@@ -2707,7 +2707,7 @@ impl DeskService {
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
                  LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
                  WHERE t.target_finding_id = ? AND t.status = 'claimed' \
-                 AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?)",
+                 AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?)",
                 &[DbValue::from(finding_id), DbValue::from(now.as_str())],
             )
             .await?;
@@ -3211,7 +3211,7 @@ impl DeskService {
             if let Some(existing_lease) = tx
                 .query_opt(
                     "SELECT * FROM tasks WHERE claimed_by_agent_id = ? AND claim_request_id = ? AND status = 'claimed' \
-                     AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) LIMIT 1",
+                     AND (lease_expires_at IS NULL OR lease_expires_at > ?) LIMIT 1",
                     &[DbValue::from(aid.as_str()), DbValue::from(rid.as_str()), DbValue::from(now.as_str())],
                 )
                 .await?
@@ -3244,7 +3244,7 @@ impl DeskService {
         let active_cnt = tx
             .query_opt(
                 "SELECT COUNT(*) AS c FROM tasks WHERE status = 'claimed' AND claimed_by_agent_id = ? \
-                 AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
+                 AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
                 &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
             )
             .await?
@@ -3276,7 +3276,7 @@ impl DeskService {
                     &format!(
                         "SELECT t.id, t.task_type, t.target_finding_id FROM tasks t JOIN missions m ON m.id = t.mission_id \
                          WHERE (t.id = ? OR t.id = ?) AND t.status = 'queued' AND m.status = 'active' \
-                         AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                         AND (t.available_at IS NULL OR t.available_at <= ?) \
                          AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
                     ),
                     &[
@@ -3307,7 +3307,7 @@ impl DeskService {
                         &format!(
                             "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
                              WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
-                             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                             AND (t.available_at IS NULL OR t.available_at <= ?) \
                              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
                         ),
                         &[DbValue::from(p_tid.as_str()), DbValue::from(now.as_str())],
@@ -3389,7 +3389,7 @@ impl DeskService {
                      COALESCE(t.available_at, t.created_at) AS _claim_sort_avail \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.status = 'queued' AND m.status = 'active' \
-                     AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                     AND (t.available_at IS NULL OR t.available_at <= ?) \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 );
                 let mut base_params = vec![DbValue::from(now.as_str())];
@@ -3574,7 +3574,7 @@ impl DeskService {
                                         &format!(
                                             "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
                                              WHERE t.id = ? AND t.status = 'queued' AND m.status = 'active' \
-                                             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                                             AND (t.available_at IS NULL OR t.available_at <= ?) \
                                              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lock_clause}"
                                         ),
                                         &[DbValue::from(cand_tid.as_str()), DbValue::from(now.as_str())],
@@ -3798,7 +3798,7 @@ impl DeskService {
                     "SELECT ai.current_lease_id FROM agent_instances ai \
                      JOIN tasks t ON t.lease_id = ai.current_lease_id \
                      WHERE ai.instance_id = ? AND ai.agent_id = ? AND t.status = 'claimed' \
-                     AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+                     AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                      LIMIT 1",
                     &[
                         DbValue::from(fallback_iid.as_str()),
@@ -4578,7 +4578,7 @@ impl DeskService {
                         .query_opt(
                             "SELECT id, lease_id FROM tasks \
                              WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
-                               AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                               AND (lease_expires_at IS NULL OR lease_expires_at > ?) \
                              ORDER BY lease_started_at DESC, id DESC LIMIT 1",
                             &[
                                 DbValue::from(aid.as_str()),
