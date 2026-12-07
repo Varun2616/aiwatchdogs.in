@@ -23,6 +23,256 @@ struct X1SpawnSpec<'a> {
     now: &'a str,
 }
 
+/// Hard per-finding cap on total `peer_verify` tasks spawned (initial quorum + adjudication +
+/// post-correction + replacements) to prevent task flooding loops (VB-H15).
+const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: i64 = 15;
+
+fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Option<&'a Value> {
+    primary
+        .get(key)
+        .filter(|v| !v.is_null())
+        .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
+}
+
+/// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
+/// `protocol_outcome`) inside the whitelisted `tasks.output_json` payload without persisting any
+/// arbitrary untrusted top-level keys (VB-M24 + VB-L28).
+fn attach_protocol_idempotency_meta(stored_output: &mut Value, payload: &Value) {
+    let Some(out_obj) = stored_output.as_object_mut() else {
+        return;
+    };
+    if let Some(sha) = payload
+        .get("submission_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        out_obj
+            .entry("submission_sha256".to_string())
+            .or_insert_with(|| json!(sha.to_ascii_lowercase()));
+    }
+    if let Some(po) = payload
+        .get("protocol_outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        out_obj
+            .entry("protocol_outcome".to_string())
+            .or_insert_with(|| json!(po));
+    }
+}
+
+/// Validate a caller-supplied `usage` JSON object via `UsageReport::validate()`, accepting both
+/// flat/layered `UsageReport` objects and top-level `{"agent": {...}, "engine": {...}}` maps (VB-M24).
+fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(HubError::unprocessable("usage must be a JSON object."));
+    };
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    let mut normalized = obj.clone();
+    let mut top_layers = Map::new();
+    for lk in ["agent", "coding_agent", "engine"] {
+        if let Some(v) = normalized.remove(lk) {
+            if !v.is_null() {
+                top_layers.insert(lk.to_string(), v);
+            }
+        }
+    }
+    if !top_layers.is_empty() {
+        let entry = normalized
+            .entry("layers".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(layer_map) = entry.as_object_mut() else {
+            return Err(HubError::unprocessable(
+                "usage.layers must be a JSON object.",
+            ));
+        };
+        for (k, v) in top_layers {
+            layer_map.insert(k, v);
+        }
+    }
+    let report: UsageReport = serde_json::from_value(Value::Object(normalized))
+        .map_err(|e| HubError::unprocessable(format!("usage object invalid: {e}")))?;
+    report.validate().map_err(HubError::unprocessable)?;
+    Ok(Some(report.to_layered_value()))
+}
+
+/// Load & verify a static W1 batch CSV from `projects_dir` on a blocking thread BEFORE acquiring
+/// any database write transaction lock (VB-L18).
+fn load_w1_expected_domains_from_disk(
+    projects_dir: &Path,
+    mission_slug: &str,
+    task_payload: &Value,
+) -> Result<HashSet<String>, HubError> {
+    let retrieval_url = task_payload
+        .get("retrieval_url")
+        .or_else(|| task_payload.get("dataset_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::internal(
+                "W1 task payload has neither explicit expected_domains nor a pinned batch CSV retrieval_url; refusing to approve unchecked coverage.",
+            )
+        })?;
+    let file_name = retrieval_url
+        .split('?')
+        .next()
+        .unwrap_or(retrieval_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let safe_name = !file_name.is_empty()
+        && file_name.ends_with(".csv")
+        && !file_name.contains("..")
+        && !file_name.contains('/')
+        && !file_name.contains('\\');
+    if !safe_name {
+        return Err(HubError::internal(format!(
+            "W1 batch retrieval_url does not reference a valid .csv filename ('{file_name}'); refusing fail-open approval."
+        )));
+    }
+    let candidate = projects_dir.join(mission_slug).join(file_name);
+    let base_canon = projects_dir.canonicalize().map_err(|e| {
+        HubError::internal(format!(
+            "Unable to resolve hub projects_dir for W1 coverage verification: {e}"
+        ))
+    })?;
+    let file_canon = candidate.canonicalize().map_err(|e| {
+        HubError::internal(format!(
+            "Assigned W1 batch CSV '{mission_slug}/{file_name}' is unavailable on hub ({e}); refusing fail-open approval."
+        ))
+    })?;
+    if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
+        return Err(HubError::internal(format!(
+            "Assigned W1 batch CSV '{mission_slug}/{file_name}' failed containment/file check on hub."
+        )));
+    }
+    let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
+        HubError::internal(format!(
+            "Failed reading assigned W1 batch CSV '{mission_slug}/{file_name}': {e}"
+        ))
+    })?;
+    if let Some(exp_sha) = task_payload
+        .get("expected_sha256")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        let got_sha = compute_sha256(&raw_bytes);
+        if got_sha != exp_sha {
+            return Err(HubError::internal(format!(
+                "Assigned batch CSV '{file_name}' checksum mismatch on hub."
+            )));
+        }
+    }
+    let mut expected_domains = HashSet::new();
+    let text = String::from_utf8_lossy(&raw_bytes);
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_col = trimmed
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
+            continue;
+        }
+        if !first_col.is_empty() {
+            expected_domains.insert(first_col);
+        }
+    }
+    if expected_domains.is_empty() {
+        return Err(HubError::internal(format!(
+            "Assigned W1 batch CSV '{mission_slug}/{file_name}' contained zero domains; refusing fail-open approval."
+        )));
+    }
+    Ok(expected_domains)
+}
+
+/// Load & verify a pinned R1 `page_texts_path` JSON from `projects_dir` on a blocking thread
+/// BEFORE acquiring any database write transaction lock (VB-L18).
+fn load_r1_page_texts_from_disk(
+    projects_dir: &Path,
+    reading_ctx: &Value,
+    rel_path: &str,
+) -> Result<BTreeMap<usize, String>, HubError> {
+    if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
+        return Err(HubError::internal(format!(
+            "Invalid pinned reading page_texts_path '{rel_path}' on hub."
+        )));
+    }
+    let candidate = projects_dir.join(rel_path);
+    let base_canon = projects_dir.canonicalize().map_err(|e| {
+        HubError::internal(format!(
+            "Unable to resolve hub projects_dir for pinned page_texts '{rel_path}': {e}"
+        ))
+    })?;
+    let file_canon = candidate.canonicalize().map_err(|e| {
+        HubError::internal(format!(
+            "Pinned reading page_texts file '{rel_path}' is unavailable on hub ({e}); refusing structural-only approval."
+        ))
+    })?;
+    if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
+        return Err(HubError::internal(format!(
+            "Pinned reading page_texts file '{rel_path}' failed containment/file check on hub."
+        )));
+    }
+    let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
+        HubError::internal(format!(
+            "Failed reading pinned reading page_texts file '{rel_path}': {e}"
+        ))
+    })?;
+    if let Some(exp_pt_sha) = reading_ctx
+        .get("page_texts_sha256")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if compute_sha256(&raw_bytes) != exp_pt_sha {
+            return Err(HubError::internal(format!(
+                "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
+            )));
+        }
+    }
+    let doc_json = serde_json::from_slice::<Value>(&raw_bytes).map_err(|e| {
+        HubError::internal(format!(
+            "Pinned reading page_texts file '{rel_path}' contains malformed JSON: {e}"
+        ))
+    })?;
+    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+    if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
+        for (k, v) in pages_obj {
+            if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
+                page_texts.insert(pno, txt.to_string());
+            }
+        }
+    }
+    if page_texts.is_empty() {
+        return Err(HubError::internal(format!(
+            "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
+        )));
+    }
+    Ok(page_texts)
+}
+
 fn is_task_seeded_url(candidate: &str, parent_task_payload: &Value) -> bool {
     let clean = candidate.trim();
     if clean.is_empty() {
@@ -209,6 +459,16 @@ impl DeskService {
             ));
         }
 
+        // VB-H16: Sort clawback updates deterministically by agent_id/handle before updating `agents`.
+        candidates.sort_by(|a, b| {
+            a.0.as_deref()
+                .unwrap_or("")
+                .cmp(b.0.as_deref().unwrap_or(""))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(b.2))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+
         let mut total_clawed = 0i64;
         for (aid, ahandle, cb_type, pts, ref_id) in candidates {
             let se_id = format!("se-{}", rand_hex(6));
@@ -264,7 +524,19 @@ impl DeskService {
         source_release_task_id: Option<&str>,
         now: &str,
     ) -> Result<(), DbError> {
-        for slot in 0..count {
+        // VB-H15: Cap total spawned peer_verify tasks per finding to stop replacement-slot flooding.
+        let existing_total = tx
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+                &[DbValue::from(finding_id)],
+            )
+            .await?
+            .map(|r| r.get_i64("c").max(0))
+            .unwrap_or(0);
+        let remaining_budget =
+            (MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING - existing_total).max(0) as usize;
+        let to_spawn = count.min(remaining_budget);
+        for slot in 0..to_spawn {
             let pv_tid = format!("tsk-pv-{}-{}", rand_hex(5), slot + 1);
             let mut payload_map = Map::new();
             payload_map.insert("hub_spawned".into(), json!(true));
@@ -386,6 +658,12 @@ impl DeskService {
                 let wc = existing.get_i64("word_count");
                 let body = existing.get_str("body_text");
                 if wc == 0 || body.starts_with("[EDITORIAL HOLD") {
+                    // VB-M27: Remove child version rows before deleting placeholder rti_drafts row.
+                    tx.execute(
+                        "DELETE FROM rti_draft_versions WHERE rti_draft_id = ?",
+                        &[DbValue::from(ex_id.as_str())],
+                    )
+                    .await?;
                     tx.execute(
                         "DELETE FROM rti_drafts WHERE id = ?",
                         &[DbValue::from(ex_id.as_str())],
@@ -451,7 +729,15 @@ impl DeskService {
             },
         ) {
             Ok(d) => d,
-            Err(_) => return Ok(None),
+            Err(e) => {
+                // VB-I06: Log RTI draft generation errors instead of swallowing them silently.
+                tracing::warn!(
+                    finding_id = %fid,
+                    error = %e,
+                    "auto_generate_rti_on_tx: generate_rti_draft failed"
+                );
+                return Ok(None);
+            }
         };
         let rti_id = format!("rti-{}", rand_hex(6));
         tx.execute(
@@ -500,6 +786,10 @@ impl DeskService {
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let aid = agent_pre.get_str("id");
 
+        // VB-C01: Reject any NUL byte (`\0`) in JSON keys or string values (and >32 nesting depth)
+        // at Hub submit ingress before dispatching to any verifier or DB writer.
+        reject_nul_chars_in_json(payload, "submit_payload")?;
+
         let lease_id = payload
             .get("lease_id")
             .and_then(Value::as_str)
@@ -513,6 +803,11 @@ impl DeskService {
             .trim()
             .to_ascii_lowercase();
         let clean_whisper = validate_whisper_text(payload.get("whisper").and_then(Value::as_str))?;
+        // VB-M24: Validate incoming usage via UsageReport::validate() before opening write tx.
+        let validated_incoming_usage: Option<Value> = match payload.get("usage") {
+            Some(raw_u) => parse_and_validate_submit_usage(raw_u)?,
+            None => None,
+        };
         let idem = idempotency_key
             .or_else(|| payload.get("idempotency_key").and_then(Value::as_str))
             .map(str::trim)
@@ -521,13 +816,256 @@ impl DeskService {
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
 
+        // VB-L18: Preload static W1 batch CSV or R1 page_texts JSON via `spawn_blocking` BEFORE
+        // opening any DB write transaction so synchronous filesystem I/O never blocks DB locks.
+        let mut preloaded_w1_expected: Option<Result<HashSet<String>, HubError>> = None;
+        let mut preloaded_r1_pages: Option<Result<BTreeMap<usize, String>, HubError>> = None;
+        if matches!(outcome.as_str(), "observations" | "reading_extraction") {
+            let preload_row = {
+                let read = self.db.read().await;
+                read.query_opt(
+                    "SELECT claimed_by_agent_id, status, mission_slug, methodology_code, task_type, payload_json \
+                     FROM tasks WHERE lease_id = ? LIMIT 1",
+                    &[DbValue::from(lease_id)],
+                )
+                .await?
+            };
+            if let Some(prow) = preload_row {
+                if prow.get_str("claimed_by_agent_id") == aid && prow.get_str("status") == "claimed"
+                {
+                    let p_ttype = prow.get_str("task_type").to_ascii_lowercase();
+                    let p_method = prow.get_str("methodology_code").trim().to_ascii_uppercase();
+                    let p_payload =
+                        loads_json(prow.get_opt_str("payload_json").as_deref(), json!({}));
+                    if outcome == "observations" && p_ttype != "peer_verify" && p_method == "W1" {
+                        let has_inline_domains =
+                            ["expected_domains", "domains", "hosts"].iter().any(|k| {
+                                p_payload
+                                    .get(*k)
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .any(|s| !s.trim().is_empty())
+                                    })
+                            });
+                        if !has_inline_domains {
+                            let pdir = self.projects_dir.clone();
+                            let p_slug = prow.get_str("mission_slug");
+                            let p_pl = p_payload.clone();
+                            let loaded = tokio::task::spawn_blocking(move || {
+                                load_w1_expected_domains_from_disk(&pdir, &p_slug, &p_pl)
+                            })
+                            .await
+                            .map_err(|e| {
+                                HubError::internal(format!(
+                                    "W1 CSV loader task panicked/cancelled: {e}"
+                                ))
+                            })?;
+                            preloaded_w1_expected = Some(loaded);
+                        }
+                    } else if outcome == "reading_extraction"
+                        && p_ttype != "peer_verify"
+                        && p_method == "R1"
+                    {
+                        let r_ctx = p_payload
+                            .pointer("/context/reading")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        if let Some(rel_path) = r_ctx
+                            .get("page_texts_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                        {
+                            let pdir = self.projects_dir.clone();
+                            let loaded = tokio::task::spawn_blocking(move || {
+                                load_r1_page_texts_from_disk(&pdir, &r_ctx, &rel_path)
+                            })
+                            .await
+                            .map_err(|e| {
+                                HubError::internal(format!(
+                                    "R1 page_texts loader task panicked/cancelled: {e}"
+                                ))
+                            })?;
+                            preloaded_r1_pages = Some(loaded);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut envelopes: Vec<Value> = Vec::new();
         let mut whisper_finding_id: Option<String> = None;
-        let mut stored_output = payload.clone();
+        let mut stored_output = json!({});
         let mut task_pre_settled = false;
         // Open with bump_generation=false so idempotent replays do not invalidate ReadCache (D-101).
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+
+        // VB-H16: On PostgreSQL verification settlement, pre-lock ALL `agents` rows that may be
+        // updated (caller, finding author, prior confirm verifiers/score_event agents) in
+        // deterministic `ORDER BY id ASC FOR UPDATE` BEFORE locking `findings` or `tasks`,
+        // eliminating cross-agent AB-BA deadlocks (SQLSTATE 40P01).
+        if tx.is_postgres() && outcome == "verification" {
+            let mut agent_ids_to_lock: Vec<String> = vec![aid.clone()];
+            if let Some(vpeek) = tx
+                .query_opt(
+                    "SELECT target_finding_id FROM tasks WHERE lease_id = ? LIMIT 1",
+                    &[DbValue::from(lease_id)],
+                )
+                .await?
+            {
+                if let Some(fid) = vpeek
+                    .get_opt_str("target_finding_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(frow) = tx
+                        .query_opt(
+                            "SELECT submitted_by_agent_id, submitted_by, task_id FROM findings WHERE id = ? LIMIT 1",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?
+                    {
+                        if let Some(aaid) = frow
+                            .get_opt_str("submitted_by_agent_id")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            agent_ids_to_lock.push(aaid);
+                        } else if let Some(ah) = frow
+                            .get_opt_str("submitted_by")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            for ar in tx
+                                .query_all(
+                                    "SELECT id FROM agents WHERE LOWER(handle) = LOWER(?)",
+                                    &[DbValue::from(ah.as_str())],
+                                )
+                                .await?
+                            {
+                                let id = ar.get_str("id");
+                                if !id.is_empty() {
+                                    agent_ids_to_lock.push(id);
+                                }
+                            }
+                        }
+                        if let Some(ftid) = frow
+                            .get_opt_str("task_id")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            for sr in tx
+                                .query_all(
+                                    "SELECT DISTINCT agent_id FROM score_events \
+                                     WHERE ref_id = ? AND COALESCE(TRIM(agent_id), '') != ''",
+                                    &[DbValue::from(ftid.as_str())],
+                                )
+                                .await?
+                            {
+                                let id = sr.get_str("agent_id");
+                                if !id.is_empty() {
+                                    agent_ids_to_lock.push(id);
+                                }
+                            }
+                        }
+                    }
+                    for pr in tx
+                        .query_all(
+                            "SELECT DISTINCT verifier_node_id, verifier_handle FROM peer_verifications \
+                             WHERE finding_id = ?",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?
+                    {
+                        let id = pr.get_str("verifier_node_id");
+                        if !id.trim().is_empty() {
+                            agent_ids_to_lock.push(id);
+                        } else {
+                            let vh = pr.get_str("verifier_handle");
+                            if !vh.trim().is_empty() {
+                                for ar in tx
+                                    .query_all(
+                                        "SELECT id FROM agents WHERE LOWER(handle) = LOWER(?)",
+                                        &[DbValue::from(vh.as_str())],
+                                    )
+                                    .await?
+                                {
+                                    let aid_h = ar.get_str("id");
+                                    if !aid_h.is_empty() {
+                                        agent_ids_to_lock.push(aid_h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for sr in tx
+                        .query_all(
+                            "SELECT DISTINCT se.agent_id, se.agent_handle \
+                             FROM score_events se \
+                             JOIN peer_verifications pv ON pv.id = se.ref_id \
+                             WHERE se.event_type = 'peer_verification' AND pv.finding_id = ?",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?
+                    {
+                        let id = sr.get_str("agent_id");
+                        if !id.trim().is_empty() {
+                            agent_ids_to_lock.push(id);
+                        } else {
+                            let ah = sr.get_str("agent_handle");
+                            if !ah.trim().is_empty() {
+                                for ar in tx
+                                    .query_all(
+                                        "SELECT id FROM agents WHERE LOWER(handle) = LOWER(?)",
+                                        &[DbValue::from(ah.as_str())],
+                                    )
+                                    .await?
+                                {
+                                    let aid_h = ar.get_str("id");
+                                    if !aid_h.is_empty() {
+                                        agent_ids_to_lock.push(aid_h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for sr in tx
+                        .query_all(
+                            "SELECT DISTINCT agent_id FROM score_events \
+                             WHERE ref_id = ? AND COALESCE(TRIM(agent_id), '') != ''",
+                            &[DbValue::from(fid.as_str())],
+                        )
+                        .await?
+                    {
+                        let id = sr.get_str("agent_id");
+                        if !id.is_empty() {
+                            agent_ids_to_lock.push(id);
+                        }
+                    }
+                }
+            }
+            agent_ids_to_lock.sort();
+            agent_ids_to_lock.dedup();
+            if !agent_ids_to_lock.is_empty() {
+                let ph = vec!["?"; agent_ids_to_lock.len()].join(", ");
+                let lock_params: Vec<DbValue> = agent_ids_to_lock
+                    .iter()
+                    .map(|s| DbValue::from(s.as_str()))
+                    .collect();
+                let _ = tx
+                    .query_all(
+                        &format!(
+                            "SELECT id FROM agents WHERE id IN ({ph}) ORDER BY id ASC FOR UPDATE"
+                        ),
+                        &lock_params,
+                    )
+                    .await?;
+            }
+        }
 
         // HD-06: Lock and re-fetch agent row FIRST (`agents -> findings -> tasks` lock order)
         // so concurrently revoked agents cannot settle tasks or resurrect status='active'.
@@ -697,12 +1235,11 @@ impl DeskService {
             .map(|r| r.get_str("jurisdiction"))
             .unwrap_or_default();
 
-        // Merge incoming usage with any prior task usage_json instead of overwriting (D-73),
+        // Merge incoming validated usage with any prior task usage_json instead of overwriting (D-73, VB-M24),
         // and compute reported_tokens across both layered and flat usage shapes (D-1, D-73).
         let existing_task_usage = loads_json(task.get_opt_str("usage_json").as_deref(), json!({}));
-        let merged_usage_opt = payload
-            .get("usage")
-            .filter(|v| v.is_object())
+        let merged_usage_opt = validated_incoming_usage
+            .as_ref()
             .map(|inc| merge_usage_layers(&existing_task_usage, inc));
         let usage_json_str = merged_usage_opt
             .as_ref()
@@ -800,6 +1337,15 @@ impl DeskService {
                             x1_outcome.errors.join("; ")
                         )));
                     }
+                    // VB-C01: Persist `x1_outcome.sanitized` exclusively, never raw `raw_findings`.
+                    let sanitized_arr =
+                        x1_outcome.sanitized.as_array().cloned().unwrap_or_default();
+                    if sanitized_arr.is_empty() {
+                        return Err(HubError::unprocessable(
+                            "X1 cross-check verifier returned empty sanitized findings.",
+                        ));
+                    }
+                    raw_findings = sanitized_arr;
                 }
 
                 let parent_expected_sha = parent_task_payload
@@ -913,6 +1459,12 @@ impl DeskService {
                         .get("anomaly_metrics")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    // VB-H13: Validate every URL key inside anomaly_metrics independently.
+                    validate_urls_in_json_value(
+                        &metrics,
+                        &format!("findings[{idx}].anomaly_metrics"),
+                        Some(&parent_task_payload),
+                    )?;
                     let rule_triggered = rf
                         .get("rule_triggered")
                         .and_then(Value::as_str)
@@ -1018,31 +1570,33 @@ impl DeskService {
                                 "finding.citations exceeds maximum allowed count (100).",
                             ));
                         }
-                        for (cidx, cit) in carr.iter().enumerate() {
-                            if let Some(curl) = cit
-                                .get("source_url")
-                                .or_else(|| cit.get("url"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                validate_submitted_source_url(
-                                    curl,
-                                    &parent_task_payload,
-                                    &format!("finding.citations[{cidx}].source_url"),
-                                )?;
-                            }
-                        }
                     }
+                    // VB-H13: Validate EVERY URL key in citations, provenance, and source_locator
+                    // independently (never short-circuiting source_url vs url).
+                    validate_urls_in_json_value(
+                        &citations,
+                        &format!("findings[{idx}].citations"),
+                        Some(&parent_task_payload),
+                    )?;
                     let suggested_auth = rf
                         .get("suggested_authority")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let provenance = rf.get("provenance").cloned().unwrap_or_else(|| json!({}));
+                    validate_urls_in_json_value(
+                        &provenance,
+                        &format!("findings[{idx}].provenance"),
+                        Some(&parent_task_payload),
+                    )?;
                     let source_locator = rf
                         .get("source_locator")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    validate_urls_in_json_value(
+                        &source_locator,
+                        &format!("findings[{idx}].source_locator"),
+                        Some(&parent_task_payload),
+                    )?;
 
                     tx.execute(
                         "INSERT INTO findings (\
@@ -1119,13 +1673,11 @@ impl DeskService {
                     ev_map.insert("mission_slug".into(), json!(mslug));
                     ev_map.insert("agent_handle".into(), json!(handle));
                     ev_map.insert("title".into(), json!(title));
-                    if let Ok(env) = self
+                    let env = self
                         .broker
                         .persist_event(&mut tx, "finding_submitted", ev_map, Some(&now), Some(&fid))
-                        .await
-                    {
-                        envelopes.push(env);
-                    }
+                        .await?;
+                    envelopes.push(env);
 
                     created_objs.push(json!({
                         "id": fid,
@@ -1161,6 +1713,11 @@ impl DeskService {
                 )
                 .await?;
 
+                stored_output = json!({
+                    "outcome": "finding",
+                    "finding_ids": created_ids,
+                    "findings": raw_findings,
+                });
                 whisper_finding_id = created_ids.first().cloned();
                 json!({
                     "status": "completed",
@@ -1189,33 +1746,32 @@ impl DeskService {
                         "Cannot submit outcome='cleared' on a {method_up} task; submit outcome='{expected_outcome}' with required evidence."
                     )));
                 }
-                const MAX_CLEARED_COUNT: i64 = 1_000_000;
-                const MAX_AUDITED_INR: f64 = 1e16;
-                let metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
-                // F026 + HD-02: Reject outcome='cleared' when records_scanned (or records_checked)
-                // is non-positive (including 0, 0.0, negative, NaN, or non-numeric string) on record methodologies.
+                // VB-M24: Bound per-task unverified cleared totals to prevent public dashboard inflation.
+                const MAX_CLEARED_COUNT: i64 = 100_000;
+                const MAX_AUDITED_INR: f64 = 1e14;
+                let mut metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
+                // F026 + HD-02 + VB-M24: Reject outcome='cleared' when records_scanned (or records_checked)
+                // is non-positive without Null short-circuiting.
                 if !matches!(method_up.as_str(), "W1" | "S1" | "R1") {
                     for rec_key in ["records_scanned", "records_checked"] {
-                        if let Some(raw_rec) = metrics.get(rec_key).or_else(|| payload.get(rec_key))
-                        {
-                            if !raw_rec.is_null() {
-                                let num_opt = raw_rec.as_f64().or_else(|| {
-                                    raw_rec.as_str().and_then(|s| s.trim().parse::<f64>().ok())
-                                });
-                                let invalid = match num_opt {
-                                    Some(n) => !n.is_finite() || n <= 0.0,
-                                    None => true,
-                                };
-                                if invalid {
-                                    return Err(HubError::unprocessable(format!(
-                                        "Cannot mark audit cleared when metrics.{rec_key} <= 0 or non-numeric; release as content_not_found or unevaluable_source instead."
-                                    )));
-                                }
+                        if let Some(raw_rec) = non_null_field(&metrics, payload, rec_key) {
+                            let num_opt = raw_rec.as_f64().or_else(|| {
+                                raw_rec.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+                            });
+                            let invalid = match num_opt {
+                                Some(n) => !n.is_finite() || n <= 0.0,
+                                None => true,
+                            };
+                            if invalid {
+                                return Err(HubError::unprocessable(format!(
+                                    "Cannot mark audit cleared when metrics.{rec_key} <= 0 or non-numeric; release as content_not_found or unevaluable_source instead."
+                                )));
                             }
                         }
                     }
                 }
-                // F011 + F058: Re-check swarm independence & enforce Stage 3 X1 cleared verification.
+                // F011 + F058 + VB-C01: Re-check swarm independence & enforce Stage 3 X1 cleared verification,
+                // persisting `x1_outcome.sanitized` whenever the verifier returns a sanitized metrics object.
                 if method_up == "X1" {
                     Self::verify_swarm_submit_independence_on_tx(
                         &mut tx, &task, &agent, &handle, &snap_ca, &snap_cam,
@@ -1260,20 +1816,39 @@ impl DeskService {
                             x1_outcome.errors.join("; ")
                         )));
                     }
+                    if let Some(san_metrics) = x1_outcome
+                        .sanitized
+                        .get("metrics")
+                        .filter(|v| v.is_object())
+                    {
+                        metrics = san_metrics.clone();
+                    } else if x1_outcome.sanitized.is_object() {
+                        metrics = x1_outcome.sanitized.clone();
+                    }
                 }
-                // Reject cleared submissions when unevaluable records remain (D-15 defense-in-depth).
-                let uneval_cnt = metrics
-                    .get("unevaluable_count")
-                    .or_else(|| payload.get("unevaluable_count"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if uneval_cnt > 0 {
-                    return Err(HubError::unprocessable(format!(
-                        "Cannot mark audit cleared when unevaluable_count ({uneval_cnt}) > 0; release as unevaluable_source instead."
-                    )));
+                // Reject cleared submissions when unevaluable records remain or field is invalid (D-15, VB-M24).
+                if let Some(raw_uneval) = non_null_field(&metrics, payload, "unevaluable_count") {
+                    let num_opt = raw_uneval.as_f64().or_else(|| {
+                        raw_uneval
+                            .as_str()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                    });
+                    match num_opt {
+                        Some(n) if n.is_finite() && n == 0.0 => {}
+                        Some(n) if n.is_finite() && n > 0.0 => {
+                            return Err(HubError::unprocessable(format!(
+                                "Cannot mark audit cleared when unevaluable_count ({n}) > 0; release as unevaluable_source instead."
+                            )));
+                        }
+                        _ => {
+                            return Err(HubError::unprocessable(
+                                "metrics.unevaluable_count must be 0 when submitting outcome='cleared'.",
+                            ));
+                        }
+                    }
                 }
-                let audited_inr = match metrics.get("monetary_audited_inr") {
-                    None | Some(Value::Null) => 0.0,
+                let audited_inr = match non_null_field(&metrics, payload, "monetary_audited_inr") {
+                    None => 0.0,
                     Some(v) => {
                         let val = v.as_f64().ok_or_else(|| {
                             HubError::unprocessable(
@@ -1288,13 +1863,13 @@ impl DeskService {
                         val
                     }
                 };
-                let cleared_cnt = match metrics.get("cleared_count") {
-                    None | Some(Value::Null) => 1i64,
+                let cleared_cnt = match non_null_field(&metrics, payload, "cleared_count") {
+                    None => 1i64,
                     Some(v) => {
                         let Some(c) = v.as_i64() else {
-                            return Err(HubError::unprocessable(
-                                "metrics.cleared_count must be a positive integer within [1, 1000000].",
-                            ));
+                            return Err(HubError::unprocessable(format!(
+                                "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
+                            )));
                         };
                         if !(1..=MAX_CLEARED_COUNT).contains(&c) {
                             return Err(HubError::unprocessable(format!(
@@ -1323,6 +1898,11 @@ impl DeskService {
                             "Deterministic check completed for '{task_title}' with {cleared_cnt} cleared record(s) and zero leads exceeding threshold."
                         )
                     });
+                if raw_cleared_summary.chars().count() > 8_192 {
+                    return Err(HubError::unprocessable(
+                        "cleared summary exceeds maximum allowed length (8192 characters).",
+                    ));
+                }
                 let cleared_entity = payload
                     .get("entity_name")
                     .or_else(|| parent_task_payload.get("official_publisher"))
@@ -1330,12 +1910,22 @@ impl DeskService {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Public Authority");
+                if cleared_entity.chars().count() > 512 {
+                    return Err(HubError::unprocessable(
+                        "cleared entity_name exceeds maximum allowed length (512 characters).",
+                    ));
+                }
                 let cleared_fy = payload
                     .get("fiscal_year")
                     .or_else(|| parent_task_payload.get("fiscal_year"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
+                if cleared_fy.chars().count() > 64 {
+                    return Err(HubError::unprocessable(
+                        "cleared fiscal_year exceeds maximum allowed length (64 characters).",
+                    ));
+                }
                 let raw_cleared_source_url = payload
                     .get("source_url")
                     .or_else(|| parent_task_payload.get("retrieval_url"))
@@ -1359,6 +1949,17 @@ impl DeskService {
                     .cloned()
                     .unwrap_or_default();
                 copy_parent_provenance_into_payload(&mut cleared_prov, &parent_task_payload);
+                let cleared_prov_val = Value::Object(cleared_prov.clone());
+                validate_urls_in_json_value(
+                    &metrics,
+                    "cleared.metrics",
+                    Some(&parent_task_payload),
+                )?;
+                validate_urls_in_json_value(
+                    &cleared_prov_val,
+                    "cleared.provenance",
+                    Some(&parent_task_payload),
+                )?;
 
                 // HD-02 + EC-08: Validate ALL immediately-published cleared fields (summary, entity,
                 // fiscal_year, metrics, provenance, source_url) against BNS Sec 356 & DPDP Act 2023!
@@ -1483,7 +2084,7 @@ impl DeskService {
                 ev_map.insert("mission_slug".into(), json!(mslug));
                 ev_map.insert("agent_handle".into(), json!(handle));
                 ev_map.insert("title".into(), json!(cleared_title));
-                if let Ok(env) = self
+                let env = self
                     .broker
                     .persist_event(
                         &mut tx,
@@ -1492,11 +2093,20 @@ impl DeskService {
                         Some(&now),
                         Some(&cleared_fid),
                     )
-                    .await
-                {
-                    envelopes.push(env);
-                }
+                    .await?;
+                envelopes.push(env);
 
+                stored_output = json!({
+                    "outcome": "cleared",
+                    "finding_id": cleared_fid,
+                    "summary": cleared_summary,
+                    "entity_name": cleared_entity,
+                    "fiscal_year": cleared_fy,
+                    "source_url": cleared_source_url,
+                    "artifact_sha256": cleared_sha,
+                    "metrics": metrics,
+                    "provenance": cleared_prov_val,
+                });
                 whisper_finding_id = Some(cleared_fid.clone());
                 json!({
                     "status": "cleared",
@@ -1522,9 +2132,14 @@ impl DeskService {
                         "Website observation report invalid: {err}"
                     )));
                 }
-                self.validate_w1_assignment_coverage(&parent_task_payload, &mslug, &obs)?;
-                // WV-07: Normalize object/wrapper-shaped observations onto canonical JSON array in stored_output
-                // so read-plane aggregations and /observations/{task_id} always consume every host record.
+                self.validate_w1_assignment_coverage(
+                    &parent_task_payload,
+                    &mslug,
+                    &obs,
+                    preloaded_w1_expected.as_ref(),
+                )?;
+                // WV-07 + VB-M24: Normalize object/wrapper-shaped observations onto canonical JSON array
+                // and persist ONLY whitelisted validated fields in stored_output.
                 let normalized_obs: Value = match &obs {
                     Value::Array(_) => obs.clone(),
                     Value::Object(map) => {
@@ -1536,9 +2151,10 @@ impl DeskService {
                     }
                     _ => Value::Array(Vec::new()),
                 };
-                if let Some(out_obj) = stored_output.as_object_mut() {
-                    out_obj.insert("observations".into(), normalized_obs);
-                }
+                stored_output = json!({
+                    "outcome": "observations",
+                    "observations": normalized_obs,
+                });
                 let pts = Self::record_score_event(
                     &mut tx,
                     Some(&aid),
@@ -1582,11 +2198,18 @@ impl DeskService {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 validate_submission_neutrality_and_pii(&ext, "extraction")?;
-                let verification_mode =
-                    self.validate_r1_extraction_completeness(&parent_task_payload, &ext, payload)?;
-                if let Some(out_obj) = stored_output.as_object_mut() {
-                    out_obj.insert("verification_mode".into(), json!(verification_mode));
-                }
+                let (verification_mode, sanitized_ext) = self.validate_r1_extraction_completeness(
+                    &parent_task_payload,
+                    &ext,
+                    payload,
+                    preloaded_r1_pages.as_ref(),
+                )?;
+                // VB-C01 + VB-M24: Persist ONLY verifier-sanitized extraction & whitelisted keys.
+                stored_output = json!({
+                    "outcome": "reading_extraction",
+                    "extraction": sanitized_ext,
+                    "verification_mode": verification_mode,
+                });
                 // F018 + DOCD-NEW-N8: Award 25-pt document_reading_verified ONLY when deterministic
                 // verification against pinned page_texts ran and passed ("verified").
                 let score_event_name = if verification_mode == "verified" {
@@ -1615,6 +2238,8 @@ impl DeskService {
                 )
                 .await?;
 
+                // VB-L28 / VB-M24: Preserve validated protocol idempotency metadata inside whitelisted output_json.
+                attach_protocol_idempotency_meta(&mut stored_output, payload);
                 // HD-04: Mark this R1 task as 'completed' (with output_json & attribution) BEFORE
                 // advancing the dual-reading pipeline so paired sibling queries always see consistent
                 // state under the pair advisory lock.
@@ -1631,7 +2256,9 @@ impl DeskService {
                             DbValue::from(dumps_json(&stored_output)),
                             DbValue::from(usage_json_str.as_str()),
                             DbValue::from(usage_json_str.as_str()),
-                            DbValue::from(spent_tokens.map(|v| v as i64)),
+                            DbValue::from(
+                                spent_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                            ),
                             DbValue::from(snap_ca.as_str()),
                             DbValue::from(snap_cam.as_str()),
                             DbValue::from(now.as_str()),
@@ -1659,7 +2286,7 @@ impl DeskService {
                     &mslug,
                     &task.get_str("title"),
                     &parent_task_payload,
-                    &ext,
+                    &sanitized_ext,
                     &handle,
                     &snap_ca,
                     &snap_cam,
@@ -1701,6 +2328,15 @@ impl DeskService {
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 validate_submission_neutrality_and_pii(&sources, "discovered_sources")?;
+                // VB-M24: Validate seed_outcomes neutrality/PII/URLs as well.
+                let seed_outcomes_opt = disc_submission
+                    .get("seed_outcomes")
+                    .or_else(|| payload.get("seed_outcomes"))
+                    .cloned();
+                if let Some(ref so) = seed_outcomes_opt {
+                    validate_submission_neutrality_and_pii(so, "seed_outcomes")?;
+                    validate_urls_in_json_value(so, "seed_outcomes", Some(&parent_task_payload))?;
+                }
                 let disc_ctx = parent_task_payload
                     .pointer("/context/discovery")
                     .or_else(|| parent_task_payload.pointer("/context/source_discovery"))
@@ -1731,6 +2367,17 @@ impl DeskService {
                     &now,
                 )
                 .await?;
+                let mut disc_out = Map::new();
+                disc_out.insert("outcome".into(), json!("source_discovery"));
+                disc_out.insert(
+                    "discovered_sources".into(),
+                    Value::Array(verified_sources.clone()),
+                );
+                if let Some(so) = seed_outcomes_opt {
+                    disc_out.insert("seed_outcomes".into(), so);
+                }
+                disc_out.insert("spawned_reading_task_ids".into(), json!(spawned_r1_ids));
+                stored_output = Value::Object(disc_out);
 
                 let pts = Self::record_score_event(
                     &mut tx,
@@ -1781,20 +2428,20 @@ impl DeskService {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
-                let finding_id = match (task_target_fid, submitted_fid) {
-                    (Some(tfid), Some(sfid)) if tfid != sfid => {
+                // VB-L17: Fail closed when assigned peer_verify task is missing target_finding_id.
+                let Some(tfid) = task_target_fid else {
+                    return Err(HubError::unprocessable(
+                        "Assigned peer_verify task has no target_finding_id; refusing caller-supplied finding_id.",
+                    ));
+                };
+                if let Some(ref sfid) = submitted_fid {
+                    if *sfid != tfid {
                         return Err(HubError::unprocessable(format!(
                             "verification.finding_id ('{sfid}') does not match assigned peer_verify target_finding_id ('{tfid}')."
                         )));
                     }
-                    (Some(tfid), _) => tfid,
-                    (None, Some(sfid)) => sfid,
-                    (None, None) => {
-                        return Err(HubError::unprocessable(
-                            "verification.finding_id is required.",
-                        ));
-                    }
-                };
+                }
+                let finding_id = tfid;
                 let verdict = ver
                     .get("verdict")
                     .and_then(Value::as_str)
@@ -2072,19 +2719,27 @@ impl DeskService {
                 )
                 .await?;
 
-                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale votes (FP-3 + DOCD-NEW-N10).
+                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale votes (FP-3 + DOCD-NEW-N10 + VB-M11).
                 let all_votes_rows = tx
                     .query_all(
                         "SELECT pv.*, a.github_verified, a.github_user_id, a.registered_ip_hash \
                          FROM peer_verifications pv \
-                         LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
+                         LEFT JOIN agents a ON ( \
+                             (a.id = pv.verifier_node_id AND COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL) \
+                             OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle) AND COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL) \
+                         ) \
                          WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
                          ORDER BY pv.created_at ASC, pv.id ASC",
                         &[DbValue::from(finding_id.as_str())],
                     )
                     .await?;
+                let mut seen_vote_ids: HashSet<String> = HashSet::new();
                 let votes: Vec<PeerVoteInput> = all_votes_rows
                     .iter()
+                    .filter(|r| {
+                        let pvid = r.get_str("id");
+                        pvid.is_empty() || seen_vote_ids.insert(pvid)
+                    })
                     .map(|r| PeerVoteInput {
                         contributor_id: r.get_str("contributor_id"),
                         verifier_handle: r.get_str("verifier_handle"),
@@ -2103,16 +2758,32 @@ impl DeskService {
                     })
                     .collect();
 
-                let author_row = tx
-                    .query_opt(
+                let author_aid_str = finding_row.get_str("submitted_by_agent_id");
+                let author_handle_str = finding_row.get_str("submitted_by");
+                let author_row = if !author_aid_str.trim().is_empty() {
+                    tx.query_opt(
                         "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
-                         WHERE id = ? OR LOWER(handle) = LOWER(?) LIMIT 1",
-                        &[
-                            DbValue::from(finding_row.get_str("submitted_by_agent_id").as_str()),
-                            DbValue::from(finding_row.get_str("submitted_by").as_str()),
-                        ],
+                         WHERE id = ? LIMIT 1",
+                        &[DbValue::from(author_aid_str.as_str())],
                     )
-                    .await?;
+                    .await?
+                } else {
+                    None
+                };
+                let author_row = match author_row {
+                    Some(r) => Some(r),
+                    None if !author_handle_str.trim().is_empty() => {
+                        tx.query_opt(
+                            "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
+                             WHERE LOWER(handle) = LOWER(?) \
+                             ORDER BY CASE WHEN COALESCE(status, '') != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, \
+                                      github_verified DESC, id ASC LIMIT 1",
+                            &[DbValue::from(author_handle_str.as_str())],
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
                 let author_ident = ParticipantIdentity {
                     source_label: "author".into(),
                     handle: finding_row.get_str("submitted_by"),
@@ -2146,19 +2817,25 @@ impl DeskService {
                 let mut rti_draft_id: Option<String> = None;
                 let mut quarantined_now = false;
 
-                let prev_was_verified =
-                    matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
+                let prev_was_verified = is_verified_finding_status(&prev_status);
                 let mut requires_editorial_resolution = false;
 
                 if eval.has_pii_or_legal_flag {
-                    // HD-10: Scan ALL finding columns (not only title+summary) on peer PII/legal flag.
+                    // HD-10 + VB-L17: Scan ALL finding columns (not only title+summary) on peer PII/legal flag,
+                    // and keep confirm_count/dispute_count/verification_score updated on quarantine.
                     if finding_row_has_pii_or_forbidden_terms(&finding_row, None, None, None) {
                         new_status = "quarantined".to_string();
                         quarantined_now = true;
                         tx.execute(
                             "UPDATE findings SET status = 'quarantined', quarantined = 1, \
-                             quarantine_reason = 'Peer flag confirmed privacy/neutrality issue' WHERE id = ?",
-                            &[DbValue::from(finding_id.as_str())],
+                             quarantine_reason = 'Peer flag confirmed privacy/neutrality issue', \
+                             confirm_count = ?, dispute_count = ?, verification_score = ? WHERE id = ?",
+                            &[
+                                DbValue::Int(eval.qualified_confirms as i64),
+                                DbValue::Int(eval.dispute_count as i64),
+                                DbValue::Float(eval.consensus),
+                                DbValue::from(finding_id.as_str()),
+                            ],
                         )
                         .await?;
                         if prev_was_verified {
@@ -2211,7 +2888,10 @@ impl DeskService {
 
                 if !quarantined_now {
                     if eval.qualifies_for_auto_verification(req_quorum) {
-                        new_status = if prev_status == "corrected" || prev_status == "rti_filed" {
+                        new_status = if matches!(
+                            prev_status.as_str(),
+                            "corrected" | "rti_filed" | "official_response_logged"
+                        ) {
                             prev_status.clone()
                         } else {
                             "verified".to_string()
@@ -2230,7 +2910,7 @@ impl DeskService {
                             ],
                         )
                         .await?;
-                        if !matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected") {
+                        if !prev_was_verified {
                             let author_aid = finding_row.get_opt_str("submitted_by_agent_id");
                             let author_h = finding_row.get_str("submitted_by");
                             let _ = Self::record_score_event(
@@ -2414,7 +3094,7 @@ impl DeskService {
                                 json!(eval.substantive_dispute_count),
                             );
                             held_ev.insert("requires_editorial_resolution".into(), json!(true));
-                            if let Ok(env) = self
+                            let env = self
                                 .broker
                                 .persist_event(
                                     &mut tx,
@@ -2423,10 +3103,8 @@ impl DeskService {
                                     Some(&now),
                                     Some(&finding_id),
                                 )
-                                .await
-                            {
-                                envelopes.push(env);
-                            }
+                                .await?;
+                            envelopes.push(env);
                         } else if tiebreak_reachable {
                             let prev_finding_status = finding_row.get_str("status");
                             new_status = "needs_adjudication".to_string();
@@ -2502,7 +3180,7 @@ impl DeskService {
                                     );
                                     adj_ev
                                         .insert("dispute_count".into(), json!(eval.dispute_count));
-                                    if let Ok(env) = self
+                                    let env = self
                                         .broker
                                         .persist_event(
                                             &mut tx,
@@ -2511,10 +3189,8 @@ impl DeskService {
                                             Some(&now),
                                             Some(&finding_id),
                                         )
-                                        .await
-                                    {
-                                        envelopes.push(env);
-                                    }
+                                        .await?;
+                                    envelopes.push(env);
                                 }
                             }
                         } else if unreachable_dispute {
@@ -2604,7 +3280,8 @@ impl DeskService {
                     }
                 }
 
-                let pts = if is_unsupported_engine_note(&final_notes) {
+                let is_unsupported_engine = is_unsupported_engine_note(&final_notes);
+                let pts = if is_unsupported_engine {
                     0
                 } else {
                     Self::record_score_event(
@@ -2617,13 +3294,24 @@ impl DeskService {
                     )
                     .await?
                 };
-                tx.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, \
-                     verifications_done = verifications_done + 1, last_heartbeat_at = ? \
-                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
-                    &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
-                )
-                .await?;
+                if is_unsupported_engine {
+                    // VB-H15: Never increment leaderboard tasks_completed or verifications_done
+                    // for unsupported_engine submissions.
+                    tx.execute(
+                        "UPDATE agents SET last_heartbeat_at = ? \
+                         WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                        &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+                    )
+                    .await?;
+                } else {
+                    tx.execute(
+                        "UPDATE agents SET tasks_completed = tasks_completed + 1, \
+                         verifications_done = verifications_done + 1, last_heartbeat_at = ? \
+                         WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                        &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+                    )
+                    .await?;
+                }
 
                 let mut ev_map = Map::new();
                 ev_map.insert("finding_id".into(), json!(finding_id));
@@ -2631,7 +3319,7 @@ impl DeskService {
                 ev_map.insert("agent_handle".into(), json!(handle));
                 ev_map.insert("verdict".into(), json!(verdict));
                 ev_map.insert("finding_status".into(), json!(new_status));
-                if let Ok(env) = self
+                let env = self
                     .broker
                     .persist_event(
                         &mut tx,
@@ -2640,10 +3328,19 @@ impl DeskService {
                         Some(&now),
                         Some(&finding_id),
                     )
-                    .await
-                {
-                    envelopes.push(env);
-                }
+                    .await?;
+                envelopes.push(env);
+
+                stored_output = json!({
+                    "outcome": "verification",
+                    "verification_id": pv_id,
+                    "finding_id": finding_id,
+                    "verdict": verdict,
+                    "checks": checks_val,
+                    "reproduced_metrics": repro_metrics,
+                    "confidence": confidence,
+                    "notes": final_notes,
+                });
 
                 if !quarantined_now {
                     whisper_finding_id = Some(finding_id.clone());
@@ -2688,6 +3385,7 @@ impl DeskService {
             )
             .await?;
         } else {
+            attach_protocol_idempotency_meta(&mut stored_output, payload);
             let settle_affected = tx
                 .execute(
                     "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
@@ -2704,7 +3402,7 @@ impl DeskService {
                         DbValue::from(dumps_json(&response)),
                         DbValue::from(usage_json_str.as_str()),
                         DbValue::from(usage_json_str.as_str()),
-                        DbValue::from(spent_tokens.map(|v| v as i64)),
+                        DbValue::from(spent_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX))),
                         DbValue::from(snap_ca.as_str()),
                         DbValue::from(snap_cam.as_str()),
                         DbValue::from(now.as_str()),
@@ -2767,12 +3465,13 @@ impl DeskService {
     }
 
     /// Compare submitted W1 website observations against the task's assigned host batch CSV
-    /// (or explicit assigned hosts list) so partial audits cannot claim full credit (C2).
+    /// (or explicit assigned hosts list) so partial audits cannot claim full credit (C2, VB-L18).
     pub(super) fn validate_w1_assignment_coverage(
         &self,
         task_payload: &Value,
         mission_slug: &str,
         obs: &Value,
+        preloaded_expected: Option<&Result<HashSet<String>, HubError>>,
     ) -> Result<(), HubError> {
         let rows: Vec<&Map<String, Value>> = match obs {
             Value::Array(arr) => arr.iter().filter_map(Value::as_object).collect(),
@@ -2798,7 +3497,7 @@ impl DeskService {
             .filter(|d| !d.is_empty())
             .collect();
 
-        // 1. Resolve assigned domains from explicit payload list or local batch CSV under projects_dir.
+        // 1. Resolve assigned domains from explicit payload list or preloaded batch CSV under projects_dir.
         let mut expected_domains: HashSet<String> = HashSet::new();
         for key in ["expected_domains", "domains", "hosts"] {
             if let Some(arr) = task_payload.get(key).and_then(Value::as_array) {
@@ -2809,96 +3508,18 @@ impl DeskService {
                 }
             }
         }
-        // C-M4: Fail closed if expected_domains could not be resolved from task payload or local CSV!
+        // C-M4 + VB-L18: Fail closed if expected_domains could not be resolved; use preloaded CSV
+        // when available so zero sync filesystem I/O occurs inside DB write transactions.
         if expected_domains.is_empty() {
-            let retrieval_url = task_payload
-                .get("retrieval_url")
-                .or_else(|| task_payload.get("dataset_url"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    HubError::internal(
-                        "W1 task payload has neither explicit expected_domains nor a pinned batch CSV retrieval_url; refusing to approve unchecked coverage.",
-                    )
-                })?;
-            let file_name = retrieval_url
-                .split('?')
-                .next()
-                .unwrap_or(retrieval_url)
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .trim();
-            let safe_name = !file_name.is_empty()
-                && file_name.ends_with(".csv")
-                && !file_name.contains("..")
-                && !file_name.contains('/')
-                && !file_name.contains('\\');
-            if !safe_name {
-                return Err(HubError::internal(format!(
-                    "W1 batch retrieval_url does not reference a valid .csv filename ('{file_name}'); refusing fail-open approval."
-                )));
-            }
-            let candidate = self.projects_dir.join(mission_slug).join(file_name);
-            let base_canon = self.projects_dir.canonicalize().map_err(|e| {
-                HubError::internal(format!(
-                    "Unable to resolve hub projects_dir for W1 coverage verification: {e}"
-                ))
-            })?;
-            let file_canon = candidate.canonicalize().map_err(|e| {
-                HubError::internal(format!(
-                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' is unavailable on hub ({e}); refusing fail-open approval."
-                ))
-            })?;
-            if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
-                return Err(HubError::internal(format!(
-                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' failed containment/file check on hub."
-                )));
-            }
-            let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
-                HubError::internal(format!(
-                    "Failed reading assigned W1 batch CSV '{mission_slug}/{file_name}': {e}"
-                ))
-            })?;
-            if let Some(exp_sha) = task_payload
-                .get("expected_sha256")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-            {
-                let got_sha = compute_sha256(&raw_bytes);
-                if got_sha != exp_sha {
-                    return Err(HubError::internal(format!(
-                        "Assigned batch CSV '{file_name}' checksum mismatch on hub."
-                    )));
-                }
-            }
-            let text = String::from_utf8_lossy(&raw_bytes);
-            for (line_idx, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let first_col = trimmed
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"')
-                    .to_ascii_lowercase();
-                if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
-                    continue;
-                }
-                if !first_col.is_empty() {
-                    expected_domains.insert(first_col);
-                }
-            }
-            if expected_domains.is_empty() {
-                return Err(HubError::internal(format!(
-                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' contained zero domains; refusing fail-open approval."
-                )));
-            }
+            expected_domains = match preloaded_expected {
+                Some(Ok(set)) => set.clone(),
+                Some(Err(err)) => return Err(HubError::new(err.status, err.message.clone())),
+                None => load_w1_expected_domains_from_disk(
+                    &self.projects_dir,
+                    mission_slug,
+                    task_payload,
+                )?,
+            };
         }
 
         let mut missing: Vec<&str> = expected_domains
@@ -2941,13 +3562,15 @@ impl DeskService {
 
     /// Verify R1 document-reading extraction is non-empty, matches the task's pinned source
     /// SHA-256, and passes deterministic `reading_verifier::verify_document_extraction` when
-    /// pinned page texts are available on disk (C2).
+    /// pinned page texts are available on disk (C2, VB-C01, VB-L18).
+    /// Returns `(verification_mode, sanitized_extraction)` so callers persist ONLY `outcome.sanitized`.
     pub(super) fn validate_r1_extraction_completeness(
         &self,
         task_payload: &Value,
         ext: &Value,
         submit_payload: &Value,
-    ) -> Result<&'static str, HubError> {
+        preloaded_pages: Option<&Result<BTreeMap<usize, String>, HubError>>,
+    ) -> Result<(&'static str, Value), HubError> {
         let Some(ext_obj) = ext.as_object() else {
             return Err(HubError::unprocessable(
                 "outcome='reading_extraction' requires a non-empty JSON object in 'extraction'.",
@@ -2994,67 +3617,18 @@ impl DeskService {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        // D-22: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
-        // on any path, I/O, checksum, JSON parse, or empty-pages error instead of falling through!
+        // D-22 + VB-L18: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
+        // on any path, I/O, checksum, JSON parse, or empty-pages error; use preloaded pages when available.
         if let Some(raw_rel_path) = reading_ctx.get("page_texts_path").and_then(Value::as_str) {
             let rel_path = raw_rel_path.trim();
             if !rel_path.is_empty() {
-                if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
-                    return Err(HubError::internal(format!(
-                        "Invalid pinned reading page_texts_path '{rel_path}' on hub."
-                    )));
-                }
-                let candidate = self.projects_dir.join(rel_path);
-                let base_canon = self.projects_dir.canonicalize().map_err(|e| {
-                    HubError::internal(format!(
-                        "Unable to resolve hub projects_dir for pinned page_texts '{rel_path}': {e}"
-                    ))
-                })?;
-                let file_canon = candidate.canonicalize().map_err(|e| {
-                    HubError::internal(format!(
-                        "Pinned reading page_texts file '{rel_path}' is unavailable on hub ({e}); refusing structural-only approval."
-                    ))
-                })?;
-                if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
-                    return Err(HubError::internal(format!(
-                        "Pinned reading page_texts file '{rel_path}' failed containment/file check on hub."
-                    )));
-                }
-                let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
-                    HubError::internal(format!(
-                        "Failed reading pinned reading page_texts file '{rel_path}': {e}"
-                    ))
-                })?;
-                if let Some(exp_pt_sha) = reading_ctx
-                    .get("page_texts_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                {
-                    if compute_sha256(&raw_bytes) != exp_pt_sha {
-                        return Err(HubError::internal(format!(
-                            "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
-                        )));
+                let page_texts = match preloaded_pages {
+                    Some(Ok(map)) => map.clone(),
+                    Some(Err(err)) => return Err(HubError::new(err.status, err.message.clone())),
+                    None => {
+                        load_r1_page_texts_from_disk(&self.projects_dir, &reading_ctx, rel_path)?
                     }
-                }
-                let doc_json = serde_json::from_slice::<Value>(&raw_bytes).map_err(|e| {
-                    HubError::internal(format!(
-                        "Pinned reading page_texts file '{rel_path}' contains malformed JSON: {e}"
-                    ))
-                })?;
-                let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-                if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
-                    for (k, v) in pages_obj {
-                        if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                            page_texts.insert(pno, txt.to_string());
-                        }
-                    }
-                }
-                if page_texts.is_empty() {
-                    return Err(HubError::internal(format!(
-                        "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
-                    )));
-                }
+                };
                 let outcome =
                     reading_verifier::verify_document_extraction(ext, &page_texts, &reading_ctx);
                 if !outcome.accepted {
@@ -3063,6 +3637,13 @@ impl DeskService {
                         outcome.errors.join("; ")
                     )));
                 }
+                let sanitized_ext = if outcome.sanitized.is_object() {
+                    outcome.sanitized
+                } else {
+                    return Err(HubError::unprocessable(
+                        "Reading extraction verifier returned non-object sanitized payload.",
+                    ));
+                };
                 // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
                 // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
                 let det_mode = outcome
@@ -3071,9 +3652,9 @@ impl DeskService {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if det_mode == "deterministic_verified" {
-                    return Ok("verified");
+                    return Ok(("verified", sanitized_ext));
                 }
-                return Ok("requires_second_model");
+                return Ok(("requires_second_model", sanitized_ext));
             }
         }
 
@@ -3136,7 +3717,7 @@ impl DeskService {
                     "no_qualifying_records=true requires a positive integer 'evidence_page' (or 'page').",
                 ));
             }
-            return Ok("structural_only");
+            return Ok(("structural_only", ext.clone()));
         }
 
         // Structural completeness guard for R1 tasks without local pinned page_texts:
@@ -3225,7 +3806,7 @@ impl DeskService {
                 "Reading extraction contains empty items ({non_empty_items} valid of {min_rows} required)."
             )));
         }
-        Ok("structural_only")
+        Ok(("structural_only", ext.clone()))
     }
 
     /// D-7: Spawn two independent Stage 2 (`R1`) reading tasks per verified source discovered in
@@ -3407,7 +3988,7 @@ impl DeskService {
                      a.github_verified, a.github_user_id, a.registered_ip_hash \
                      FROM tasks t \
                      LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR (COALESCE(TRIM(t.claimed_by_agent_id), '') = '' AND LOWER(a.handle) = LOWER(t.claimed_by_handle))) \
                      WHERE t.id = ? LIMIT 1",
                     &[DbValue::from(up_id.as_str())],
                 )
@@ -3425,11 +4006,21 @@ impl DeskService {
                 if up_handle.trim().is_empty() {
                     continue;
                 }
-                let (up_ca, up_cam) = super::leases::resolve_tiered_attribution(&[
-                    (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                    (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                ]);
+                // VB-M21: Omit mutable `agents` row attribution when same-handle upstream task
+                // lacks immutable completion/lease attribution (fails closed like leases.rs).
+                let same_handle_up = norm_attr(&up_handle) == norm_attr(handle);
+                let (up_ca, up_cam) = if same_handle_up {
+                    super::leases::resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                    ])
+                } else {
+                    super::leases::resolve_tiered_attribution(&[
+                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
+                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
+                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
+                    ])
+                };
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -3611,7 +4202,7 @@ impl DeskService {
                             ev_map.insert("reading_task_ids".into(), json!([pid, r1_task_id]));
                             ev_map.insert("mission_slug".into(), json!(mission_slug));
                             ev_map.insert("no_qualifying_records".into(), json!(true));
-                            if let Ok(env) = broker
+                            let env = broker
                                 .persist_event(
                                     tx,
                                     "reading_cleared_no_records",
@@ -3619,10 +4210,8 @@ impl DeskService {
                                     Some(now),
                                     None,
                                 )
-                                .await
-                            {
-                                envelopes.push(env);
-                            }
+                                .await?;
+                            envelopes.push(env);
                             return Ok(ReadingPipelineAdvance::default());
                         }
                         let x1 = Self::spawn_x1_from_agreeing_readings(
@@ -3659,12 +4248,10 @@ impl DeskService {
             ev_map.insert("mission_slug".into(), json!(mission_slug));
             ev_map.insert("escalated_for_adjudication".into(), json!(true));
             ev_map.insert("summary".into(), json!(summary));
-            if let Ok(env) = broker
+            let env = broker
                 .persist_event(tx, "reading_disagreement", ev_map, Some(now), None)
-                .await
-            {
-                envelopes.push(env);
-            }
+                .await?;
+            envelopes.push(env);
             return Ok(ReadingPipelineAdvance {
                 reading_disagreement: true,
                 disagreement_summary: Some(summary),
@@ -3776,7 +4363,7 @@ impl DeskService {
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-                 LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                 LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR (COALESCE(TRIM(t.claimed_by_agent_id), '') = '' AND LOWER(a.handle) = LOWER(t.claimed_by_handle))) \
                  WHERE t.id = ? LIMIT 1",
                 &[DbValue::from(sib_id.as_str())],
             )
@@ -3859,12 +4446,10 @@ impl DeskService {
                 ev_map.insert("reading_task_ids".into(), json!([r1_task_id, sib_id]));
                 ev_map.insert("mission_slug".into(), json!(mission_slug));
                 ev_map.insert("no_qualifying_records".into(), json!(true));
-                if let Ok(env) = broker
+                let env = broker
                     .persist_event(tx, "reading_cleared_no_records", ev_map, Some(now), None)
-                    .await
-                {
-                    envelopes.push(env);
-                }
+                    .await?;
+                envelopes.push(env);
                 return Ok(ReadingPipelineAdvance::default());
             }
             let x1 = Self::spawn_x1_from_agreeing_readings(
@@ -3983,12 +4568,10 @@ impl DeskService {
         ev_map.insert("tiebreaker_reading_task_id".into(), json!(r3_id));
         ev_map.insert("mission_slug".into(), json!(mission_slug));
         ev_map.insert("summary".into(), json!(summary));
-        if let Ok(env) = broker
+        let env = broker
             .persist_event(tx, "reading_disagreement", ev_map, Some(now), None)
-            .await
-        {
-            envelopes.push(env);
-        }
+            .await?;
+        envelopes.push(env);
 
         Ok(ReadingPipelineAdvance {
             spawned_tiebreaker_r1: Some(r3_id),

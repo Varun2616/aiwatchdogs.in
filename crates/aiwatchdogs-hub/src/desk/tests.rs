@@ -10146,6 +10146,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
             sample_task("af14-2", "Task 2", 10_000, json!({})),
             sample_task("af14-3", "Task 3", 10_000, json!({})),
             sample_task("af14-4", "Task 4", 10_000, json!({})),
+            sample_task("af14-5", "Task 5", 10_000, json!({})),
         ],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
@@ -10274,10 +10275,24 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
         .unwrap();
     let b_tid = cb["task"]["id"].as_str().unwrap().to_string();
 
+    // VB-H14: disconnect(release_active_leases=true) applies transient cooldown so the same agent
+    // cannot immediately reclaim af14-2 to bypass lease caps.
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af14-2".into()),
+            instance_id: Some("inst-multi".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err(),
+        "VB-H14: disconnect(release_active_leases=true) must apply cooldown on released tasks"
+    );
+
     let cm1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-2".into()),
+            task_id: Some("af14-4".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
@@ -10287,7 +10302,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
     let cm2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-3".into()),
+            task_id: Some("af14-5".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
