@@ -70,11 +70,11 @@ Create `/opt/aiwatchdogs/.env` (`chmod 0600`) from `.env.example` with your prod
 
 Planned maintenance window: **~10 minutes read-only write freeze** (measured ~9m49s on ~1.75M rows / 2.5 GB including SHA-256 + `PRAGMA integrity_check` + WAL checkpoint), zero lost writes, zero broken tokens.
 
-1. **Pull prebuilt GHCR image on VPS & initialize Schema v41 SQLite file:**
+1. **Pull prebuilt GHCR image on VPS & initialize Schema v42 SQLite file:**
    ```bash
    cd /opt/aiwatchdogs
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls pull
-   # Boot once briefly against a staging DB path to create Schema v41 tables, then stop:
+   # Boot once briefly against a staging DB path to create Schema v42 tables, then stop:
    mkdir -p /tmp/awd-migrate && chmod 0777 /tmp/awd-migrate
    docker run --rm --user 1000:1000 \
      -v /tmp/awd-migrate:/data \

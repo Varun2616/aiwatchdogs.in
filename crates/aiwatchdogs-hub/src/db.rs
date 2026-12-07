@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 41;
+pub const LATEST_SCHEMA_VERSION: i64 = 42;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -624,7 +624,11 @@ CREATE INDEX IF NOT EXISTS idx_tasks_mission_summary_cover ON tasks(mission_id, 
 CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status);
 CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status);
-CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_cover ON tasks(LOWER(claimed_by_handle), status, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v42 ON tasks(LOWER(claimed_by_handle), status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v42 ON tasks(status, completed_at, updated_at, claimed_by_handle, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle);
+CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id);
 "#;
 
 const V38_INDEX_STMTS: &[&str] = &[
@@ -648,7 +652,15 @@ const V41_INDEX_STMTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status)",
     "CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status)",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_cover ON tasks(LOWER(claimed_by_handle), status, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
+];
+
+const V42_INDEX_STMTS: &[&str] = &[
+    "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_cover",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v42 ON tasks(LOWER(claimed_by_handle), status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v42 ON tasks(status, completed_at, updated_at, claimed_by_handle, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id)",
 ];
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -877,8 +889,7 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if current_ver == 37 || current_ver == 38 || current_ver == 39 || current_ver == 40
-                {
+                if (37..=41).contains(&current_ver) {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -911,7 +922,12 @@ impl Database {
                         }
                         apply_v40_timestamp_normalization_migration(&mut tx).await?;
                     }
-                    for stmt in V41_INDEX_STMTS {
+                    if current_ver < 41 {
+                        for stmt in V41_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                    }
+                    for stmt in V42_INDEX_STMTS {
                         tx.execute(stmt, &[]).await?;
                     }
                     tx.execute(
@@ -919,8 +935,8 @@ impl Database {
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v41_sqlite_head_covering_indexes"),
-                            DbValue::from("rust-schema-v41"),
+                            DbValue::from("v42_sqlite_head_complete_covering_indexes"),
+                            DbValue::from("rust-schema-v42"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1099,14 +1115,34 @@ impl Database {
         if !already_v40 {
             apply_v40_timestamp_normalization_migration(&mut tx).await?;
         }
+        // v42 covering index cleanup + bounded SQLite ANALYZE so freshly created v41/v42
+        // covering indexes populate sqlite_stat1 immediately (sub-200ms on 2.5 GB SQLite).
+        let already_v42 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 42 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v42 {
+            tx.execute(
+                "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_cover",
+                &[],
+            )
+            .await?;
+            if !tx.is_postgres() {
+                let _ = tx.query_opt("PRAGMA analysis_limit = 400", &[]).await?;
+                tx.execute("ANALYZE", &[]).await?;
+            }
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v41_sqlite_head_covering_indexes"),
-                DbValue::from("rust-schema-v41"),
+                DbValue::from("v42_sqlite_head_complete_covering_indexes"),
+                DbValue::from("rust-schema-v42"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2747,6 +2783,7 @@ mod tests {
                         && !t.starts_with("stale ")
                         && !t.starts_with("superseded_by_correction_id ")
                         && !t.contains("uq_agents_registration_key_hash")
+                        && !t.contains("idx_peer_verif_lower_handle_confirm_v42")
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2990,7 +3027,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 41);
+        assert_eq!(LATEST_SCHEMA_VERSION, 42);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3779,12 +3816,29 @@ mod tests {
             "idx_findings_task_quar_cover",
             "idx_findings_rti_cover",
             "idx_rti_drafts_finding_status",
-            "idx_tasks_lower_claimed_models_cover",
+            "idx_tasks_lower_claimed_models_v42",
+            "idx_tasks_completed_window_v42",
+            "idx_peer_verif_lower_handle_confirm_v42",
+            "idx_findings_recent_order_v42",
+            "idx_tasks_cov_v42",
         ] {
             assert!(
                 idx_names.contains(expected),
-                "missing v40/v41 index {expected}"
+                "missing v40/v41/v42 index {expected}"
             );
         }
+        assert!(
+            !idx_names.contains("idx_tasks_lower_claimed_models_cover"),
+            "legacy non-covering v41 index should be dropped by v42"
+        );
+        let has_stat1 = read
+            .query_opt(
+                "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_some();
+        assert!(has_stat1, "v42 SQLite migration must refresh sqlite_stat1");
     }
 }
