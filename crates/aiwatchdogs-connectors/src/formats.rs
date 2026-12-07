@@ -17,13 +17,13 @@ use lopdf::{
     Error as PdfError, LoadOptions as PdfLoadOptions, Object as PdfObject, ObjectId as PdfObjectId,
     ObjectStream as PdfObjectStream, Stream as PdfStream,
 };
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
-use tempfile::NamedTempFile;
 use url::Url;
 use zip::ZipArchive;
 
@@ -45,6 +45,14 @@ pub const DEFAULT_MAX_PDF_CHARS: usize = 50_000_000;
 pub const DEFAULT_MAX_SHARED_STRINGS: usize = 500_000;
 /// Maximum cumulative materialized cell string bytes across an XLSX workbook (64 MiB).
 pub const DEFAULT_MAX_XLSX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum columns permitted in a single CSV header or data row.
+const MAX_CSV_COLS: usize = 2_048;
+/// Maximum cumulative materialized key/value bytes across a parsed CSV dataset (64 MiB).
+const DEFAULT_MAX_CSV_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cumulative materialized cell/record bytes across parsed HTML tables (64 MiB).
+const DEFAULT_MAX_HTML_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+/// RFC 3986 path-segment percent-encoding set for World Bank notice IDs (encodes `/`, `.`, `?`, `#`, etc.).
+const WB_NOTICE_ID_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
 /// Maximum populated columns permitted in a single XLSX row.
 const MAX_XLSX_COLS_PER_ROW: usize = 2_048;
 /// Maximum OOXML column index (`XFD` = 16,383, 0-based).
@@ -69,6 +77,11 @@ const MAX_HTML_DOM_DEPTH: usize = 256;
 const MAX_HTML_DOM_NODES: usize = 500_000;
 /// Default subprocess timeout (seconds) for `pdftotext -layout`.
 pub const DEFAULT_PDFTOTEXT_TIMEOUT_SECS: u64 = 60;
+/// Hard ceiling on buffered `pdftotext` stdout bytes (32 MiB) to prevent memory amplification.
+const MAX_PDFTOTEXT_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
+/// Virtual address-space limit (bytes) enforced on `pdftotext` via `prlimit --as=...` on Linux.
+#[cfg(target_os = "linux")]
+const PDFTOTEXT_RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
 
 static PDFTOTEXT_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
     Command::new("pdftotext")
@@ -78,6 +91,17 @@ static PDFTOTEXT_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
         .stderr(Stdio::null())
         .status()
         .is_ok()
+});
+
+#[cfg(target_os = "linux")]
+static PRLIMIT_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
+    Command::new("prlimit")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 });
 
 /// Return `true` when Poppler's `pdftotext` binary is installed and executable on `PATH`.
@@ -852,6 +876,13 @@ pub(crate) fn parse_csv_bytes_with_opts(
         })?
         .clone();
 
+    if raw_headers.len() > MAX_CSV_COLS {
+        return Err(ConnectorError::SizeLimitExceeded(format!(
+            "CSV dataset {source_ref} has {} header columns, exceeding cap of {MAX_CSV_COLS} columns.",
+            raw_headers.len()
+        )));
+    }
+
     let trimmed_headers: Vec<String> = raw_headers.iter().map(|h| h.trim().to_string()).collect();
     let header_names = deduplicate_headers(&trimmed_headers);
     let header_set: HashSet<String> = header_names
@@ -866,6 +897,7 @@ pub(crate) fn parse_csv_bytes_with_opts(
     let source_is_url = is_http_url(source_ref);
 
     let mut records: Vec<Map<String, Value>> = Vec::new();
+    let mut materialized_bytes: usize = 0;
     for (idx, rec_res) in reader.records().enumerate() {
         let row_idx = idx + 1;
         let rec = rec_res.map_err(|e| {
@@ -873,19 +905,16 @@ pub(crate) fn parse_csv_bytes_with_opts(
                 "CSV parse error at row {row_idx} in {source_ref}: {e}"
             ))
         })?;
-
-        let mut cleaned_row = Map::new();
-        let mut has_non_empty_val = false;
-        for (col_idx, hdr) in header_names.iter().enumerate() {
-            if hdr.is_empty() {
-                continue;
-            }
-            let val = rec.get(col_idx).unwrap_or("").trim();
-            if !val.is_empty() {
-                has_non_empty_val = true;
-            }
-            cleaned_row.insert(hdr.clone(), Value::String(val.to_string()));
+        if rec.len() > MAX_CSV_COLS {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "CSV dataset {source_ref} row {row_idx} has {} columns, exceeding cap of {MAX_CSV_COLS} columns.",
+                rec.len()
+            )));
         }
+
+        let has_non_empty_val = header_names.iter().enumerate().any(|(col_idx, hdr)| {
+            !hdr.is_empty() && !rec.get(col_idx).unwrap_or("").trim().is_empty()
+        });
         if !has_non_empty_val {
             continue;
         }
@@ -893,6 +922,23 @@ pub(crate) fn parse_csv_bytes_with_opts(
             return Err(ConnectorError::RowLimitExceeded(format!(
                 "CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
             )));
+        }
+
+        let mut cleaned_row = Map::new();
+        for (col_idx, hdr) in header_names.iter().enumerate() {
+            if hdr.is_empty() {
+                continue;
+            }
+            let val = rec.get(col_idx).unwrap_or("").trim();
+            materialized_bytes = materialized_bytes
+                .saturating_add(hdr.len())
+                .saturating_add(val.len());
+            if materialized_bytes > DEFAULT_MAX_CSV_MATERIALIZED_BYTES {
+                return Err(ConnectorError::SizeLimitExceeded(format!(
+                    "CSV dataset {source_ref} materialized record text exceeds maximum cap ({DEFAULT_MAX_CSV_MATERIALIZED_BYTES} bytes)."
+                )));
+            }
+            cleaned_row.insert(hdr.clone(), Value::String(val.to_string()));
         }
         if assume_currency_inr {
             cleaned_row
@@ -2206,6 +2252,12 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
     let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
         .map_err(|e| ConnectorError::Parse(format!("Invalid XLSX ZIP archive: {e}")))?;
 
+    if archive.has_duplicate_names() {
+        return Err(ConnectorError::UnsafeArchivePath(
+            "XLSX archive contains duplicate member names.".to_string(),
+        ));
+    }
+
     if archive.len() > max_zip_members {
         return Err(ConnectorError::SizeLimitExceeded(format!(
             "XLSX archive has {} members, exceeding cap of {max_zip_members}.",
@@ -2214,9 +2266,22 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
     }
 
     let mut names: HashSet<String> = HashSet::with_capacity(archive.len());
+    let mut norm_names: HashSet<String> = HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
-        if let Some(Ok(n)) = archive.name_for_index(i) {
-            names.insert(n.into_owned());
+        let Some(Ok(n)) = archive.name_for_index(i) else {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "XLSX archive contains unreadable member name.".to_string(),
+            ));
+        };
+        let owned = n.into_owned();
+        let norm = owned
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !names.insert(owned) || !norm_names.insert(norm) {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "XLSX archive contains duplicate or shadowing member names.".to_string(),
+            ));
         }
     }
 
@@ -3363,7 +3428,10 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
 
         let detail_url = if is_http_url(source_ref) {
             if !notice_id.is_empty() {
-                format!("https://projects.worldbank.org/en/projects-operations/procurement-detail/{notice_id}")
+                let encoded_id = utf8_percent_encode(&notice_id, WB_NOTICE_ID_ENCODE_SET);
+                format!(
+                    "https://projects.worldbank.org/en/projects-operations/procurement-detail/{encoded_id}"
+                )
             } else {
                 source_ref.to_string()
             }
@@ -3604,7 +3672,7 @@ fn walk_visible_element(root: ElementRef<'_>, out: &mut String, max_chars: usize
 
 /// Extract clean visible text from an HTML page using `scraper`, skipping `<script>`/`<style>`/`<svg>`.
 pub fn extract_html_visible_text(raw_bytes: &[u8], max_chars: usize) -> String {
-    let html_str = String::from_utf8_lossy(raw_bytes);
+    let html_str = decode_text_bytes(raw_bytes);
     let document = Html::parse_document(&html_str);
     let mut raw_out = String::new();
     walk_visible_element(document.root_element(), &mut raw_out, max_chars);
@@ -3786,6 +3854,7 @@ fn extract_tables_scraper(
     let mut total_tr_visited: usize = 0;
     let max_tr_visits = max_rows.saturating_mul(4).max(10_000);
     let mut visited_nodes: usize = 0;
+    let mut materialized_bytes: usize = 0;
 
     let mut work: Vec<DomItem<'_>> = Vec::with_capacity(128);
     work.push(DomItem::Enter(doc.root_element(), 0));
@@ -3836,6 +3905,13 @@ fn extract_tables_scraper(
                         let mut row_cells: BTreeMap<usize, (String, bool)> = BTreeMap::new();
                         let mut next_active: HashMap<usize, (usize, String, bool)> = HashMap::new();
                         for (col_idx, (rem, text, is_th)) in acc.active_rowspans.drain() {
+                            materialized_bytes =
+                                materialized_bytes.saturating_add(text.len().max(1));
+                            if materialized_bytes > DEFAULT_MAX_HTML_MATERIALIZED_BYTES {
+                                return Err(ConnectorError::SizeLimitExceeded(format!(
+                                    "HTML table in {source_ref} materialized cell text exceeds maximum cap ({DEFAULT_MAX_HTML_MATERIALIZED_BYTES} bytes)."
+                                )));
+                            }
                             row_cells.insert(col_idx, (text.clone(), is_th));
                             if rem > 1 {
                                 next_active.insert(col_idx, (rem - 1, text, is_th));
@@ -3875,6 +3951,13 @@ fn extract_tables_scraper(
                                 } else {
                                     String::new()
                                 };
+                                materialized_bytes =
+                                    materialized_bytes.saturating_add(slot_text.len().max(1));
+                                if materialized_bytes > DEFAULT_MAX_HTML_MATERIALIZED_BYTES {
+                                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                                        "HTML table in {source_ref} materialized cell text exceeds maximum cap ({DEFAULT_MAX_HTML_MATERIALIZED_BYTES} bytes)."
+                                    )));
+                                }
                                 row_cells.insert(target_col, (slot_text.clone(), is_th));
                                 if rowspan > 1 {
                                     next_active.insert(target_col, (rowspan - 1, slot_text, is_th));
@@ -3895,6 +3978,12 @@ fn extract_tables_scraper(
                                     }
                                     cells.push(txt);
                                 } else {
+                                    materialized_bytes = materialized_bytes.saturating_add(1);
+                                    if materialized_bytes > DEFAULT_MAX_HTML_MATERIALIZED_BYTES {
+                                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                                            "HTML table in {source_ref} materialized cell text exceeds maximum cap ({DEFAULT_MAX_HTML_MATERIALIZED_BYTES} bytes)."
+                                        )));
+                                    }
                                     cells.push(String::new());
                                 }
                             }
@@ -3937,7 +4026,7 @@ pub fn parse_html_bytes(
     source_ref: &str,
     max_parse_rows: usize,
 ) -> Result<ParsedFormatTuple, ConnectorError> {
-    let text = String::from_utf8_lossy(raw_bytes);
+    let text = decode_text_bytes(raw_bytes);
     let preview = truncate_chars(&text, 8192);
     let tables = extract_tables_scraper(&text, max_parse_rows, source_ref)?;
     let rows_cells: Vec<&Vec<String>> = tables
@@ -4091,12 +4180,7 @@ pub fn parse_html_bytes(
                     .map(Value::Number)
                     .unwrap_or(Value::Null),
             );
-            rec.insert(
-                "re_crore".into(),
-                Number::from_f64(be_cr)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
+            rec.insert("re_crore".into(), Value::Null);
             rec.insert(
                 "actual_crore".into(),
                 Number::from_f64(actual_cr)
@@ -4150,6 +4234,7 @@ pub fn parse_html_bytes(
 
     let mut generic_records = Vec::new();
     let mut global_row_no: usize = 0;
+    let mut record_materialized_bytes: usize = 0;
     for table_rows in &tables {
         let mut headers: Vec<String> = Vec::new();
         for row in table_rows {
@@ -4173,6 +4258,14 @@ pub fn parse_html_bytes(
             if !headers.is_empty() && cells.len() == headers.len() {
                 let mut row_map = Map::new();
                 for (h, c) in headers.iter().zip(cells.iter()) {
+                    record_materialized_bytes = record_materialized_bytes
+                        .saturating_add(h.len())
+                        .saturating_add(c.len());
+                    if record_materialized_bytes > DEFAULT_MAX_HTML_MATERIALIZED_BYTES {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "HTML table in {source_ref} materialized record text exceeds maximum cap ({DEFAULT_MAX_HTML_MATERIALIZED_BYTES} bytes)."
+                        )));
+                    }
                     row_map.insert(h.clone(), Value::String(c.clone()));
                 }
                 if !source_url.is_empty() {
@@ -4773,8 +4866,10 @@ impl IndirectLengthIndex {
                             }
                         }
                         i = es_pos + b"endstream".len();
-                    } else {
+                    } else if pdf[i..].starts_with(b"stream") {
                         i += 6;
+                    } else {
+                        i += 1;
                     }
                 }
                 b'0'..=b'9' if dict_depth == 0 => {
@@ -4934,6 +5029,15 @@ fn audit_xref_streams_before_load(
     source_ref: &str,
     max_decompress_bytes: usize,
 ) -> Result<usize, ConnectorError> {
+    audit_raw_pdf_streams_bounded(raw_bytes, source_ref, max_decompress_bytes, true)
+}
+
+fn audit_raw_pdf_streams_bounded(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_decompress_bytes: usize,
+    xref_only: bool,
+) -> Result<usize, ConnectorError> {
     const MAX_RECENT_OBJ_DICTS: usize = 16;
     const MAX_ENDSTREAM_PROBES_PER_STREAM: usize = 8;
     const MAX_ENDSTREAM_PROBES_TOTAL: usize = 32;
@@ -4943,9 +5047,14 @@ fn audit_xref_streams_before_load(
         .position(|w| w == b"%PDF-")
         .unwrap_or(0);
     let pdf = &raw_bytes[pdf_start..];
-    if !pdf.windows(4).any(|w| w == b"XRef") && !pdf.contains(&b'#') {
+    if xref_only {
+        if !pdf.windows(4).any(|w| w == b"XRef") && !pdf.contains(&b'#') {
+            return Ok(0);
+        }
+    } else if !pdf.windows(6).any(|w| w == b"stream") {
         return Ok(0);
     }
+    let stream_kind_label = if xref_only { "XRef streams" } else { "streams" };
 
     let mut remaining = max_decompress_bytes;
     let mut indirect_lengths: Option<IndirectLengthIndex> = None;
@@ -5177,7 +5286,16 @@ fn audit_xref_streams_before_load(
                     };
 
                     let mut stream_end = bounds.stream_end;
-                    if dict.has_type(b"XRef") && dict.get(b"Filter").is_ok() {
+                    let should_audit_stream = if xref_only {
+                        dict.has_type(b"XRef") && dict.get(b"Filter").is_ok()
+                    } else {
+                        let is_image = dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok())
+                            == Some(b"Image")
+                            && !dict.has_type(b"XRef")
+                            && !dict.has_type(b"ObjStm");
+                        !is_image && dict.get(b"Filter").is_ok()
+                    };
+                    if should_audit_stream {
                         let should_probe = !bounds.from_length
                             || dict.get(b"Length").is_ok_and(|o| o.as_reference().is_ok());
                         let check_flate_eof = should_probe && is_flate_only_filter(&dict);
@@ -5190,7 +5308,7 @@ fn audit_xref_streams_before_load(
                             Ok(decoded) => {
                                 if decoded.len() > remaining {
                                     return Err(ConnectorError::PdfLimitExceeded(format!(
-                                        "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                        "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                     )));
                                 }
                                 if check_flate_eof {
@@ -5204,7 +5322,7 @@ fn audit_xref_streams_before_load(
                                         }
                                         Err(PdfDecompressError::MemoryLimitExceeded { .. }) => {
                                             return Err(ConnectorError::PdfLimitExceeded(format!(
-                                                "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                                "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                             )));
                                         }
                                         Err(_) => {
@@ -5220,7 +5338,7 @@ fn audit_xref_streams_before_load(
                                 PdfDecompressError::MemoryLimitExceeded { .. },
                             )) => {
                                 return Err(ConnectorError::PdfLimitExceeded(format!(
-                                    "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                    "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                 )));
                             }
                             Err(_) => {
@@ -5250,7 +5368,7 @@ fn audit_xref_streams_before_load(
                                     Ok(decoded) => {
                                         if decoded.len() > remaining {
                                             return Err(ConnectorError::PdfLimitExceeded(format!(
-                                                "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                                "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                             )));
                                         }
                                         let complete = if check_flate_eof {
@@ -5262,7 +5380,7 @@ fn audit_xref_streams_before_load(
                                                 }) => {
                                                     return Err(ConnectorError::PdfLimitExceeded(
                                                         format!(
-                                                            "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                                            "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                                         ),
                                                     ));
                                                 }
@@ -5283,7 +5401,7 @@ fn audit_xref_streams_before_load(
                                         PdfDecompressError::MemoryLimitExceeded { .. },
                                     )) => {
                                         return Err(ConnectorError::PdfLimitExceeded(format!(
-                                            "PDF document {source_ref} XRef streams exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                            "PDF document {source_ref} {stream_kind_label} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                                         )));
                                     }
                                     Err(_) => {
@@ -5490,7 +5608,7 @@ fn unpack_deferred_objstms(
     Ok(())
 }
 
-fn load_pdf_document_bounded(
+pub(crate) fn load_pdf_document_bounded(
     raw_bytes: &[u8],
     source_ref: &str,
     max_decompress_bytes: usize,
@@ -5912,95 +6030,391 @@ fn pdf_text_looks_empty_or_garbled(pages: &[PdfPage]) -> bool {
     (bad_chars * 100) / total_chars >= 25
 }
 
+/// Mandatory bounded PDF decompression pre-audit executed BEFORE spawning `pdftotext` so
+/// crafted `/XRef`, `/ObjStm`, `/ToUnicode`, page `/Contents`, or `/Form` decompression bombs
+/// cannot bypass `aw008` cumulative decompression caps inside Poppler.
+fn audit_pdf_before_pdftotext(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_decompress_bytes: usize,
+) -> Result<(), ConnectorError> {
+    let (doc, load_decompressed_bytes) =
+        match load_pdf_document_bounded(raw_bytes, source_ref, max_decompress_bytes) {
+            Ok(loaded) => loaded,
+            Err(ConnectorError::PdfLimitExceeded(msg)) => {
+                return Err(ConnectorError::PdfLimitExceeded(msg));
+            }
+            Err(ConnectorError::Parse(_)) => {
+                // Even if lopdf cannot parse a malformed/repaired xref structure that Poppler
+                // might still try to repair, bound cumulative raw-stream decompression first.
+                let _ = audit_raw_pdf_streams_bounded(
+                    raw_bytes,
+                    source_ref,
+                    max_decompress_bytes,
+                    false,
+                )?;
+                return Ok(());
+            }
+            Err(other) => return Err(other),
+        };
+
+    let pages_map = doc.get_pages();
+    let num_pages = pages_map.len();
+    if num_pages > max_pdf_pages {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} has {num_pages} pages, exceeding cap of {max_pdf_pages} pages."
+        )));
+    }
+
+    let mut remaining = max_decompress_bytes.saturating_sub(load_decompressed_bytes);
+    let mut cached_stream_sizes: HashMap<PdfObjectId, usize> = HashMap::new();
+    let mut seen_fonts: HashSet<usize> = HashSet::new();
+    let mut inline_tounicode_sizes: HashMap<usize, usize> = HashMap::new();
+
+    let charge_indirect_stream = |stream_id: PdfObjectId,
+                                  remaining: &mut usize,
+                                  cached_stream_sizes: &mut HashMap<PdfObjectId, usize>|
+     -> Result<(), ConnectorError> {
+        if let Some(&sz) = cached_stream_sizes.get(&stream_id) {
+            if sz > *remaining {
+                return Err(ConnectorError::PdfLimitExceeded(format!(
+                    "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                )));
+            }
+            *remaining = remaining.saturating_sub(sz);
+            return Ok(());
+        }
+        let Ok(PdfObject::Stream(stream)) = doc.get_object(stream_id) else {
+            return Ok(());
+        };
+        if !stream.is_compressed() {
+            cached_stream_sizes.insert(stream_id, 0);
+            return Ok(());
+        }
+        match stream.decompressed_content_with_limit(*remaining) {
+            Ok(decoded) => {
+                let len = decoded.len();
+                if len > *remaining {
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                    )));
+                }
+                *remaining = remaining.saturating_sub(len);
+                cached_stream_sizes.insert(stream_id, len);
+                Ok(())
+            }
+            Err(PdfError::Decompress(PdfDecompressError::MemoryLimitExceeded { .. })) => {
+                Err(ConnectorError::PdfLimitExceeded(format!(
+                    "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                )))
+            }
+            Err(_) => {
+                // Non-limit errors (e.g., unsupported image/custom filter) do not trip cap.
+                cached_stream_sizes.insert(stream_id, 0);
+                Ok(())
+            }
+        }
+    };
+
+    // 1. Audit page `/Contents` and font `/ToUnicode` streams (charging multi-page / multi-font reuse).
+    for &page_id in pages_map.values() {
+        for content_id in doc.get_page_contents(page_id) {
+            charge_indirect_stream(content_id, &mut remaining, &mut cached_stream_sizes)?;
+        }
+        if let Ok(page_dict) = doc.get_dictionary(page_id) {
+            if let Ok(PdfObject::Stream(inline_stream)) = page_dict.get(b"Contents") {
+                if inline_stream.is_compressed() {
+                    match inline_stream.decompressed_content_with_limit(remaining) {
+                        Ok(decoded) => {
+                            if decoded.len() > remaining {
+                                return Err(ConnectorError::PdfLimitExceeded(format!(
+                                    "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                )));
+                            }
+                            remaining = remaining.saturating_sub(decoded.len());
+                        }
+                        Err(PdfError::Decompress(PdfDecompressError::MemoryLimitExceeded {
+                            ..
+                        })) => {
+                            return Err(ConnectorError::PdfLimitExceeded(format!(
+                                "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                            )));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        if let Ok(page_fonts) = doc.get_page_fonts(page_id) {
+            for (_, font) in page_fonts {
+                let font_ptr = std::ptr::from_ref(font) as usize;
+                if !seen_fonts.insert(font_ptr) {
+                    continue;
+                }
+                match font_tounicode_stream(font, &doc) {
+                    Some((Some(tu_id), _)) => {
+                        charge_indirect_stream(tu_id, &mut remaining, &mut cached_stream_sizes)?;
+                    }
+                    Some((None, tu_stream)) if tu_stream.is_compressed() => {
+                        let stream_ptr = std::ptr::from_ref(tu_stream) as usize;
+                        let sz = if let Some(&cached_sz) = inline_tounicode_sizes.get(&stream_ptr) {
+                            cached_sz
+                        } else {
+                            match tu_stream.decompressed_content_with_limit(remaining) {
+                                Ok(decoded) => {
+                                    let len = decoded.len();
+                                    inline_tounicode_sizes.insert(stream_ptr, len);
+                                    len
+                                }
+                                Err(PdfError::Decompress(
+                                    PdfDecompressError::MemoryLimitExceeded { .. },
+                                )) => {
+                                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                                    )));
+                                }
+                                Err(_) => {
+                                    inline_tounicode_sizes.insert(stream_ptr, 0);
+                                    0
+                                }
+                            }
+                        };
+                        if sz > remaining {
+                            return Err(ConnectorError::PdfLimitExceeded(format!(
+                                "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                            )));
+                        }
+                        remaining = remaining.saturating_sub(sz);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 2. Audit remaining non-Image compressed streams in `doc.objects` (e.g., `/Subtype /Form` XObjects,
+    //    `/Metadata`, font programs) without double-counting streams already charged above or in load.
+    for (&obj_id, obj) in &doc.objects {
+        if cached_stream_sizes.contains_key(&obj_id) {
+            continue;
+        }
+        let PdfObject::Stream(stream) = obj else {
+            continue;
+        };
+        if !stream.is_compressed()
+            || stream.dict.has_type(b"XRef")
+            || stream.dict.has_type(b"ObjStm")
+            || stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                == Some(b"Image")
+        {
+            continue;
+        }
+        charge_indirect_stream(obj_id, &mut remaining, &mut cached_stream_sizes)?;
+    }
+
+    Ok(())
+}
+
+/// Drop guard that ensures a spawned subprocess is always killed and reaped on any exit path.
+struct ChildProcessGuard {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ChildProcessGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let res = self.child.try_wait()?;
+        if res.is_some() {
+            self.reaped = true;
+        }
+        Ok(res)
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn build_pdftotext_command(last_page_arg: &str) -> Command {
+    let mut cmd = {
+        #[cfg(target_os = "linux")]
+        {
+            if *PRLIMIT_AVAILABLE {
+                let mut c = Command::new("prlimit");
+                c.arg(format!("--as={PDFTOTEXT_RLIMIT_AS_BYTES}"))
+                    .arg("--")
+                    .arg("pdftotext");
+                c
+            } else {
+                Command::new("pdftotext")
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("pdftotext")
+        }
+    };
+    // Safe direct exec with no shell interpolation; `- -` reads raw PDF bytes from stdin
+    // (zero `/tmp` raw PII writes) and emits UTF-8 text to stdout, bounded up-front by `-f 1 -l <cap+1>`.
+    cmd.arg("-layout")
+        .arg("-enc")
+        .arg("UTF-8")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg(last_page_arg)
+        .arg("-")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
+}
+
 fn run_pdftotext_fallback(
     raw_bytes: &[u8],
     source_ref: &str,
     max_pdf_pages: usize,
     max_pdf_chars: usize,
 ) -> Result<Vec<PdfPage>, ConnectorError> {
-    let mut tmp = NamedTempFile::new()?;
-    tmp.write_all(raw_bytes)?;
-    tmp.flush()?;
+    run_pdftotext_fallback_with_decompress_cap(
+        raw_bytes,
+        source_ref,
+        max_pdf_pages,
+        max_pdf_chars,
+        MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
+    )
+}
+
+fn run_pdftotext_fallback_with_decompress_cap(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    max_decompress_bytes: usize,
+) -> Result<Vec<PdfPage>, ConnectorError> {
+    // Mandatory bounded decompression pre-audit BEFORE invoking external `pdftotext`.
+    audit_pdf_before_pdftotext(raw_bytes, source_ref, max_pdf_pages, max_decompress_bytes)?;
 
     let last_page_arg = max_pdf_pages.saturating_add(1).to_string();
-    // Safe direct exec with no shell interpolation; `-f 1 -l <cap+1>` bounds extraction
-    // up-front and `--` guards filename parsing.
-    let mut child = Command::new("pdftotext")
-        .arg("-layout")
-        .arg("-enc")
-        .arg("UTF-8")
-        .arg("-f")
-        .arg("1")
-        .arg("-l")
-        .arg(&last_page_arg)
-        .arg("--")
-        .arg(tmp.path())
-        .arg("-")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let child = build_pdftotext_command(&last_page_arg).spawn()?;
 
-    let max_stdout_bytes = (max_pdf_chars.saturating_mul(4)).saturating_add(4096) as u64;
-    let stdout_exceeded = Arc::new(AtomicBool::new(false));
-    let stdout_exceeded_worker = Arc::clone(&stdout_exceeded);
-    let reader_handle = child.stdout.take().map(|stdout| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = stdout
-                .take(max_stdout_bytes.saturating_add(1))
-                .read_to_end(&mut buf);
-            if buf.len() as u64 > max_stdout_bytes {
-                stdout_exceeded_worker.store(true, Ordering::SeqCst);
-            }
-            res.map(|_| buf)
-        })
-    });
+    let max_stdout_bytes = ((max_pdf_chars.saturating_mul(4)).saturating_add(4096) as u64)
+        .min(MAX_PDFTOTEXT_STDOUT_BYTES);
 
-    let deadline = Instant::now() + pdftotext_timeout();
-    let status = loop {
-        if stdout_exceeded.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = reader_handle {
-                let _ = h.join();
-            }
-            return Err(ConnectorError::PdfLimitExceeded(format!(
-                "PDF document {source_ref} pdftotext output exceeded stdout cap ({max_stdout_bytes} bytes)."
-            )));
-        }
-        match child.try_wait()? {
-            Some(st) => break st,
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = reader_handle {
-                        let _ = h.join();
+    let (status, stdout_buf, stdout_hit_cap) = std::thread::scope(
+        |scope| -> Result<(std::process::ExitStatus, Vec<u8>, bool), ConnectorError> {
+            // Declared first so on ANY early return/error its Drop kills & reaps `pdftotext`
+            // (closing both pipe ends) BEFORE `std::thread::scope` joins the I/O threads.
+            let mut child_guard = ChildProcessGuard::new(child);
+            let stdin_pipe = child_guard.child.stdin.take();
+            let stdout_pipe = child_guard.child.stdout.take();
+
+            let writer_handle = stdin_pipe.map(|mut stdin| {
+                scope.spawn(move || {
+                    match stdin.write_all(raw_bytes) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(e),
                     }
-                    return Err(ConnectorError::Timeout(format!(
-                        "pdftotext timed out on {source_ref}"
+                    drop(stdin);
+                    Ok(())
+                })
+            });
+
+            let stdout_exceeded = Arc::new(AtomicBool::new(false));
+            let stdout_exceeded_worker = Arc::clone(&stdout_exceeded);
+            let reader_handle = stdout_pipe.map(|stdout| {
+                scope.spawn(move || {
+                    let mut buf = Vec::new();
+                    let res = stdout
+                        .take(max_stdout_bytes.saturating_add(1))
+                        .read_to_end(&mut buf);
+                    if buf.len() as u64 > max_stdout_bytes {
+                        stdout_exceeded_worker.store(true, Ordering::SeqCst);
+                    }
+                    res.map(|_| buf)
+                })
+            });
+
+            let deadline = Instant::now() + pdftotext_timeout();
+            let status = loop {
+                if stdout_exceeded.load(Ordering::SeqCst) {
+                    child_guard.kill_and_reap();
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} pdftotext output exceeded stdout cap ({max_stdout_bytes} bytes)."
                     )));
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-    };
+                match child_guard.try_wait()? {
+                    Some(st) => break st,
+                    None => {
+                        if Instant::now() >= deadline {
+                            child_guard.kill_and_reap();
+                            return Err(ConnectorError::Timeout(format!(
+                                "pdftotext timed out on {source_ref}"
+                            )));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            };
 
-    let stdout_buf = match reader_handle {
-        Some(h) => match h.join() {
-            Ok(Ok(buf)) => buf,
-            Ok(Err(e)) => return Err(ConnectorError::Io(e)),
-            Err(_) => {
-                return Err(ConnectorError::Parse(format!(
-                    "pdftotext stdout reader panicked on {source_ref}"
-                )));
+            let writer_res = writer_handle.map(|h| h.join());
+            let stdout_buf = match reader_handle {
+                Some(h) => match h.join() {
+                    Ok(Ok(buf)) => buf,
+                    Ok(Err(e)) => return Err(ConnectorError::Io(e)),
+                    Err(_) => {
+                        return Err(ConnectorError::Parse(format!(
+                            "pdftotext stdout reader panicked on {source_ref}"
+                        )));
+                    }
+                },
+                None => Vec::new(),
+            };
+
+            if let Some(res) = writer_res {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if status.success() => return Err(ConnectorError::Io(e)),
+                    Ok(Err(_)) => {}
+                    Err(_) => {
+                        return Err(ConnectorError::Parse(format!(
+                            "pdftotext stdin writer panicked on {source_ref}"
+                        )));
+                    }
+                }
             }
+
+            let hit_cap = stdout_exceeded.load(Ordering::SeqCst);
+            Ok((status, stdout_buf, hit_cap))
         },
-        None => Vec::new(),
-    };
+    )?;
 
-    if stdout_exceeded.load(Ordering::SeqCst) || stdout_buf.len() as u64 > max_stdout_bytes {
+    if stdout_hit_cap || stdout_buf.len() as u64 > max_stdout_bytes {
         return Err(ConnectorError::PdfLimitExceeded(format!(
             "PDF document {source_ref} pdftotext output exceeded stdout cap ({max_stdout_bytes} bytes)."
         )));
@@ -8740,5 +9154,447 @@ mod tests {
                 "metadata inspection must also fail closed on NUL whitespace /XRef bomb"
             );
         }
+    }
+
+    #[test]
+    fn pdftotext_preaudit_blocks_bombs_pipes_stdin_caps_stdout_and_reaps_child_vb_h53() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use lopdf::{dictionary, Object, SaveOptions, Stream};
+
+        // 1. Multi-page FlateDecode PDF bomb (3 pages x 20 KiB = 60 KiB > 32 KiB cap)
+        //    MUST be blocked by run_pdftotext_fallback_with_decompress_cap BEFORE invoking pdftotext.
+        let mut doc = PdfDocument::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let raw_stream = format!(
+            "BT /F1 12 Tf 72 720 Td (BOMB{}) Tj ET",
+            " ".repeat(20 * 1024)
+        );
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw_stream.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut kids = Vec::new();
+        for _ in 0..3 {
+            let cid = doc.add_object(Stream::new(
+                dictionary! { "Filter" => "FlateDecode" },
+                compressed.clone(),
+            ));
+            let pid = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => cid,
+                "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            kids.push(pid.into());
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut multipage_bomb = Vec::new();
+        doc.save_to(&mut multipage_bomb).unwrap();
+
+        let err = run_pdftotext_fallback_with_decompress_cap(
+            &multipage_bomb,
+            "pdftotext_bomb.pdf",
+            10,
+            100_000,
+            32 * 1024,
+        )
+        .expect_err("pdftotext pre-audit must reject multi-page Flate bomb before exec");
+        assert!(
+            matches!(err, ConnectorError::PdfLimitExceeded(_)),
+            "expected PdfLimitExceeded, got {err:?}"
+        );
+
+        // 2. Multi-/ObjStm cumulative bomb blocked before pdftotext.
+        let mut objstm_doc = PdfDocument::with_version("1.5");
+        let p_id = objstm_doc.new_object_id();
+        let c_id = objstm_doc.add_object(Stream::new(dictionary! {}, b"BT (ok) Tj ET".to_vec()));
+        let pg_id = objstm_doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => p_id,
+            "Contents" => c_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        objstm_doc.objects.insert(
+            p_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![pg_id.into()], "Count" => 1 },
+            ),
+        );
+        let mut info = dictionary! { "Title" => Object::string_literal("ObjStm Bomb") };
+        for i in 0..3 {
+            let d = objstm_doc
+                .add_object(dictionary! { "Pad" => Object::string_literal("Z".repeat(20 * 1024)) });
+            info.set(format!("E{i}"), d);
+        }
+        let info_id = objstm_doc.add_object(info);
+        let cat_id = objstm_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => p_id });
+        objstm_doc.trailer.set("Root", cat_id);
+        objstm_doc.trailer.set("Info", info_id);
+        let save_opts = SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .max_objects_per_stream(1)
+            .compression_level(1)
+            .build();
+        let mut objstm_bomb = Vec::new();
+        objstm_doc
+            .save_with_options(&mut objstm_bomb, save_opts)
+            .unwrap();
+        let err_objstm = run_pdftotext_fallback_with_decompress_cap(
+            &objstm_bomb,
+            "objstm_bomb.pdf",
+            10,
+            100_000,
+            32 * 1024,
+        )
+        .expect_err("pdftotext pre-audit must reject multi-ObjStm bomb");
+        assert!(matches!(err_objstm, ConnectorError::PdfLimitExceeded(_)));
+
+        // 3. Broken-xref PDF carrying a raw FlateDecode bomb still blocked via raw-stream fallback audit.
+        let mut broken_bomb = Vec::new();
+        broken_bomb.extend_from_slice(b"%PDF-1.5\n1 0 obj\n<< /Filter /FlateDecode /Length ");
+        broken_bomb.extend_from_slice(format!("{}", compressed.len()).as_bytes());
+        broken_bomb.extend_from_slice(b" >>\nstream\n");
+        broken_bomb.extend_from_slice(&compressed);
+        broken_bomb
+            .extend_from_slice(b"\nendstream\nendobj\n2 0 obj\n<< /Filter /FlateDecode /Length ");
+        broken_bomb.extend_from_slice(format!("{}", compressed.len()).as_bytes());
+        broken_bomb.extend_from_slice(b" >>\nstream\n");
+        broken_bomb.extend_from_slice(&compressed);
+        broken_bomb.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let err_broken = run_pdftotext_fallback_with_decompress_cap(
+            &broken_bomb,
+            "broken_xref_bomb.pdf",
+            10,
+            100_000,
+            32 * 1024,
+        )
+        .expect_err("broken-xref raw Flate bomb must still be caught by pre-audit");
+        assert!(matches!(err_broken, ConnectorError::PdfLimitExceeded(_)));
+
+        // 4. Default stdout cap is strictly bounded (32 MiB instead of ~200 MiB).
+        let default_stdout_cap = ((DEFAULT_MAX_PDF_CHARS.saturating_mul(4)).saturating_add(4096)
+            as u64)
+            .min(MAX_PDFTOTEXT_STDOUT_BYTES);
+        assert_eq!(default_stdout_cap, 32 * 1024 * 1024);
+
+        // 5. Positive stdin pipe test & char cap when pdftotext is installed.
+        if pdftotext_available() {
+            let valid_pdf = build_minimal_test_pdf("CAG Stdin Pipe Report FY 2025-26");
+            let pages = run_pdftotext_fallback(&valid_pdf, "stdin_pipe.pdf", 10, 10_000)
+                .expect("pdftotext via stdin pipe must succeed");
+            assert_eq!(pages.len(), 1);
+            assert!(
+                pages[0].raw_text.contains("CAG Stdin Pipe Report"),
+                "got: {:?}",
+                pages[0].raw_text
+            );
+
+            let err_chars = run_pdftotext_fallback(&valid_pdf, "tiny_cap.pdf", 10, 5)
+                .expect_err("max_pdf_chars cap must reject excess extracted text");
+            assert!(matches!(err_chars, ConnectorError::PdfLimitExceeded(_)));
+        }
+
+        // 6. ChildProcessGuard Drop kills & reaps running child promptly with zero zombie leak.
+        #[cfg(unix)]
+        {
+            if let Ok(child) = Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let start = Instant::now();
+                {
+                    let _guard = ChildProcessGuard::new(child);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "ChildProcessGuard drop must kill & reap promptly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn csv_col_cap_and_csv_html_materialized_byte_caps_vb_h54() {
+        // 1. CSV header exceeding MAX_CSV_COLS (2,048) returns SizeLimitExceeded.
+        let wide_hdr = (0..=MAX_CSV_COLS)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_hdr_csv = format!("{wide_hdr}\n1\n");
+        let err_hdr = parse_csv_bytes(wide_hdr_csv.as_bytes(), "wide_hdr.csv", 100)
+            .expect_err("CSV with > MAX_CSV_COLS headers must fail");
+        assert!(matches!(err_hdr, ConnectorError::SizeLimitExceeded(_)));
+
+        // 2. CSV data row exceeding MAX_CSV_COLS returns SizeLimitExceeded.
+        let wide_row = (0..=MAX_CSV_COLS)
+            .map(|_| "1")
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_row_csv = format!("a,b\n{wide_row}\n");
+        let err_row = parse_csv_bytes(wide_row_csv.as_bytes(), "wide_row.csv", 100)
+            .expect_err("CSV data row with > MAX_CSV_COLS columns must fail");
+        assert!(matches!(err_row, ConnectorError::SizeLimitExceeded(_)));
+
+        // 3. CSV flexible(true) memory amplification: 2,000 headers x 34 bytes (~68 KiB/row)
+        //    x 1,100 tiny 2-byte rows (~75 KiB raw) -> > 64 MiB materialized -> SizeLimitExceeded.
+        let amp_hdr = (0..2_000)
+            .map(|i| format!("header_column_padding_name_{i:04}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut amp_csv = String::with_capacity(amp_hdr.len() + 3_000);
+        amp_csv.push_str(&amp_hdr);
+        amp_csv.push('\n');
+        for _ in 0..1_100 {
+            amp_csv.push_str("1\n");
+        }
+        let err_csv_amp = parse_csv_bytes(amp_csv.as_bytes(), "amp.csv", 5_000)
+            .expect_err("CSV materialized bytes > 64 MiB must fail");
+        assert!(matches!(err_csv_amp, ConnectorError::SizeLimitExceeded(_)));
+
+        // 4. HTML colspan=64 x rowspan=64 memory amplification in extract_tables_scraper -> SizeLimitExceeded.
+        let big_cell = "H".repeat(4_096);
+        let mut amp_html = String::from("<table><tr>");
+        for _ in 0..8 {
+            amp_html.push_str(&format!(
+                "<th colspan=\"64\" rowspan=\"64\">{big_cell}</th>"
+            ));
+        }
+        amp_html.push_str("</tr>");
+        for _ in 0..40 {
+            amp_html.push_str("<tr><td>x</td></tr>");
+        }
+        amp_html.push_str("</table>");
+        let err_html_amp = parse_html_bytes(amp_html.as_bytes(), "amp.html", 1_000)
+            .expect_err("HTML colspan*rowspan materialized bytes > 64 MiB must fail");
+        assert!(matches!(err_html_amp, ConnectorError::SizeLimitExceeded(_)));
+
+        // 5. HTML generic table header-clone amplification in parse_html_bytes -> SizeLimitExceeded.
+        let mut hdr_amp_html = String::from("<table><thead><tr>");
+        for i in 0..64 {
+            hdr_amp_html.push_str(&format!("<th>h{i:02}_{big_cell}</th>"));
+        }
+        hdr_amp_html.push_str("</tr></thead><tbody>");
+        let row_64: String = "<td>1</td>".repeat(64);
+        for _ in 0..270 {
+            hdr_amp_html.push_str("<tr>");
+            hdr_amp_html.push_str(&row_64);
+            hdr_amp_html.push_str("</tr>");
+        }
+        hdr_amp_html.push_str("</tbody></table>");
+        let err_hdr_amp = parse_html_bytes(hdr_amp_html.as_bytes(), "hdr_amp.html", 1_000)
+            .expect_err("HTML generic record materialization > 64 MiB must fail");
+        assert!(matches!(err_hdr_amp, ConnectorError::SizeLimitExceeded(_)));
+    }
+
+    #[test]
+    fn indirect_length_index_handles_lowercase_s_before_obj_vb_m77() {
+        // Token ending in lowercase 's' (e.g. `false`) right before `10 0 obj` must advance by 1,
+        // NOT skip 6 bytes across `10 0`.
+        let pdf_false = b"%PDF-1.5\n1 0 obj\nfalse\n10 0 obj\n500\nendobj\n";
+        let idx1 = IndirectLengthIndex::build(pdf_false);
+        assert_eq!(idx1.candidates((10, 0)), vec![500]);
+
+        // Lowercase 's' immediately preceding `<<` must not desynchronize `dict_depth`.
+        let pdf_dict = b"%PDF-1.5\ns<< /Key (val) >>\n11 0 obj\n777\nendobj\n";
+        let idx2 = IndirectLengthIndex::build(pdf_dict);
+        assert_eq!(idx2.candidates((11, 0)), vec![777]);
+    }
+
+    #[test]
+    fn html_legacy_encoding_and_cga_null_re_crore_vb_m81() {
+        // 1. Windows-1252 HTML preserves en-dash (0x96) and e-acute (0xe9) without U+FFFD corruption.
+        let cp1252_html = b"<html><body><p>NH\x9644 Caf\xe9</p></body></html>";
+        let vis_cp1252 = extract_html_visible_text(cp1252_html, 4096);
+        assert!(
+            vis_cp1252.contains("NH\u{2013}44 Caf\u{00e9}"),
+            "Windows-1252 HTML should decode cleanly, got: {vis_cp1252:?}"
+        );
+        assert!(!vis_cp1252.contains('\u{fffd}'));
+
+        // 2. UTF-16LE BOM HTML parses tables and visible text cleanly (including WAF block pages).
+        let mut u16_table = vec![0xFF, 0xFE];
+        for u in
+            "<table><tr><th>Dept</th><th>Amount</th></tr><tr><td>Rail</td><td>900</td></tr></table>"
+                .encode_utf16()
+        {
+            u16_table.extend_from_slice(&u.to_le_bytes());
+        }
+        let (rows, _, _) = parse_html_bytes(&u16_table, "u16.html", 50).expect("parse utf16 html");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("Dept"), Some(&json!("Rail")));
+        assert_eq!(rows[0].get("Amount"), Some(&json!("900")));
+
+        let mut u16_waf = vec![0xFF, 0xFE];
+        for u in
+            "<html><title>Access Denied</title><body>Access Denied</body></html>".encode_utf16()
+        {
+            u16_waf.extend_from_slice(&u.to_le_bytes());
+        }
+        let waf_vis = extract_html_visible_text(&u16_waf, 2048);
+        assert!(waf_vis.to_ascii_lowercase().contains("access denied"));
+
+        // 3. CGA monthly accounts HTML sets `re_crore` to Null (never fabricates be_crore).
+        let cga_html = b"<table><tr><td>Budget Estimates 2024-25</td><td>Actuals upto January, 2025</td><td>%</td><td>COPPY**</td></tr>\
+            <tr><td>1</td><td>Revenue Expenditure</td><td>37,00,000</td><td>28,00,000</td><td>75.68%</td><td>74.10%</td></tr></table>";
+        let (cga_recs, _, _) =
+            parse_html_bytes(cga_html, "https://cga.nic.in/monthly.html", 100).unwrap();
+        assert_eq!(cga_recs.len(), 1);
+        assert_eq!(cga_recs[0].get("be_crore"), Some(&json!(3700000.0)));
+        assert_eq!(
+            cga_recs[0].get("re_crore"),
+            Some(&Value::Null),
+            "CGA monthly accounts must emit null re_crore rather than fabricating be_crore"
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_rejects_duplicate_and_shadowing_zip_members_vb_l51() {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let wb = format!(
+            r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        );
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+        );
+        let sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>Dept</t></is></c><c r="B1" t="inlineStr"><is><t>Amt</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>Health</t></is></c><c r="B2"><v>100</v></c></row>
+            </sheetData></worksheet>"#
+        );
+
+        // 1. Exact duplicate member name (patched in-place).
+        let mut cur_dup = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dup);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.start_file("xl/sharedStrinXX.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut dup_bytes = cur_dup.into_inner();
+        let needle = b"xl/sharedStrinXX.xml";
+        let repl = b"xl/sharedStrings.xml";
+        for i in 0..=dup_bytes.len().saturating_sub(needle.len()) {
+            if &dup_bytes[i..i + needle.len()] == needle {
+                dup_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+        let err_dup = parse_xlsx_bytes(
+            &dup_bytes,
+            "dup.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect_err("XLSX with exact duplicate ZIP member names must be rejected");
+        assert!(matches!(err_dup, ConnectorError::UnsafeArchivePath(_)));
+
+        // 2. Normalized shadowing alias (`./xl/sharedStrings.xml`).
+        let mut cur_alias = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_alias);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.start_file("./xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(b"<?xml version=\"1.0\"?><sst/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let err_alias = parse_xlsx_bytes(
+            &cur_alias.into_inner(),
+            "alias.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect_err("XLSX with ./-shadowing ZIP member names must be rejected");
+        assert!(matches!(err_alias, ConnectorError::UnsafeArchivePath(_)));
+    }
+
+    #[test]
+    fn worldbank_procnotices_percent_encodes_notice_id_vb_l52() {
+        let wb_json = serde_json::to_vec(&json!({
+            "procnotices": [
+                {
+                    "id": "OP001/../admin?x=1#frag",
+                    "bid_reference_no": "IN-WB-01",
+                    "procurement_method_code": "RFB",
+                    "agency_name": "Assam PWD",
+                    "notice_text": "<div>Ref: IN-WB-01</div><h3>Awarded Bidder(s)</h3><p>Name: Alpha Civil (123456)</p>"
+                },
+                {
+                    "id": "OP-002_clean",
+                    "bid_reference_no": "IN-WB-02",
+                    "procurement_method_code": "RFB",
+                    "agency_name": "Assam PWD",
+                    "notice_text": "<div>Ref: IN-WB-02</div><h3>Awarded Bidder(s)</h3><p>Name: Beta Civil (654321)</p>"
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_json_bytes(&wb_json, "https://projects.worldbank.org/api", 100).unwrap();
+        assert_eq!(parsed.records.len(), 2);
+        let crafted_url = parsed.records[0]
+            .get("source_url")
+            .and_then(Value::as_str)
+            .expect("source_url");
+        assert_eq!(
+            crafted_url,
+            "https://projects.worldbank.org/en/projects-operations/procurement-detail/OP001%2F%2E%2E%2Fadmin%3Fx%3D1%23frag"
+        );
+        let clean_url = parsed.records[1]
+            .get("source_url")
+            .and_then(Value::as_str)
+            .expect("source_url");
+        assert_eq!(
+            clean_url,
+            "https://projects.worldbank.org/en/projects-operations/procurement-detail/OP-002_clean"
+        );
     }
 }

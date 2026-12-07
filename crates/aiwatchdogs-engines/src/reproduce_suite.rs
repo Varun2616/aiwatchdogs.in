@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -30,6 +31,152 @@ use crate::{Context, EngineError, Record};
 pub const REPRODUCE_AS_OF_DATE: &str = "2026-11-28";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MAX_READING_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PROJECT_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+fn read_regular_file_bounded_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refused non-regular file '{}'", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' exceeds maximum permitted size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
 
 static SHA256_HEX64_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{64}$").expect("valid SHA256_HEX64_RE"));
@@ -932,7 +1079,7 @@ fn verify_pinned_reading_bundles(
             let min_rows = rc
                 .and_then(|r| r.get("min_rows"))
                 .and_then(Value::as_u64)
-                .map(|v| v as usize)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX).clamp(1, 10_000))
                 .unwrap_or(2);
 
             let joined = base_dir.join(rel_path);
@@ -951,20 +1098,14 @@ fn verify_pinned_reading_bundles(
                 ));
                 continue;
             }
-            if !target.is_file() {
-                errors.push(format!(
-                    "{slug}/{tid}: missing pinned page_texts_path ({rel_path:?})"
-                ));
-                continue;
-            }
-
-            let raw_bytes = match fs::read(&target) {
-                Ok(b) => b,
-                Err(e) => {
-                    errors.push(format!("{slug}/{tid}: unreadable page_texts file ({e})"));
-                    continue;
-                }
-            };
+            let raw_bytes =
+                match read_regular_file_bounded_nofollow(&target, MAX_READING_BUNDLE_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{slug}/{tid}: unreadable page_texts file ({e})"));
+                        continue;
+                    }
+                };
             let actual_sha = compute_sha256(&raw_bytes);
             if expected_sha.is_empty() {
                 errors.push(format!(
@@ -1300,7 +1441,8 @@ pub(crate) fn run_reproduce_suite_with_details(
             }
         }
 
-        let manifest_bytes = fs::read(&pf.path)?;
+        let manifest_bytes =
+            read_regular_file_bounded_nofollow(&pf.path, MAX_PROJECT_MANIFEST_BYTES)?;
         let manifest_sha = compute_sha256(&manifest_bytes);
         let method_fp = engine_fingerprints.get(&proj_method);
         let task_script_hashes_sha256 = if task_script_entries.is_empty() {
@@ -1672,5 +1814,31 @@ mod tests {
             Some(live_res.script_hash.as_str()),
             "reproduce_suite engine_script_hash must match live run_engine when payload.context.as_of_date is set"
         );
+    }
+
+    #[test]
+    fn vb_m105_read_regular_file_bounded_nofollow_enforces_size_and_symlink_guards() {
+        let dir = TempDir::new().expect("tempdir");
+        let small = dir.path().join("ok.json");
+        fs::write(&small, b"{\"ok\":true}").unwrap();
+        let bytes = read_regular_file_bounded_nofollow(&small, 1024).expect("small file ok");
+        assert_eq!(bytes, b"{\"ok\":true}");
+
+        // Reject oversized file
+        assert!(
+            read_regular_file_bounded_nofollow(&small, 4).is_err(),
+            "file exceeding max_bytes must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.json");
+            symlink(&small, &link).unwrap();
+            assert!(
+                read_regular_file_bounded_nofollow(&link, 1024).is_err(),
+                "O_NOFOLLOW must reject symlink"
+            );
+        }
     }
 }

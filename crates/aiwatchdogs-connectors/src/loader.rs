@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -34,12 +34,12 @@ use crate::decompress::{
 use crate::formats::{
     check_xml_safe, decode_text_bytes, decode_utf16_be, decode_utf16_le, decode_utf8_sig_lossy,
     extract_html_visible_text, extract_pdf_metadata_strings, extract_pdf_pages_with_extractor,
-    has_pdf_magic, infer_format_with_override, parse_csv_bytes_with_opts, parse_html_bytes,
-    parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
-    parse_xlsx_bytes_with_opts, parse_xlsx_rels, parse_xlsx_shared_strings,
-    parse_xlsx_workbook_sheets, read_xlsx_sheet, truncate_chars, PdfPage, DEFAULT_MAX_PARSE_ROWS,
-    DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_XLSX_MATERIALIZED_BYTES,
-    MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
+    has_pdf_magic, infer_format_with_override, load_pdf_document_bounded,
+    parse_csv_bytes_with_opts, parse_html_bytes, parse_json_bytes_with_opts,
+    parse_jsonl_bytes_with_opts, parse_pdf_bytes, parse_xlsx_bytes_with_opts, parse_xlsx_rels,
+    parse_xlsx_shared_strings, parse_xlsx_workbook_sheets, read_xlsx_sheet, truncate_chars,
+    PdfPage, DEFAULT_MAX_PARSE_ROWS, DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES,
+    DEFAULT_MAX_XLSX_MATERIALIZED_BYTES, MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
 };
 use crate::http::{
     fetch_url_with_validator, FetchOptions, DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -90,7 +90,7 @@ pub(crate) struct CachedArtifact {
 #[derive(Debug, Clone)]
 struct MemCacheEntry {
     key: (String, String), // (url, expected_sha256_lower)
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     content_type: String,
     fetched_at: String,
     final_url: String,
@@ -506,31 +506,58 @@ pub(crate) fn read_pinned_mem_cache(
         return Ok(None);
     };
     let key = (url.to_string(), exp.to_ascii_lowercase());
-    let mut cache = PINNED_MEM_CACHE.lock();
-    let Some(pos) = cache.entries.iter().position(|e| e.key == key) else {
-        return Ok(None);
+    // Snapshot only the Arc handle + small metadata under the mutex so SHA-256 hashing and
+    // payload copying never run while holding `PINNED_MEM_CACHE`.
+    let (bytes_arc, content_type, fetched_at, final_url) = {
+        let cache = PINNED_MEM_CACHE.lock();
+        let Some(entry) = cache.entries.iter().find(|e| e.key == key) else {
+            return Ok(None);
+        };
+        (
+            Arc::clone(&entry.bytes),
+            entry.content_type.clone(),
+            entry.fetched_at.clone(),
+            entry.final_url.clone(),
+        )
     };
-    let observed = compute_sha256(&cache.entries[pos].bytes);
+
+    let observed = compute_sha256(&bytes_arc);
     if observed != key.1 {
-        let removed = cache.entries.remove(pos);
-        cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes.len());
+        let mut cache = PINNED_MEM_CACHE.lock();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.key == key && Arc::ptr_eq(&e.bytes, &bytes_arc))
+        {
+            let removed = cache.entries.remove(pos);
+            cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes.len());
+        }
         return Ok(None);
     }
     // Never evict a valid shared cache entry just because THIS caller passed a smaller cap!
-    if cache.entries[pos].bytes.len() > max_download_bytes {
+    if bytes_arc.len() > max_download_bytes {
         return Err(ConnectorError::SizeLimitExceeded(format!(
             "Cached artifact {url} size {} bytes exceeds limit of {max_download_bytes} bytes.",
-            cache.entries[pos].bytes.len()
+            bytes_arc.len()
         )));
     }
-    let entry = cache.entries.remove(pos);
+    {
+        let mut cache = PINNED_MEM_CACHE.lock();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.key == key && Arc::ptr_eq(&e.bytes, &bytes_arc))
+        {
+            let entry = cache.entries.remove(pos);
+            cache.entries.push(entry); // LRU move-to-back
+        }
+    }
     let out = CachedArtifact {
-        bytes: entry.bytes.clone(),
-        content_type: entry.content_type.clone(),
-        fetched_at: entry.fetched_at.clone(),
-        final_url: entry.final_url.clone(),
+        bytes: (*bytes_arc).clone(),
+        content_type,
+        fetched_at,
+        final_url,
     };
-    cache.entries.push(entry); // LRU move-to-back
     Ok(Some(out))
 }
 
@@ -557,22 +584,12 @@ pub(crate) fn store_pinned_mem_cache(
     if compute_sha256(raw_bytes) != key.1 {
         return;
     }
-    let mut cache = PINNED_MEM_CACHE.lock();
-    if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
-        let prev = cache.entries.remove(pos);
-        cache.total_bytes = cache.total_bytes.saturating_sub(prev.bytes.len());
-    }
-    while !cache.entries.is_empty()
-        && (cache.entries.len() >= PINNED_MEM_CACHE_MAX_ENTRIES
-            || cache.total_bytes + raw_bytes.len() > PINNED_MEM_CACHE_MAX_BYTES)
-    {
-        let evicted = cache.entries.remove(0);
-        cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes.len());
-    }
-    cache.total_bytes += raw_bytes.len();
-    cache.entries.push(MemCacheEntry {
-        key,
-        bytes: raw_bytes.to_vec(),
+    // Allocate the Arc<Vec<u8>> outside the mutex lock to minimize critical-section duration.
+    let bytes_arc = Arc::new(raw_bytes.to_vec());
+    let byte_len = bytes_arc.len();
+    let entry = MemCacheEntry {
+        key: key.clone(),
+        bytes: bytes_arc,
         content_type: content_type.to_string(),
         fetched_at: fetched_at.to_string(),
         final_url: if final_url.is_empty() {
@@ -580,7 +597,21 @@ pub(crate) fn store_pinned_mem_cache(
         } else {
             final_url.to_string()
         },
-    });
+    };
+    let mut cache = PINNED_MEM_CACHE.lock();
+    if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
+        let prev = cache.entries.remove(pos);
+        cache.total_bytes = cache.total_bytes.saturating_sub(prev.bytes.len());
+    }
+    while !cache.entries.is_empty()
+        && (cache.entries.len() >= PINNED_MEM_CACHE_MAX_ENTRIES
+            || cache.total_bytes + byte_len > PINNED_MEM_CACHE_MAX_BYTES)
+    {
+        let evicted = cache.entries.remove(0);
+        cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes.len());
+    }
+    cache.total_bytes += byte_len;
+    cache.entries.push(entry);
 }
 
 pub(crate) fn read_validated_disk_cache(
@@ -929,10 +960,8 @@ fn pdf_contains_image_or_blank_page_with_cap(
     if pages.is_empty() || pages.iter().any(|p| p.raw_text.trim().is_empty()) {
         return true;
     }
-    let Ok(doc) = lopdf::Document::load_mem_with_options(
-        raw_bytes,
-        lopdf::LoadOptions::with_max_decompressed_size(max_decompress_bytes),
-    ) else {
+    let Ok((doc, _)) = load_pdf_document_bounded(raw_bytes, "<image-scan>", max_decompress_bytes)
+    else {
         return true;
     };
     for obj in doc.objects.values() {
@@ -1204,8 +1233,8 @@ fn inspect_raw_payload_for_pii(
             (false, true)
         }
         "json" | "jsonl" | "csv" | "txt" => {
-            if initial_fmt == "json" && parsed_json.is_some() && payload_bytes.len() > scan_limit {
-                return (false, true);
+            if payload_bytes.len() > scan_limit {
+                return (false, false);
             }
             scan_text_bytes_for_pii(payload_bytes, false)
         }
@@ -1759,6 +1788,11 @@ fn parse_zip_bytes(
 ) -> Result<DispatchResult, ConnectorError> {
     let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
         .map_err(|e| ConnectorError::Parse(format!("Invalid ZIP archive: {e}")))?;
+    if archive.has_duplicate_names() {
+        return Err(ConnectorError::UnsafeArchivePath(
+            "ZIP archive contains duplicate member names.".to_string(),
+        ));
+    }
     if archive.len() > max_zip_members {
         return Err(ConnectorError::SizeLimitExceeded(format!(
             "ZIP archive has {} members, exceeding cap of {max_zip_members}.",
@@ -1766,11 +1800,26 @@ fn parse_zip_bytes(
         )));
     }
     let mut members: Vec<String> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(archive.len());
+    let mut seen_norm_names: HashSet<String> = HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
-        if let Some(Ok(name)) = archive.name_for_index(i) {
-            if !name.ends_with('/') && !is_ignorable_archive_entry(name.as_ref()) {
-                members.push(name.into_owned());
-            }
+        let Some(Ok(name)) = archive.name_for_index(i) else {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "ZIP archive contains unreadable member name.".to_string(),
+            ));
+        };
+        let owned = name.into_owned();
+        let norm = owned
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !seen_names.insert(owned.clone()) || !seen_norm_names.insert(norm) {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "ZIP archive contains duplicate or shadowing member names.".to_string(),
+            ));
+        }
+        if !owned.ends_with('/') && !is_ignorable_archive_entry(&owned) {
+            members.push(owned);
         }
     }
 
@@ -3522,33 +3571,30 @@ async fn load_dataset_with_validator_inner(
 
         let mut cached_hit: Option<CachedArtifact> = None;
         if cache_enabled {
-            if let Some(hit) = read_pinned_mem_cache(
-                source_ref,
-                resolved_expected_sha.as_deref(),
-                max_download_bytes,
-            )? {
-                cached_hit = Some(hit);
-            } else {
-                let source_owned = source_ref.to_string();
-                let exp_sha_owned = resolved_expected_sha.clone();
-                let cdir_owned = cdir.clone();
-                if let Some(hit) = tokio::task::spawn_blocking(move || {
+            let source_owned = source_ref.to_string();
+            let exp_sha_owned = resolved_expected_sha.clone();
+            let cdir_owned = cdir.clone();
+            cached_hit = tokio::task::spawn_blocking(
+                move || -> Result<Option<CachedArtifact>, ConnectorError> {
+                    if let Some(hit) = read_pinned_mem_cache(
+                        &source_owned,
+                        exp_sha_owned.as_deref(),
+                        max_download_bytes,
+                    )? {
+                        return Ok(Some(hit));
+                    }
                     read_validated_disk_cache(
                         &source_owned,
                         exp_sha_owned.as_deref(),
                         max_download_bytes,
                         &cdir_owned,
                     )
-                })
-                .await
-                .map_err(|e| {
-                    ConnectorError::Parse(format!(
-                        "Disk cache read task panicked or cancelled: {e}"
-                    ))
-                })?? {
-                    cached_hit = Some(hit);
-                }
-            }
+                },
+            )
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Cache read task panicked or cancelled: {e}"))
+            })??;
         }
 
         if let Some(hit) = cached_hit {
@@ -3732,7 +3778,6 @@ async fn load_dataset_with_validator_inner(
     // Mandatory pre-cache PII gate (also purges pre-existing disk + memory caches on cache hit!)
     if let Some((raw_has_pii, scan_complete)) = cache_pii_gate {
         if raw_has_pii || !scan_complete {
-            evict_pinned_mem_cache(source_ref, None);
             let source_owned = source_ref.to_string();
             let content_type_owned = content_type.clone();
             let sha_owned = processed.sha256.clone();
@@ -3740,6 +3785,7 @@ async fn load_dataset_with_validator_inner(
             let final_url_owned = final_url.clone();
             let cdir_owned = cdir.clone();
             tokio::task::spawn_blocking(move || {
+                evict_pinned_mem_cache(&source_owned, None);
                 persist_raw_cache_if_clean(
                     &source_owned,
                     &[],
@@ -3753,7 +3799,7 @@ async fn load_dataset_with_validator_inner(
             })
             .await
             .map_err(|e| {
-                ConnectorError::Parse(format!("Disk cache purge task panicked or cancelled: {e}"))
+                ConnectorError::Parse(format!("Cache purge task panicked or cancelled: {e}"))
             })?;
         } else if !from_cache {
             let source_owned = source_ref.to_string();
@@ -5886,5 +5932,218 @@ mod tests {
             );
             assert!(!cdir_symlock.join(format!("{url_hash}.bin")).exists());
         }
+    }
+
+    #[test]
+    fn pdf_image_scanner_enforces_cumulative_objstm_cap_vb_h55() {
+        use lopdf::{dictionary, Document as PdfDocument, Object, SaveOptions, Stream};
+
+        let mut doc = PdfDocument::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT (Clean) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        // 3 separate /ObjStm streams, each ~40 KiB (< 64 KiB individually, ~120 KiB cumulatively).
+        let mut info = dictionary! { "Title" => Object::string_literal("Multi ObjStm") };
+        for i in 0..3 {
+            let d_id = doc.add_object(dictionary! {
+                "Pad" => Object::string_literal("M".repeat(40 * 1024)),
+            });
+            info.set(format!("Extra{i}"), d_id);
+        }
+        let info_id = doc.add_object(info);
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+
+        let save_opts = SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .max_objects_per_stream(1)
+            .compression_level(1)
+            .build();
+        let mut pdf_bytes = Vec::new();
+        doc.save_with_options(&mut pdf_bytes, save_opts).unwrap();
+
+        let pre_pages = vec![PdfPage {
+            page: 1,
+            raw_text: "Clean".to_string(),
+        }];
+        assert!(
+            !pdf_contains_image_or_blank_page_with_cap(&pdf_bytes, &pre_pages, 512 * 1024),
+            "control: cumulative cap above 120 KiB loads cleanly and detects no images"
+        );
+        assert!(
+            pdf_contains_image_or_blank_page_with_cap(&pdf_bytes, &pre_pages, 64 * 1024),
+            "cumulative multi-/ObjStm bomb (3 x 40 KiB > 64 KiB cap) must fail closed (true)"
+        );
+    }
+
+    #[test]
+    fn oversized_json_with_shadowed_duplicate_key_pii_fails_closed_vb_m78() {
+        // Duplicate key `"a"`: serde_json overwrites earlier PII value with `"clean"`,
+        // so `parsed_json` looks clean even though raw bytes carry email PII.
+        let raw_json = br#"{"a":"shadowed.pii@example.com","a":"clean","note":"padding payload exceeding scan limit"}"#;
+        let parsed: Value = serde_json::from_slice(raw_json).expect("valid json");
+        assert_eq!(parsed.get("a"), Some(&json!("clean")));
+
+        // When payload_bytes.len() > scan_limit, JSON MUST fail closed `(false, false)` (refuse caching).
+        let (has_pii_over, scan_ok_over) = inspect_raw_payload_for_pii(
+            raw_json,
+            raw_json.len(),
+            "json",
+            Some(&parsed),
+            None,
+            32, // scan_limit = 32 < raw_json.len()
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert_eq!(
+            (has_pii_over, scan_ok_over),
+            (false, false),
+            "JSON exceeding scan_limit must fail closed so shadowed duplicate-key PII cannot be cached"
+        );
+
+        // Within scan_limit, raw-byte scan detects the shadowed duplicate-key PII.
+        let (has_pii_under, scan_ok_under) = inspect_raw_payload_for_pii(
+            raw_json,
+            raw_json.len(),
+            "json",
+            Some(&parsed),
+            None,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert_eq!((has_pii_under, scan_ok_under), (true, true));
+    }
+
+    #[tokio::test]
+    async fn pinned_mem_cache_arc_storage_and_async_offload_vb_m79() {
+        let body = b"department,amount\nfinance,5000\n";
+        let sha = compute_sha256(body);
+        let url = "https://portal.gov.in/vb-m79-arc-cache.csv";
+        let now = utc_now_iso();
+
+        evict_pinned_mem_cache(url, None);
+        store_pinned_mem_cache(url, Some(&sha), body, "text/csv", &now, false, url);
+
+        // Verify MemCacheEntry stores Arc<Vec<u8>> and reading returns exact bytes cleanly.
+        {
+            let cache = PINNED_MEM_CACHE.lock();
+            let entry = cache
+                .entries
+                .iter()
+                .find(|e| e.key == (url.to_string(), sha.clone()))
+                .expect("stored mem cache entry");
+            assert_eq!(entry.bytes.as_slice(), body);
+            assert_eq!(Arc::strong_count(&entry.bytes), 1);
+        }
+
+        let hit = read_pinned_mem_cache(url, Some(&sha), 10_000)
+            .expect("mem cache read ok")
+            .expect("mem cache hit");
+        assert_eq!(hit.bytes, body);
+
+        // End-to-end async load_dataset hits spawn_blocking mem cache without network I/O.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ds = load_dataset(
+            url,
+            &LoadDatasetOptions {
+                expected_sha256: Some(sha.clone()),
+                use_cache: true,
+                cache_dir: Some(tmp.path().to_path_buf()),
+                require_https: true,
+                allow_private_urls: false,
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("async load_dataset from pinned mem cache must succeed");
+        assert_eq!(ds.records.len(), 1);
+        assert_eq!(ds.records[0].get("department"), Some(&json!("finance")));
+        evict_pinned_mem_cache(url, None);
+    }
+
+    #[test]
+    fn parse_zip_rejects_duplicate_and_shadowing_members_vb_l51() {
+        use zip::write::SimpleFileOptions;
+
+        // 1. Exact duplicate ZIP member name (use_cache = false).
+        let mut cur_dup = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dup);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n1,2\n").unwrap();
+            zw.start_file("datX.csv", opts).unwrap();
+            zw.write_all(b"a,b\n9,9\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut dup_bytes = cur_dup.into_inner();
+        let needle = b"datX.csv";
+        let repl = b"data.csv";
+        for i in 0..=dup_bytes.len().saturating_sub(needle.len()) {
+            if &dup_bytes[i..i + needle.len()] == needle {
+                dup_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+        let err_dup = load_dataset_from_bytes(
+            &dup_bytes,
+            "dup.zip",
+            "application/zip",
+            &LoadDatasetOptions {
+                use_cache: false,
+                file_format: Some("zip".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ZIP with duplicate member names must be rejected unconditionally");
+        assert!(matches!(err_dup, ConnectorError::UnsafeArchivePath(_)));
+
+        // 2. Normalized shadowing alias (`./data.csv`).
+        let mut cur_alias = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_alias);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n1,2\n").unwrap();
+            zw.start_file("./data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n9,9\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let err_alias = load_dataset_from_bytes(
+            &cur_alias.into_inner(),
+            "alias.zip",
+            "application/zip",
+            &LoadDatasetOptions {
+                use_cache: false,
+                file_format: Some("zip".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ZIP with ./-shadowing member names must be rejected unconditionally");
+        assert!(matches!(err_alias, ConnectorError::UnsafeArchivePath(_)));
     }
 }

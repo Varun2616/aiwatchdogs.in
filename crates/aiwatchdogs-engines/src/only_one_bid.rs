@@ -14,13 +14,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{
-    sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
-};
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const ONLY_ONE_BID_PROJECT_SLUG: &str = "only-one-bid";
@@ -382,7 +384,11 @@ struct ExtractedRow {
     lot_id: String,
     award_value_shard: Option<String>,
     doc_roles: HashSet<String>,
-    lot_signatures: HashSet<(String, String, Option<i64>, String, String)>,
+    lot_signatures: BTreeSet<(String, String, Option<i64>, String, String)>,
+}
+
+fn doc_role_is_secondary(role: &str) -> bool {
+    role.trim().eq_ignore_ascii_case("secondary")
 }
 
 fn round_dp(val: f64, dp: i32) -> f64 {
@@ -796,19 +802,11 @@ fn is_non_inr_currency(curr: &str) -> bool {
 }
 
 fn safe_citation_url(val: Option<&Value>) -> String {
-    let raw = val_to_str(val).trim().to_string();
-    if raw.is_empty() {
-        return String::new();
-    }
-    validate_safe_http_url_opts(&raw, true, false, 2048).unwrap_or_default()
+    validate_safe_citation_url(&val_to_str(val)).unwrap_or_default()
 }
 
 fn safe_citation_str(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    validate_safe_http_url_opts(trimmed, true, false, 2048).unwrap_or_default()
+    validate_safe_citation_url(raw).unwrap_or_default()
 }
 
 fn inspect_raw_bids_qualification(rec: &Record, bids_received: Option<i64>) -> (Option<i64>, bool) {
@@ -913,11 +911,19 @@ fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<
         "share_inr",
         "share_amount_inr",
         "supplier_value_inr",
-        "value/amount",
     ] {
         if let Some(v) = parse_nonneg_float_opt(s_obj.get(k)) {
             amt = Some(v);
             break;
+        }
+    }
+    if amt.is_none() {
+        let flat_curr = normalize_currency(first_non_blank_value(
+            s_obj,
+            &["value/currency", "currency"],
+        ));
+        if !is_non_inr_currency(&flat_curr) {
+            amt = parse_nonneg_float_opt(s_obj.get("value/amount"));
         }
     }
     if amt.is_none() {
@@ -1186,6 +1192,8 @@ fn extract_award_entries_and_suppliers(
         || explicit_all_inactive
         || has_award_false_unfilled;
 
+    let mut top_level_suppliers: Vec<String> = Vec::new();
+    let mut seen_top_level: HashSet<String> = HashSet::new();
     if !awards_filtered {
         for sup_list_key in ["all_suppliers", "suppliers"] {
             if let Some(Value::Array(raw_slist)) = rec.get(sup_list_key) {
@@ -1194,13 +1202,19 @@ fn extract_award_entries_and_suppliers(
                         Value::Object(sobj) => val_to_str(sobj.get("name")),
                         other => val_to_str(Some(other)),
                     };
-                    add_supplier(&s_name);
+                    let norm = add_supplier(&s_name);
+                    if !norm.is_empty() && seen_top_level.insert(norm) {
+                        top_level_suppliers.push(clean_str(&s_name, 200));
+                    }
                 }
             }
         }
 
         if !fallback_winner.is_empty() {
-            add_supplier(fallback_winner);
+            let norm = add_supplier(fallback_winner);
+            if !norm.is_empty() && seen_top_level.insert(norm) {
+                top_level_suppliers.push(clean_str(fallback_winner, 200));
+            }
         }
     }
 
@@ -1238,15 +1252,42 @@ fn extract_award_entries_and_suppliers(
     }
 
     if let Some(ra) = resolved_award_inr {
-        if ra > 0.0 && !supplier_names.is_empty() && supplier_values_inr.is_empty() {
-            if supplier_names.len() > 1 {
-                consortium_split_assumed_equal = true;
-            }
-            let per_sup = ra / (supplier_names.len() as f64);
-            for s_name in &supplier_names {
-                let snorm = normalize_entity_name(s_name);
-                if !snorm.is_empty() {
-                    *supplier_values_inr.entry(snorm).or_insert(0.0) += per_sup;
+        if ra > 0.0 && supplier_values_inr.is_empty() {
+            let backfill_suppliers: Vec<String> = if !has_inr_award_val {
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for a in &awards_out {
+                    if !is_non_inr_currency(&a.currency)
+                        && (saw_raw_awards == 0 || a.value_inr.is_none())
+                    {
+                        for s in &a.suppliers {
+                            let sn = normalize_entity_name(s);
+                            if !sn.is_empty() && seen.insert(sn) {
+                                out.push(s.clone());
+                            }
+                        }
+                    }
+                }
+                if out.is_empty() && saw_raw_awards == 0 {
+                    supplier_names.clone()
+                } else {
+                    out
+                }
+            } else if awards_out.len() == 1 && awards_out[0].suppliers.is_empty() {
+                top_level_suppliers
+            } else {
+                Vec::new()
+            };
+            if !backfill_suppliers.is_empty() {
+                if backfill_suppliers.len() > 1 {
+                    consortium_split_assumed_equal = true;
+                }
+                let per_sup = ra / (backfill_suppliers.len() as f64);
+                for s_name in &backfill_suppliers {
+                    let snorm = normalize_entity_name(s_name);
+                    if !snorm.is_empty() {
+                        *supplier_values_inr.entry(snorm).or_insert(0.0) += per_sup;
+                    }
                 }
             }
         }
@@ -1272,8 +1313,10 @@ fn extract_row(
     default_fy: &str,
     suppress_bid_counts: bool,
 ) -> ExtractedRow {
-    let doc_role = {
-        let s = val_to_str(rec.get("document"));
+    let doc_role = if record_is_secondary(rec) {
+        "secondary".to_string()
+    } else {
+        let s = val_to_str(rec.get("document")).trim().to_ascii_lowercase();
         if s.is_empty() {
             "primary".to_string()
         } else {
@@ -1498,7 +1541,7 @@ fn extract_row(
     );
     let mut doc_roles = HashSet::new();
     doc_roles.insert(doc_role.clone());
-    let mut lot_signatures = HashSet::new();
+    let mut lot_signatures = BTreeSet::new();
     lot_signatures.insert(lot_sig);
 
     let norm_buyer = normalize_entity_name(&buyer_name);
@@ -1706,14 +1749,17 @@ fn merge_procurement_method(primary_method: &str, secondary_method: &str) -> Str
 }
 
 fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedRow {
-    let same_doc_role = base.doc_role == other.doc_role;
+    let same_doc_role = base
+        .doc_role
+        .trim()
+        .eq_ignore_ascii_case(other.doc_role.trim());
     let same_award_shard = match (&base.award_value_shard, &other.award_value_shard) {
-        (Some(bs), Some(os)) => bs == os,
-        (Some(bs), None) => bs == &other.doc_role,
-        (None, Some(os)) => base.doc_role == *os,
+        (Some(bs), Some(os)) => bs.trim().eq_ignore_ascii_case(os.trim()),
+        (Some(bs), None) => bs.trim().eq_ignore_ascii_case(other.doc_role.trim()),
+        (None, Some(os)) => base.doc_role.trim().eq_ignore_ascii_case(os.trim()),
         (None, None) => same_doc_role,
     };
-    let (primary, secondary) = if same_doc_role || base.doc_role != "secondary" {
+    let (primary, secondary) = if same_doc_role || !doc_role_is_secondary(&base.doc_role) {
         (base, other)
     } else {
         (other, base)
@@ -1742,15 +1788,26 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
     let mut merged_split_assumed =
         primary.consortium_split_assumed_equal || secondary.consortium_split_assumed_equal;
 
+    let primary_has_secondary_shard_val = primary
+        .award_value_shard
+        .as_deref()
+        .is_some_and(doc_role_is_secondary);
+    let secondary_has_primary_shard_val = secondary.award_value_inr.is_some()
+        && !doc_role_is_secondary(
+            secondary
+                .award_value_shard
+                .as_deref()
+                .unwrap_or(secondary.doc_role.as_str()),
+        );
+    let secondary_supersedes_primary_val = (primary.award_value_inr.is_none()
+        && secondary.award_value_inr.is_some())
+        || (primary_has_secondary_shard_val && secondary_has_primary_shard_val);
+
     let award_val: Option<f64> = if same_award_shard {
-        let sec_sig = secondary.lot_signatures.iter().next().cloned();
-        let is_exact_dup = sec_sig
-            .as_ref()
-            .is_some_and(|sig| merged_lot_sigs.contains(sig));
+        let is_exact_dup = !secondary.lot_signatures.is_empty()
+            && secondary.lot_signatures.is_subset(&merged_lot_sigs);
         if !is_exact_dup {
-            if let Some(sig) = sec_sig {
-                merged_lot_sigs.insert(sig);
-            }
+            merged_lot_sigs.extend(secondary.lot_signatures.iter().cloned());
             merged_awards.extend(secondary.awards.clone());
             for (sn, val) in &secondary.supplier_values_inr {
                 *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
@@ -1765,12 +1822,26 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
             primary.award_value_inr.or(secondary.award_value_inr)
         }
     } else {
-        let av = if primary.award_value_inr.is_none() && secondary.award_value_inr.is_some() {
+        let av = if secondary_supersedes_primary_val {
             if !secondary.awards.is_empty() {
                 merged_awards = secondary.awards.clone();
             }
-            for (sn, val) in &secondary.supplier_values_inr {
-                *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
+            merged_supplier_vals = secondary.supplier_values_inr.clone();
+            if merged_supplier_vals.is_empty() {
+                if let Some(sa) = secondary.award_value_inr {
+                    if sa > 0.0
+                        && secondary.normalized_winner.is_empty()
+                        && !primary.normalized_winner.is_empty()
+                    {
+                        if primary.normalized_suppliers.len() > 1 {
+                            merged_split_assumed = true;
+                        }
+                        let denom = primary.normalized_suppliers.len().max(1) as f64;
+                        for sn in &primary.normalized_suppliers {
+                            *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += sa / denom;
+                        }
+                    }
+                }
             }
             secondary.award_value_inr
         } else {
@@ -1802,7 +1873,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
             .award_value_shard
             .clone()
             .or_else(|| secondary.award_value_shard.clone())
-    } else if primary.award_value_inr.is_none() && secondary.award_value_inr.is_some() {
+    } else if secondary_supersedes_primary_val {
         secondary
             .award_value_shard
             .clone()
@@ -2011,10 +2082,14 @@ fn locate_target_row<'a>(
         false
     };
 
-    let primary_rows: Vec<&ExtractedRow> =
-        rows.iter().filter(|r| r.doc_role != "secondary").collect();
-    let secondary_rows: Vec<&ExtractedRow> =
-        rows.iter().filter(|r| r.doc_role == "secondary").collect();
+    let primary_rows: Vec<&ExtractedRow> = rows
+        .iter()
+        .filter(|r| !doc_role_is_secondary(&r.doc_role))
+        .collect();
+    let secondary_rows: Vec<&ExtractedRow> = rows
+        .iter()
+        .filter(|r| doc_role_is_secondary(&r.doc_role))
+        .collect();
 
     for pool in [primary_rows, secondary_rows] {
         if !match_field.is_empty() && !match_value.is_empty() {
@@ -2121,77 +2196,19 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
 
     let case_key = val_to_str(spec.get("case_key")).trim().to_string();
+    let safe_case_key_early = neutralize_external_text(&case_key);
 
-    let expected_sha_early = val_to_str(ctx.get("expected_sha256")).trim().to_lowercase();
-    let observed_sha_early = val_to_str(ctx.get("observed_sha256")).trim().to_lowercase();
-    let sec_expected_sha_early = val_to_str(ctx.get("secondary_expected_sha256"))
-        .trim()
-        .to_lowercase();
-    let primary_rec_sha_mismatch = !expected_sha_early.is_empty()
-        && records.iter().any(|r| {
-            let is_sec = val_to_str(r.get("document"))
-                .trim()
-                .eq_ignore_ascii_case("secondary");
-            !is_sec
-                && ["observed_sha256", "sha256"].iter().any(|k| {
-                    let r_sha = val_to_str(r.get(*k)).trim().to_lowercase();
-                    !r_sha.is_empty() && !r_sha.eq_ignore_ascii_case(&expected_sha_early)
-                })
-        });
-    let primary_sha_mismatch = primary_rec_sha_mismatch
-        || (!expected_sha_early.is_empty()
-            && !observed_sha_early.is_empty()
-            && !expected_sha_early.eq_ignore_ascii_case(&observed_sha_early));
-    let sec_ctx_sha_mismatch = !sec_expected_sha_early.is_empty()
-        && [
-            "secondary_observed_sha256",
-            "observed_secondary_sha256",
-            "secondary_sha256",
-        ]
-        .iter()
-        .any(|k| {
-            let s = val_to_str(ctx.get(*k)).trim().to_lowercase();
-            !s.is_empty() && !s.eq_ignore_ascii_case(&sec_expected_sha_early)
-        });
-    let sec_rec_sha_mismatch = !sec_expected_sha_early.is_empty()
-        && records.iter().any(|r| {
-            let is_sec = val_to_str(r.get("document"))
-                .trim()
-                .eq_ignore_ascii_case("secondary");
-            let keys: &[&str] = if is_sec {
-                &["secondary_sha256", "observed_sha256", "sha256"]
-            } else {
-                &["secondary_sha256"]
-            };
-            keys.iter().any(|k| {
-                let r_sha = val_to_str(r.get(*k)).trim().to_lowercase();
-                !r_sha.is_empty() && !r_sha.eq_ignore_ascii_case(&sec_expected_sha_early)
-            })
-        });
-    let secondary_sha_mismatch = sec_ctx_sha_mismatch || sec_rec_sha_mismatch;
-
-    if ctx.get("digest_verified") == Some(&Value::Bool(false))
-        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
-        || primary_sha_mismatch
-        || secondary_sha_mismatch
-    {
-        let reason = if primary_sha_mismatch {
-            "primary_sha256_mismatch"
-        } else if secondary_sha_mismatch {
-            "secondary_sha256_mismatch"
-        } else {
-            "digest_verification_failed"
-        };
+    if let Some(reason) = digest_gate_failure_reason(records, ctx) {
         let mut meta = Map::new();
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("unevaluable_count".into(), json!(1));
         meta.insert("reason".into(), json!(reason));
         meta.insert("amount_type".into(), json!("unrecorded"));
-        meta.insert("case_key".into(), json!(case_key));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 unevaluable ({case_key}): artifact SHA-256 verification failed ({reason})."
+                "P7 unevaluable ({safe_case_key_early}): artifact SHA-256 verification failed ({reason})."
             )),
         );
         return Ok(EngineOutput {
@@ -2213,6 +2230,32 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             s
         }
     };
+    if !matches!(
+        audit_mode.as_str(),
+        "single_bidder" | "repeat_winner" | "both"
+    ) {
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), json!("unevaluable"));
+        meta.insert("unevaluable_count".into(), json!(1));
+        meta.insert("reason".into(), json!("invalid_audit_mode"));
+        meta.insert("amount_type".into(), json!("unrecorded"));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
+        meta.insert(
+            "summary".into(),
+            json!(format!(
+                "P7 unevaluable ({safe_case_key_early}): unrecognized audit_mode (expected single_bidder, repeat_winner, or both)."
+            )),
+        );
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: 1,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: "unrecorded".to_string(),
+            engine_meta: meta,
+        });
+    }
     let source_format = val_to_str(spec.get("source_format")).trim().to_lowercase();
     let secondary_source_format = val_to_str(spec.get("secondary_source_format"))
         .trim()
@@ -2307,15 +2350,8 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut extracted: Vec<ExtractedRow> = Vec::new();
     for (idx_0, rec) in records.iter().enumerate() {
         let idx = (idx_0 + 1) as i64;
-        let doc_role = {
-            let s = val_to_str(rec.get("document"));
-            if s.is_empty() {
-                "primary".to_string()
-            } else {
-                s
-            }
-        };
-        let doc_fmt = if doc_role == "secondary" {
+        let is_sec_doc = record_is_secondary(rec);
+        let doc_fmt = if is_sec_doc {
             secondary_source_format.as_str()
         } else {
             source_format.as_str()
@@ -2334,9 +2370,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     continue;
                 }
             }
-        } else if !status_equals.is_empty()
-            && (doc_role != "secondary" || secondary_source_format.is_empty())
-        {
+        } else if !status_equals.is_empty() && (!is_sec_doc || secondary_source_format.is_empty()) {
             let row_status = clean_text(get_field(rec, "status", &field_map), 80);
             if !row_status.eq_ignore_ascii_case(&status_equals) {
                 continue;
@@ -2666,7 +2700,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         } else {
                             0.0
                         }
-                    } else if r.supplier_values_inr.is_empty() {
+                    } else if r.supplier_values_inr.is_empty()
+                        && (r.awards.len() <= 1 || !r.awards.iter().any(|a| a.value_inr.is_some()))
+                    {
                         let denom = r.normalized_suppliers.len().max(1) as f64;
                         row_v / denom
                     } else {
@@ -2836,6 +2872,36 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         target.tender_id.as_str()
     };
+
+    // 0. Zero effective/qualified bids MUST ALWAYS fail closed as unevaluable regardless of audit_mode.
+    if target.effective_bids == Some(0) {
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), json!("unevaluable"));
+        meta.insert("reason".into(), json!("zero_qualified_bids"));
+        meta.insert("exemption_status".into(), json!(exemption_status));
+        meta.insert("bid_count".into(), json!(target.bids_received));
+        meta.insert("effective_bids".into(), json!(target.effective_bids));
+        meta.insert("winner_name".into(), json!(safe_winner));
+        meta.insert("winner_total_wins".into(), json!(winner_total_wins));
+        meta.insert("unevaluable_count".into(), json!(1));
+        meta.insert("amount_type".into(), json!(target.amount_type));
+        meta.insert(
+            "summary".into(),
+            json!(format!(
+                "P7 unevaluable ({safe_case_key_early}): {target_ref} has effective_bids=Some(0) (bids_received={:?}, qualified_bids={:?}); cannot evaluate or clear.",
+                target.bids_received, target.qualified_bids
+            )),
+        );
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: 1,
+            monetary_audited_inr: audited_inr,
+            omitted_leads: 0,
+            amount_type: target.amount_type.clone(),
+            engine_meta: meta,
+        });
+    }
 
     // 1. Documented statutory/PAC/OEM exemption cleared (respecting both single_bidder and repeat_winner modes!)
     if exemption_status != "none_recorded"
@@ -3416,7 +3482,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let uses_secondary = !sec_url.is_empty()
             && winner_rows
                 .iter()
-                .any(|r| r.doc_role == "secondary" || !r.secondary_sha256.is_empty());
+                .any(|r| doc_role_is_secondary(&r.doc_role) || !r.secondary_sha256.is_empty());
         let (cohort_url, cohort_sha) = if uses_secondary {
             let csha = if !sec_sha.is_empty() {
                 Some(sec_sha.clone())
@@ -4935,5 +5001,144 @@ mod tests {
         let res = crate::registry::run_engine("P7", &records, &ctx)
             .expect("P7 via registry::run_engine must pass neutrality lint");
         assert_eq!(res.leads.len(), 1);
+    }
+
+    #[test]
+    fn stack02_p7_audit_mode_zero_bids_secondary_casing_shard_supersede_and_award_backfill() {
+        // 1. VB-H66: unrecognized audit_mode fails closed as unevaluable (never cleared_competitive).
+        let base_recs = vec![rec(json!({
+            "tender_id": "T-MODE",
+            "buyer_name": "PWD",
+            "vendor_name": "Alpha Infra",
+            "bid_count": 1,
+            "award_value_inr": 5_000_000.0
+        }))];
+        let ctx_bad_mode = base_ctx(json!({
+            "case_key": "bad-mode",
+            "audit_mode": "single-bidder",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-MODE"}
+        }));
+        let out_bad_mode = run_p7(&base_recs, &ctx_bad_mode).expect("bad audit_mode");
+        assert!(out_bad_mode.leads.is_empty());
+        assert_eq!(out_bad_mode.cleared_count, 0);
+        assert_eq!(out_bad_mode.unevaluable_count, 1);
+        assert_eq!(
+            out_bad_mode.engine_meta.get("reason"),
+            Some(&json!("invalid_audit_mode"))
+        );
+
+        // 2. VB-H66: effective_bids == Some(0) returns unevaluable even in repeat_winner mode.
+        let zero_rw_recs = vec![rec(json!({
+            "tender_id": "T-ZERO-RW",
+            "buyer_name": "PWD",
+            "vendor_name": "Alpha Infra",
+            "bid_count": 1,
+            "qualified_bid_count": 0,
+            "award_value_inr": 5_000_000.0
+        }))];
+        let ctx_zero_rw = base_ctx(json!({
+            "case_key": "zero-rw",
+            "audit_mode": "repeat_winner",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-ZERO-RW"}
+        }));
+        let out_zero_rw = run_p7(&zero_rw_recs, &ctx_zero_rw).expect("zero bids repeat_winner");
+        assert!(out_zero_rw.leads.is_empty());
+        assert_eq!(out_zero_rw.cleared_count, 0);
+        assert_eq!(out_zero_rw.unevaluable_count, 1);
+        assert_eq!(
+            out_zero_rw.engine_meta.get("reason"),
+            Some(&json!("zero_qualified_bids"))
+        );
+
+        // 3. VB-M101 & VB-M110: " Secondary " casing recognized; primary award_value_inr (5M)
+        //    supersedes secondary shard value (2M) when merged in order (primary None -> secondary 2M -> primary 5M).
+        let shard_recs = vec![
+            rec(json!({
+                "document": "Primary",
+                "tender_id": "T-SHARD",
+                "buyer_name": "PWD",
+                "bid_count": 1
+            })),
+            rec(json!({
+                "document": " Secondary ",
+                "tender_id": "T-SHARD",
+                "vendor_name": "Alpha Infra",
+                "award_value_inr": 2_000_000.0
+            })),
+            rec(json!({
+                "document": "primary",
+                "tender_id": "T-SHARD",
+                "lot_id": "LOT-1",
+                "vendor_name": "Alpha Infra",
+                "award_value_inr": 5_000_000.0
+            })),
+        ];
+        let ctx_shard = base_ctx(json!({
+            "case_key": "shard-supersede",
+            "audit_mode": "single_bidder",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-SHARD"}
+        }));
+        let out_shard = run_p7(&shard_recs, &ctx_shard).expect("shard supersede");
+        assert_eq!(out_shard.leads.len(), 1);
+        assert_eq!(
+            out_shard.leads[0].monetary_exposure_inr, 5_000_000.0,
+            "authoritative primary 5M must supersede secondary shard 2M"
+        );
+
+        // 4. VB-M110: empty-supplier INR Award 1 does NOT leak value to non-INR Award 2 supplier;
+        //    flat value/amount with non-INR currency is rejected.
+        let leak_recs = vec![
+            rec(json!({
+                "tender_id": "T-LEAK",
+                "buyer_name": "Rail Corp",
+                "bid_count": 1,
+                "awards": [
+                    {
+                        "id": "AW-INR-EMPTY",
+                        "status": "active",
+                        "value": {"amount": 10_000_000.0, "currency": "INR"},
+                        "suppliers": []
+                    },
+                    {
+                        "id": "AW-USD",
+                        "status": "active",
+                        "value": {"amount": 50_000.0, "currency": "USD"},
+                        "suppliers": [{"name": "Foreign Corp", "value/amount": 50_000.0, "value/currency": "USD"}]
+                    }
+                ]
+            })),
+            rec(json!({
+                "tender_id": "T-LEAK-2",
+                "buyer_name": "Rail Corp",
+                "bid_count": 3,
+                "award_value_inr": 1_000_000.0,
+                "vendor_name": "Foreign Corp"
+            })),
+        ];
+        let ctx_leak = base_ctx(json!({
+            "case_key": "no-cross-award-leak",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-LEAK"}
+        }));
+        let out_leak = run_p7(&leak_recs, &ctx_leak).expect("no cross-award leak");
+        assert_eq!(out_leak.leads.len(), 1);
+        assert_eq!(
+            out_leak.leads[0]
+                .anomaly_metrics
+                .get("winner_cohort_total_inr"),
+            Some(&json!(1_000_000.0)),
+            "Foreign Corp from USD Award 2 must not inherit empty-supplier INR Award 1 value"
+        );
+        let usd_sup_obj: Map<String, Value> = serde_json::from_value(json!({
+            "name": "Foreign Corp",
+            "value/amount": 50_000.0,
+            "value/currency": "USD"
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_supplier_explicit_amt_and_share(&usd_sup_obj).0,
+            None,
+            "flat value/amount with USD currency must be rejected"
+        );
     }
 }
