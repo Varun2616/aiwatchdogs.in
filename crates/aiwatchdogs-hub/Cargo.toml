@@ -8,6 +8,10 @@ license.workspace = true
 name = "aiwatchdogs-hub"
 path = "src/main.rs"
 
+[features]
+default = ["postgres"]
+postgres = ["crowdsourcecompute/postgres"]
+
 [lints]
 workspace = true
 

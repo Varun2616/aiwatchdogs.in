@@ -54,7 +54,7 @@ RUN mkdir -p \
     && : > crates/aiwatchdogs-cli/src/lib.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
-    && cargo build --release --locked --bin aiwatchdogs-hub \
+    && cargo build --release --locked -p aiwatchdogs-hub --no-default-features --bin aiwatchdogs-hub \
     && cargo clean --release \
         -p aiwatchdogs-core \
         -p aiwatchdogs-projects \
@@ -73,7 +73,7 @@ COPY crates/aiwatchdogs-projects/src/ ./crates/aiwatchdogs-projects/src/
 COPY crates/aiwatchdogs-verifiers/src/ ./crates/aiwatchdogs-verifiers/src/
 COPY crates/aiwatchdogs-hub/src/ ./crates/aiwatchdogs-hub/src/
 RUN find crates -name '*.rs' -exec touch {} + \
-    && cargo build --release --locked --bin aiwatchdogs-hub \
+    && cargo build --release --locked -p aiwatchdogs-hub --no-default-features --bin aiwatchdogs-hub \
     && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
 
 # Stage runtime projects directory and strip non-runtime documentation before copying
