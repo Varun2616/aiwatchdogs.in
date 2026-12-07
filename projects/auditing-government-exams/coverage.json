@@ -36,7 +36,7 @@
     "delayed": 398,
     "cancelled_before_conduct": 36,
     "partial_reexam_or_glitch": 62,
-    "documented_affected_candidates_total": 3432758
+    "documented_affected_candidates_total": 2400597
   },
   "by_disruption_type": {
     "cancelled_after_conduct": {
@@ -69,7 +69,7 @@
       "rule": "P9-DELAYED",
       "tasks": 398,
       "pct": 45.0,
-      "documented_affected_candidates": 2215564
+      "documented_affected_candidates": 2093983
     },
     "cancelled_before_conduct": {
       "disruption_type": "cancelled_before_conduct",
@@ -85,7 +85,7 @@
       "rule": "P9-PARTIAL-REEXAM-OR-GLITCH",
       "tasks": 62,
       "pct": 7.0,
-      "documented_affected_candidates": 82238
+      "documented_affected_candidates": 80238
     },
     "flawless_conduct": {
       "disruption_type": "flawless_conduct",
@@ -350,7 +350,7 @@
       "cancelled_before_conduct": 21,
       "partial_reexam_or_glitch": 14,
       "not_flawless_rate_pct": 61.92,
-      "documented_affected_candidates": 3315104
+      "documented_affected_candidates": 2399047
     },
     {
       "jurisdiction": "State:Haryana",
@@ -494,7 +494,7 @@
       "cancelled_before_conduct": 0,
       "partial_reexam_or_glitch": 1,
       "not_flawless_rate_pct": 83.33,
-      "documented_affected_candidates": 116104
+      "documented_affected_candidates": 0
     },
     {
       "jurisdiction": "State:Goa",
@@ -946,7 +946,7 @@
       "cancelled_before_conduct": 16,
       "partial_reexam_or_glitch": 9,
       "not_flawless_rate_pct": 61.45,
-      "documented_affected_candidates": 111946
+      "documented_affected_candidates": 104469
     },
     {
       "authority": "Haryana Public Service Commission (HPSC)",
@@ -1018,7 +1018,7 @@
       "cancelled_before_conduct": 0,
       "partial_reexam_or_glitch": 14,
       "not_flawless_rate_pct": 34.65,
-      "documented_affected_candidates": 3318957
+      "documented_affected_candidates": 2294273
     },
     {
       "authority": "Institute of Banking Personnel Selection (IBPS)",
@@ -1683,7 +1683,8 @@
       "source_url": "https://nta.ac.in/Download/Notice/Notice_20240618221029.pdf",
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240628232223.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
-      "severity": "critical"
+      "severity": "critical",
+      "cohort_dedup_key": "ugc-net:2024-june"
     },
     {
       "task_id": "p9-union-ugc-net-0007",
@@ -2079,7 +2080,8 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CGLE_2025_Update_26092025.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CGLE%2014%20Oct_Final.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "critical"
+      "severity": "critical",
+      "cohort_dedup_key": "ssc-cgle:2025-cycle"
     },
     {
       "task_id": "p9-union-ssc-si-dp-capf-0022",
@@ -2112,7 +2114,8 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Approved%20Writeup%20Final%20Result%20%20SI%20CPO-2024_20102025.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/writeup_26112025.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "medium"
+      "severity": "medium",
+      "cohort_dedup_key": "ssc-si-dp-capf:2024-cycle"
     },
     {
       "task_id": "p9-union-ssc-stenographer-0021",
@@ -2185,7 +2188,8 @@
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
       "severity": "critical",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ugc-net:2024-june"
     },
     {
       "finding_id": null,
@@ -2641,7 +2645,8 @@
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
       "severity": "critical",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ssc-cgle:2025-cycle"
     },
     {
       "finding_id": null,
@@ -3117,7 +3122,7 @@
       "exam_category": "police_and_defence",
       "scheduled_date": "2026-07-10",
       "actual_or_event_date": "2026-07-10",
-      "delay_days": 0,
+      "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "weather_or_disaster",
       "signal_category": "postponed",
@@ -4389,7 +4394,8 @@
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
       "severity": "medium",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ssc-si-dp-capf:2024-cycle"
     },
     {
       "finding_id": null,
@@ -4655,7 +4661,8 @@
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": false,
       "severity": "critical",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ugc-net:2024-june"
     },
     {
       "finding_id": null,
@@ -4723,8 +4730,8 @@
       "schedule_document_ref": "Lok Sabha Unstarred Question No. 2666 (09.03.2026): NEET(UG) 2024 West Bengal Turnout and Uttar Dinajpur Centre Gap",
       "outcome_summary": "Ministry of Education replied on 9 March 2026 that NTA centre allocation depends on regional candidate volume, infrastructure, seating capacity, and compliance with NTA norms, with no confirmed Uttar Dinajpur centre timeline.",
       "outcome_document_ref": "Lok Sabha Unstarred Question No. 2666 (09.03.2026): NTA Centre Allocation Criteria Without New District Commitment",
-      "affected_candidates_count": 116104,
-      "affected_candidates_basis": "Exact 2024 West Bengal NEET(UG) appeared count (1,16,104; 63,251 qualified) printed in LS USQ 2666 Annexure.",
+      "affected_candidates_count": null,
+      "affected_candidates_basis": "District-level Uttar Dinajpur count is unstated in LS USQ 2666 Annexure (prints West Bengal statewide NEET-UG 2024 appeared total 1,16,104; 63,251 qualified); left null to avoid statewide-to-district scope inflation.",
       "statutory_anchor": "NTA Examination Centre Allocation Guidelines",
       "source_url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/187/AU2666_MUChfC.pdf?source=lsapps",
       "secondary_url": null,
@@ -4769,7 +4776,8 @@
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": false,
       "severity": "high",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ssc-cgle:2025-cycle"
     },
     {
       "finding_id": null,
@@ -5073,7 +5081,8 @@
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": false,
       "severity": "high",
-      "status": "corpus_queued"
+      "status": "corpus_queued",
+      "cohort_dedup_key": "ssc-si-dp-capf:2024-cycle"
     },
     {
       "finding_id": null,
@@ -5245,7 +5254,7 @@
       "exam_category": "teaching_and_faculty",
       "scheduled_date": "2026-07-27",
       "actual_or_event_date": "2026-07-27",
-      "delay_days": 0,
+      "delay_days": null,
       "disruption_type": "partial_reexam_or_glitch",
       "disruption_reason_category": "paper_integrity_compromise",
       "signal_category": "partial_reexam_or_glitch",

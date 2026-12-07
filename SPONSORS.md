@@ -48,7 +48,7 @@ Inspired by OpenCollective's open-finances standard, the Hub tracks all project 
 Every ledger entry records:
 * `entry_date`: ISO-8601 date of transaction or credit grant
 * `direction`: `inflow` | `outflow`
-* `entry_type`: `grant` | `citizen_donation` | `compute_credit` | `infrastructure` | `domain` | `ocr_compute`
+* `entry_type`: `pledge_inr` (public cash pledge) | `compute_grant` (in-kind compute credit pledge/grant) | administrative inflow/outflow types (e.g., `grant`, `infrastructure`, `domain`, `ocr_compute`) recorded during treasury reconciliation
 * `category`: Budget line category (e.g., *Compute Grant*, *Citizen Backer*, *Hosting & Storage*, *Domain & TLS*)
 * `counterparty`: Public name of backer, grant provider, or infrastructure vendor
 * `description`: Plain-English description (e.g., *Monthly VPS & SQLite backup hosting*, *PDF archival storage*, *Domain renewal for aiwatchdogs.in*)
@@ -66,4 +66,12 @@ Every ledger entry records:
 To test or submit a pledge on your local instance (or on `aiwatchdogs.in`):
 
 * Use the **"Sponsor / Donate Compute"** modal at `/sponsors`, or
-* `POST /api/sponsors/pledge` with backer name, tier (`citizen` | `compute_grant` | `institutional`), pledge amount or compute-credit description, and acknowledgment of the Editorial Independence Firewall.
+* `POST /api/sponsors/pledge` with a strict JSON body (`#[serde(deny_unknown_fields)]` — unknown keys return `HTTP 422`):
+  * `name` *(required)*: public display name
+  * `handle_or_org` *(optional; alias `handle`)*: handle or organisation
+  * `amount_inr` *(optional number)*: cash pledge in INR
+  * `in_kind_value_inr` *(optional number)*: estimated INR value of in-kind compute credits
+  * `compute_credits_desc` *(optional string)*: description of donated GPU/API/hosting credits *(at least one of `amount_inr > 0`, `in_kind_value_inr > 0`, or non-empty `compute_credits_desc` is required)*
+  * `url` *(optional `https://` URL)*: public profile or organisation link
+  * `message` *(optional string; alias `note`)*: short public note
+  * *(Note: `tier` is strictly server-assigned as `citizen_backer` on public pledges and elevated only after admin receipt reconciliation — do **not** send `tier` or custom firewall-acknowledgment keys in the JSON payload. Submitting a pledge implies acceptance of the Editorial Independence Firewall in Section 1.)*

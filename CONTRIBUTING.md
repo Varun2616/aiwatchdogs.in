@@ -48,7 +48,7 @@ make run-swarm
 
 ```text
 .
-├── Cargo.toml                       # Native Rust 6-crate workspace manifest
+├── Cargo.toml                       # Native Rust 7-crate workspace manifest
 ├── Cargo.lock                       # Locked Rust dependency graph (verified via `cargo fetch --locked`)
 ├── rust-toolchain.toml              # Pinned Rust 1.100.1 toolchain (matches CI & Dockerfiles)
 ├── .env.example                     # Documented environment variable template (placeholders only)
@@ -63,21 +63,25 @@ make run-swarm
 │   │   ├── src/formats.rs           # Bounded parsers (`pdftotext -layout` + pure-Rust `lopdf` fallback)
 │   │   └── src/http.rs              # SSRF/DNS-pinned HTTP client, robots.txt enforcement
 │   ├── aiwatchdogs-projects/        # `projects/*.json` catalog loader, schema/ReDoS validator & CSC exporter
+│   ├── aiwatchdogs-verifiers/       # Shared lightweight verifiers: GIGW/RTI matrix (`gigw_matrix`), R1 (`reading_verifier`), S1/R1/X1 (`swarm_verifier`)
 │   ├── aiwatchdogs-engines/
 │   │   ├── src/registry.rs          # 19 engines (17 deterministic M1–M8, P1, UB1, OR1, P5–P10 + W1, R1)
 │   │   ├── src/procurement.rs       # M1–M4 (Single-bid, Threshold bands, HHI, Award vs Estimate)
 │   │   ├── src/fiscal.rs            # M5–M6 (March Rush / OBDS budgets, CAG Audit Paras)
 │   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
 │   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
-│   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1, R1, S1/X1 verifiers
-│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v32, 3-of-3 quorum & React SPA host built on crowdsourcecompute v2.0.0 (`db`, `cache`, `net`, `quorum`, `sse`)
+│   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1 (`gov_pages`), and `reproduce_suite`
+│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v43, 3-of-3 quorum & React SPA host built on crowdsourcecompute v2.9.0 (`db`, `cache`, `net`, `quorum`, `sse`)
 │   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
 ├── projects/                        # 29 active project manifests (P1–P29) + pinned SHA-256 document indexes
 ├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite
+├── ops/                             # Option B production VPS stack: OPTION_B_RUNBOOK.md, litestream.yml, bootstrap-vps.sh, Caddyfile.{cloudflare,tunnel}, Neon<->SQLite migration/rollback & verify-restore.sh
 ├── Makefile                         # Dev, test, build, live swarm (`run-swarm`), and Docker targets
 ├── Dockerfile                       # Hardened multi-stage self-hosted Rust + poppler-utils image
 ├── Dockerfile.vercel                # Hardened non-root Vercel Container Runtime image (+ poppler-utils)
+├── Dockerfile.vps                   # Hardened non-root Option B VPS image (+ Litestream v0.5 & poppler-utils)
 ├── docker-compose.yml               # Hub + persistent volume + DB-aware healthcheck + optional Caddy TLS
+├── docker-compose.prod.yml          # Option B VPS production compose (Hub + SQLite WAL + Litestream R2 + Caddy)
 └── Caddyfile                        # Automatic HTTPS reverse proxy for aiwatchdogs.in
 ```
 
