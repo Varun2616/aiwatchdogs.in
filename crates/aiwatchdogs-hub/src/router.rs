@@ -5179,19 +5179,36 @@ mod tests {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
-        let caddy_src = std::fs::read_to_string(repo_root.join("Caddyfile")).expect("Caddyfile");
+        let caddyfiles = [
+            "Caddyfile",
+            "ops/Caddyfile.cloudflare",
+            "ops/Caddyfile.tunnel",
+        ];
+        let caddy_sources: Vec<(&str, String)> = caddyfiles
+            .iter()
+            .map(|rel| {
+                (
+                    *rel,
+                    std::fs::read_to_string(repo_root.join(rel))
+                        .unwrap_or_else(|e| panic!("failed to read {rel}: {e}")),
+                )
+            })
+            .collect();
         let vercel_src =
             std::fs::read_to_string(repo_root.join("vercel.json")).expect("vercel.json");
         let vercel_json: Value = serde_json::from_str(&vercel_src).expect("valid vercel.json");
 
-        // Extract CSP from Caddyfile
+        // Extract CSP from every Caddyfile (root + Option B Cloudflare/Tunnel configs, VB-M03)
         let caddy_csp_re =
             Regex::new(r#"(?m)^\s*Content-Security-Policy\s+"([^"]+)"\s*$"#).expect("re");
-        let caddy_csp = caddy_csp_re
-            .captures(&caddy_src)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .expect("Caddyfile must define Content-Security-Policy");
+        for (rel, caddy_src) in &caddy_sources {
+            let caddy_csp = caddy_csp_re
+                .captures(caddy_src)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .unwrap_or_else(|| panic!("{rel} must define Content-Security-Policy"));
+            assert_eq!(SECURITY_CSP, caddy_csp, "router.rs and {rel} CSP drifted");
+        }
 
         // Extract CSP from vercel.json /(.*) header rule
         let vercel_headers = vercel_json["headers"]
@@ -5216,10 +5233,6 @@ mod tests {
         let vercel_csp = vercel_header("Content-Security-Policy").expect("vercel CSP");
 
         assert_eq!(
-            SECURITY_CSP, caddy_csp,
-            "router.rs and Caddyfile CSP drifted"
-        );
-        assert_eq!(
             SECURITY_CSP, vercel_csp,
             "router.rs and vercel.json CSP drifted"
         );
@@ -5237,7 +5250,7 @@ mod tests {
         assert!(SECURITY_CSP.contains("frame-ancestors 'none'"));
         assert!(SECURITY_CSP.contains("object-src 'none'"));
 
-        // Verify parity for sibling security headers
+        // Verify parity for sibling security headers across vercel.json and all 3 Caddyfiles
         for (key, expected) in [
             (
                 "Strict-Transport-Security",
@@ -5258,10 +5271,12 @@ mod tests {
                 Some(expected),
                 "vercel.json mismatch for {key}"
             );
-            assert!(
-                caddy_src.contains(expected),
-                "Caddyfile missing expected value for {key}: {expected}"
-            );
+            for (rel, caddy_src) in &caddy_sources {
+                assert!(
+                    caddy_src.contains(expected),
+                    "{rel} missing expected value for {key}: {expected}"
+                );
+            }
         }
     }
 
