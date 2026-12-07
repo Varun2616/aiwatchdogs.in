@@ -478,6 +478,7 @@ jobs:
             -keyout "${TMP_CERTS}/origin.key" \
             -out "${TMP_CERTS}/origin.pem" \
             -days 1 -subj "/CN=aiwatchdogs.in" >/dev/null 2>&1
+          chmod 0755 "${TMP_CERTS}"
           chmod 0644 "${TMP_CERTS}/origin.pem" "${TMP_CERTS}/origin.key"
           docker run --rm --user 1000:1000 -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
             "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
