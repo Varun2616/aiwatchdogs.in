@@ -47,21 +47,10 @@ const KNOWN_DIFFICULTIES: &[&str] = &[
 ];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
 
-fn env_flag_truthy(var: &str) -> bool {
-    matches!(
-        std::env::var(var)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn is_sse_stream_enabled() -> bool {
     // Shared truthy VERCEL detection consistent with lib.rs, router.rs, and agent_access.rs.
     let is_vercel = crate::is_vercel_runtime();
-    let sse_override = env_flag_truthy("AIWATCHDOGS_ENABLE_SSE");
+    let sse_override = crate::env_truthy("AIWATCHDOGS_ENABLE_SSE");
     !is_vercel || sse_override
 }
 
@@ -493,14 +482,20 @@ fn version_lt(raw: &str, min_ver: &str) -> Result<bool, ()> {
 }
 
 fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), HubError> {
-    let Some(raw) = headers
-        .get("x-crowdsourcecompute-version")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(hv) = headers.get("x-crowdsourcecompute-version") else {
         return Ok(());
     };
+    let Ok(raw_str) = hv.to_str() else {
+        return Err(HubError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_version",
+            "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+        ));
+    };
+    let raw = raw_str.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
     match version_lt(raw, MIN_CLIENT_VERSION) {
         Err(()) => Err(HubError::with_code(
             StatusCode::BAD_REQUEST,
@@ -527,7 +522,7 @@ fn is_prod_env() -> bool {
     // VE-06: Delegate to canonical core production detection & honor AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS.
     core_is_production_env()
         || core_is_strict_production_env()
-        || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
+        || crate::env_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
 }
 
 fn normalized_url_host(url: &Url) -> String {
@@ -556,7 +551,10 @@ fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
         return false;
     };
     let host = normalized_url_host(&parsed);
-    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "testserver"
+    )
 }
 
 fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
@@ -724,7 +722,7 @@ fn parse_non_bool_int(raw: &Value, field: &str) -> Result<i64, HubError> {
         )));
     }
     if let Some(i) = raw.as_i64() {
-        if i.abs() > MAX_USAGE_INT {
+        if i.unsigned_abs() > MAX_USAGE_INT as u64 {
             return Err(HubError::unprocessable(format!(
                 "usage.{field} exceeds allowed integer bounds"
             )));
@@ -743,7 +741,7 @@ fn parse_non_bool_int(raw: &Value, field: &str) -> Result<i64, HubError> {
         let cleaned = s.trim();
         if strict_ascii_int_re().is_match(cleaned) {
             if let Ok(v) = cleaned.parse::<i64>() {
-                if v.abs() <= MAX_USAGE_INT {
+                if v.unsigned_abs() <= MAX_USAGE_INT as u64 {
                     return Ok(v);
                 }
             }
@@ -776,8 +774,8 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     }
     if let Some(v) = obj
         .get("cached_input_tokens")
-        .or_else(|| obj.get("cached_tokens"))
         .filter(|v| !v.is_null())
+        .or_else(|| obj.get("cached_tokens").filter(|v| !v.is_null()))
     {
         let n = parse_non_bool_int(v, "cached_input_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
@@ -949,6 +947,7 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
     json!({
         "slug": mission.get("slug"),
         "project_code": mission.get("project_code"),
+        "status": mission.get("status").and_then(Value::as_str).unwrap_or("active"),
         "listing_source": listing_source,
         "title": mission.get("title"),
         "summary": mission.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -1690,19 +1689,13 @@ async fn v1_recover_challenge(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        if let Err(e) = state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_challenge_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await
-        {
-            return protocol_error_response(e);
-        }
+    if !is_valid_handle_syntax(&norm_handle) {
+        return protocol_error_response(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
     }
+    // VB-L34: Pre-auth recovery limits are keyed strictly by IP above so unauthenticated callers
+    // cannot lock out a contributor's handle from another IP.
     match state
         .desk
         .create_token_recovery_challenge(&body.handle)
@@ -1744,18 +1737,23 @@ async fn v1_recover_confirm(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        if let Err(e) = state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_confirm_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await
-        {
-            return protocol_error_response(e);
-        }
+    if !is_valid_handle_syntax(&norm_handle) {
+        return protocol_error_response(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
+    }
+    // VB-L34: Validate gist_url and recovery_secret syntax upfront; pre-auth rate limiting
+    // stays strictly IP-scoped above to prevent unauthenticated handle lockout.
+    let gist_trimmed = body.gist_url.trim();
+    if gist_trimmed.is_empty()
+        || !gist_trimmed
+            .to_ascii_lowercase()
+            .starts_with("https://gist.github.com/")
+        || body.recovery_secret.trim().is_empty()
+    {
+        return protocol_error_response(HubError::unprocessable(
+            "gist_url (https://gist.github.com/...) and recovery_secret are required.",
+        ));
     }
     match state
         .desk
@@ -1948,6 +1946,17 @@ async fn v1_claim(
     let want_extract = kinds.iter().any(|k| k == "extract");
     let want_execute = kinds.iter().any(|k| k == "execute");
 
+    // VB-L32: Separate methodology-specific capability tokens (`w1`, `r1`, `s1`, `x1`, `swarm`)
+    // from generic role capabilities (`execute`, `verify`) so sending default `["execute", "verify"]`
+    // does not disable W1, sending `["w1"]` disables R1/swarm, and explicit `kinds` still respects
+    // methodology capability restrictions.
+    let cap_method_flags: HashSet<&str> = caps_lower
+        .iter()
+        .map(String::as_str)
+        .filter(|c| matches!(*c, "w1" | "r1" | "s1" | "x1" | "swarm"))
+        .collect();
+    let has_explicit_method_caps = !cap_method_flags.is_empty();
+
     let (
         eff_mode,
         eff_types,
@@ -1964,15 +1973,30 @@ async fn v1_claim(
         } else {
             "investigate_first"
         };
-        let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
-        let swarm = ev_methods.is_empty()
-            || ev_methods.contains("S1")
-            || ev_methods.contains("R1")
-            || ev_methods.contains("X1")
-            || caps_lower.contains("swarm");
-        let w1 = ev_methods.contains("W1")
-            || caps_lower.contains("w1")
-            || (ev_methods.is_empty() && caps_lower.is_empty());
+        let (w1, r1, swarm) = if has_explicit_method_caps {
+            (
+                ev_methods.contains("W1") || cap_method_flags.contains("w1"),
+                ev_methods.contains("R1")
+                    || cap_method_flags.contains("r1")
+                    || cap_method_flags.contains("swarm"),
+                ev_methods.contains("S1")
+                    || ev_methods.contains("R1")
+                    || ev_methods.contains("X1")
+                    || cap_method_flags.contains("swarm")
+                    || cap_method_flags.contains("s1")
+                    || cap_method_flags.contains("r1")
+                    || cap_method_flags.contains("x1"),
+            )
+        } else {
+            (
+                ev_methods.is_empty() || ev_methods.contains("W1"),
+                ev_methods.is_empty() || ev_methods.contains("R1"),
+                ev_methods.is_empty()
+                    || ev_methods.contains("S1")
+                    || ev_methods.contains("R1")
+                    || ev_methods.contains("X1"),
+            )
+        };
         let meths = if ev_methods.is_empty() {
             None
         } else {
@@ -2050,11 +2074,21 @@ async fn v1_claim(
             // Preserve non-empty filter behavior cleanly
             union_m = HashSet::new();
         }
-        let r1 = want_extract && prim_m.contains("R1");
-        let swarm = (want_discover && prim_m.contains("S1"))
+        let cap_allows_r1 = !has_explicit_method_caps
+            || cap_method_flags.contains("r1")
+            || cap_method_flags.contains("swarm");
+        let cap_allows_swarm = !has_explicit_method_caps
+            || cap_method_flags.contains("swarm")
+            || cap_method_flags.contains("s1")
+            || cap_method_flags.contains("r1")
+            || cap_method_flags.contains("x1");
+        let cap_allows_w1 = !has_explicit_method_caps || cap_method_flags.contains("w1");
+        let r1 = want_extract && prim_m.contains("R1") && cap_allows_r1;
+        let swarm = ((want_discover && prim_m.contains("S1"))
             || (want_extract && prim_m.contains("R1"))
-            || (want_execute && prim_m.contains("X1"));
-        let w1 = want_execute && prim_m.contains("W1");
+            || (want_execute && prim_m.contains("X1")))
+            && cap_allows_swarm;
+        let w1 = want_execute && prim_m.contains("W1") && cap_allows_w1;
         (
             mode.to_string(),
             Some(ttypes),
@@ -2208,17 +2242,26 @@ async fn v1_claim(
         );
     }
     let method_upper = method_str.trim().to_ascii_uppercase();
-    if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
+    // VB-M50: Only attach primary R1/S1 empty-settlement instructions and primary R1 extraction
+    // templates to non-review units; peer_verify/adjudicate units must receive verification templates.
+    let is_review_unit = matches!(unit_kind, "verify" | "adjudicate");
+    if !is_review_unit
+        && method_upper == "R1"
+        && !instructions_str.contains("no_qualifying_records")
+    {
         instructions_str.push_str(
             "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit outcome='extraction' using unit.no_qualifying_records_template (no_qualifying_records=true, rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars).",
         );
-    } else if method_upper == "S1" && !instructions_str.contains("checked_no_qualifying_report") {
+    } else if !is_review_unit
+        && method_upper == "S1"
+        && !instructions_str.contains("checked_no_qualifying_report")
+    {
         instructions_str.push_str(
             "\n\nEMPTY-DISCOVERY SETTLEMENT: If every configured seed_url was exhaustively checked and contains no qualifying official report/file, do NOT release with content_not_found; submit outcome='discovery' with discovered_sources=[] and seed_outcomes listing each seed_url with status='checked_no_qualifying_report' and neutral factual notes >= 20 chars.",
         );
     }
     unit_map.insert("instructions".into(), json!(instructions_str));
-    if method_upper == "R1" {
+    if !is_review_unit && method_upper == "R1" {
         let doc_sha = t_payload
             .get("expected_sha256")
             .or_else(|| t_payload.get("sha256"))
@@ -2420,6 +2463,13 @@ async fn v1_unit_status(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     let read = state.desk.db.read().await;
     let sql = format!(
         "SELECT t.id, t.mission_slug, t.status, t.lease_expires_at FROM tasks t \
@@ -2571,6 +2621,7 @@ fn build_protocol_submit_payload(
         );
     }
 
+    submit_payload.insert("protocol_outcome".into(), json!(raw_outcome));
     match raw_outcome {
         "discovery" | "source_discovery" => {
             submit_payload.insert("outcome".into(), json!("source_discovery"));
@@ -2623,8 +2674,31 @@ fn build_protocol_submit_payload(
                 .cloned()
                 .unwrap_or_else(|| art.clone());
             if raw_outcome == "refutation" {
-                ver.entry("verdict".to_string())
-                    .or_insert_with(|| json!("dispute"));
+                // VB-M42: Reject contradictory `outcome="refutation"` with `verdict="confirm"`
+                // (or any non-refutation verdict) instead of letting `confirm` slip through.
+                if let Some(v_raw) = ver.get("verdict") {
+                    let Some(v_str) = v_raw.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            "verification.verdict must be a string.",
+                        ));
+                    };
+                    if !matches!(
+                        v_str.as_str(),
+                        "dispute" | "reject" | "reject_false_positive" | "flag_pii_or_legal"
+                    ) {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            format!(
+                                "Outcome 'refutation' cannot carry verdict '{v_str}'; use outcome='verification' to confirm or supply a refutation verdict (dispute, reject_false_positive, flag_pii_or_legal)."
+                            ),
+                        ));
+                    }
+                } else {
+                    ver.insert("verdict".to_string(), json!("dispute"));
+                }
             }
             if ver
                 .get("verdict")
@@ -2801,6 +2875,55 @@ async fn v1_submit(
         .await
     {
         Ok(mut res) => {
+            // VB-L28: On idempotent replay, verify payload/outcome digest parity against stored
+            // `tasks.output_json` (rejecting divergent payloads with 409 Conflict) and preserve
+            // the original recorded `outcome`/`submission_sha256` instead of overwriting them.
+            let mut effective_outcome = raw_outcome.clone();
+            let mut effective_sha = canonical_body_sha.clone();
+            if idem_owned.is_some() {
+                let stored_out_opt = {
+                    let read = state.desk.db.read().await;
+                    read.query_opt(
+                        "SELECT output_json FROM tasks WHERE lease_id = ?",
+                        &[DbValue::from(lease_id.as_str())],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.get_opt_str("output_json"))
+                };
+                if let Some(raw_out) = stored_out_opt {
+                    let stored_out = crate::db::loads_json(Some(&raw_out), json!({}));
+                    if let Some(orig_sha) = stored_out
+                        .get("submission_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !orig_sha.eq_ignore_ascii_case(&canonical_body_sha) {
+                            return protocol_error_response(HubError::with_code(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "Idempotency-Key was already used with a different submission artifact.",
+                            ));
+                        }
+                        effective_sha = orig_sha.to_string();
+                    }
+                    if let Some(orig_out) = stored_out
+                        .get("protocol_outcome")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !orig_out.eq_ignore_ascii_case(&raw_outcome) {
+                            return protocol_error_response(HubError::with_code(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "Idempotency-Key was already used with a different outcome.",
+                            ));
+                        }
+                        effective_outcome = orig_out.to_string();
+                    }
+                }
+            }
             let st = res
                 .get("finding_status")
                 .or_else(|| res.get("verification_status"))
@@ -2826,9 +2949,12 @@ async fn v1_submit(
                 "accepted"
             };
             if let Some(m) = res.as_object_mut() {
-                m.insert("verdict".into(), json!(verdict));
-                m.insert("outcome".into(), json!(raw_outcome));
-                m.insert("submission_sha256".into(), json!(canonical_body_sha));
+                m.entry("verdict".to_string())
+                    .or_insert_with(|| json!(verdict));
+                m.entry("outcome".to_string())
+                    .or_insert_with(|| json!(effective_outcome));
+                m.entry("submission_sha256".to_string())
+                    .or_insert_with(|| json!(effective_sha));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
@@ -3008,11 +3134,12 @@ async fn v1_head(
         })
         .unwrap_or(0);
     let now = utc_now_iso();
-    // HC-10: Cache the /v1/head tasks table aggregate scan in ReadCache instead of running a full
-    // tasks scan on every unauthenticated GET /v1/head.
-    let unit_counts_val = state
+    // HC-10 / VB-H26 / VB-M43: Cache the /v1/head tasks table aggregate scan in the protected
+    // `/v1/head` ReadCache partition and propagate DB errors (returning 500/503 with `no-store`)
+    // instead of serving a cacheable 200 OK full of zeros on DB failure.
+    let unit_counts_val = match state
         .read_cache
-        .get_or_compute("/v1/head/units", "", || {
+        .get_or_compute("/v1/head", "units", || {
             let db = state.desk.db.clone();
             let now_q = now.clone();
             async move {
@@ -3031,8 +3158,7 @@ async fn v1_head(
                         &[DbValue::from(now_q.as_str()), DbValue::from(now_q.as_str())],
                     )
                     .await
-                    .ok()
-                    .flatten();
+                    .map_err(HubError::from)?;
                 Ok::<Value, HubError>(json!({
                     "total": row.as_ref().map(|r| r.get_i64("total")).unwrap_or(0),
                     "open_c": row.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0),
@@ -3042,7 +3168,10 @@ async fn v1_head(
             }
         })
         .await
-        .unwrap_or_else(|_| json!({}));
+    {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
     let units_open = unit_counts_val
         .get("open_c")
         .and_then(Value::as_i64)
@@ -3352,19 +3481,41 @@ async fn v1_project_detail(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // VB-H26: Validate slug length/charset BEFORE touching ReadCache, canonicalize alias,
+    // and use lightweight `get_mission_summary_and_units` (skipping findings/visuals/leaderboards).
+    let trimmed_slug = slug.trim();
+    if trimmed_slug.is_empty()
+        || trimmed_slug.len() > 120
+        || !trimmed_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return protocol_error_response(HubError::not_found(format!(
+            "Project '{slug}' not found."
+        )));
+    }
+    let canon_slug = state.desk.resolve_slug(trimmed_slug);
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let detail = match state
         .read_cache
-        .get_or_compute("/v1/projects/{slug}", &slug, || {
-            state
-                .desk
-                .get_mission_detail(&slug, Some(50), 0, Some(200), 0)
+        .get_or_compute("/v1/projects/{slug}", &canon_slug, || {
+            state.desk.get_mission_summary_and_units(&canon_slug, 200)
         })
         .await
     {
         Ok(d) => d,
         Err(e) => return protocol_error_response(e),
     };
+    let status_low = detail
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .to_ascii_lowercase();
+    if INACTIVE_PROJECT_STATUSES.contains(&status_low.as_str()) {
+        return protocol_error_response(HubError::not_found(format!(
+            "Project '{trimmed_slug}' not found."
+        )));
+    }
     let mut proj = mission_to_protocol_project(&detail, &base_url);
     let units: Vec<Value> = detail
         .get("tasks")
@@ -3630,7 +3781,19 @@ async fn v1_leaderboard(
     )
 }
 
-async fn v1_contributor(State(state): State<HubState>, Path(handle): Path<String>) -> Response {
+async fn v1_contributor(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state.desk.get_contributor_profile(&handle).await {
         Ok(mut prof) => {
             let pts = prof.get("score").and_then(Value::as_i64).unwrap_or(0);
@@ -3677,7 +3840,19 @@ struct GraveyardQuery {
     limit: usize,
 }
 
-async fn v1_graveyard(State(state): State<HubState>, Query(q): Query<GraveyardQuery>) -> Response {
+async fn v1_graveyard(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Query(q): Query<GraveyardQuery>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state
         .desk
         .list_graveyard(None, q.project.as_deref(), q.limit.clamp(1, 100), 0)
@@ -3703,7 +3878,19 @@ struct EventsQuery {
     limit: usize,
 }
 
-async fn v1_events(State(state): State<HubState>, Query(q): Query<EventsQuery>) -> Response {
+async fn v1_events(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state
         .desk
         .broker
@@ -3731,7 +3918,7 @@ async fn v1_not_found() -> Response {
             "message": "Protocol endpoint not found",
             "detail": "Protocol endpoint not found",
         }),
-        None,
+        Some("no-store"),
     )
 }
 
@@ -4712,8 +4899,8 @@ mod tests {
             tx.execute(
                 "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, priority, is_community_project, listing_source, created_at) \
                  VALUES \
-                   ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', 1, 1, 'manual', '2026-12-01T00:00:00Z'), \
-                   ('m-other-auto', 'm-other-auto', 'Auto Feed Project', 'd2', 'disclosure', 'S1', 'Union', 'Sansad', 'active', 105, 1, 'auto', '2026-12-02T00:00:00Z')",
+                   ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', 1, 0, 'manual', '2026-12-01T00:00:00Z'), \
+                   ('m-other-auto', 'm-other-auto', 'Auto Feed Project', 'd2', 'disclosure', 'S1', 'Union', 'Sansad', 'active', 105, 0, 'auto', '2026-12-02T00:00:00Z')",
                 &[],
             )
             .await
@@ -4758,7 +4945,7 @@ mod tests {
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
                  VALUES \
                    ('t-r1-ready', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Ready R1', 'Extract and submit via `aiwatchdogs swarm-submit`', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
-                   ('t-s1-ready', 'm-r1diag', 'm-r1diag', 'S1', 'discovery', 'Ready S1', 'Discover sources', ?, 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
+                   ('t-s1-ready', 'm-r1diag', 'm-r1diag', 'S1', 'anomaly_scan', 'Ready S1', 'Discover sources', ?, 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
                    ('t-quar-hidden', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Quar R1', 'inst', ?, 'quarantined', '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z')",
                 &[
                     DbValue::from(p_r1.as_str()),
@@ -4779,7 +4966,7 @@ mod tests {
             // Seed a legacy NULL-attribution R1 task in `m-other-auto` to prove `ai_sql` respects `preferred_mission`!
             tx.execute(
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
-                 VALUES ('t-other-s1-done', 'm-other-auto', 'm-other-auto', 'S1', 'discovery', 'Done S1', 'inst', '{}', 'completed', 'diag_tester', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                 VALUES ('t-other-s1-done', 'm-other-auto', 'm-other-auto', 'S1', 'anomaly_scan', 'Done S1', 'inst', '{}', 'completed', 'diag_tester', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
                 &[],
             )
             .await
