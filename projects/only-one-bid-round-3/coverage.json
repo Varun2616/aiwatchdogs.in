@@ -1,0 +1,187 @@
+{
+  "hook": "Which public purchases keep going to the same firm? Round 3 reads the full state tender registers.",
+  "generated_on": "2026-12-07",
+  "as_of_date": "2026-12-07",
+  "total_tasks": 6337,
+  "fiscal_year_range": [
+    "FY2017-18",
+    "FY2026-27"
+  ],
+  "authorities_covered": 111,
+  "distinct_repeat_winners": 1947,
+  "cleared_control_tasks_embedded": 0,
+  "by_cohort": {
+    "repeat_winner": {
+      "tasks": 4500
+    },
+    "both": {
+      "tasks": 1837
+    }
+  },
+  "jurisdictions": [
+    {
+      "jurisdiction": "State:Odisha",
+      "tasks": 3668,
+      "both_tasks": 1097,
+      "repeat_winner_tasks": 2571
+    },
+    {
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 1522,
+      "repeat_winner_tasks": 1149,
+      "both_tasks": 373
+    },
+    {
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 682,
+      "repeat_winner_tasks": 532,
+      "both_tasks": 150
+    },
+    {
+      "jurisdiction": "State:Assam",
+      "tasks": 465,
+      "both_tasks": 217,
+      "repeat_winner_tasks": 248
+    }
+  ],
+  "years": [
+    {
+      "fiscal_year": "FY2017-18",
+      "tasks": 2,
+      "repeat_winner_tasks": 1,
+      "both_tasks": 1
+    },
+    {
+      "fiscal_year": "FY2018-19",
+      "tasks": 30,
+      "both_tasks": 19,
+      "repeat_winner_tasks": 11
+    },
+    {
+      "fiscal_year": "FY2019-20",
+      "tasks": 253,
+      "both_tasks": 106,
+      "repeat_winner_tasks": 147
+    },
+    {
+      "fiscal_year": "FY2020-21",
+      "tasks": 128,
+      "both_tasks": 22,
+      "repeat_winner_tasks": 106
+    },
+    {
+      "fiscal_year": "FY2021-22",
+      "tasks": 674,
+      "both_tasks": 197,
+      "repeat_winner_tasks": 477
+    },
+    {
+      "fiscal_year": "FY2022-23",
+      "tasks": 569,
+      "repeat_winner_tasks": 422,
+      "both_tasks": 147
+    },
+    {
+      "fiscal_year": "FY2023-24",
+      "tasks": 1333,
+      "repeat_winner_tasks": 908,
+      "both_tasks": 425
+    },
+    {
+      "fiscal_year": "FY2024-25",
+      "tasks": 1108,
+      "both_tasks": 366,
+      "repeat_winner_tasks": 742
+    },
+    {
+      "fiscal_year": "FY2025-26",
+      "tasks": 2071,
+      "repeat_winner_tasks": 1555,
+      "both_tasks": 516
+    },
+    {
+      "fiscal_year": "FY2026-27",
+      "tasks": 169,
+      "repeat_winner_tasks": 131,
+      "both_tasks": 38
+    }
+  ],
+  "top_authorities": [
+    {
+      "authority": "Municipal Bodies, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 1281
+    },
+    {
+      "authority": "CE RW I, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 679
+    },
+    {
+      "authority": "Orissa Lift Irrigation Corporation, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 638
+    },
+    {
+      "authority": "Director Cum Chief Engineer RED, Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 494
+    },
+    {
+      "authority": "PWD, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 375
+    },
+    {
+      "authority": "U P Irrigation Department (Civil), Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 311
+    },
+    {
+      "authority": "U.P. State Construction and Infrastructure Development Corporation Ltd., Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 267
+    },
+    {
+      "authority": "Public Works Roads Department, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 211
+    },
+    {
+      "authority": "EIC-CIVIL, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 184
+    },
+    {
+      "authority": "Rural Water Supply and Sanitation, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 160
+    },
+    {
+      "authority": "Directorate of Local Bodies UP, Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 150
+    },
+    {
+      "authority": "HPSEBL, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 120
+    },
+    {
+      "authority": "Orissa State Police Housing and Welfare Corporation Ltd, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 99
+    },
+    {
+      "authority": "HP Irrigation and Public Health, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 90
+    },
+    {
+      "authority": "Bodoland Territorial Council-PWD, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 78
+    }
+  ],
+  "excludes_tenders_in": "only-one-bid (P7) and only-one-bid-round-2: every tender ID and record selector used there"
+}
