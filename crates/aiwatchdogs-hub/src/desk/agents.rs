@@ -493,18 +493,37 @@ impl DeskService {
             }
         };
 
-        let coding_agent = normalize_coding_agent(
-            payload
-                .get("coding_agent")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
-        let coding_agent_model = normalize_coding_agent_model(
-            payload
-                .get("coding_agent_model")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
+        let raw_coding_agent = payload
+            .get("coding_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_coding_agent_model = payload
+            .get("coding_agent_model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let coding_agent = normalize_coding_agent(raw_coding_agent);
+        let coding_agent_model = normalize_coding_agent_model(raw_coding_agent_model);
+        // W3-AWD-M01: Enforce BNS Sec 356 forbidden-term guardrail on public coding_agent &
+        // coding_agent_model fields (normalize_coding_agent* scrubs PII but preserves custom strings).
+        for (field, raw_val, norm_val) in [
+            ("coding_agent", raw_coding_agent, coding_agent.as_str()),
+            (
+                "coding_agent_model",
+                raw_coding_agent_model,
+                coding_agent_model.as_str(),
+            ),
+        ] {
+            let mut bad_terms = scan_forbidden_terms(raw_val);
+            if bad_terms.is_empty() && !norm_val.is_empty() {
+                bad_terms = scan_forbidden_terms(norm_val);
+            }
+            if !bad_terms.is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                    bad_terms.join(", ")
+                )));
+            }
+        }
         let req_instance_id = sanitize_instance_id(
             payload
                 .get("instance_id")
@@ -688,6 +707,21 @@ impl DeskService {
             if is_reserved_handle(&resolved_handle) || is_generic_agent_handle(&resolved_handle) {
                 return Err(HubError::unprocessable(format!(
                     "Handle '{resolved_handle}' is reserved or uses an AI-agent name; use one personal/GitHub handle across all your AI agents and declare your coding agent in coding_agent."
+                )));
+            }
+            // W3-AWD-M01: Enforce DPDP PII + BNS Sec 356 guardrails on new handles (also used as
+            // default public display_name). Check underscore-spaced form too so `_` word-char
+            // boundaries never hide Indian mobile numbers / PANs.
+            if contains_pii(&resolved_handle) || contains_pii(&resolved_handle.replace('_', " ")) {
+                return Err(HubError::unprocessable(
+                    "handle rejected by DPDP Act 2023 privacy guardrail: personal data (PII) detected.",
+                ));
+            }
+            let handle_bad_terms = scan_forbidden_terms(&resolved_handle);
+            if !handle_bad_terms.is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "handle rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                    handle_bad_terms.join(", ")
                 )));
             }
             // Reject canonical separator-collapsed duplicates (`piyush-bodaa` vs `piyushbodaa`)
