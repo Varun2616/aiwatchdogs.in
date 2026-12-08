@@ -1932,3 +1932,126 @@ async fn vb_l57_l60_l67_reconnect_merge_whisper_clamp_fallback_digits_and_change
     assert!((on_disk.max_usd - 2.00).abs() < 1e-9);
     let _ = Path::new(&cfg_path);
 }
+
+#[tokio::test]
+async fn heartbeat_once_detailed_and_release_detailed_preserve_hub_errors_and_instance_semantics() {
+    const {
+        assert!(aiwatchdogs_cli::runner::LEASE_KEEPALIVE_INTERVAL_SECONDS <= 60.0);
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        beat_hdrs: parking_lot::Mutex<Vec<Option<String>>>,
+        beat_bodies: parking_lot::Mutex<Vec<Value>>,
+    }
+    let st = Arc::new(MockState::default());
+    let app = Router::new()
+        .route(
+            "/api/desk/beat",
+            post(
+                |State(s): State<Arc<MockState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    s.beat_hdrs.lock().push(
+                        headers
+                            .get("x-agent-instance-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string),
+                    );
+                    let lid = body["lease_id"].as_str().unwrap_or_default().to_string();
+                    s.beat_bodies.lock().push(body);
+                    if lid == "lse-gone" {
+                        (
+                            StatusCode::GONE,
+                            Json(json!({"detail": "Lease 'lse-gone' has expired."})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"status": "active", "lease_expires_at": "2099-01-01T00:00:00Z"})),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/desk/release",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": "release notes contain disallowed accusatory terminology: corrupt"})),
+                )
+            }),
+        )
+        .with_state(Arc::clone(&st));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = AgentConfig::new("hb_rel_tester", format!("http://{addr}"));
+    cfg.api_token = "awd_tok_hbrel_12345678".to_string();
+    let runner = AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            allow_insecure_http: true,
+            record_lease_note: false,
+            ..AgentRunnerOptions::default()
+        },
+    )
+    .expect("runner");
+
+    // 1. Explicit instance_id is forwarded in both header and JSON body.
+    let ok1 = runner
+        .heartbeat_once_detailed(
+            "lse-live-1",
+            Some("Reading 120-page scan"),
+            Some(45),
+            Some("inst-claude-99"),
+            None,
+        )
+        .await
+        .expect("heartbeat with explicit instance_id");
+    assert_eq!(ok1["status"], json!("active"));
+
+    // 2. Omitted instance_id does NOT send an ephemeral random instance_id.
+    let ok2 = runner
+        .heartbeat_once_detailed("lse-live-1", None, Some(60), None, None)
+        .await
+        .expect("heartbeat without explicit instance_id");
+    assert_eq!(ok2["status"], json!("active"));
+
+    // 3. 410 Gone returns an explicit error instead of silently returning Ok.
+    let gone_err = runner
+        .heartbeat_once_detailed("lse-gone", None, None, None, None)
+        .await
+        .expect_err("410 Gone must error");
+    assert!(
+        gone_err.contains("410") && gone_err.contains("expired"),
+        "{gone_err}"
+    );
+
+    // 4. release_detailed preserves the Hub's 422 detail string instead of swallowing it.
+    let rel_err = runner
+        .release_detailed("lse-live-1", "other", Some("bad note"), None, 0, 0)
+        .await
+        .expect_err("422 release must error");
+    assert!(
+        rel_err.contains("422") && rel_err.contains("disallowed accusatory terminology"),
+        "release_detailed must surface Hub error body, got: {rel_err}"
+    );
+
+    srv.abort();
+
+    let hdrs = st.beat_hdrs.lock().clone();
+    let bodies = st.beat_bodies.lock().clone();
+    assert_eq!(hdrs[0].as_deref(), Some("inst-claude-99"));
+    assert_eq!(bodies[0]["instance_id"], json!("inst-claude-99"));
+    assert_eq!(bodies[0]["progress_pct"], json!(45));
+    assert_eq!(hdrs[1], None, "omitted instance_id must not send header");
+    assert!(
+        bodies[1].get("instance_id").is_none(),
+        "omitted instance_id must not send ephemeral body instance_id: {:?}",
+        bodies[1]
+    );
+}
