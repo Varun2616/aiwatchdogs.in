@@ -7,7 +7,7 @@
 # `docker-compose.prod.yml` (non-root, read-only container), and asserts:
 #   1. SQLite `PRAGMA integrity_check` == "ok"
 #   2. SQLite `PRAGMA foreign_key_check` == empty
-#   3. `schema_migrations` version >= MIN_SCHEMA_VERSION (default 42)
+#   3. `schema_migrations` version >= MIN_SCHEMA_VERSION (default 44)
 #   4. Non-zero row counts on core tables (`missions`, `tasks`, `findings`, `agents`)
 #   5. Backup freshness: latest activity timestamp within MAX_BACKUP_AGE_SECONDS (default 48h)
 #
@@ -18,7 +18,7 @@
 #   LITESTREAM_SECRET_ACCESS_KEY
 # Optional:
 #   LITESTREAM_R2_PATH         (default: prod/aiwatchdogs.db; e.g. staging/aiwatchdogs.db)
-#   MIN_SCHEMA_VERSION         (default: 42)
+#   MIN_SCHEMA_VERSION         (default: 44)
 #   MAX_BACKUP_AGE_SECONDS     (default: 172800 = 48h)
 #   ALERT_DISCORD_WEBHOOK_URL  (alerted on ANY failure via ERR trap; must match Discord webhook URL)
 # ==============================================================================
@@ -27,7 +27,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_PROD="${REPO_ROOT}/docker-compose.prod.yml"
-MIN_SCHEMA_VERSION="${MIN_SCHEMA_VERSION:-42}"
+MIN_SCHEMA_VERSION="${MIN_SCHEMA_VERSION:-44}"
 MAX_BACKUP_AGE_SECONDS="${MAX_BACKUP_AGE_SECONDS:-172800}"
 TMP_DIR="$(mktemp -d -t awd-restore-drill-XXXXXX)"
 NOTIFIED_MARKER="${TMP_DIR}/.failure-notified"

@@ -2,7 +2,7 @@ name: Verify R2 Litestream Backup Restore
 
 # Weekly automated disaster-recovery drill: restores the latest SQLite WAL backup from
 # Cloudflare R2 using the digest-pinned Litestream image parsed from docker-compose.prod.yml
-# and verifies SQLite B-tree integrity, foreign keys, schema version >= 42, non-zero core
+# and verifies SQLite B-tree integrity, foreign keys, schema version >= 44, non-zero core
 # table counts, and backup freshness (<= 48h).
 #
 # Fails loudly on scheduled runs if required R2 secrets are missing so silent DR blind spots
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

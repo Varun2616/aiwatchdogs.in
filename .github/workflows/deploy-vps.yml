@@ -3,9 +3,9 @@ name: Build & Deploy Option B VPS (GHCR)
 # Builds the slim hub-only `Dockerfile.vps` image on free GitHub-hosted runners, pushes
 # to GHCR (`ghcr.io/<owner>/aiwatchdogs-hub`), and—when VPS SSH secrets are configured
 # in the `production` GitHub environment—rolls the Option B India VPS cleanly using
-# immutable `@sha256:` digests, strict host-key pinning, 3-job least-privilege separation
-# (build `packages:write` -> deploy `packages:read` only -> status `statuses:write` only),
-# and full profile reconciliation.
+# immutable `@sha256:` digests, strict host-key pinning, 4-job least-privilege separation
+# (mark-pending `statuses:write` only -> build `packages:write` -> deploy `packages:read` only
+# -> status `statuses:write` only), and full profile reconciliation.
 
 on:
   push:
@@ -17,9 +17,12 @@ on:
       - "docker-compose.yml"
       - "docker-compose.prod.yml"
       - "crates/aiwatchdogs-core/**"
+      - "crates/aiwatchdogs-connectors/**"
       - "crates/aiwatchdogs-projects/**"
       - "crates/aiwatchdogs-verifiers/**"
+      - "crates/aiwatchdogs-engines/**"
       - "crates/aiwatchdogs-hub/**"
+      - "crates/aiwatchdogs-cli/**"
       - "web/index.html"
       - "web/package.json"
       - "web/package-lock.json"
@@ -48,6 +51,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  mark-deploy-pending:
+    name: Mark Option B VPS Deploy Pending
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post pending deploy/vps GitHub commit status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
+            -f state="pending" \
+            -f context="deploy/vps" \
+            -f description="Deploying ${COMMIT_SHA:0:7} to Option B VPS" \
+            -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
+
   build-and-push:
     name: Build & Push Slim Hub Image to GHCR
     runs-on: ubuntu-latest
@@ -60,7 +84,7 @@ jobs:
       image_repo: ${{ steps.meta.outputs.image_repo }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -251,15 +275,6 @@ jobs:
           fi
           LITESTREAM_FILE="ops/litestream.yml"
 
-          OLD_CADDY_HASH=""
-          if [ -f "${CADDY_FILE}" ]; then
-            OLD_CADDY_HASH="$(sha256sum "${CADDY_FILE}" | awk '{print $1}')"
-          fi
-          OLD_LITESTREAM_HASH=""
-          if [ -f "${LITESTREAM_FILE}" ]; then
-            OLD_LITESTREAM_HASH="$(sha256sum "${LITESTREAM_FILE}" | awk '{print $1}')"
-          fi
-
           # Checkout exact commit SHA so ops/*, Caddyfiles, and Compose match the built image.
           git fetch origin "${SHA}" --depth=1
           git checkout -q --force FETCH_HEAD
@@ -273,11 +288,13 @@ jobs:
             NEW_LITESTREAM_HASH="$(sha256sum "${LITESTREAM_FILE}" | awk '{print $1}')"
           fi
 
-          # Persist immutable digest ref + pinned rev atomically into .env.release so manual
-          # Compose operations never silently downgrade hub to a stale local :latest tag.
+          # Persist immutable digest ref, pinned rev, and sidecar config hashes atomically into
+          # .env.release so manual Compose operations never silently downgrade hub to a stale :latest
+          # tag and Docker Compose container labels automatically trigger sidecar recreation on drift.
           (
             umask 077
-            printf 'AIWATCHDOGS_IMAGE=%s\nAIWATCHDOGS_PINNED_GIT_REV=%s\n' "${IMG}" "${SHA}" > .env.release.tmp
+            printf 'AIWATCHDOGS_IMAGE=%s\nAIWATCHDOGS_PINNED_GIT_REV=%s\nAIWATCHDOGS_CADDY_CONFIG_SHA256=%s\nAIWATCHDOGS_LITESTREAM_CONFIG_SHA256=%s\n' \
+              "${IMG}" "${SHA}" "${NEW_CADDY_HASH}" "${NEW_LITESTREAM_HASH}" > .env.release.tmp
             mv -f .env.release.tmp .env.release
           )
 
@@ -297,17 +314,52 @@ jobs:
           docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait
 
           # Single-file bind mounts (`./ops/Caddyfile.*`, `./ops/litestream.yml`) stay pinned to
-          # unlinked inodes after `git checkout` replaces a file; force-recreate affected sidecars
-          # whenever their config hash changed so the new inode is mounted and active.
+          # unlinked inodes after `git checkout` replaces a file — and a prior failed deploy leaves
+          # on-disk files already updated while the running container still serves the old inode.
+          # Compare the SHA-256 of the config file INSIDE each running container against disk so
+          # any stale bind-mount inode is guaranteed to be recreated cleanly.
+          live_container_sha256() {
+            local svc="$1"
+            local path="$2"
+            local out=""
+            if out="$(docker compose "${COMPOSE_ARGS[@]}" exec -T "${svc}" sha256sum "${path}" 2>/dev/null)"; then
+              printf '%s\n' "${out}" | awk '{print $1}'
+            elif out="$(docker compose "${COMPOSE_ARGS[@]}" exec -T "${svc}" cat "${path}" 2>/dev/null | sha256sum)"; then
+              printf '%s\n' "${out}" | awk '{print $1}'
+            fi
+          }
+
           RECREATE_SVCS=()
-          if [ -n "${NEW_CADDY_HASH}" ] && [ "${OLD_CADDY_HASH}" != "${NEW_CADDY_HASH}" ]; then
-            RECREATE_SVCS+=("${CADDY_SERVICE}")
+          if [ -n "${NEW_CADDY_HASH}" ]; then
+            LIVE_CADDY_HASH="$(live_container_sha256 "${CADDY_SERVICE}" /etc/caddy/Caddyfile)"
+            if [ "${LIVE_CADDY_HASH}" != "${NEW_CADDY_HASH}" ]; then
+              echo "Detected stale /etc/caddy/Caddyfile in ${CADDY_SERVICE} (live=${LIVE_CADDY_HASH:-<unreadable>} != disk=${NEW_CADDY_HASH}); scheduling recreate"
+              RECREATE_SVCS+=("${CADDY_SERVICE}")
+            fi
           fi
-          if [ -n "${NEW_LITESTREAM_HASH}" ] && [ "${OLD_LITESTREAM_HASH}" != "${NEW_LITESTREAM_HASH}" ]; then
-            RECREATE_SVCS+=("litestream")
+          if [ -n "${NEW_LITESTREAM_HASH}" ]; then
+            LIVE_LITESTREAM_HASH="$(live_container_sha256 litestream /etc/litestream.yml)"
+            if [ "${LIVE_LITESTREAM_HASH}" != "${NEW_LITESTREAM_HASH}" ]; then
+              echo "Detected stale /etc/litestream.yml in litestream (live=${LIVE_LITESTREAM_HASH:-<unreadable>} != disk=${NEW_LITESTREAM_HASH}); scheduling recreate"
+              RECREATE_SVCS+=("litestream")
+            fi
           fi
           if [ "${#RECREATE_SVCS[@]}" -gt 0 ]; then
             docker compose "${COMPOSE_ARGS[@]}" up -d --force-recreate --no-deps --wait "${RECREATE_SVCS[@]}"
+            if [ -n "${NEW_CADDY_HASH}" ]; then
+              POST_CADDY_HASH="$(live_container_sha256 "${CADDY_SERVICE}" /etc/caddy/Caddyfile)"
+              if [ "${POST_CADDY_HASH}" != "${NEW_CADDY_HASH}" ]; then
+                echo "ERROR: ${CADDY_SERVICE} /etc/caddy/Caddyfile still mismatched after recreate (live=${POST_CADDY_HASH:-<unreadable>} != disk=${NEW_CADDY_HASH})" >&2
+                exit 1
+              fi
+            fi
+            if [ -n "${NEW_LITESTREAM_HASH}" ]; then
+              POST_LITESTREAM_HASH="$(live_container_sha256 litestream /etc/litestream.yml)"
+              if [ "${POST_LITESTREAM_HASH}" != "${NEW_LITESTREAM_HASH}" ]; then
+                echo "ERROR: litestream /etc/litestream.yml still mismatched after recreate (live=${POST_LITESTREAM_HASH:-<unreadable>} != disk=${NEW_LITESTREAM_HASH})" >&2
+                exit 1
+              fi
+            fi
           fi
 
           docker image prune -f --filter "until=72h" >/dev/null || true
@@ -338,8 +390,8 @@ jobs:
 
   record-deploy-status:
     name: Record Option B VPS Deploy Status
-    needs: [build-and-push, deploy-vps]
-    if: ${{ always() && needs.build-and-push.result == 'success' && needs.deploy-vps.result != 'skipped' && needs.deploy-vps.outputs.skipped != 'true' }}
+    needs: [mark-deploy-pending, build-and-push, deploy-vps]
+    if: ${{ always() && needs.deploy-vps.outputs.skipped != 'true' && (needs.build-and-push.result != 'success' || needs.deploy-vps.result != 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -352,15 +404,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
+          BUILD_RESULT: ${{ needs.build-and-push.result }}
           DEPLOY_RESULT: ${{ needs.deploy-vps.result }}
         run: |
           set -euo pipefail
-          if [ "${DEPLOY_RESULT}" = "success" ]; then
+          if [ "${BUILD_RESULT}" = "success" ] && [ "${DEPLOY_RESULT}" = "success" ]; then
             STATE="success"
             DESC="Live on Option B VPS (${COMMIT_SHA:0:7})"
+          elif [ "${BUILD_RESULT}" != "success" ]; then
+            STATE="failure"
+            DESC="VPS image build ${BUILD_RESULT} for ${COMMIT_SHA:0:7}"
           else
             STATE="failure"
-            DESC="VPS rolling deploy failed for ${COMMIT_SHA:0:7}"
+            DESC="VPS rolling deploy ${DEPLOY_RESULT} for ${COMMIT_SHA:0:7}"
           fi
           gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
             -f state="${STATE}" \

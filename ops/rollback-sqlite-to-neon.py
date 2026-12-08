@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zero-Data-Loss Rollback Reconciliation Script: Option B SQLite WAL -> Neon PostgreSQL (Schema v42).
+Zero-Data-Loss Rollback Reconciliation Script: Option B SQLite WAL -> Neon PostgreSQL (Schema v44).
 
 Preserves EVERY post-cutover state transition made on the Option B VPS if rolling back
 to Vercel + Neon during the 7-day soak window:
@@ -9,7 +9,7 @@ to Vercel + Neon during the 7-day soak window:
   2. Run with default `--dry-run` first to audit exact post-cutover deletes/updates/inserts
      per table (read-only transaction on Neon; zero mutations).
   3. Run with `--apply` to atomically reconcile inside a single PostgreSQL transaction:
-       - Phase 0: Fail-closed validation of table/column completeness against Schema v42.
+       - Phase 0: Fail-closed validation of table/column completeness and `schema_migrations` version parity (>= v44).
        - Phase 1: Reconcile deletions on mutable tables in REVERSE topological FK order
          (streaming PKs in O(batch_size) RAM so ephemeral/deleted rows do not become zombies).
        - Phase 2: Reconcile updates BEFORE inserts in FORWARD topological FK order,
@@ -35,6 +35,8 @@ import os
 import sqlite3
 import sys
 from typing import Any, Mapping, Sequence
+
+MIN_SCHEMA_VERSION = 44
 
 # Strict topological FK order (parents before children).
 # Excludes `schema_migrations` so rollback never alters Neon's migration ledger.
@@ -343,6 +345,7 @@ def reconcile(
     *,
     pg_conn: Any = None,
     table_plan: Sequence[tuple[str, tuple[str, ...], bool]] | None = None,
+    min_schema_version: int = MIN_SCHEMA_VERSION,
 ) -> dict[str, dict[str, int]]:
     if not os.path.exists(sqlite_path):
         raise SystemExit(f"ERROR: source SQLite DB not found: {sqlite_path}")
@@ -369,10 +372,12 @@ def reconcile(
         if not apply_changes:
             pg_cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
-        # Phase 0: Fail-closed table & column schema verification.
+        # Phase 0: Fail-closed table, column & schema_migrations version parity verification.
         planned_names = {t for t, _, _ in plan}
-        sq_tables = list_sqlite_tables(sq) - {"schema_migrations"}
-        pg_tables = list_pg_tables(pg_cur) - {"schema_migrations"}
+        sq_all_tables = list_sqlite_tables(sq)
+        pg_all_tables = list_pg_tables(pg_cur)
+        sq_tables = sq_all_tables - {"schema_migrations"}
+        pg_tables = pg_all_tables - {"schema_migrations"}
 
         unmapped_sq = sorted(sq_tables - planned_names)
         unmapped_pg = sorted(pg_tables - planned_names)
@@ -383,6 +388,28 @@ def reconcile(
                 "ERROR: rollback TABLE_PLAN mismatch (fail-closed): "
                 f"unmapped_sqlite={unmapped_sq}, unmapped_pg={unmapped_pg}, "
                 f"missing_in_sqlite={missing_sq}, missing_in_pg={missing_pg}"
+            )
+
+        # Verify read-only schema_migrations version parity (`VF-W2-M09`, `VB2-AWD-M18`) while
+        # keeping `schema_migrations` excluded from TABLE_PLAN writes.
+        if "schema_migrations" not in sq_all_tables or "schema_migrations" not in pg_all_tables:
+            raise SystemExit(
+                "ERROR: schema_migrations table missing in source SQLite or target PostgreSQL (fail-closed)."
+            )
+        sm_pg = quote_pg_ident("schema_migrations", pg)
+        sm_sq = quote_sqlite_ident("schema_migrations")
+        ver_pg = quote_pg_ident("version", pg)
+        ver_sq = quote_sqlite_ident("version")
+        pg_cur.execute(f"SELECT COALESCE(MAX({ver_pg}), 0) FROM {sm_pg}")
+        pg_schema_ver = int(pg_cur.fetchone()[0])
+        sq_schema_ver = int(sq.execute(f"SELECT COALESCE(MAX({ver_sq}), 0) FROM {sm_sq}").fetchone()[0])
+        if sq_schema_ver <= 0 or pg_schema_ver <= 0 or sq_schema_ver != pg_schema_ver:
+            raise SystemExit(
+                f"ERROR: schema_migrations version mismatch: sqlite={sq_schema_ver} != pg={pg_schema_ver}"
+            )
+        if sq_schema_ver < min_schema_version:
+            raise SystemExit(
+                f"ERROR: schema_migrations version {sq_schema_ver} < required minimum {min_schema_version}"
             )
 
         table_meta: dict[str, tuple[list[str], dict[str, str]]] = {}
@@ -645,7 +672,7 @@ def reconcile(
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Reconcile post-cutover SQLite writes back to Neon Postgres on rollback (Schema v42)"
+        description=f"Reconcile post-cutover SQLite writes back to Neon Postgres on rollback (Schema v{MIN_SCHEMA_VERSION})"
     )
     parser.add_argument("--sqlite-in", required=True, help="Frozen VPS SQLite DB (or R2 restore) path")
     parser.add_argument(

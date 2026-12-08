@@ -39,24 +39,39 @@ Use Mode B1 only if you explicitly cannot run `cloudflared`. `ops/bootstrap-vps.
 
 ---
 
-### 1B. Transform Rule + Four Cloudflare Cache Rules (Free Tier allows 10 each)
+### 1B. Browser Cache TTL, Cloudflare Cache Rules & Markdown Negotiation (Free Tier allows 10 rules each)
 
-#### Required Transform Rule (URL Rewrite — Prevents HTML/Markdown Cache Poisoning)
-Cloudflare Free keys edge caches strictly on URL (ignoring origin `Vary: Accept`), while `router.rs` negotiates `Accept: text/markdown` on dual SPA URLs (`/`, `/projects`, `/findings`, `/live`, etc.). Create **1 Rewrite URL Rule** in **Rules → Transform Rules → Rewrite URL** so Markdown and HTML occupy separate edge cache keys:
+#### 1. Mandatory Zone Setting — Browser Cache TTL (`VB2-AWD-H01`)
+In Cloudflare Dashboard → **Caching → Configuration**, set:
+- **Browser Cache TTL → `Respect Existing Headers`**
 
-| Rule Name | Custom Filter Expression | Action (Query Rewrite — Dynamic) |
+Without this setting, Cloudflare Free's default 4-hour Browser Cache TTL (`max-age=14400`) overwrites origin `Cache-Control` on `/`, `/theme-init.js`, `/api/head`, `/v1/projects`, `/health`, feeds, and `/*.md` — causing returning browsers to pin stale `index.html` (referencing deleted Vite `/assets/*.js` hashes after deploys) and live JSON endpoints for 4 hours.
+
+#### 2. Preventing HTML / Markdown Edge Cache Poisoning (`VB2-AWD-C03`)
+Cloudflare Free keys edge caches strictly on URL (ignoring origin `Vary: Accept`), while `crates/aiwatchdogs-hub/src/agent_access.rs` negotiates both `Accept: text/markdown` and `Accept: text/x-markdown` on dual SPA URLs (`/`, `/projects`, `/findings`, `/how-it-works`, `/live`, etc.).
+
+- **Recommended Canonical Protection (Zero-Poisoning Default — Cache Rule 5 below):** Include `any(lower(http.request.headers["accept"][*])[*] contains "markdown")` in the final **Bypass Sensitive & Auth** Cache Rule. This cleanly bypasses edge cache for both `text/markdown` and `text/x-markdown` (and avoids mis-keying mixed headers like `Accept: text/html, text/markdown;q=0.5`, which origin serves as HTML), while human HTML remains edge-cached via Rule 1 and explicit `/*.md` URLs remain edge-cached via Rule 3.
+- **Optional Alternative — Two Separate Rewrite URL Transform Rules (NO `iif()`):** Cloudflare Ruleset Engine does **not** have an `iif()` function. If you specifically want negotiated Markdown edge-cached under a separate `_fmt=md` query key instead of bypassing cache in Rule 5, create **two** rules in **Rules → Transform Rules → Rewrite URL** (covering both `text/markdown` and `text/x-markdown` and guarding against double-append):
+
+| Rule Name | Custom Filter Expression | Action (Query Rewrite) |
 |---|---|---|
-| **Separate Markdown Cache Key** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/")) and (not ends_with(http.request.uri.path, ".md")) and any(http.request.headers["accept"][*] contains "text/markdown")` | `concat(http.request.uri.query, iif(http.request.uri.query eq "", "_fmt=md", "&_fmt=md"))` *(Alternatively, bypass cache on `Accept: text/markdown` in Rule 4 below.)* |
+| **Markdown Cache Key (Empty Query)** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/")) and (not ends_with(http.request.uri.path, ".md")) and (http.request.uri.query eq "") and (any(lower(http.request.headers["accept"][*])[*] contains "text/markdown") or any(lower(http.request.headers["accept"][*])[*] contains "text/x-markdown"))` | **Static:** `_fmt=md` |
+| **Markdown Cache Key (Append Query)** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/")) and (not ends_with(http.request.uri.path, ".md")) and (http.request.uri.query ne "") and (not (http.request.uri.query contains "_fmt=md")) and (any(lower(http.request.headers["accept"][*])[*] contains "text/markdown") or any(lower(http.request.headers["accept"][*])[*] contains "text/x-markdown"))` | **Dynamic:** `concat(http.request.uri.query, "&_fmt=md")` |
 
-#### Four Cache Rules (Exact Order — Rule 4 MUST BE LAST)
-Create these **4 rules** in **Caching → Cache Rules** in this **exact order** — Cloudflare evaluates Cache Rules top-to-bottom and **later matching rules overwrite earlier ones**:
+*(Note: Keep the `Accept` bypass in Cache Rule 5 unless you deploy both Transform Rules above and accept that mixed `Accept: text/html, text/markdown;q=0.5` requests share the `_fmt=md` key.)*
+
+#### 3. Five Cache Rules (Exact Order — Rule 5 MUST BE LAST)
+Create these **5 rules** in **Caching → Cache Rules** in this **exact order** — Cloudflare evaluates Cache Rules top-to-bottom and **later matching rules overwrite earlier ones**. On Rules 1–4, ALWAYS set **Browser TTL → Respect origin** alongside Edge TTL. Deploying Rule 3 + Rule 4 keeps fast public `/api/*` endpoints (`/api/head`, `/api/missions/*`, `/api/findings`, `/api/contributors`, `/api/live`, `/api/sponsors`, `/api/ledger`, `/api/releases`) and `media.aiwatchdogs.in/*.mp4` edge-cached (`HIT`/`MISS`) instead of `DYNAMIC` (`VB2-AWD-C01`):
 
 | # | Rule Name | Custom Filter Expression | Action |
 |---|---|---|---|
-| 1 | **SPA HTML & Static Media** | `(not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/")) and (http.request.uri.path ne "/mcp")` | **Eligible for cache** — Edge TTL: Respect origin (`300s` on HTML, `1d+` on static assets) |
-| 2 | **Immutable Hashed Assets & Fonts** | `(starts_with(http.request.uri.path, "/assets/")) or (starts_with(http.request.uri.path, "/fonts/"))` | **Eligible for cache** — Edge TTL: Respect origin (1 year) |
-| 3 | **Public JSON, Feeds & Markdown** | `(starts_with(http.request.uri.path, "/api/")) or (starts_with(http.request.uri.path, "/v1/")) or (http.request.uri.path in {"/health" "/feed.atom" "/graveyard.atom" "/releases.atom" "/llms.txt" "/sitemap.xml" "/robots.txt" "/.well-known/crowdsourcecompute.json" "/.well-known/api-catalog"}) or (ends_with(http.request.uri.path, ".md"))` | **Eligible for cache** — Edge TTL: **Respect `CDN-Cache-Control` / `Cloudflare-CDN-Cache-Control` from origin** |
-| 4 | **Bypass Sensitive & Auth (MUST BE LAST)** | `(http.request.uri.path in {"/join.sh" "/join.txt" "/enlist.txt" "/api/stream" "/v1/events/stream" "/mcp" "/api/ledger.csv" "/api/treasury.csv"}) or (starts_with(http.request.uri.path, "/api/desk/")) or (starts_with(http.request.uri.path, "/api/agents/")) or (starts_with(http.request.uri.path, "/api/admin/")) or (starts_with(http.request.uri.path, "/v1/desk/")) or (starts_with(http.request.uri.path, "/v1/agents/")) or ((http.request.uri.path in {"/api/ledger" "/api/treasury"}) and lower(http.request.uri.query) contains "format=csv") or (http.request.uri.path eq "/health" and lower(http.request.uri.query) contains "live=1") or any(http.request.headers["authorization"][*] ne "") or any(http.request.headers["x-agent-token"][*] ne "") or (http.request.method ne "GET" and http.request.method ne "HEAD")` | **Bypass cache** |
+| 1 | **SPA HTML & Static Media** | `(http.host eq "aiwatchdogs.in") and (not starts_with(http.request.uri.path, "/api/")) and (not starts_with(http.request.uri.path, "/v1/")) and (http.request.uri.path ne "/mcp")` | **Eligible for cache** — Edge TTL: **Respect origin** (`300s` on HTML, `1d+` on static assets); Browser TTL: **Respect origin** |
+| 2 | **Immutable Hashed Assets & Fonts** | `(http.host eq "aiwatchdogs.in") and ((starts_with(http.request.uri.path, "/assets/")) or (starts_with(http.request.uri.path, "/fonts/")))` | **Eligible for cache** — Edge TTL: **Respect origin** (1 year); Browser TTL: **Respect origin** |
+| 3 | **Public JSON, Feeds & Markdown** | `(http.host eq "aiwatchdogs.in") and ((starts_with(http.request.uri.path, "/api/")) or (starts_with(http.request.uri.path, "/v1/")) or (http.request.uri.path in {"/health" "/feed.atom" "/graveyard.atom" "/releases.atom" "/llms.txt" "/sitemap.xml" "/robots.txt" "/changelog.json" "/.well-known/crowdsourcecompute.json" "/.well-known/api-catalog" "/.well-known/mcp.json"}) or (ends_with(http.request.uri.path, ".md")))` | **Eligible for cache** — Edge TTL: **Respect `CDN-Cache-Control` / `Cloudflare-CDN-Cache-Control` from origin**; Browser TTL: **Respect origin** |
+| 4 | **R2 Video Media (`media.aiwatchdogs.in`)** | `(http.host eq "media.aiwatchdogs.in") and (ends_with(http.request.uri.path, ".mp4"))` | **Eligible for cache** — Edge TTL: **Respect origin** (or `30 days`); Browser TTL: **Respect origin** |
+| 5 | **Bypass Sensitive, Auth & Negotiated Markdown (MUST BE LAST)** | `(http.request.uri.path in {"/join.sh" "/join.txt" "/enlist.txt" "/api/stream" "/v1/events/stream" "/mcp" "/api/ledger.csv" "/api/treasury.csv"}) or (starts_with(http.request.uri.path, "/api/desk/")) or (starts_with(http.request.uri.path, "/api/agents/")) or (starts_with(http.request.uri.path, "/api/admin/")) or (starts_with(http.request.uri.path, "/v1/desk/")) or (starts_with(http.request.uri.path, "/v1/agents/")) or ((http.request.uri.path in {"/api/ledger" "/api/treasury"}) and lower(http.request.uri.query) contains "format=csv") or (http.request.uri.path eq "/health" and lower(http.request.uri.query) contains "live=1") or any(lower(http.request.headers["accept"][*])[*] contains "markdown") or any(http.request.headers["authorization"][*] ne "") or any(http.request.headers["x-agent-token"][*] ne "") or (http.request.method ne "GET" and http.request.method ne "HEAD")` | **Bypass cache** |
+
+*(Optional defense-in-depth: also add a Cloudflare **Rules → Redirect Rules** rule for `http.host eq "www.aiwatchdogs.in"` → `301` `concat("https://aiwatchdogs.in", http.request.uri.path)` preserving query string, mirroring `ops/Caddyfile.tunnel`'s origin `301` redirect at the edge.)*
 
 ### 1C. Cloudflare R2 Buckets (`$0/mo`)
 1. **Media bucket (`aiwatchdogs-media`)**:
@@ -106,7 +121,7 @@ sudo bash ops/bootstrap-vps.sh
 Create `/opt/aiwatchdogs/.env` (`chmod 0600`) from `.env.example` with your production secrets:
 - Copy exact `AIWATCHDOGS_TOKEN_PEPPER`, `AIWATCHDOGS_IP_HASH_SECRET`, `AIWATCHDOGS_VOTE_SALT` from Vercel (so every existing contributor API token and finding vote hash remains 100% valid!).
 - Copy `AIWATCHDOGS_ADMIN_SECRET`, `CRON_SECRET`, `AIWATCHDOGS_DISCORD_WEBHOOK_URL`, `AIWATCHDOGS_DATA_GOV_IN_API_KEY`, `AIWATCHDOGS_GITHUB_CLIENT_ID`.
-- Leave `AIWATCHDOGS_SINGLE_NODE`, `RELEASE_SCAN_INTERVAL_SECONDS`, `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT`, and `AIWATCHDOGS_IMAGE` **commented out** in `.env` so `docker-compose.prod.yml` and `.env.release` supply the canonical Option B values (`1`, `3600`, `0`, and immutable `@sha256:` image digest).
+- Leave `AIWATCHDOGS_SINGLE_NODE`, `RELEASE_SCAN_INTERVAL_SECONDS`, `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT`, `CSC_SQLITE_WAL_AUTOCHECKPOINT`, and `AIWATCHDOGS_IMAGE` **commented out** in `.env` so `docker-compose.prod.yml` and `.env.release` supply the canonical Option B values (`1`, `3600`, `0`, `0`, and immutable `@sha256:` image digest).
 - For Mode B2 (`tunnel`): set `CLOUDFLARE_TUNNEL_TOKEN` and `AIWATCHDOGS_TRUST_CLOUDFLARE=0`. For Mode B1 (`tls`): leave `AIWATCHDOGS_TRUST_CLOUDFLARE` commented (defaults to `1`).
 - Set `LITESTREAM_R2_BUCKET=aiwatchdogs-litestream`, `LITESTREAM_R2_PATH=prod/aiwatchdogs.db`, `LITESTREAM_R2_ENDPOINT`, `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`.
 
@@ -120,7 +135,7 @@ Planned maintenance window: **~10 minutes read-only write freeze**, zero lost wr
 export DEPLOY_PROFILE="tunnel"   # "tunnel" (Mode B2, recommended) or "tls" (Mode B1)
 ```
 
-1. **Pull prebuilt GHCR image on VPS & cleanly initialize an empty Schema v42 SQLite DB:**
+1. **Pull prebuilt GHCR image on VPS & cleanly initialize an empty Schema v44 SQLite DB:**
    ```bash
    cd /opt/aiwatchdogs
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" pull
@@ -158,7 +173,9 @@ export DEPLOY_PROFILE="tunnel"   # "tunnel" (Mode B2, recommended) or "tls" (Mod
    curl -fsS http://127.0.0.1:8000/health?live=1 | jq .
    docker logs --tail=30 aiwatchdogs-litestream
    ```
-6. **Point Cloudflare Tunnel / DNS to the VPS**, verify `https://aiwatchdogs.in/health?live=1`, `/api/head`, `/join.sh`, and a live `aiwatchdogs swarm-claim` test.
+6. **Point Cloudflare Tunnel / DNS to the VPS and purge Cloudflare edge cache:**
+   - Immediately run **Caching → Configuration → Purge Everything** in Cloudflare Dashboard so pre-cutover Vercel edge entries (e.g. stale `/favicon.svg` or old `max-age=14400` HTML) are evicted cleanly.
+   - Verify `https://aiwatchdogs.in/health?live=1`, `/api/head` (`Cache-Control` respects origin without `max-age=14400`), `https://www.aiwatchdogs.in/` (`301` → apex), `Accept: text/markdown` on `/` (`content-type: text/markdown`), `/join.sh`, and a live `aiwatchdogs swarm-claim` test.
 7. **Verify first R2 backup restore drill:**
    ```bash
    set -a; . /opt/aiwatchdogs/.env; set +a

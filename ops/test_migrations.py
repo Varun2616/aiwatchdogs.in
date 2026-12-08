@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 from decimal import Decimal
 import importlib.util
+import io
 import os
 from pathlib import Path
 import re
@@ -30,8 +32,8 @@ migrate_mod = _load_module("migrate_neon_to_sqlite", "migrate-neon-to-sqlite.py"
 rollback_mod = _load_module("rollback_sqlite_to_neon", "rollback-sqlite-to-neon.py")
 
 
-# Complete Schema v42 DDL matching crates/aiwatchdogs-hub/src/db.rs (all 27 tables + UNIQUE indexes).
-SCHEMA_V42_DDL = """
+# Complete Schema v44 DDL matching crates/aiwatchdogs-hub/src/db.rs (all 27 tables + UNIQUE & v43/v44 indexes).
+SCHEMA_V44_DDL = """
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE schema_migrations (
@@ -82,16 +84,16 @@ CREATE UNIQUE INDEX uq_agents_github_user_id
 
 CREATE TABLE evidence_artifacts (
     id TEXT PRIMARY KEY,
-    source_id TEXT REFERENCES public_sources(id),
-    mission_id TEXT REFERENCES missions(id),
+    source_id TEXT REFERENCES public_sources(id) ON DELETE SET NULL,
+    mission_id TEXT REFERENCES missions(id) ON DELETE CASCADE,
     title TEXT NOT NULL
 );
 
 CREATE TABLE tasks (
     id TEXT PRIMARY KEY,
-    mission_id TEXT NOT NULL REFERENCES missions(id),
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'queued',
-    claimed_by_agent_id TEXT REFERENCES agents(id),
+    claimed_by_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
     claimed_by_handle TEXT,
     target_finding_id TEXT,
     lease_id TEXT UNIQUE,
@@ -124,26 +126,26 @@ CREATE TABLE research_batches (
 
 CREATE TABLE findings (
     id TEXT PRIMARY KEY,
-    mission_id TEXT NOT NULL REFERENCES missions(id),
-    task_id TEXT REFERENCES tasks(id),
-    artifact_id TEXT REFERENCES evidence_artifacts(id),
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    artifact_id TEXT REFERENCES evidence_artifacts(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     monetary_exposure_inr REAL NOT NULL DEFAULT 0.0,
     status TEXT NOT NULL DEFAULT 'peer_review',
-    submitted_by_agent_id TEXT REFERENCES agents(id),
+    submitted_by_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE finding_corrections (
     id TEXT PRIMARY KEY,
-    finding_id TEXT NOT NULL REFERENCES findings(id),
+    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     summary TEXT NOT NULL
 );
 
 CREATE TABLE peer_verifications (
     id TEXT PRIMARY KEY,
-    finding_id TEXT NOT NULL REFERENCES findings(id),
+    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     verifier_node_id TEXT NOT NULL REFERENCES agents(id),
     contributor_id TEXT NOT NULL,
     verdict TEXT NOT NULL,
@@ -152,14 +154,14 @@ CREATE TABLE peer_verifications (
 
 CREATE TABLE rti_drafts (
     id TEXT PRIMARY KEY,
-    finding_id TEXT UNIQUE NOT NULL REFERENCES findings(id),
+    finding_id TEXT UNIQUE NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     body_text TEXT NOT NULL
 );
 
 CREATE TABLE rti_draft_versions (
     id TEXT PRIMARY KEY,
-    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id),
-    finding_id TEXT NOT NULL REFERENCES findings(id),
+    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     version INTEGER NOT NULL
 );
 
@@ -178,7 +180,7 @@ CREATE TABLE events (
 
 CREATE TABLE score_events (
     id TEXT PRIMARY KEY,
-    agent_id TEXT REFERENCES agents(id),
+    agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
     agent_handle TEXT NOT NULL,
     event_type TEXT NOT NULL,
     points INTEGER NOT NULL,
@@ -187,6 +189,7 @@ CREATE TABLE score_events (
 CREATE UNIQUE INDEX uq_score_events_dedup
     ON score_events(agent_handle, event_type, ref_id)
     WHERE ref_id IS NOT NULL;
+CREATE INDEX idx_score_events_ref_id ON score_events(ref_id);
 
 CREATE TABLE sponsors (
     id TEXT PRIMARY KEY,
@@ -196,9 +199,11 @@ CREATE TABLE sponsors (
 
 CREATE TABLE treasury_ledger (
     id TEXT PRIMARY KEY,
+    entry_date TEXT NOT NULL DEFAULT '2026-12-07',
     description TEXT NOT NULL,
     amount_inr REAL NOT NULL
 );
+CREATE INDEX idx_ledger_keyset ON treasury_ledger(entry_date DESC, id DESC);
 
 CREATE TABLE site_counters (
     counter_key TEXT PRIMARY KEY,
@@ -237,6 +242,7 @@ CREATE TABLE agent_instances (
 
 CREATE TABLE rate_limit_buckets (
     bucket_key TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL DEFAULT 0,
     count INTEGER NOT NULL DEFAULT 0
 );
 
@@ -247,8 +253,15 @@ CREATE TABLE summary_cache (
 """
 
 
-def _init_schema_v42(conn: sqlite3.Connection, schema_version: int = 42) -> None:
-    conn.executescript(SCHEMA_V42_DDL)
+def _init_schema_v44(
+    conn: sqlite3.Connection,
+    schema_version: int = 44,
+    *,
+    include_lower_handle_index: bool = True,
+) -> None:
+    conn.executescript(SCHEMA_V44_DDL)
+    if include_lower_handle_index:
+        conn.execute("CREATE UNIQUE INDEX uq_agents_lower_handle ON agents(LOWER(handle))")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute(
         "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
@@ -289,14 +302,14 @@ def _seed_baseline(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO events (id, event_type, payload_json, created_at) VALUES (10, 'task_claimed', '{}', '2026-12-07T01:00:00Z')")
     conn.execute("INSERT INTO score_events VALUES ('se-1', 'ag-1', 'alice', 'finding', 25, 'fnd-1')")
     conn.execute("INSERT INTO sponsors VALUES ('sp-1', 'Citizen Backer', 5000.0)")
-    conn.execute("INSERT INTO treasury_ledger VALUES ('tl-1', 'Initial pledge', 5000.0)")
+    conn.execute("INSERT INTO treasury_ledger VALUES ('tl-1', '2026-12-07', 'Initial pledge', 5000.0)")
     conn.execute("INSERT INTO site_counters VALUES ('visitors', 42)")
     conn.execute("INSERT INTO finding_votes VALUES ('fnd-1', 'voter-1', 1)")
     conn.execute("INSERT INTO release_items VALUES ('rel-1', 'pib', 'https://pib.gov.in/1', 'new')")
     conn.execute("INSERT INTO release_feed_status VALUES ('pib', 'W/\"etag1\"')")
     conn.execute("INSERT INTO github_verification_challenges VALUES ('ag-1', 'nonce-1')")
     conn.execute("INSERT INTO agent_instances VALUES ('inst-1', 'ag-1', 'active')")
-    conn.execute("INSERT INTO rate_limit_buckets VALUES ('ip:1', 3)")
+    conn.execute("INSERT INTO rate_limit_buckets VALUES ('ip:1', 1765065600, 3)")
     conn.execute("INSERT INTO summary_cache VALUES ('head', '{\"ok\":true}')")
     conn.commit()
 
@@ -448,12 +461,12 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
         self.pg_path = os.path.join(self.tmpdir.name, "mock_pg.db")
         self.sq_path = os.path.join(self.tmpdir.name, "target.db")
         self.pg_sq = sqlite3.connect(self.pg_path)
-        _init_schema_v42(self.pg_sq)
+        _init_schema_v44(self.pg_sq)
         _seed_baseline(self.pg_sq)
         self.pg_conn = MockPostgresConnection(self.pg_sq)
 
         target_sq = sqlite3.connect(self.sq_path)
-        _init_schema_v42(target_sq)
+        _init_schema_v44(target_sq)
         target_sq.close()
 
     def tearDown(self) -> None:
@@ -477,6 +490,42 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             self.assertEqual(check_sq.execute("SELECT COUNT(*) FROM finding_votes").fetchone()[0], 1)
             self.assertEqual(check_sq.execute("SELECT COUNT(*) FROM treasury_ledger").fetchone()[0], 1)
             self.assertEqual(check_sq.execute("SELECT description FROM treasury_ledger WHERE id='tl-1'").fetchone()[0], "Initial pledge")
+            # Clean PG with no case-variant duplicate handles preserves uq_agents_lower_handle on SQLite.
+            idx_row = check_sq.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'uq_agents_lower_handle'"
+            ).fetchone()
+            self.assertIsNotNone(idx_row)
+        finally:
+            check_sq.close()
+
+    def test_handles_legacy_case_variant_duplicate_handles_from_pg(self) -> None:
+        # VF-W2-H04: Hub Schema v43+ skips uq_agents_lower_handle on PG when legacy case-variant
+        # duplicate handles exist, while empty SQLite target initialized via `--init-db-only`
+        # creates uq_agents_lower_handle. Migration must detect duplicates in Phase 0, warn, drop
+        # uq_agents_lower_handle on target SQLite, and complete with 100% SHA-256 parity.
+        self.pg_sq.execute("DROP INDEX uq_agents_lower_handle")
+        self.pg_sq.execute(
+            "INSERT INTO agents VALUES ('ag-legacy', 'Alice', 'tok-hash-legacy', 'active', NULL, 'reg-legacy', 'gh-999', 25)"
+        )
+        self.pg_sq.commit()
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            summary = migrate_mod.migrate(None, self.sq_path, batch_size=2, pg_conn=self.pg_conn)
+
+        self.assertIn("legacy case-variant duplicate handle", err_buf.getvalue())
+        self.assertIn("'alice'", err_buf.getvalue())
+        self.assertEqual(summary["agents"]["pg_count"], 3)
+        self.assertEqual(summary["agents"]["sqlite_count"], 3)
+
+        check_sq = sqlite3.connect(self.sq_path)
+        try:
+            handles = sorted(r[0] for r in check_sq.execute("SELECT handle FROM agents").fetchall())
+            self.assertEqual(handles, ["Alice", "alice", "bob"])
+            idx_row = check_sq.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'uq_agents_lower_handle'"
+            ).fetchone()
+            self.assertIsNone(idx_row)
         finally:
             check_sq.close()
 
@@ -490,21 +539,32 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
 
     def test_fails_closed_on_unmapped_table_in_pg_or_sqlite(self) -> None:
         sq = sqlite3.connect(self.sq_path)
-        sq.execute("CREATE TABLE future_v43_table (id TEXT PRIMARY KEY)")
+        sq.execute("CREATE TABLE future_v45_table (id TEXT PRIMARY KEY)")
         sq.commit()
         sq.close()
         with self.assertRaises(SystemExit) as ctx:
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
-        self.assertIn("future_v43_table", str(ctx.exception))
+        self.assertIn("future_v45_table", str(ctx.exception))
 
     def test_fails_closed_on_schema_version_mismatch(self) -> None:
         sq = sqlite3.connect(self.sq_path)
-        sq.execute("UPDATE schema_migrations SET version = 41")
+        sq.execute("UPDATE schema_migrations SET version = 43")
         sq.commit()
         sq.close()
         with self.assertRaises(SystemExit) as ctx:
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
         self.assertIn("schema_migrations version mismatch", str(ctx.exception))
+
+    def test_fails_closed_below_min_schema_version_v44(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+        self.pg_sq.commit()
+        sq = sqlite3.connect(self.sq_path)
+        sq.execute("UPDATE schema_migrations SET version = 43")
+        sq.commit()
+        sq.close()
+        with self.assertRaises(SystemExit) as ctx:
+            migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
+        self.assertIn("version 43 < required minimum 44", str(ctx.exception))
 
     def test_hasher_detects_single_cell_and_null_vs_empty_and_duplicates(self) -> None:
         h_null = migrate_mod.RowMultisetHasher()
@@ -578,12 +638,12 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.sq_path = os.path.join(self.tmpdir.name, "vps.db")
 
         self.pg_sq = sqlite3.connect(self.pg_path)
-        _init_schema_v42(self.pg_sq)
+        _init_schema_v44(self.pg_sq)
         _seed_baseline(self.pg_sq)
         self.pg_conn = MockPostgresConnection(self.pg_sq)
 
         self.vps_sq = sqlite3.connect(self.sq_path)
-        _init_schema_v42(self.vps_sq)
+        _init_schema_v44(self.vps_sq)
         _seed_baseline(self.vps_sq)
 
     def tearDown(self) -> None:
@@ -722,11 +782,30 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.assertGreaterEqual(self.pg_conn.rolled_back, 1)
 
     def test_fails_closed_on_unmapped_table_or_column(self) -> None:
-        self.vps_sq.execute("CREATE TABLE v43_new_table (id TEXT PRIMARY KEY)")
+        self.vps_sq.execute("CREATE TABLE v45_new_table (id TEXT PRIMARY KEY)")
         self.vps_sq.commit()
         with self.assertRaises(SystemExit) as ctx:
             rollback_mod.reconcile(self.sq_path, None, apply_changes=False, pg_conn=self.pg_conn)
-        self.assertIn("v43_new_table", str(ctx.exception))
+        self.assertIn("v45_new_table", str(ctx.exception))
+
+    def test_fails_closed_on_schema_version_mismatch(self) -> None:
+        # VF-W2-M09 / VB2-AWD-M18: Phase 0 must reject SQLite v44 -> Neon v42/v43 drift before any write.
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+        self.pg_sq.commit()
+        with self.assertRaises(SystemExit) as ctx:
+            rollback_mod.reconcile(self.sq_path, None, apply_changes=True, pg_conn=self.pg_conn)
+        self.assertIn("schema_migrations version mismatch", str(ctx.exception))
+        self.assertIn("sqlite=44 != pg=43", str(ctx.exception))
+        self.assertEqual(self.pg_conn.committed, 0)
+
+    def test_fails_closed_below_min_schema_version_v44(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+        self.pg_sq.commit()
+        self.vps_sq.execute("UPDATE schema_migrations SET version = 43")
+        self.vps_sq.commit()
+        with self.assertRaises(SystemExit) as ctx:
+            rollback_mod.reconcile(self.sq_path, None, apply_changes=False, pg_conn=self.pg_conn)
+        self.assertIn("version 43 < required minimum 44", str(ctx.exception))
 
     def test_fails_closed_on_column_drift(self) -> None:
         self.vps_sq.execute("ALTER TABLE sponsors ADD COLUMN new_col TEXT DEFAULT ''")
@@ -808,7 +887,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         if self.fixture_db.exists():
             self.fixture_db.unlink()
         conn = sqlite3.connect(self.fixture_db)
-        _init_schema_v42(conn, schema_version=42)
+        _init_schema_v44(conn, schema_version=44)
         _seed_baseline(conn)
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute("UPDATE events SET created_at = ?", (now_iso,))
@@ -888,7 +967,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
 
     def test_verify_restore_fails_and_alerts_on_old_schema_version(self) -> None:
         conn = sqlite3.connect(self.fixture_db)
-        conn.execute("UPDATE schema_migrations SET version = 41")
+        conn.execute("UPDATE schema_migrations SET version = 43")
         conn.commit()
         conn.close()
         res = self._run_verify()
@@ -896,7 +975,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         self.assertTrue(self.alert_log.exists())
         alerts = [line for line in self.alert_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(alerts), 1, f"expected exactly 1 alert, got {alerts}")
-        self.assertIn("schema_version=41", alerts[0])
+        self.assertIn("schema_version=43 < required 44", alerts[0])
 
     def test_verify_restore_fails_and_alerts_on_corrupt_sqlite_via_err_trap(self) -> None:
         corrupt = Path(self.tmpdir.name) / "corrupt.db"

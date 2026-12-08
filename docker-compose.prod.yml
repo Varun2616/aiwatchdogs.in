@@ -115,6 +115,8 @@ services:
 
   # Mode B1 secondary option: Cloudflare 15-yr Origin CA certs stored outside git tree (/etc/aiwatchdogs/certs).
   caddy:
+    labels:
+      aiwatchdogs.config.caddy_sha256: ${AIWATCHDOGS_CADDY_CONFIG_SHA256:-}
     volumes:
       - ./ops/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro
       - ${CF_ORIGIN_CERT_DIR:-/etc/aiwatchdogs/certs}:/etc/caddy/certs:ro
@@ -128,6 +130,8 @@ services:
     profiles: ["tunnel"]
     restart: unless-stopped
     user: "1000:1000"
+    labels:
+      aiwatchdogs.config.caddy_sha256: ${AIWATCHDOGS_CADDY_CONFIG_SHA256:-}
     networks:
       backend:
         ipv4_address: 172.28.0.250
@@ -204,6 +208,8 @@ services:
     restart: unless-stopped
     # Matches UID/GID 1000 (`aiwatchdogs`) in Dockerfile.vps so Litestream can read 0600 WAL files non-root.
     user: "1000:1000"
+    labels:
+      aiwatchdogs.config.litestream_sha256: ${AIWATCHDOGS_LITESTREAM_CONFIG_SHA256:-}
     command: ["replicate", "-config", "/etc/litestream.yml"]
     networks:
       - edge
