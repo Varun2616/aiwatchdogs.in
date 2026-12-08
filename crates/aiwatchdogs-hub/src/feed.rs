@@ -19,9 +19,9 @@ pub const EPOCH: &str = "1970-01-01T00:00:00Z";
 const PUBLISHED_SQL: &str =
     "('verified', 'rti_filed', 'corrected', 'official_response_logged', 'cleared', 'resolved_explained')";
 const VISIBLE_SQL: &str =
-    "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
+    "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
 const GRAVEYARD_SQL: &str =
-    "('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review')";
+    "('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
 
 const PATH_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -83,7 +83,7 @@ fn graveyard_label_and_term(status: &str) -> (&'static str, &'static str) {
         "retracted_false_positive" => ("False positive", "graveyard_false_positive"),
         "retracted" => ("Retracted", "graveyard_retracted"),
         "disputed" => ("Peer dispute", "graveyard_disputed"),
-        "under_review" | "under_editorial_review" => {
+        "under_review" | "under_editorial_review" | "editorial_review" => {
             ("Withdrawn for review", "graveyard_withdrawn")
         }
         _ => ("Retired", "graveyard_retired"),
@@ -221,14 +221,14 @@ pub async fn feed_entries(
         });
     }
 
-    // 3. Ready-to-file RTI drafts for verified/rti_filed/corrected non-quarantined findings (never held drafts)
+    // 3. Ready-to-file RTI drafts for published non-quarantined findings (never held drafts)
     let sql_rti = format!(
         "SELECT d.id, d.finding_id, d.public_authority, d.created_at, f.title \
          FROM rti_drafts d JOIN findings f ON f.id = d.finding_id \
          JOIN missions m ON m.id = f.mission_id \
          WHERE m.status != 'archived' \
          AND d.status NOT IN ('quarantined', 'editorial_hold') \
-         AND f.status IN ('verified', 'rti_filed', 'corrected') \
+         AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} ORDER BY d.created_at DESC LIMIT ?"
     );
@@ -260,7 +260,8 @@ pub async fn feed_entries(
          AND {HIDDEN_RELEASE_TASK_SQL} \
          AND NOT EXISTS (\
            SELECT 1 FROM findings fq WHERE fq.task_id = t.id \
-           AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined')\
+           AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined' \
+                OR COALESCE(fq.editorial_status, 'none') = 'quarantined')\
          ){where_t} ORDER BY t.completed_at DESC LIMIT ?"
     );
     for r in read.query_all(&sql_tasks, &params_t).await? {
@@ -322,13 +323,14 @@ pub async fn graveyard_feed_entries(
         "SELECT * FROM (\
            SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, f.created_at, \
                   (SELECT c.created_at FROM finding_corrections c WHERE c.finding_id = f.id \
-                   ORDER BY c.created_at DESC LIMIT 1) AS correction_at, \
+                   ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS correction_at, \
                   (SELECT c.summary FROM finding_corrections c WHERE c.finding_id = f.id \
-                   ORDER BY c.created_at DESC LIMIT 1) AS correction_summary, \
+                   ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS correction_summary, \
                   (SELECT MAX(v.created_at) FROM peer_verifications v WHERE v.finding_id = f.id \
                    AND v.verdict != 'confirm') AS dispute_at \
            FROM findings f \
-           WHERE f.status IN {GRAVEYARD_SQL} AND {VISIBLE_SQL}\
+           JOIN missions m ON m.id = f.mission_id \
+           WHERE m.status != 'archived' AND f.status IN {GRAVEYARD_SQL} AND {VISIBLE_SQL}\
          ) AS sub \
          ORDER BY COALESCE(sub.correction_at, sub.dispute_at, sub.created_at) DESC, sub.id DESC \
          LIMIT ?"

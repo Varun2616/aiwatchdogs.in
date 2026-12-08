@@ -349,6 +349,248 @@ class TestApplyCorrections(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.build_payload(bad, None, "editorial-desk")
 
+    def test_vfm07_parse_retry_after_numeric_http_date_and_fallback(self) -> None:
+        hdrs = email.message.Message()
+        hdrs["Retry-After"] = "15"
+        self.assertAlmostEqual(mod.parse_retry_after(hdrs), 15.0)
+
+        hdrs_date = email.message.Message()
+        hdrs_date["Retry-After"] = "Mon, 07 Dec 2026 15:05:30 GMT"
+        now_ts = email.utils.parsedate_to_datetime("Mon, 07 Dec 2026 15:05:00 GMT").timestamp()
+        self.assertAlmostEqual(mod.parse_retry_after(hdrs_date, now=now_ts), 30.0)
+
+        hdrs_bad = email.message.Message()
+        hdrs_bad["Retry-After"] = "not-a-valid-header"
+        self.assertAlmostEqual(mod.parse_retry_after(hdrs_bad, default_wait=42.0), 42.0)
+        self.assertAlmostEqual(mod.parse_retry_after(None, default_wait=12.0), 12.0)
+
+    def test_vfm07_post_correction_retries_http_429_with_retry_after(self) -> None:
+        hdrs = email.message.Message()
+        hdrs["Retry-After"] = "3"
+        err_429 = urllib.error.HTTPError(
+            "https://aiwatchdogs.in/api/admin/findings/fnd-1/correction",
+            429,
+            "Too Many Requests",
+            hdrs,
+            io.BytesIO(b'{"error":"rate_limited"}'),
+        )
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return b'{"correction_id":"cor-ok","already_applied":false}'
+
+        buf_err = io.StringIO()
+        with (
+            mock.patch.object(mod._NO_REDIRECT_OPENER, "open", side_effect=[err_429, _FakeResp()]) as mocked_open,
+            mock.patch.object(mod.time, "sleep") as mocked_sleep,
+            redirect_stderr(buf_err),
+        ):
+            res = mod.post_correction(
+                "https://aiwatchdogs.in",
+                "x" * 24,
+                "fnd-1",
+                {"summary": "test"},
+                max_429_retries=2,
+                max_429_wait=10.0,
+            )
+        self.assertEqual(res["correction_id"], "cor-ok")
+        self.assertEqual(mocked_open.call_count, 2)
+        mocked_sleep.assert_called_once_with(3.0)
+        self.assertIn("HTTP 429 received", buf_err.getvalue())
+
+    def test_vfm07_http_429_aborts_when_wait_exceeds_bound_or_retries_exhausted(self) -> None:
+        hdrs_huge = email.message.Message()
+        hdrs_huge["Retry-After"] = "9999"
+        err_huge = urllib.error.HTTPError(
+            "https://aiwatchdogs.in/api/admin/findings/fnd-1/correction",
+            429,
+            "Too Many Requests",
+            hdrs_huge,
+            io.BytesIO(b"rate limited"),
+        )
+        with (
+            mock.patch.object(mod._NO_REDIRECT_OPENER, "open", side_effect=err_huge),
+            mock.patch.object(mod.time, "sleep") as mocked_sleep,
+        ):
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    mod.post_correction(
+                        "https://aiwatchdogs.in",
+                        "x" * 24,
+                        "fnd-1",
+                        {"summary": "test"},
+                        max_429_retries=2,
+                        max_429_wait=30.0,
+                    )
+                self.assertEqual(ctx.exception.code, 429)
+                mocked_sleep.assert_not_called()
+            finally:
+                err_huge.close()
+
+        hdrs_short = email.message.Message()
+        hdrs_short["Retry-After"] = "1"
+        errs = [
+            urllib.error.HTTPError(
+                "https://aiwatchdogs.in/api/admin/findings/fnd-1/correction",
+                429,
+                "Too Many Requests",
+                hdrs_short,
+                io.BytesIO(b"still limited"),
+            )
+            for _ in range(2)
+        ]
+        with (
+            mock.patch.object(mod._NO_REDIRECT_OPENER, "open", side_effect=errs),
+            mock.patch.object(mod.time, "sleep") as mocked_sleep2,
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    mod.post_correction(
+                        "https://aiwatchdogs.in",
+                        "x" * 24,
+                        "fnd-1",
+                        {"summary": "test"},
+                        max_429_retries=1,
+                        max_429_wait=30.0,
+                    )
+                self.assertEqual(ctx2.exception.code, 429)
+                mocked_sleep2.assert_called_once_with(1.0)
+            finally:
+                for e in errs:
+                    e.close()
+
+    def test_vfm07_delay_seconds_pacing_and_cli_validation(self) -> None:
+        buf_err = io.StringIO()
+        with redirect_stderr(buf_err):
+            rc_neg = mod.main(["--delay-seconds", "-1"])
+        self.assertEqual(rc_neg, 2)
+        self.assertIn("--delay-seconds", buf_err.getvalue())
+
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            first_two = [r["finding_id"] for r in list(csv.DictReader(fh))[:2]]
+
+        env = {
+            "AIWATCHDOGS_ALLOW_DESTRUCTIVE": "1",
+            "AIWATCHDOGS_ADMIN_SECRET": "x" * 24,
+        }
+        buf_out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(mod, "already_corrected", return_value=False),
+            mock.patch.object(mod, "post_correction", return_value={"correction_id": "cor-1", "already_applied": False}) as mocked_post,
+            mock.patch.object(mod.time, "sleep") as mocked_sleep,
+            redirect_stdout(buf_out),
+        ):
+            rc = mod.main([
+                "--apply",
+                "--i-understand",
+                "--delay-seconds",
+                "0.5",
+                "--finding-id",
+                first_two[0],
+                "--finding-id",
+                first_two[1],
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocked_post.call_count, 2)
+        mocked_sleep.assert_called_once_with(0.5)
+
+    def test_vfl02_missing_companion_files_or_rows_fail_fast(self) -> None:
+        missing = HERE / "__does_not_exist__.jsonl"
+        with self.assertRaises(FileNotFoundError):
+            mod.load_manifest_evidence(missing)
+        with self.assertRaises(FileNotFoundError):
+            mod.load_manifest_v2_metrics(missing)
+        with self.assertRaises(FileNotFoundError):
+            mod.load_published_titles(missing)
+
+        buf_err = io.StringIO()
+        with (
+            mock.patch.object(mod, "load_manifest_evidence", side_effect=FileNotFoundError("missing manifest.jsonl")),
+            redirect_stderr(buf_err),
+        ):
+            rc_file = mod.main([])
+        self.assertEqual(rc_file, 2)
+        self.assertIn("missing manifest.jsonl", buf_err.getvalue())
+
+        buf_err2 = io.StringIO()
+        with (
+            mock.patch.object(mod, "load_manifest_evidence", return_value={}),
+            redirect_stderr(buf_err2),
+        ):
+            rc_ev = mod.main(["--finding-id", "fnd-98d6040d5493"])
+        self.assertEqual(rc_ev, 2)
+        self.assertIn("missing evidence URLs", buf_err2.getvalue())
+
+        buf_err3 = io.StringIO()
+        with (
+            mock.patch.object(mod, "load_manifest_v2_metrics", return_value={}),
+            redirect_stderr(buf_err3),
+        ):
+            rc_metrics = mod.main(["--finding-id", "fnd-98d6040d5493"])
+        self.assertEqual(rc_metrics, 2)
+        self.assertIn("missing v2.metrics", buf_err3.getvalue())
+
+        buf_err4 = io.StringIO()
+        with (
+            mock.patch.object(mod, "load_published_titles", return_value={}),
+            redirect_stderr(buf_err4),
+        ):
+            rc_title = mod.main(["--finding-id", "fnd-98d6040d5493"])
+        self.assertEqual(rc_title, 2)
+        self.assertIn("missing original title", buf_err4.getvalue())
+
+    def test_vfl07_latest_correction_only_and_bool_exposure_rejected(self) -> None:
+        evidence = mod.load_manifest_evidence(HERE / "manifest.jsonl")
+        titles = mod.load_published_titles(HERE / "published.jsonl")
+        v2_metrics_map = mod.load_manifest_v2_metrics(HERE / "manifest.jsonl")
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        ganga = next(r for r in rows if r["finding_id"] == "fnd-98d6040d5493")
+        urls = evidence["fnd-98d6040d5493"]
+        self.assertGreaterEqual(len(urls), 2)
+        payload = mod.build_payload(
+            ganga,
+            urls,
+            "editorial-desk",
+            titles["fnd-98d6040d5493"],
+            v2_metrics=v2_metrics_map["fnd-98d6040d5493"],
+        )
+
+        # Latest matching correction (index 0, DESC order) lacks secondary URL while older index 1 had it -> MUST NOT skip!
+        reverted_latest = {
+            "id": "fnd-98d6040d5493",
+            "status": "corrected",
+            "title": payload["updated_title"],
+            "summary": payload["updated_summary"],
+            "monetary_exposure_inr": payload["updated_monetary_exposure_inr"],
+            "anomaly_metrics": dict(payload["updated_anomaly_metrics"]),  # type: ignore[arg-type]
+            "rti_draft": {"status": "draft"},
+            "corrections": [
+                {"summary": payload["summary"], "source_evidence_url": urls[0]},
+                {"summary": payload["summary"], "source_evidence_url": urls[0], "secondary_evidence_url": urls[1], "evidence_urls": urls},
+            ],
+        }
+        self.assertFalse(mod.finding_matches_payload(reverted_latest, payload))
+
+        # Flip order so latest matching correction (index 0) has all URLs -> converged!
+        reverted_latest["corrections"].reverse()  # type: ignore[union-attr]
+        self.assertTrue(mod.finding_matches_payload(reverted_latest, payload))
+
+        # Boolean monetary_exposure_inr must NEVER pass numeric exposure comparison (isinstance(True, int) is True!)
+        bool_payload = dict(payload)
+        bool_payload["updated_monetary_exposure_inr"] = 1.0
+        bool_finding = dict(reverted_latest)
+        bool_finding["monetary_exposure_inr"] = True
+        self.assertFalse(mod.finding_matches_payload(bool_finding, bool_payload))
+
 
 if __name__ == "__main__":
     unittest.main()

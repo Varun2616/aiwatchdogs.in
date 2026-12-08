@@ -24,7 +24,7 @@ www.aiwatchdogs.in {
 aiwatchdogs.in {
 	header {
 		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
-		Content-Security-Policy "default-src 'self'; script-src 'self' https://www.googletagmanager.com/gtag/js; script-src-attr 'none'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://github.com https://avatars.githubusercontent.com; font-src 'self'; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://www.googletagmanager.com/gtag/js; script-src-attr 'none'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://github.com https://avatars.githubusercontent.com; font-src 'self'; media-src 'self' https://media.aiwatchdogs.in; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
 		Cross-Origin-Opener-Policy "same-origin"
 		?Cross-Origin-Resource-Policy "same-origin"
 		X-Content-Type-Options "nosniff"
@@ -77,7 +77,8 @@ aiwatchdogs.in {
 
 	# API, onboarding endpoints (/join.txt, /join.sh), and built React SPA
 	handle {
-		# Allow >= 1 MiB (1,048,576 B) /api/reading/verify JSON payloads without premature 413 at 1MB SI (1,000,000 B).
+		# Hub enforces a 512 KiB (524,288 B) cap on /api/reading/verify (`READING_VERIFY_MAX_BODY_BYTES`);
+		# keep the outer Caddy cap at 2MB so Hub returns structured JSON 413 responses.
 		request_body {
 			max_size 2MB
 		}

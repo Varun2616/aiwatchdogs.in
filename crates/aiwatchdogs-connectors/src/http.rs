@@ -1,17 +1,25 @@
 //! SSRF-safe, DNS-pinned, compression-bomb-immune, Slow-Loris-hardened HTTP fetcher,
 //! RFC 9309 `robots.txt` parser, and per-host polite rate limiter.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, NaiveDateTime, Utc};
 use flate2::read::MultiGzDecoder;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION,
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, LOCATION, RETRY_AFTER, USER_AGENT as USER_AGENT_HEADER,
 };
 use url::{Host, Url};
 
@@ -51,8 +59,34 @@ const CAPTCHA_MARKERS: &[&str] = &[
 const REDIRECT_STATUSES: &[u16] = &[301, 302, 303, 307, 308];
 const RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 
-static RATE_LIMIT_MAP: LazyLock<Mutex<HashMap<String, Instant>>> =
+/// Maximum TCP connect timeout applied per hop (capped to `hop_timeout.min(15s)`).
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum `Retry-After` delta-seconds parsed before deadline capping (24 hours).
+const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+/// TTL for DNS-pinned entries in the pooled validating resolver.
+const DNS_PIN_TTL: Duration = Duration::from_secs(30);
+/// Maximum number of host entries held in each pooled resolver's pin table.
+const DNS_PIN_MAX_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateLimitEntry {
+    /// Timestamp when the most recently scheduled request for this host is permitted to fire.
+    last_slot: Instant,
+    /// Expiry instant (`last_slot + min_interval`) while the host remains within active cooldown.
+    cooldown_until: Instant,
+}
+
+static RATE_LIMIT_MAP: LazyLock<Mutex<HashMap<String, RateLimitEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+const RATE_LIMIT_MAP_MAX_ENTRIES: usize = 4096;
+const MAX_POLITE_INTERVAL_FALLBACK: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+fn saturating_add_interval(base: Instant, interval: Duration) -> Instant {
+    base.checked_add(interval).unwrap_or_else(|| {
+        base.checked_add(MAX_POLITE_INTERVAL_FALLBACK)
+            .unwrap_or(base)
+    })
+}
 
 /// Result of a validated, bounded HTTP fetch.
 #[derive(Debug, Clone)]
@@ -105,8 +139,8 @@ pub async fn polite_wait(host: &str, min_interval: Duration) {
     }
     struct RateLimitRollback {
         key: String,
-        target: Instant,
-        prev: Option<Instant>,
+        entry: RateLimitEntry,
+        prev: Option<RateLimitEntry>,
         armed: bool,
     }
     impl Drop for RateLimitRollback {
@@ -115,7 +149,7 @@ pub async fn polite_wait(host: &str, min_interval: Duration) {
                 return;
             }
             let mut guard = RATE_LIMIT_MAP.lock();
-            if guard.get(&self.key).copied() == Some(self.target) {
+            if guard.get(&self.key).copied() == Some(self.entry) {
                 if let Some(prev) = self.prev {
                     guard.insert(self.key.clone(), prev);
                 } else {
@@ -126,20 +160,44 @@ pub async fn polite_wait(host: &str, min_interval: Duration) {
     }
 
     let key = host.trim().to_ascii_lowercase();
-    let (sleep_until, prev) = {
+    let (sleep_until, entry, prev) = {
         let mut guard = RATE_LIMIT_MAP.lock();
         let now = Instant::now();
         let prev = guard.get(&key).copied();
+        if guard.len() >= RATE_LIMIT_MAP_MAX_ENTRIES {
+            // Retain entries still within their active cooldown (`cooldown_until > now`).
+            guard.retain(|k, v| k == &key || v.cooldown_until > now);
+            while guard.len() >= RATE_LIMIT_MAP_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, v)| v.cooldown_until)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
         let target = match prev {
-            Some(last) if last + min_interval > now => last + min_interval,
-            _ => now,
+            Some(p) => {
+                let from_last = saturating_add_interval(p.last_slot, min_interval);
+                from_last.max(p.cooldown_until).max(now)
+            }
+            None => now,
         };
-        guard.insert(key.clone(), target);
-        (target, prev)
+        let cooldown_until = saturating_add_interval(target, min_interval);
+        let entry = RateLimitEntry {
+            last_slot: target,
+            cooldown_until,
+        };
+        guard.insert(key.clone(), entry);
+        (target, entry, prev)
     };
     let mut rollback = RateLimitRollback {
         key,
-        target: sleep_until,
+        entry,
         prev,
         armed: true,
     };
@@ -240,33 +298,409 @@ pub async fn resolve_and_validate_url(
     Ok((parsed, host_nodot, addrs))
 }
 
-fn build_pinned_client(
-    parsed: &Url,
-    host_nodot: &str,
-    addrs: &[SocketAddr],
-    user_agent: &str,
-    hop_timeout: Duration,
-) -> Result<reqwest::Client, ConnectorError> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(hop_timeout.max(Duration::from_millis(10)))
-        .user_agent(user_agent);
+#[derive(Debug)]
+struct SsrfDnsError(String);
 
-    if matches!(parsed.host(), Some(Host::Domain(_))) {
-        if let Some(raw_host) = parsed.host_str() {
-            builder = builder.resolve_to_addrs(raw_host, addrs);
-            if raw_host != host_nodot {
-                builder = builder.resolve_to_addrs(host_nodot, addrs);
-            }
-        } else {
-            builder = builder.resolve_to_addrs(host_nodot, addrs);
+impl fmt::Display for SsrfDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for SsrfDnsError {}
+
+struct ValidatingDnsResolver {
+    allow_private: bool,
+    pins: Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>,
+}
+
+impl ValidatingDnsResolver {
+    fn new(allow_private: bool) -> Self {
+        Self {
+            allow_private,
+            pins: Mutex::new(HashMap::new()),
         }
     }
 
-    builder
+    fn normalize_host_key(raw: &str) -> String {
+        raw.trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    fn pin_host(&self, host: &str, addrs: &[SocketAddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        if !self.allow_private && !addrs.iter().all(|a| is_public_ip(a.ip())) {
+            return;
+        }
+        let key = Self::normalize_host_key(host);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let expires = now + DNS_PIN_TTL;
+        let mut pins = self.pins.lock();
+        if pins.len() >= DNS_PIN_MAX_ENTRIES {
+            pins.retain(|k, (_, exp)| k == &key || *exp > now);
+            while pins.len() >= DNS_PIN_MAX_ENTRIES {
+                if let Some(oldest) = pins
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    pins.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        pins.insert(key, (addrs.to_vec(), expires));
+    }
+}
+
+impl Resolve for ValidatingDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host_key = Self::normalize_host_key(name.as_str());
+        let allow_private = self.allow_private;
+
+        if host_key.is_empty() || host_key.contains("..") {
+            return Box::pin(async move {
+                Err(Box::new(SsrfDnsError(format!(
+                    "Refused malformed hostname '{host_key}' during DNS resolution."
+                ))) as Box<dyn StdError + Send + Sync>)
+            });
+        }
+
+        let pinned = {
+            let mut pins = self.pins.lock();
+            if let Some((addrs, exp)) = pins.get(&host_key) {
+                if *exp > Instant::now() && !addrs.is_empty() {
+                    Some(addrs.clone())
+                } else {
+                    pins.remove(&host_key);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(addrs) = pinned {
+            if !allow_private && !addrs.iter().all(|a| is_public_ip(a.ip())) {
+                return Box::pin(async move {
+                    Err(Box::new(SsrfDnsError(format!(
+                        "Refused non-public pinned IP address for hostname '{host_key}'."
+                    ))) as Box<dyn StdError + Send + Sync>)
+                });
+            }
+            return Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) });
+        }
+
+        Box::pin(async move {
+            let lookup_iter = tokio::net::lookup_host((host_key.as_str(), 0))
+                .await
+                .map_err(|e| {
+                    Box::new(SsrfDnsError(format!(
+                        "Could not resolve hostname '{host_key}': {e}"
+                    ))) as Box<dyn StdError + Send + Sync>
+                })?;
+
+            let mut addrs: Vec<SocketAddr> = Vec::new();
+            for addr in lookup_iter {
+                if !allow_private && !is_public_ip(addr.ip()) {
+                    return Err(Box::new(SsrfDnsError(format!(
+                        "Refused hostname '{host_key}': resolved to non-public IP address '{}'.",
+                        addr.ip()
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            if addrs.is_empty() {
+                return Err(Box::new(SsrfDnsError(format!(
+                    "Could not resolve any IP address for hostname '{host_key}'."
+                ))) as Box<dyn StdError + Send + Sync>);
+            }
+            addrs.sort_by_key(|a| a.is_ipv6());
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+struct SharedHttpPool {
+    client: reqwest::Client,
+    resolver: Arc<ValidatingDnsResolver>,
+}
+
+fn build_shared_http_pool(allow_private: bool) -> Result<SharedHttpPool, String> {
+    let resolver = Arc::new(ValidatingDnsResolver::new(allow_private));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(MAX_CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .dns_resolver(Arc::clone(&resolver))
         .build()
-        .map_err(|e| ConnectorError::Http(format!("Failed building pinned HTTP client: {e}")))
+        .map_err(|e| format!("Failed building pooled HTTP client: {e}"))?;
+    Ok(SharedHttpPool { client, resolver })
+}
+
+static PUBLIC_HTTP_POOL: LazyLock<Result<SharedHttpPool, String>> =
+    LazyLock::new(|| build_shared_http_pool(false));
+static PRIVATE_HTTP_POOL: LazyLock<Result<SharedHttpPool, String>> =
+    LazyLock::new(|| build_shared_http_pool(true));
+
+fn pooled_client_for_hop(
+    parsed: &Url,
+    host_nodot: &str,
+    addrs: &[SocketAddr],
+    allow_private: bool,
+) -> Result<&'static reqwest::Client, FetchAttemptError> {
+    let pool_res = if allow_private {
+        &*PRIVATE_HTTP_POOL
+    } else {
+        &*PUBLIC_HTTP_POOL
+    };
+    let pool = pool_res
+        .as_ref()
+        .map_err(|e| FetchAttemptError::Permanent(ConnectorError::Http(e.clone())))?;
+
+    if matches!(parsed.host(), Some(Host::Domain(_))) {
+        pool.resolver.pin_host(host_nodot, addrs);
+        if let Some(raw_host) = parsed.host_str() {
+            if raw_host != host_nodot {
+                pool.resolver.pin_host(raw_host, addrs);
+            }
+        }
+    }
+    Ok(&pool.client)
+}
+
+/// Internal classification separating retryable status/transport errors from permanent errors
+/// (such as TLS certificate failures, invalid headers/builders, SSRF blocks, and timeouts).
+#[derive(Debug)]
+enum FetchAttemptError {
+    RetryableStatus {
+        url: String,
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    TransientHttp(String),
+    Permanent(ConnectorError),
+}
+
+impl FetchAttemptError {
+    fn into_connector_error(self) -> ConnectorError {
+        match self {
+            Self::RetryableStatus { url, status, .. } => ConnectorError::HttpStatus { url, status },
+            Self::TransientHttp(msg) => ConnectorError::Http(msg),
+            Self::Permanent(err) => err,
+        }
+    }
+}
+
+impl From<ConnectorError> for FetchAttemptError {
+    fn from(err: ConnectorError) -> Self {
+        Self::Permanent(err)
+    }
+}
+
+fn extract_ssrf_dns_error(err: &(dyn StdError + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    let mut depth = 0usize;
+    while let Some(e) = cur {
+        if depth >= 16 {
+            break;
+        }
+        if let Some(ssrf) = e.downcast_ref::<SsrfDnsError>() {
+            return Some(ssrf.0.clone());
+        }
+        cur = e.source();
+        depth += 1;
+    }
+    None
+}
+
+fn collect_error_chain_lower(err: &(dyn StdError + 'static)) -> String {
+    let mut out = err.to_string().to_ascii_lowercase();
+    let mut cur = err.source();
+    let mut depth = 0usize;
+    while let Some(src) = cur {
+        if depth >= 16 {
+            break;
+        }
+        out.push_str(" | ");
+        out.push_str(&src.to_string().to_ascii_lowercase());
+        cur = src.source();
+        depth += 1;
+    }
+    out
+}
+
+/// Return `true` for permanent `reqwest` failures (builder/redirect/decode/TLS cert or handshake
+/// protocol errors) that must NOT be retried.
+fn is_permanent_reqwest_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() || err.is_decode() {
+        return true;
+    }
+    let chain = collect_error_chain_lower(err);
+    const PERMANENT_TLS_MARKERS: &[&str] = &[
+        "invalid peer certificate",
+        "invalid certificate",
+        "certificate verify failed",
+        "certificate expired",
+        "certificate has expired",
+        "certificate is not valid",
+        "not valid for name",
+        "notvalidforname",
+        "unknown issuer",
+        "unknownissuer",
+        "unknown ca",
+        "unknownca",
+        "self signed",
+        "self-signed",
+        "bad certificate",
+        "badcertificate",
+        "unsupported certificate",
+        "certificate revoked",
+        "certificate unknown",
+        "certificateunknown",
+        "unrecognized name",
+        "unrecognizedname",
+        "handshake failure",
+        "handshakefailure",
+        "protocol version",
+        "protocolversion",
+        "peer is incompatible",
+        "insufficient security",
+        "no application protocol",
+        "invalid dns name",
+        "invalid message",
+        "invalidcontenttype",
+        "invalid content type",
+        "corrupt message",
+        "webpki",
+        "tls handshake",
+        "ssl handshake",
+        "invalidservercert",
+    ];
+    if PERMANENT_TLS_MARKERS.iter().any(|m| chain.contains(m)) {
+        return true;
+    }
+    chain.contains("received fatal alert") && !chain.contains("internalerror")
+}
+
+/// Parse RFC 9110 `Retry-After` header (non-negative delta-seconds or HTTP-date).
+fn parse_retry_after_header(headers: &HeaderMap, now_utc: DateTime<Utc>) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = raw.parse::<u64>().ok()?;
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    let parsed_utc = DateTime::parse_from_rfc2822(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(raw, "%a, %d %b %Y %H:%M:%S GMT")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(raw, "%A, %d-%b-%y %H:%M:%S GMT")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })
+        .or_else(|| {
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            NaiveDateTime::parse_from_str(&collapsed, "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })?;
+    if parsed_utc <= now_utc {
+        Some(Duration::ZERO)
+    } else {
+        (parsed_utc - now_utc)
+            .to_std()
+            .ok()
+            .map(|d| d.min(Duration::from_secs(MAX_RETRY_AFTER_SECS)))
+    }
+}
+
+/// Dependency-free pseudo-random unit float in `[0.0, 1.0)` seeded from OS entropy (`RandomState`).
+fn jitter_unit_f64() -> f64 {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    let bits = hasher.finish() >> 11;
+    (bits as f64) / ((1u64 << 53) as f64)
+}
+
+fn compute_retry_delay_with_unit(
+    attempt: usize,
+    retry_after: Option<Duration>,
+    remaining: Duration,
+    jitter_unit: f64,
+) -> Duration {
+    if remaining.is_zero() {
+        return Duration::ZERO;
+    }
+    let u = jitter_unit.clamp(0.0, 1.0);
+    let delay = match retry_after {
+        Some(ra) => {
+            // Honor Retry-After as the minimum floor, plus small positive jitter (0..25%, capped at 1s)
+            // to desynchronize concurrent workers without exceeding the remaining wall-clock budget.
+            let extra_max_secs = (ra.as_secs_f64() * 0.25).min(1.0);
+            let extra = Duration::from_secs_f64(extra_max_secs * u);
+            ra.saturating_add(extra)
+        }
+        None => {
+            let exp_base_secs = 1.5_f64 * f64::from(1u32 << attempt.min(4));
+            let factor = 0.75 + 0.5 * u; // [0.75, 1.25]
+            Duration::from_secs_f64(exp_base_secs * factor)
+        }
+    };
+    delay.min(remaining)
+}
+
+fn parse_user_agent_header(user_agent: &str) -> Result<HeaderValue, FetchAttemptError> {
+    HeaderValue::from_str(user_agent).map_err(|e| {
+        FetchAttemptError::Permanent(ConnectorError::Http(format!(
+            "Invalid User-Agent header: {e}"
+        )))
+    })
+}
+
+fn classify_reqwest_error(
+    err: reqwest::Error,
+    context_label: &str,
+    timeout_label: &str,
+) -> FetchAttemptError {
+    if let Some(ssrf_msg) = extract_ssrf_dns_error(&err) {
+        FetchAttemptError::Permanent(ConnectorError::SsrfBlocked(ssrf_msg))
+    } else if err.is_timeout() {
+        FetchAttemptError::Permanent(ConnectorError::Timeout(format!("{timeout_label}: {err}")))
+    } else if is_permanent_reqwest_error(&err) {
+        FetchAttemptError::Permanent(ConnectorError::Http(format!("{context_label}: {err}")))
+    } else {
+        FetchAttemptError::TransientHttp(format!("{context_label}: {err}"))
+    }
 }
 
 // ============================================================================
@@ -587,6 +1021,21 @@ pub async fn check_robots_permission<F>(
 where
     F: FnMut(&str) -> Result<(), ConnectorError>,
 {
+    check_robots_permission_inner(target_url, opts, deadline, robots_cache, url_validator)
+        .await
+        .map_err(FetchAttemptError::into_connector_error)
+}
+
+async fn check_robots_permission_inner<F>(
+    target_url: &str,
+    opts: &FetchOptions,
+    deadline: Instant,
+    robots_cache: &mut HashMap<String, RobotsRules>,
+    url_validator: &mut F,
+) -> Result<Duration, FetchAttemptError>
+where
+    F: FnMut(&str) -> Result<(), ConnectorError>,
+{
     let parsed_target =
         Url::parse(target_url).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
     let scheme = parsed_target.scheme().to_ascii_lowercase();
@@ -621,7 +1070,8 @@ where
             if Instant::now() >= deadline {
                 return Err(ConnectorError::Timeout(format!(
                     "robots.txt fetch for '{host_key}' exceeded wall-clock deadline."
-                )));
+                ))
+                .into());
             }
             url_validator(&current_robots)?;
             let tokio_deadline = tokio::time::Instant::from_std(deadline);
@@ -651,14 +1101,18 @@ where
             if remaining.is_zero() {
                 return Err(ConnectorError::Timeout(format!(
                     "robots.txt fetch for '{host_key}' exceeded wall-clock deadline."
-                )));
+                ))
+                .into());
             }
-            let client =
-                build_pinned_client(&parsed_r, &host_r, &addrs_r, &opts.user_agent, remaining)?;
+            let hop_timeout = remaining.min(opts.timeout);
+            let ua_val = parse_user_agent_header(&opts.user_agent)?;
+            let client = pooled_client_for_hop(&parsed_r, &host_r, &addrs_r, opts.allow_private)?;
             let resp = tokio::time::timeout_at(
                 tokio_deadline,
                 client
                     .get(current_robots.as_str())
+                    .timeout(hop_timeout.max(Duration::from_millis(10)))
+                    .header(USER_AGENT_HEADER, ua_val)
                     .header(ACCEPT_ENCODING, "identity")
                     .send(),
             )
@@ -669,15 +1123,11 @@ where
                 ))
             })?
             .map_err(|e| {
-                if e.is_timeout() {
-                    ConnectorError::Timeout(format!(
-                        "robots.txt request for '{host_key}' timed out: {e}"
-                    ))
-                } else {
-                    ConnectorError::Http(format!(
-                        "Unable to fetch robots.txt for '{host_key}': {e}; failing closed."
-                    ))
-                }
+                classify_reqwest_error(
+                    e,
+                    &format!("Unable to fetch robots.txt for '{host_key}'"),
+                    &format!("robots.txt request for '{host_key}' timed out"),
+                )
             })?;
 
             let status = resp.status().as_u16();
@@ -691,7 +1141,8 @@ where
                 if location.is_empty() {
                     return Err(ConnectorError::AccessDenied(format!(
                         "robots.txt redirect from {current_robots} missing Location header."
-                    )));
+                    ))
+                    .into());
                 }
                 let next_url = parsed_r
                     .join(location)
@@ -719,7 +1170,8 @@ where
                     return Err(ConnectorError::AccessDenied(format!(
                         "Refused non-robots.txt redirect target '{}'.",
                         next_url.as_str()
-                    )));
+                    ))
+                    .into());
                 }
                 current_robots = next_url.to_string();
                 continue;
@@ -758,18 +1210,31 @@ where
                 }
                 return Err(ConnectorError::AccessDenied(format!(
                     "Unable to verify robots.txt for '{host_key}' (HTTP 403); failing closed."
-                )));
+                ))
+                .into());
             }
             if status == 429 || (500..=599).contains(&status) {
+                let retry_after = matches!(status, 429 | 503)
+                    .then(|| parse_retry_after_header(resp.headers(), Utc::now()))
+                    .flatten();
+                if RETRYABLE_STATUSES.contains(&status) {
+                    return Err(FetchAttemptError::RetryableStatus {
+                        url: current_robots.clone(),
+                        status,
+                        retry_after,
+                    });
+                }
                 return Err(ConnectorError::HttpStatus {
                     url: current_robots.clone(),
                     status,
-                });
+                }
+                .into());
             }
             if status != 200 {
                 return Err(ConnectorError::AccessDenied(format!(
                     "Unable to verify robots.txt for '{host_key}' (HTTP {status}); failing closed."
-                )));
+                ))
+                .into());
             }
             let ct = resp
                 .headers()
@@ -784,7 +1249,7 @@ where
             })?;
             let raw_robots = read_bounded_stream(resp, MAX_ROBOTS_BYTES, deadline, &current_robots)
                 .await
-                .map_err(|e| match e {
+                .map_err(|e| match e.into_connector_error() {
                     ConnectorError::Timeout(m) => ConnectorError::Timeout(m),
                     other => ConnectorError::AccessDenied(format!(
                         "robots.txt for '{host_key}' failed validation: {other}"
@@ -794,7 +1259,8 @@ where
                 if raw_robots.starts_with(&[0x1f, 0x8b]) {
                     return Err(ConnectorError::AccessDenied(format!(
                         "robots.txt for '{host_key}' returned compressed gzip payload without identity text; failing closed."
-                    )));
+                    ))
+                    .into());
                 }
                 raw_robots
             } else if encodings.len() == 1 && matches!(encodings[0].as_str(), "gzip" | "x-gzip") {
@@ -814,7 +1280,8 @@ where
                 return Err(ConnectorError::AccessDenied(format!(
                     "robots.txt for '{host_key}' returned unsupported Content-Encoding ({}); failing closed.",
                     encodings.join(", ")
-                )));
+                ))
+                .into());
             };
             let decoded = String::from_utf8_lossy(&effective_robots).into_owned();
             let decoded_trimmed =
@@ -822,7 +1289,8 @@ where
             if ct.contains("html") || decoded_trimmed.starts_with('<') {
                 return Err(ConnectorError::AccessDenied(format!(
                     "robots.txt for '{host_key}' returned HTML instead of robots directives; failing closed."
-                )));
+                ))
+                .into());
             }
             body = decoded;
             fetched_ok = true;
@@ -832,7 +1300,8 @@ where
         if !fetched_ok {
             return Err(ConnectorError::AccessDenied(format!(
                 "robots.txt for '{host_key}' exceeded maximum redirects."
-            )));
+            ))
+            .into());
         }
 
         robots_cache.insert(cache_key.clone(), RobotsRules::parse(&body));
@@ -844,7 +1313,8 @@ where
             return Err(ConnectorError::AccessDenied(format!(
                 "robots.txt on '{host_key}' disallows fetching {target_url:?} for {}.",
                 opts.user_agent
-            )));
+            ))
+            .into());
         }
         let mut delay_secs = opts.min_request_interval.as_secs_f64();
         if let Some(cd) = r.crawl_delay(&opts.user_agent) {
@@ -877,14 +1347,15 @@ async fn read_bounded_stream(
     max_bytes: usize,
     deadline: Instant,
     url_label: &str,
-) -> Result<Vec<u8>, ConnectorError> {
+) -> Result<Vec<u8>, FetchAttemptError> {
     if let Some(cl_val) = resp.headers().get(CONTENT_LENGTH) {
         if let Ok(cl_str) = cl_val.to_str() {
             if let Ok(cl_num) = cl_str.trim().parse::<u64>() {
                 if cl_num > max_bytes as u64 {
                     return Err(ConnectorError::SizeLimitExceeded(format!(
                         "Remote artifact {url_label} declares Content-Length={cl_num} bytes, exceeding limit of {max_bytes} bytes."
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
@@ -898,7 +1369,8 @@ async fn read_bounded_stream(
         if Instant::now() >= deadline {
             return Err(ConnectorError::Timeout(format!(
                 "Remote download {url_label} exceeded total wall-clock deadline."
-            )));
+            ))
+            .into());
         }
         let next_item = tokio::time::timeout_at(tokio_deadline, stream.next())
             .await
@@ -913,7 +1385,8 @@ async fn read_bounded_stream(
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(ConnectorError::SizeLimitExceeded(format!(
                         "Remote artifact {url_label} exceeded maximum allowed download size of {max_bytes} bytes."
-                    )));
+                    ))
+                    .into());
                 }
                 buf.extend_from_slice(&chunk);
             }
@@ -921,11 +1394,14 @@ async fn read_bounded_stream(
                 if err.is_timeout() || Instant::now() >= deadline {
                     return Err(ConnectorError::Timeout(format!(
                         "Remote download {url_label} exceeded total wall-clock deadline: {err}"
-                    )));
+                    ))
+                    .into());
                 }
-                return Err(ConnectorError::Http(format!(
-                    "Stream read error for {url_label}: {err}"
-                )));
+                return Err(classify_reqwest_error(
+                    err,
+                    &format!("Stream read error for {url_label}"),
+                    &format!("Remote download {url_label} timed out"),
+                ));
             }
         }
     }
@@ -974,7 +1450,7 @@ where
             )));
         }
 
-        let attempt_res: Result<FetchedBytes, ConnectorError> = async {
+        let attempt_res: Result<FetchedBytes, FetchAttemptError> = async {
             let mut current_url = url.to_string();
 
             for _hop in 0..=opts.max_redirects {
@@ -982,7 +1458,8 @@ where
                     return Err(ConnectorError::Timeout(format!(
                         "Remote download {current_url} exceeded total wall-clock deadline ({:.2}s).",
                         effective_total.as_secs_f64()
-                    )));
+                    ))
+                    .into());
                 }
 
                 url_validator(&current_url)?;
@@ -998,7 +1475,7 @@ where
                 })??;
 
                 if opts.respect_robots {
-                    let delay = check_robots_permission(
+                    let delay = check_robots_permission_inner(
                         &current_url,
                         opts,
                         deadline,
@@ -1030,16 +1507,20 @@ where
                 if remaining.is_zero() {
                     return Err(ConnectorError::Timeout(format!(
                         "Remote download {current_url} exceeded total wall-clock deadline."
-                    )));
+                    ))
+                    .into());
                 }
                 let hop_timeout = remaining.min(opts.timeout);
+                let ua_val = parse_user_agent_header(&opts.user_agent)?;
                 let client =
-                    build_pinned_client(&parsed, &host_nodot, &addrs, &opts.user_agent, hop_timeout)?;
+                    pooled_client_for_hop(&parsed, &host_nodot, &addrs, opts.allow_private)?;
 
                 let resp = tokio::time::timeout_at(
                     tokio_deadline,
                     client
                         .get(current_url.as_str())
+                        .timeout(hop_timeout.max(Duration::from_millis(10)))
+                        .header(USER_AGENT_HEADER, ua_val)
                         .header(ACCEPT, accept_header)
                         .header(ACCEPT_ENCODING, "identity")
                         .send(),
@@ -1051,11 +1532,11 @@ where
                     ))
                 })?
                 .map_err(|e| {
-                    if e.is_timeout() {
-                        ConnectorError::Timeout(format!("HTTP timeout for {current_url}: {e}"))
-                    } else {
-                        ConnectorError::Http(format!("HTTP request failed for {current_url}: {e}"))
-                    }
+                    classify_reqwest_error(
+                        e,
+                        &format!("HTTP request failed for {current_url}"),
+                        &format!("HTTP timeout for {current_url}"),
+                    )
                 })?;
 
                 let status = resp.status().as_u16();
@@ -1069,7 +1550,8 @@ where
                     if location.is_empty() {
                         return Err(ConnectorError::InvalidRedirect(format!(
                             "Redirect response from {current_url} missing Location header."
-                        )));
+                        ))
+                        .into());
                     }
                     let next_parsed = parsed
                         .join(location)
@@ -1091,14 +1573,26 @@ where
                 if matches!(status, 401 | 403) {
                     return Err(ConnectorError::AccessDenied(format!(
                         "Remote source {current_url} returned HTTP {status}. AI Watchdogs does not bypass authentication walls or access controls (IT Act Sec 43)."
-                    )));
+                    ))
+                    .into());
                 }
 
                 if !(200..300).contains(&status) {
+                    if RETRYABLE_STATUSES.contains(&status) {
+                        let retry_after = matches!(status, 429 | 503)
+                            .then(|| parse_retry_after_header(resp.headers(), Utc::now()))
+                            .flatten();
+                        return Err(FetchAttemptError::RetryableStatus {
+                            url: current_url.clone(),
+                            status,
+                            retry_after,
+                        });
+                    }
                     return Err(ConnectorError::HttpStatus {
                         url: current_url.clone(),
                         status,
-                    });
+                    }
+                    .into());
                 }
 
                 let content_type = resp
@@ -1126,7 +1620,8 @@ where
                     return Err(ConnectorError::AccessDenied(format!(
                         "Remote source {current_url} returned unsupported Content-Encoding ({}); failing closed.",
                         resp_encodings.join(", ")
-                    )));
+                    ))
+                    .into());
                 }
                 let raw_bytes = if is_gzip_encoded {
                     decompress_gzip_bounded(
@@ -1148,7 +1643,8 @@ where
                                 Err(reason) => {
                                     return Err(ConnectorError::AccessDenied(format!(
                                         "Remote source {current_url} returned unreadable gzip HTML payload ({reason}); failing closed."
-                                    )));
+                                    ))
+                                    .into());
                                 }
                             }
                         } else {
@@ -1172,13 +1668,15 @@ where
                             if snippet_lower.contains(marker) {
                                 return Err(ConnectorError::AccessDenied(format!(
                                     "Remote source {url} is gated by a CAPTCHA/anti-bot check ('{marker}'). Per IT Act Sec 43 policy, please download the official file manually and audit locally."
-                                )));
+                                ))
+                                .into());
                             }
                         }
                         if is_access_denied_block_page(inspect_slice, &snippet_lower) {
                             return Err(ConnectorError::AccessDenied(format!(
                                 "Remote source {url} is gated by a CAPTCHA/anti-bot check ('access denied'). Per IT Act Sec 43 policy, please download the official file manually and audit locally."
-                            )));
+                            ))
+                            .into());
                         }
                     }
                 }
@@ -1193,38 +1691,49 @@ where
                 });
             }
 
-            Err(ConnectorError::TooManyRedirects(opts.max_redirects))
+            Err(ConnectorError::TooManyRedirects(opts.max_redirects).into())
         }
         .await;
 
         match attempt_res {
             Ok(fetched) => return Ok(fetched),
             Err(err) => {
-                let retryable = match &err {
-                    ConnectorError::HttpStatus { status, .. } => {
-                        RETRYABLE_STATUSES.contains(status)
-                    }
-                    ConnectorError::Http(_) => true,
-                    _ => false,
+                let retry_plan = match &err {
+                    FetchAttemptError::RetryableStatus { retry_after, .. } => Some(*retry_after),
+                    FetchAttemptError::TransientHttp(_) => Some(None),
+                    FetchAttemptError::Permanent(_) => None,
                 };
-                if retryable && attempt + 1 < max_attempts && Instant::now() < deadline {
-                    let backoff_secs = (1.5_f64 * (1u32 << attempt.min(4)) as f64).min(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_secs_f64(),
-                    );
-                    if backoff_secs > 0.0 {
-                        tracing::debug!(
-                            url,
-                            attempt = attempt + 1,
-                            backoff_secs,
-                            "Retrying transient HTTP fetch error"
+                if let Some(retry_after) = retry_plan {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if attempt + 1 < max_attempts && !remaining.is_zero() {
+                        if let Some(ra) = retry_after {
+                            if ra >= remaining {
+                                return Err(err.into_connector_error());
+                            }
+                        }
+                        let delay = compute_retry_delay_with_unit(
+                            attempt,
+                            retry_after,
+                            remaining,
+                            jitter_unit_f64(),
                         );
-                        tokio::time::sleep(Duration::from_secs_f64(backoff_secs)).await;
+                        if delay >= remaining {
+                            return Err(err.into_connector_error());
+                        }
+                        if !delay.is_zero() {
+                            tracing::debug!(
+                                url,
+                                attempt = attempt + 1,
+                                backoff_secs = delay.as_secs_f64(),
+                                retry_after_honored = retry_after.is_some(),
+                                "Retrying transient HTTP fetch error"
+                            );
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                return Err(err);
+                return Err(err.into_connector_error());
             }
         }
     }
@@ -2092,5 +2601,416 @@ mod tests {
             .await
             .expect_err("BOM-prefixed HTML CAPTCHA must be blocked");
         assert!(matches!(err_bom_waf, ConnectorError::AccessDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn polite_wait_avoids_duration_overflow_and_prunes_expired_entries_aw011() {
+        // 1. Duration::MAX must never panic on Instant + Duration overflow
+        let overflow_host = "aw011-overflow.invalid";
+        polite_wait(overflow_host, Duration::MAX).await;
+        let res = tokio::time::timeout(
+            Duration::from_millis(20),
+            polite_wait(overflow_host, Duration::MAX),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "second polite_wait with Duration::MAX should clamp cleanly and wait instead of panicking"
+        );
+        RATE_LIMIT_MAP.lock().remove(overflow_host);
+
+        // 2. RATE_LIMIT_MAP prunes expired entries (cooldown_until <= now) once cap is reached
+        {
+            let mut guard = RATE_LIMIT_MAP.lock();
+            let past = Instant::now() - Duration::from_secs(5);
+            let expired_entry = RateLimitEntry {
+                last_slot: past,
+                cooldown_until: past,
+            };
+            for i in 0..(RATE_LIMIT_MAP_MAX_ENTRIES + 64) {
+                guard.insert(format!("aw011-expired-{i}.invalid"), expired_entry);
+            }
+        }
+        let fresh_host = "aw011-fresh.invalid";
+        polite_wait(fresh_host, Duration::from_nanos(1)).await;
+        {
+            let mut guard = RATE_LIMIT_MAP.lock();
+            assert!(
+                guard.len() <= RATE_LIMIT_MAP_MAX_ENTRIES,
+                "RATE_LIMIT_MAP exceeded cap after pruning: {}",
+                guard.len()
+            );
+            assert!(
+                !guard.contains_key("aw011-expired-0.invalid"),
+                "expired entries must be pruned when cap is exceeded"
+            );
+            guard.remove(fresh_host);
+        }
+    }
+
+    #[tokio::test]
+    async fn polite_wait_retains_active_cooldowns_on_overflow_vb_l52() {
+        let active_host = "vb-l52-active-cooldown.invalid";
+        let trigger_host = "vb-l52-trigger-overflow.invalid";
+        RATE_LIMIT_MAP.lock().remove(active_host);
+        RATE_LIMIT_MAP.lock().remove(trigger_host);
+
+        // First request schedules immediately and starts a 10s cooldown window.
+        polite_wait(active_host, Duration::from_secs(10)).await;
+
+        // Fill RATE_LIMIT_MAP past capacity with expired entries.
+        {
+            let mut guard = RATE_LIMIT_MAP.lock();
+            let past = Instant::now() - Duration::from_secs(30);
+            let expired = RateLimitEntry {
+                last_slot: past,
+                cooldown_until: past,
+            };
+            for i in 0..(RATE_LIMIT_MAP_MAX_ENTRIES + 32) {
+                guard.insert(format!("vb-l52-exp-{i}.invalid"), expired);
+            }
+        }
+
+        // Trigger overflow pruning via another host.
+        polite_wait(trigger_host, Duration::from_millis(1)).await;
+
+        // Active cooldown entry MUST survive overflow pruning and still enforce waiting.
+        assert!(
+            RATE_LIMIT_MAP.lock().contains_key(active_host),
+            "host still inside active cooldown must NOT be evicted on overflow"
+        );
+        let second = tokio::time::timeout(
+            Duration::from_millis(30),
+            polite_wait(active_host, Duration::from_secs(10)),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "second polite_wait for active host must still wait for remaining cooldown"
+        );
+
+        let mut guard = RATE_LIMIT_MAP.lock();
+        guard.remove(active_host);
+        guard.remove(trigger_host);
+    }
+
+    #[tokio::test]
+    async fn http_pooled_client_retry_after_jitter_and_no_tls_retry_vb_m80() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Retry-After parser: delta seconds, HTTP-date (future & past), and invalid values.
+        let now_utc = DateTime::parse_from_rfc3339("2026-10-21T07:28:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_static("45"));
+        assert_eq!(
+            parse_retry_after_header(&h, now_utc),
+            Some(Duration::from_secs(45))
+        );
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:12 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_header(&h, now_utc),
+            Some(Duration::from_secs(12))
+        );
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:27:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_header(&h, now_utc), Some(Duration::ZERO));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("not-a-date"));
+        assert_eq!(parse_retry_after_header(&h, now_utc), None);
+
+        // 2. Backoff jitter spans [0.75, 1.25] of exponential base and honors Retry-After capped by remaining.
+        let low = compute_retry_delay_with_unit(0, None, Duration::from_secs(30), 0.0);
+        let high = compute_retry_delay_with_unit(0, None, Duration::from_secs(30), 1.0);
+        assert!(
+            low < high,
+            "jitter must vary backoff delay ({low:?} vs {high:?})"
+        );
+        assert_eq!(low, Duration::from_millis(1125));
+        assert_eq!(high, Duration::from_millis(1875));
+        let ra_capped = compute_retry_delay_with_unit(
+            0,
+            Some(Duration::from_secs(10)),
+            Duration::from_secs(3),
+            0.5,
+        );
+        assert_eq!(ra_capped, Duration::from_secs(3));
+        assert_eq!(MAX_CONNECT_TIMEOUT, Duration::from_secs(15));
+
+        // 3. Shared pooled client is reused across hops (identical pointer, no per-hop rebuild).
+        let u1 = Url::parse("https://example.gov.in/a").unwrap();
+        let u2 = Url::parse("https://example.gov.in/b").unwrap();
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let c1 = pooled_client_for_hop(&u1, "example.gov.in", &[pub_addr], false).expect("c1");
+        let c2 = pooled_client_for_hop(&u2, "example.gov.in", &[pub_addr], false).expect("c2");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "pooled public client must be reused across hops without rebuilding rustls stores"
+        );
+
+        // ValidatingDnsResolver refuses pinning non-public IP when allow_private == false.
+        let resolver = ValidatingDnsResolver::new(false);
+        let priv_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        resolver.pin_host("evil.example", &[priv_addr]);
+        assert!(
+            resolver.pins.lock().is_empty(),
+            "public resolver must refuse pinning private IPs"
+        );
+
+        // 4. Live 429 with `Retry-After: 0` retries immediately without sleeping 1.5s.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_srv = Arc::clone(&hits_429);
+        let (addr_429, _h429) = spawn_one_shot_http(move |_| {
+            let cnt = Arc::clone(&hits_429_srv);
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+                }
+            }
+        })
+        .await;
+        let start_429 = Instant::now();
+        let res_429 = fetch_url(
+            &format!("http://{addr_429}/rate"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("429 Retry-After: 0 should retry and succeed");
+        assert_eq!(res_429.bytes, b"ok");
+        assert_eq!(hits_429.load(Ordering::SeqCst), 2);
+        assert!(
+            start_429.elapsed() < Duration::from_secs(1),
+            "Retry-After: 0 should retry immediately without waiting 1.5s (elapsed={:?})",
+            start_429.elapsed()
+        );
+
+        // 5. Live 503 with `Retry-After: 300` exceeding tight total_timeout fails fast without sleeping 300s.
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_503_srv = Arc::clone(&hits_503);
+        let (addr_503, _h503) = spawn_one_shot_http(move |_| {
+            let cnt = Arc::clone(&hits_503_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+        let start_503 = Instant::now();
+        let err_503 = fetch_url(
+            &format!("http://{addr_503}/busy"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                total_timeout: Some(Duration::from_millis(300)),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("503 with Retry-After > remaining deadline must fail without sleeping 300s");
+        assert!(matches!(
+            err_503,
+            ConnectorError::HttpStatus { status: 503, .. }
+        ));
+        assert!(start_503.elapsed() < Duration::from_secs(1));
+        assert_eq!(hits_503.load(Ordering::SeqCst), 1);
+
+        // 6. Permanent TLS failure (talking HTTPS to a plain-HTTP endpoint -> InvalidContentType)
+        //    MUST NOT be retried even with max_retries = 3.
+        let tls_hits = Arc::new(AtomicUsize::new(0));
+        let tls_hits_srv = Arc::clone(&tls_hits);
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let tls_addr = tls_listener.local_addr().expect("addr");
+        let _tls_srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                tls_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let err_tls = fetch_url(
+            &format!("https://{tls_addr}/tls-check"),
+            &FetchOptions {
+                require_https: true,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                timeout: Duration::from_secs(5),
+                max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTTPS to plain HTTP endpoint must fail TLS handshake");
+        assert!(
+            matches!(err_tls, ConnectorError::Http(_)),
+            "expected ConnectorError::Http, got {err_tls:?}"
+        );
+        assert_eq!(
+            tls_hits.load(Ordering::SeqCst),
+            1,
+            "permanent TLS failure must NOT be retried (expected 1 attempt)"
+        );
+
+        // 7. Transient transport failure (immediate TCP drop before response) IS retried and succeeds.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_hits_srv = Arc::clone(&drop_hits);
+        let drop_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let drop_addr = drop_listener.local_addr().expect("addr");
+        let _drop_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = drop_listener.accept().await else {
+                    break;
+                };
+                let n = drop_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if n == 0 {
+                    // Abruptly drop socket without sending HTTP response (transient transport error)
+                    drop(sock);
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+        let ok_drop = fetch_url(
+            &format!("http://{drop_addr}/transient"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                timeout: Duration::from_secs(5),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("transient TCP drop should be retried and succeed");
+        assert_eq!(ok_drop.bytes, b"recovered");
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn backoff_exceeding_remaining_deadline_short_circuits_vb2_awd_l12() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. HTTP 503 WITHOUT Retry-After under a tight total_timeout (< min 1.125s exponential backoff)
+        //    must short-circuit immediately and preserve ConnectorError::HttpStatus instead of sleeping
+        //    until deadline and returning ConnectorError::Timeout.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (addr, _h) = spawn_one_shot_http(move |_| {
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            }
+        })
+        .await;
+
+        let start = Instant::now();
+        let err = fetch_url(
+            &format!("http://{addr}/no-retry-after-503"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                total_timeout: Some(Duration::from_millis(450)),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("503 with exponential backoff >= remaining must fail fast");
+
+        assert!(
+            matches!(err, ConnectorError::HttpStatus { status: 503, .. }),
+            "expected ConnectorError::HttpStatus(503), got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "must not attempt a second request after backoff >= remaining"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(350),
+            "must short-circuit immediately instead of sleeping remaining deadline (elapsed={:?})",
+            start.elapsed()
+        );
+
+        // 2. Transient TCP drop WITHOUT Retry-After under a tight total_timeout (< 1.125s backoff)
+        //    must short-circuit and return ConnectorError::Http instead of ConnectorError::Timeout.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_hits_srv = Arc::clone(&drop_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let drop_addr = listener.local_addr().expect("addr");
+        let _drop_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                drop_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            }
+        });
+
+        let start_drop = Instant::now();
+        let err_drop = fetch_url(
+            &format!("http://{drop_addr}/transient-tight"),
+            &FetchOptions {
+                require_https: false,
+                allow_private: true,
+                respect_robots: false,
+                min_request_interval: Duration::ZERO,
+                total_timeout: Some(Duration::from_millis(450)),
+                max_retries: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("transient drop with backoff >= remaining must fail fast");
+        assert!(
+            matches!(err_drop, ConnectorError::Http(_)),
+            "expected ConnectorError::Http, got {err_drop:?}"
+        );
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            start_drop.elapsed() < Duration::from_millis(350),
+            "must short-circuit immediately on transient error (elapsed={:?})",
+            start_drop.elapsed()
+        );
     }
 }

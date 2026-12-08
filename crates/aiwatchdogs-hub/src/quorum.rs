@@ -42,6 +42,7 @@ pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &["peer_review", "raw_lead", "ne
 pub const RESOLVED_REVIEW_FINDING_STATUSES: &[&str] = &[
     "verified",
     "rti_filed",
+    "corrected",
     "official_response_logged",
     "disputed",
     "retracted",
@@ -177,14 +178,27 @@ impl Drop for TestAttributionOverrideGuard {
     }
 }
 
+fn is_strict_production_or_postgres_required() -> bool {
+    let require_pg = matches!(
+        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    );
+    aiwatchdogs_core::safety::is_production_env()
+        || aiwatchdogs_core::safety::is_strict_production_env()
+        || require_pg
+}
+
 /// Return `true` when strict harness/model attribution is enforced for peer reviews.
 pub fn is_attribution_required() -> bool {
     #[cfg(test)]
     if let Some(override_val) = TEST_REQUIRE_ATTRIBUTION_OVERRIDE.with(|c| c.get()) {
         return override_val;
     }
-    let strict_prod = aiwatchdogs_core::safety::is_production_env()
-        || aiwatchdogs_core::safety::is_strict_production_env();
+    let strict_prod = is_strict_production_or_postgres_required();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_ATTRIBUTION") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
@@ -207,16 +221,6 @@ pub fn is_attribution_required() -> bool {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if matches!(
-        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    ) {
-        return true;
-    }
     let has_pg_url = !std::env::var("DATABASE_URL")
         .unwrap_or_default()
         .trim()
@@ -230,8 +234,7 @@ pub fn is_attribution_required() -> bool {
 
 /// Return `true` when participants must carry either a registration IP hash or a verified GitHub ID.
 pub fn is_strict_sybil_identity_required() -> bool {
-    let strict_prod = aiwatchdogs_core::safety::is_production_env()
-        || aiwatchdogs_core::safety::is_strict_production_env();
+    let strict_prod = is_strict_production_or_postgres_required();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
@@ -321,6 +324,9 @@ pub fn normalize_checks(
     }
     for &canon in CANONICAL_CHECKS {
         if let Some(v) = obj.get(canon) {
+            if v.is_null() && result.get(canon).is_some_and(|cur| cur != "unrecorded") {
+                continue;
+            }
             let state = normalize_check_state(Some(v), canon, strict)?;
             result.insert(canon.to_string(), state);
         }
@@ -476,7 +482,8 @@ pub fn check_pairwise_verifier_independence(
             && candidate.github_verified
             && !cand_gh_uid.is_empty()
             && cand_harness != o_harness
-            && (cand_canon.is_empty() || cand_canon != o_canon);
+            && !cand_canon.is_empty()
+            && cand_canon != o_canon;
 
         if !legacy_pre_ip_partial_harness_exempt
             && same_ip_sybil_conflict(
@@ -638,7 +645,7 @@ pub fn evaluate_pairwise_quorum(
     require_attribution_override: Option<bool>,
     require_sybil_id_override: Option<bool>,
 ) -> QuorumEvaluation {
-    let author_h_raw = author.handle.trim().to_string();
+    let author_h_norm = norm_attr(&author.handle);
     let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
     let enforce_sybil_id =
         require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
@@ -651,8 +658,8 @@ pub fn evaluate_pairwise_quorum(
     let mut raw_vote_count = 0usize;
     let mut counted_verdicts: Vec<String> = Vec::new();
     let mut voter_handles: HashSet<String> = HashSet::new();
-    if !author_h_raw.is_empty() {
-        voter_handles.insert(author_h_raw);
+    if !author_h_norm.is_empty() {
+        voter_handles.insert(author_h_norm);
     }
 
     for v in votes {
@@ -665,12 +672,10 @@ pub fn evaluate_pairwise_quorum(
         }
         raw_vote_count += 1;
         let raw_handle = extract_participant_handle(&v.verifier_handle, &v.contributor_id);
-        if !raw_handle.is_empty() {
-            voter_handles.insert(raw_handle.clone());
-        }
         if raw_handle.is_empty() {
             continue;
         }
+        let handle_norm = norm_attr(&raw_handle);
 
         if require_github_verified && !v.github_verified {
             continue;
@@ -708,6 +713,9 @@ pub fn evaluate_pairwise_quorum(
                 continue;
             }
             qualified_confirms += 1;
+            if !handle_norm.is_empty() {
+                voter_handles.insert(handle_norm);
+            }
             accepted_participants.push(cand);
             counted_verdicts.push(v_verdict);
         } else if KNOWN_DISPUTE_VERDICTS.contains(&v_verdict.as_str()) {
@@ -722,6 +730,9 @@ pub fn evaluate_pairwise_quorum(
             .is_some()
             {
                 continue;
+            }
+            if !handle_norm.is_empty() {
+                voter_handles.insert(handle_norm);
             }
             accepted_participants.push(cand);
             let v_checks = normalize_checks(Some(&v.checks), false).unwrap_or_default();
@@ -834,7 +845,7 @@ pub fn compute_project_progress(
             eff_slots_done = eff_slots_required.saturating_sub(1);
         }
     } else if eff_slots_required == 0 && in_review_findings > 0 {
-        eff_slots_required = in_review_findings * eff_required_reviews;
+        eff_slots_required = in_review_findings.saturating_mul(eff_required_reviews);
         eff_slots_done = 0;
     }
 
@@ -873,7 +884,7 @@ pub fn compute_project_progress(
         if has_incomplete_work {
             let p1 = round_dp(raw_total_pct, 1).min(99.9);
             let p2 = round_dp(raw_total_pct, 2).min(99.9);
-            let tp = round_dp(raw_task_pct, 2);
+            let tp = round_dp(raw_task_pct, 2).min(p2);
             let rp = if has_review_phase {
                 round_dp(p2 - tp, 2).max(0.0)
             } else {

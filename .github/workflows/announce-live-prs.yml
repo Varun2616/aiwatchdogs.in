@@ -1,10 +1,17 @@
 name: Announce live PRs on Discord
 
-# When Vercel finishes a production deployment of a commit on main, post the pull request it
-# came from to Discord. Fires on Vercel's commit status event (and supports manual backfill via
-# workflow_dispatch), verifying via the GitHub Statuses API that vercel[bot] reported a
-# successful "Vercel" status and gating automatic announcements strictly to the tip of main.
+# When Option B VPS (`deploy-vps.yml`, commit status `deploy/vps` from `github-actions[bot]`)
+# finishes deploying a commit on `main`, post the merged pull request to Discord.
+#
+# `deploy/vps` is strictly authoritative — legacy `Vercel` statuses are intentionally ignored
+# so failed or in-progress VPS deploys are never falsely announced as live (`VB2-AWD-H03`).
+# Note: GitHub suppresses `on: status` triggers for commit statuses written via `GITHUB_TOKEN`,
+# so `workflow_run` on `Build & Deploy Option B VPS (GHCR)` triggers automatic VPS announcements
+# while `workflow_dispatch` supports manual backfill.
 on:
+  workflow_run:
+    workflows: ["Build & Deploy Option B VPS (GHCR)"]
+    types: [completed]
   status:
   workflow_dispatch:
     inputs:
@@ -20,17 +27,20 @@ permissions:
   statuses: write
 
 concurrency:
-  group: announce-live-${{ github.event.sha || inputs.sha || github.sha }}
+  group: announce-live-${{ github.event.workflow_run.head_sha || github.event.sha || inputs.sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   announce:
     name: Post the live PR to Discord
     if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main') ||
       (github.event_name == 'status' &&
-       github.event.context == 'Vercel' &&
        github.event.state == 'success' &&
-       github.event.sender.login == 'vercel[bot]') ||
+       github.event.context == 'deploy/vps' &&
+       github.event.sender.login == 'github-actions[bot]') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -41,6 +51,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           STATUS_SHA: ${{ github.event.sha }}
           INPUT_SHA: ${{ inputs.sha }}
           HEAD_SHA: ${{ github.sha }}
@@ -50,7 +61,13 @@ jobs:
             echo "DISCORD_DEPLOY_WEBHOOK is not set; nothing to post."
             exit 0
           fi
-          if [ "${EVENT_NAME}" = "status" ]; then
+          if ! [[ "${WEBHOOK}" =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: DISCORD_DEPLOY_WEBHOOK does not match expected https://discord.com/api/webhooks/<id>/<token> format; aborting." >&2
+            exit 1
+          fi
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            SHA="${WORKFLOW_RUN_SHA}"
+          elif [ "${EVENT_NAME}" = "status" ]; then
             SHA="${STATUS_SHA}"
           elif [ -n "${INPUT_SHA}" ]; then
             SHA="${INPUT_SHA}"
@@ -61,26 +78,33 @@ jobs:
             echo "Invalid commit SHA '${SHA}'; aborting." >&2
             exit 1
           fi
-          # Confirm via the Statuses API that the LATEST Vercel status from vercel[bot] is success
-          # (sorted by created_at and id, never accepting a stale earlier success after a failed redeploy)
-          # and deduplicate per-commit using the `discord/announced` status on ${SHA} (never workflow
-          # `head_sha`, which points to the default branch tip on `on: status`, and never early `exit 0`).
-          statuses_json=$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100")
-          vercel_ok=$(jq -r \
-            '([.[] | select(.context == "Vercel" and .creator.login == "vercel[bot]")] | sort_by(.created_at, .id) | last) as $latest | ($latest != null and ($latest | .context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]"))' \
-            <<<"${statuses_json}")
-          if [ "${vercel_ok}" != "true" ]; then
-            echo "Commit ${SHA} does not have a latest successful Vercel status from vercel[bot]; skipping."
+          # Paginate commit statuses completely and confirm via the Statuses API that the LATEST
+          # authoritative `deploy/vps` status from `github-actions[bot]` is `success`.
+          # Legacy `Vercel` statuses are NEVER accepted as fallback so in-progress or failed VPS
+          # deploys can never be falsely announced as live on Discord (`VB2-AWD-H03`).
+          # Never accept a stale earlier success after a failed redeploy, and deduplicate per-commit
+          # using `discord/announced` written ONLY after Discord returns HTTP 2xx.
+          statuses_json=$(gh api --paginate --slurp "repos/${REPO}/commits/${SHA}/statuses?per_page=100" | jq -c 'add // []')
+          deploy_ok=$(jq -r '
+            ([.[] | select(.context == "deploy/vps" and .creator.login == "github-actions[bot]")] | sort_by(.created_at, .id)) as $vps
+            | if ($vps | length) > 0 then
+                (($vps | last).state == "success")
+              else
+                false
+              end
+          ' <<<"${statuses_json}")
+          if [ "${deploy_ok}" != "true" ]; then
+            echo "Commit ${SHA} does not have a latest successful deploy/vps status; skipping."
             exit 0
           fi
-          # Automatic status events announce commits at the tip of main AND rapid-merge commits
-          # already on main within a short behind-window (behind_by <= 10), deduplicating strictly
-          # by commit ${SHA} via a `discord/announced` status written ONLY after Discord HTTP 2xx.
-          # Manual workflow_dispatch allows backfilling any commit already on main (identical or behind).
+          # Automatic events (workflow_run / status) announce commits at the tip of main AND
+          # rapid-merge commits within a short behind-window (behind_by <= 10), deduplicating
+          # strictly per commit ${SHA} via `discord/announced`. Manual workflow_dispatch allows
+          # backfilling any commit already on main (identical or behind).
           compare_json=$(gh api "repos/${REPO}/compare/main...${SHA}")
           rel=$(jq -r '.status' <<<"${compare_json}")
           behind_by=$(jq -r '.behind_by // 0' <<<"${compare_json}")
-          if [ "${EVENT_NAME}" = "status" ]; then
+          if [ "${EVENT_NAME}" = "status" ] || [ "${EVENT_NAME}" = "workflow_run" ]; then
             if [ "${rel}" != "identical" ]; then
               if [ "${rel}" != "behind" ] || [ "${behind_by}" -gt 10 ]; then
                 echo "Commit ${SHA} is not at or near the tip of main (${rel}, behind_by=${behind_by}); skipping."
@@ -118,9 +142,8 @@ jobs:
           fi
           content=$(printf '🚀 **Live on aiwatchdogs.in:** #%s %s\nby %s · %s' "${number}" "${title}" "${author}" "${url}")
           jq -n --arg c "${content:0:1900}" '{content: $c, allowed_mentions: {parse: []}}' \
-            | curl -fsS -H "Content-Type: application/json" -d @- "${WEBHOOK}" >/dev/null
-          # Record per-commit dedup marker ONLY after Discord accepted the webhook (GITHUB_TOKEN
-          # status writes do not re-trigger `on: status`, and job `if:` restricts to vercel[bot]).
+            | curl -fsS --max-time 15 -H "Content-Type: application/json" -d @- "${WEBHOOK}" >/dev/null
+          # Record per-commit dedup marker ONLY after Discord accepted the webhook.
           gh api -X POST "repos/${REPO}/statuses/${SHA}" \
             -f state="success" \
             -f context="discord/announced" \

@@ -53,7 +53,7 @@ The replay used the original historical tasks, 225 distinct SHA-256-verified PDF
 
 ## Reproduce the manifest & apply live corrections
 
-> **Historical note:** The `v1` (`7599589db`) vs `v2` (`45343313f`) comparison below was captured against the pre-Rust Python revisions before the native Rust rewrite. Current UB1/P1 engine verification runs natively via `cargo test --release -p aiwatchdogs-engines` and `aiwatchdogs reproduce --project union-budget-unspent-funds`. To apply the 32 audited corrections in `financial_changes.csv` to a live native Rust Hub, run `python3 audits/2026-12-02-ub1-p1/apply_corrections.py` (dry-run by default; for live mutation, pass `--apply --i-understand` with `AIWATCHDOGS_ALLOW_DESTRUCTIVE=1` and `AIWATCHDOGS_ADMIN_SECRET` (>= 16 chars) set in the environment).
+> **Historical note:** The `v1` (`7599589db`) vs `v2` (`45343313f`) comparison below was captured against the pre-Rust Python revisions before the native Rust rewrite. Current UB1/P1 engine verification runs natively via `cargo test --release -p aiwatchdogs-engines` and `aiwatchdogs reproduce --project union-budget-unspent-funds`. To apply the 32 audited corrections in `financial_changes.csv` to a live native Rust Hub, run `python3 audits/2026-12-02-ub1-p1/apply_corrections.py` (dry-run by default; for live mutation, pass `--apply --i-understand` with `AIWATCHDOGS_ALLOW_DESTRUCTIVE=1` and `AIWATCHDOGS_ADMIN_SECRET` (>= 16 chars) set in the environment — supports `--delay-seconds` pacing and bounded HTTP 429 `Retry-After` retries across the Hub's 20 req / 600s `admin_auth` limit).
 
 To replay the historical pre-Rust baseline from git history, check out those two historical commits in detached worktrees where `scripts/historical_reaudit.py` lived:
 

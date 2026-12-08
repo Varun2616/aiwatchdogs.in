@@ -22,7 +22,7 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
 - **Paired Secondary Document:** https://indian-high-court-judgments.s3.amazonaws.com/data/pdf/year=2023/court=1_12/bench=kashmirhc/JKHC010033252022_1_2023-12-26.pdf
 
 ## Corpus Coverage (`1,000` Tasks · 2021–2026 · Live Byte-Stability Verified)
-- **4-Stage Chain & Impact Totals:** `13` full 4-stage chains · `109` 3-stage chains · `90` verified contempt proceedings · `429` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,225,000` verified Article 21 compensation · `267` explicitly named prisons
+- **4-Stage Chain & Impact Totals:** `13` full 4-stage chains · `109` 3-stage chains · `90` verified contempt proceedings · `429` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,225,000` verified Article 21 compensation · `119` explicitly named prisons
 - **Portal Category Breakdown (All 8 Official Categories):**
   - `court_portal` (Court Portals (SCI & High Courts)): `752` tasks (`63` cleared controls)
   - `parliament` (Parliament (Digital Sansad)): `130` tasks (`46` cleared controls)
@@ -77,6 +77,6 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
 6. **Timely Release / Verified Compliance (`Cleared`):** Verified compliant releases, NIL FASTER backlog returns, and institutional compliance benchmarks (`134` tasks), published with equal journalistic standing after verifying all documentary tokens in fetched bytes.
 
 ## Legal, Privacy & Verification Safeguards
-- **Fail-Closed Verification:** Every primary and secondary URL is live double-fetch byte-stability verified and SHA-256 pinned (`DigestMismatchError` on any byte drift). `P10` verifies machine-readable text (`>= 40` chars), chronological date consistency, and 100% verbatim documentary token presence in downloaded official bytes before emitting any lead or cleared verdict.
+- **Fail-Closed Verification:** Every primary and secondary URL is live double-fetch byte-stability verified and SHA-256 pinned (`ConnectorError::DigestMismatch` on any byte drift). `P10` verifies machine-readable text (`>= 40` chars), chronological date consistency, and 100% verbatim documentary token presence in downloaded official bytes before emitting any lead or cleared verdict.
 - **Zero CAPTCHA Bypasses (IT Act Sec. 43):** Only public, CAPTCHA-free, strict-TLS official portals and open-data mirrors are queried; CAPTCHA-gated eCourts/ePrisons searches and non-byte-stable dynamic HTML endpoints are excluded by design.
 - **BNS Sec 356 Neutrality & DPDP Act 2023:** Zero forbidden accusatory terms and zero personal PII (Aadhaar, PAN, phone, email, bank details) across `projects/innocent-but-locked-up.json`, `coverage.json`, `documents.csv`, and `METHODOLOGY.md`. Every lead includes mandatory lawful benign explanations (concurrent remand/production warrants in separate cases, surety/identity verification, certified-copy/FASTER transmission gaps, or clerical warrant clarifications).

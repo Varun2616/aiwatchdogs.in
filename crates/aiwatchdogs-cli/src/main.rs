@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,35 +23,39 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, explicit_config_path, find_best_saved_config_for_hub, find_saved_config_and_path,
-    get_config_path_for_hub, is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin,
-    open_file_read_nofollow, resolve_coding_agent_session_instance_id, resolve_env_api_token,
+    clean_handle, current_process_uid, ensure_private_dir, explicit_config_path,
+    find_best_saved_config_for_hub, find_saved_config_and_path,
+    find_saved_config_and_path_readonly, get_config_path_for_hub, is_eloop_error,
+    list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    resolve_coding_agent_session_instance_id, resolve_env_api_token,
     resolve_explicit_or_session_instance_id, resolve_reusable_token, validate_hub_url_opts,
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
     DEFAULT_PAID_MAX_TASKS, ENV_CONFIG_PATH, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
 };
 use aiwatchdogs_cli::identity::{
-    detect_authoritative_github_handle_async, detect_fuzzy_git_name_async, detect_github_handle,
-    fallback_handle, sanitize_handle,
+    detect_authoritative_github_handle_async, detect_fuzzy_git_name_async,
+    detect_github_handle_async, fallback_handle, sanitize_handle,
 };
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
     MAX_PROTOCOL_UNIT_BYTES,
 };
 use aiwatchdogs_cli::providers::{
-    is_paid_provider, try_resolve_provider_config, RULE_ENGINE_PROVIDER,
+    is_paid_provider, try_resolve_provider_config, BudgetTracker, RULE_ENGINE_PROVIDER,
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_async,
+    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
     resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
 use aiwatchdogs_cli::reconcile::{run_reconcile_command, ReconcileOptions};
 use aiwatchdogs_cli::runner::{
-    extract_as_of_date, extract_expected_secondary_sha256, extract_expected_sha256,
-    extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions, HubClient, HubError,
-    RunSummary,
+    build_task_context_for_methodology, enforce_secondary_document_gating, extract_as_of_date,
+    extract_expected_secondary_sha256, extract_expected_sha256, extract_observed_secondary_sha256,
+    extract_secondary_url, extract_target_ref, finding_closed_for_peer_verify, is_http_url,
+    sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient, HubError,
+    RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
@@ -176,8 +181,10 @@ struct JoinArgs {
     allow_paid_provider: bool,
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+    /// Compatibility flag (the CLI is always non-interactive; retained for script compatibility).
     #[arg(short = 'y', long, default_value_t = false)]
     yes: bool,
+    /// Compatibility flag (the CLI is always non-interactive; retained for script compatibility).
     #[arg(long, default_value_t = false)]
     non_interactive: bool,
     #[arg(long, default_value_t = false)]
@@ -191,8 +198,18 @@ struct JoinArgs {
     yield_to_ai: bool,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
-    #[arg(long, default_value_t = false)]
+    /// Allow loading task datasets from local filesystem paths (requires `--allowed-local-dir`).
+    #[arg(long, default_value_t = false, requires = "allowed_local_dir")]
     allow_local_files: bool,
+    /// Sandbox root directory confining `--allow-local-files` reads.
+    #[arg(long, requires = "allow_local_files")]
+    allowed_local_dir: Option<PathBuf>,
+    /// Opt in to fetching remote task datasets from private/loopback/RFC1918 IP addresses (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_private_urls: bool,
+    /// Opt in to fetching remote task datasets over plain HTTP instead of HTTPS (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_source_http: bool,
     #[arg(long, default_value_t = false)]
     enable_document_reading: bool,
     /// Opt in to peer-verifying legacy findings produced under an older engine/ruleset version.
@@ -271,8 +288,18 @@ struct RunArgs {
     dry_run: bool,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
-    #[arg(long, default_value_t = false)]
+    /// Allow loading task datasets from local filesystem paths (requires `--allowed-local-dir`).
+    #[arg(long, default_value_t = false, requires = "allowed_local_dir")]
     allow_local_files: bool,
+    /// Sandbox root directory confining `--allow-local-files` reads.
+    #[arg(long, requires = "allow_local_files")]
+    allowed_local_dir: Option<PathBuf>,
+    /// Opt in to fetching remote task datasets from private/loopback/RFC1918 IP addresses (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_private_urls: bool,
+    /// Opt in to fetching remote task datasets over plain HTTP instead of HTTPS (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_source_http: bool,
     #[arg(long, default_value_t = false)]
     enable_document_reading: bool,
     /// Opt in to peer-verifying legacy findings produced under an older engine/ruleset version.
@@ -310,6 +337,12 @@ struct AuditArgs {
     /// Optional public authority override for --rti.
     #[arg(long)]
     authority: Option<String>,
+    /// Opt in to fetching remote/secondary datasets from private/loopback IP addresses (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_private_urls: bool,
+    /// Opt in to fetching remote/secondary datasets over plain HTTP instead of HTTPS (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_source_http: bool,
 }
 
 #[derive(Debug, Args)]
@@ -427,7 +460,7 @@ struct DisconnectArgs {
     hub: Option<String>,
     #[arg(long)]
     handle: Option<String>,
-    /// Specific worker instance_id to mark offline (omit to disconnect all matching instances).
+    /// Specific worker instance_id to mark offline (omit to target the current session's instance_id; pass `--all` to disconnect every instance).
     #[arg(long)]
     instance_id: Option<String>,
     /// Optional coding-agent harness filter (e.g. "Antigravity", "Codex", "Grok Build").
@@ -468,8 +501,18 @@ struct ReadClaimArgs {
     render_scans: bool,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
-    #[arg(long, default_value_t = false)]
+    /// Allow loading R1 documents from local filesystem paths (requires `--allowed-local-dir`).
+    #[arg(long, default_value_t = false, requires = "allowed_local_dir")]
     allow_local_files: bool,
+    /// Sandbox root directory confining `--allow-local-files` reads.
+    #[arg(long, requires = "allow_local_files")]
+    allowed_local_dir: Option<PathBuf>,
+    /// Opt in to fetching remote R1 documents from private/loopback/RFC1918 IP addresses (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_private_urls: bool,
+    /// Opt in to fetching remote R1 documents over plain HTTP instead of HTTPS (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_source_http: bool,
 }
 
 #[derive(Debug, Args)]
@@ -538,8 +581,8 @@ struct SwarmClaimArgs {
     out: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     render_scans: bool,
-    /// Keep polling with bounded backoff when no swarm task is immediately eligible until one arrives (Ctrl+C to stop).
-    #[arg(long, default_value_t = false)]
+    /// Keep polling with bounded backoff when no swarm task is immediately eligible until one arrives (Ctrl+C to stop). Conflicts with `--task-id`.
+    #[arg(long, default_value_t = false, conflicts_with = "task_id")]
     wait: bool,
     /// Optional timeout in seconds for --wait (0 = wait indefinitely).
     #[arg(long, default_value_t = 0)]
@@ -549,8 +592,18 @@ struct SwarmClaimArgs {
     max_skip_retries: usize,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
-    #[arg(long, default_value_t = false)]
+    /// Allow loading swarm task documents from local filesystem paths (requires `--allowed-local-dir`).
+    #[arg(long, default_value_t = false, requires = "allowed_local_dir")]
     allow_local_files: bool,
+    /// Sandbox root directory confining `--allow-local-files` reads.
+    #[arg(long, requires = "allow_local_files")]
+    allowed_local_dir: Option<PathBuf>,
+    /// Opt in to fetching remote swarm documents from private/loopback/RFC1918 IP addresses (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_private_urls: bool,
+    /// Opt in to fetching remote swarm documents over plain HTTP instead of HTTPS (off by default).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_source_http: bool,
 }
 
 #[derive(Debug, Args)]
@@ -612,6 +665,8 @@ struct ReportUsageArgs {
 struct ReconcileVotesArgs {
     #[arg(long)]
     db: Option<PathBuf>,
+    /// PostgreSQL connection URL. Prefer setting the `AIWATCHDOGS_POSTGRES_URL` environment
+    /// variable on multi-user systems so database credentials are not exposed in process argv.
     #[arg(long, env = "AIWATCHDOGS_POSTGRES_URL")]
     postgres_url: Option<String>,
     #[arg(long)]
@@ -674,6 +729,8 @@ struct HubServerArgs {
     port: u16,
     #[arg(long, env = "AIWATCHDOGS_DB_PATH")]
     db_path: Option<PathBuf>,
+    /// PostgreSQL/database connection URL. Prefer setting the `DATABASE_URL` environment
+    /// variable on multi-user systems so database credentials are not exposed in process argv.
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
     #[arg(long, env = "AIWATCHDOGS_PROJECTS_DIR")]
@@ -963,12 +1020,15 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
     }
 }
 
-fn load_authenticated_config(
+async fn load_authenticated_config(
     handle_opt: Option<&str>,
     hub_opt: Option<&str>,
     allow_insecure_http: bool,
 ) -> Result<(AgentConfig, Option<PathBuf>), String> {
-    let hub_hint = hub_opt.map(str::trim).filter(|s| !s.is_empty());
+    let hub_hint = hub_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let handle_hint = handle_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -980,11 +1040,20 @@ fn load_authenticated_config(
                 .filter(|s| !s.is_empty())
         });
 
-    let found = find_saved_config_and_path(handle_hint.as_deref(), hub_hint, hub_hint.is_some())
-        .map_err(|e| format!("Failed loading saved config: {e}"))?;
+    let found = {
+        let h_clone = handle_hint.clone();
+        let hub_clone = hub_hint.clone();
+        let hub_explicit = hub_hint.is_some();
+        tokio::task::spawn_blocking(move || {
+            find_saved_config_and_path(h_clone.as_deref(), hub_clone.as_deref(), hub_explicit)
+        })
+        .await
+        .map_err(|e| format!("Failed joining saved-config discovery task: {e}"))?
+        .map_err(|e| format!("Failed loading saved config: {e}"))?
+    };
 
     if let Some((mut cfg, path_opt)) = found {
-        if let Some(h) = hub_hint {
+        if let Some(ref h) = hub_hint {
             let validated = validate_hub_url_opts(h, allow_insecure_http)?;
             let saved_origin = normalize_hub_origin(&cfg.hub_url);
             let target_origin = normalize_hub_origin(&validated);
@@ -1026,7 +1095,7 @@ fn load_authenticated_config(
     }
 
     // Honor AIWATCHDOGS_API_TOKEN even when NO local config file exists!
-    let eff_hub_raw = hub_hint.unwrap_or(DEFAULT_HUB_URL);
+    let eff_hub_raw = hub_hint.as_deref().unwrap_or(DEFAULT_HUB_URL);
     let eff_hub = validate_hub_url_opts(eff_hub_raw, allow_insecure_http)?;
     let eff_handle = handle_hint
         .as_deref()
@@ -1035,11 +1104,14 @@ fn load_authenticated_config(
 
     let env_tok = resolve_env_api_token(&eff_hub, eff_handle.as_deref().unwrap_or(""), None);
     if !env_tok.is_empty() {
-        let handle = eff_handle.unwrap_or_else(|| {
-            detect_github_handle()
+        // VB-M94: Use async subprocess-offloaded GitHub handle detection on Tokio runtimes.
+        let handle = match eff_handle {
+            Some(h) => h,
+            None => detect_github_handle_async()
+                .await
                 .map(|(h, _)| h)
-                .unwrap_or_else(|| fallback_handle(None))
-        });
+                .unwrap_or_else(|| fallback_handle(None)),
+        };
         let mut cfg = AgentConfig::new(handle, eff_hub);
         cfg.api_token = env_tok;
         cfg.coding_agent = detect_coding_agent();
@@ -1443,6 +1515,19 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         explicit_config_path(None)
     };
 
+    // VB-L58 / W3-AWD-M11: Validate budget caps directly (passing raw `cfg.daily_max_usd` without
+    // clamping) BEFORE `--dry-run` early return so invalid budgets fail fast.
+    if let Err(e) = BudgetTracker::new(
+        cfg.max_usd,
+        cfg.daily_max_usd,
+        cfg.allow_paid_provider,
+        None,
+        None,
+    ) {
+        eprintln!("ERROR: Invalid budget caps: {e}");
+        return ExitCode::from(2);
+    }
+
     if args.dry_run {
         println!(
             "Dry run: would join hub={} as handle=@{} provider={}/{} mode={} max_tasks={} save={}",
@@ -1469,6 +1554,9 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             on_event: Some(make_event_printer()),
             config_path,
             allow_local_files: args.allow_local_files,
+            allowed_local_dir: args.allowed_local_dir,
+            allow_private_urls: args.allow_private_urls,
+            allow_insecure_source_http: args.allow_insecure_source_http,
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
             yield_to_ai: args.yield_to_ai,
@@ -1502,7 +1590,14 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             .unwrap_or(&runner.config.profile_url())
     );
     if let Some(ref p) = runner.config_path {
-        println!("Saved credentials: {}", p.display());
+        if runner.last_register_saved() {
+            println!("Saved credentials: {}", p.display());
+        } else {
+            println!(
+                "Using existing saved credentials (unchanged): {}",
+                p.display()
+            );
+        }
     }
 
     if args.no_run {
@@ -1544,7 +1639,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
 
 fn cmd_whoami(args: WhoamiArgs) -> ExitCode {
     let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some()) {
+    match find_saved_config_and_path_readonly(args.handle.as_deref(), hub_opt, hub_opt.is_some()) {
         Ok(Some((cfg, path_opt))) => {
             println!("Handle:        @{}", cfg.handle);
             println!("Hub:           {}", cfg.normalized_hub_url());
@@ -1580,7 +1675,7 @@ async fn cmd_status(args: StatusArgs) -> ExitCode {
     let saved_handles = list_saved_handles();
     let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let saved_cfg_res =
-        find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some());
+        find_saved_config_and_path_readonly(args.handle.as_deref(), hub_opt, hub_opt.is_some());
 
     let (eff_hub, active_cfg) = match saved_cfg_res {
         Ok(Some((cfg, path_opt))) => {
@@ -1673,7 +1768,9 @@ async fn cmd_verify_github(args: VerifyGithubArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -1757,7 +1854,9 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -1823,6 +1922,19 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
 
     let eff_max_tasks = args.max_tasks.or(Some(cfg.max_tasks));
 
+    // VB2-AWD-L20 / W3-AWD-M11: Validate budget caps directly (passing raw `cfg.daily_max_usd`
+    // without clamping) BEFORE `--dry-run` early return (parity with `cmd_join` VB-L58).
+    if let Err(e) = BudgetTracker::new(
+        cfg.max_usd,
+        cfg.daily_max_usd,
+        cfg.allow_paid_provider,
+        None,
+        None,
+    ) {
+        eprintln!("ERROR: Invalid budget caps: {e}");
+        return ExitCode::from(2);
+    }
+
     if args.dry_run {
         println!(
             "Dry run: would run hub={} as handle=@{} provider={}/{} max_tasks={:?} continuous={}",
@@ -1848,6 +1960,9 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             on_event: Some(make_event_printer()),
             config_path: config_path.clone(),
             allow_local_files: args.allow_local_files,
+            allowed_local_dir: args.allowed_local_dir,
+            allow_private_urls: args.allow_private_urls,
+            allow_insecure_source_http: args.allow_insecure_source_http,
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
             yield_to_ai: args.yield_to_ai,
@@ -1915,7 +2030,14 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
 
     let mut ctx: Map<String, Value> = if let Some(ref raw_ctx) = args.context_json {
         match serde_json::from_str::<Value>(raw_ctx) {
-            Ok(Value::Object(map)) => map,
+            Ok(Value::Object(mut map)) => {
+                // VB-H48: Strip security-sensitive keys from untrusted `--context-json` so
+                // context cannot activate `use_cache`, override `secondary_path`, or spoof digests.
+                for forbidden in FORBIDDEN_CONTEXT_KEYS {
+                    map.remove(*forbidden);
+                }
+                map
+            }
             Ok(_) => {
                 eprintln!("ERROR: --context-json must decode to a JSON object.");
                 return ExitCode::from(2);
@@ -1944,6 +2066,17 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
         ctx.insert("secondary_sha256".to_string(), json!(norm));
     }
 
+    let mut load_ctx = ctx.clone();
+    enforce_secondary_document_gating(&mut load_ctx, &method, true);
+    enforce_secondary_document_gating(&mut ctx, &method, false);
+
+    // VB-H48: Never enable SSRF private-IP access or plain HTTP implicitly when auditing a local
+    // file; require explicit `--allow-private-urls` / `--allow-insecure-source-http`.
+    let local_target_or_secondary = !is_http_url(&target)
+        || args
+            .secondary_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !is_http_url(s));
     let load_opts = LoadDatasetOptions {
         expected_sha256: args
             .expected_sha256
@@ -1956,11 +2089,11 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty()),
-        allow_local_files: true,
-        allow_private_urls: !is_http_url(&target),
-        require_https: false,
+        allow_local_files: local_target_or_secondary,
+        allow_private_urls: args.allow_private_urls,
+        require_https: !args.allow_insecure_source_http,
         use_cache: false,
-        context: ctx.clone(),
+        context: load_ctx,
         ..LoadDatasetOptions::default()
     };
 
@@ -2080,6 +2213,43 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn stage_project_sibling_dir(
+    projects_dir: &Path,
+    staged_dir: &Path,
+    slug: &str,
+) -> std::io::Result<()> {
+    let sibling_dir = projects_dir.join(slug);
+    let sym_meta = match fs::symlink_metadata(&sibling_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked project support directory: {}",
+                sibling_dir.display()
+            ),
+        ));
+    }
+    if !sym_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let base_canon = fs::canonicalize(projects_dir)?;
+    let sib_canon = fs::canonicalize(&sibling_dir)?;
+    if !sib_canon.starts_with(&base_canon) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing project support directory outside projects dir: {}",
+                sibling_dir.display()
+            ),
+        ));
+    }
+    copy_dir_recursive(&sib_canon, &staged_dir.join(slug))
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -2097,6 +2267,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+const MAX_PROJECT_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 
 fn copy_referenced_relative_files(
     projects_dir: &Path,
@@ -2120,6 +2292,13 @@ fn copy_referenced_relative_files(
             continue;
         };
         let src = projects_dir.join(rel_path);
+        // VB-I17: Refuse symlinks and enforce bounded no-follow reads on pinned reading files.
+        let Ok(sym_meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
         let Ok(canon) = fs::canonicalize(&src) else {
             continue;
         };
@@ -2134,7 +2313,13 @@ fn copy_referenced_relative_files(
             fs::create_dir_all(par)?;
         }
         if !dst.exists() {
-            fs::copy(&canon, &dst)?;
+            let bytes = read_bounded_regular_file_nofollow(
+                &src,
+                MAX_PROJECT_MANIFEST_BYTES,
+                "pinned reading file",
+            )
+            .map_err(std::io::Error::other)?;
+            fs::write(&dst, bytes)?;
         }
     }
     Ok(())
@@ -2153,11 +2338,25 @@ fn load_single_active_project_manifest(
         return Ok(None);
     }
     let candidate = projects_dir.join(format!("{slug}.json"));
-    if !candidate.is_file() {
-        return Ok(None);
+    let sym_meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not stat {}: {e}", candidate.display())),
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(format!(
+            "Refusing symlink or non-regular project manifest: {}",
+            candidate.display()
+        ));
     }
-    let raw = fs::read_to_string(&candidate)
-        .map_err(|e| format!("Could not read {}: {e}", candidate.display()))?;
+    // VB-I17: Bounded O_NOFOLLOW regular-file read.
+    let raw_bytes = read_bounded_regular_file_nofollow(
+        &candidate,
+        MAX_PROJECT_MANIFEST_BYTES,
+        "project manifest",
+    )?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("Invalid UTF-8 in {}: {e}", candidate.display()))?;
     let doc: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON in {}: {e}", candidate.display()))?;
     let errs = validate_project(&doc, Some(slug));
@@ -2262,12 +2461,9 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let sibling_dir = projects_dir.join(&slug);
-            if sibling_dir.is_dir() {
-                if let Err(e) = copy_dir_recursive(&sibling_dir, &staged.path().join(&slug)) {
-                    eprintln!("ERROR: Could not stage project support files for '{slug}': {e}");
-                    return ExitCode::from(1);
-                }
+            if let Err(e) = stage_project_sibling_dir(&projects_dir, staged.path(), &slug) {
+                eprintln!("ERROR: Could not stage project support files for '{slug}': {e}");
+                return ExitCode::from(1);
             }
             if let Err(e) = copy_referenced_relative_files(&projects_dir, staged.path(), &doc) {
                 eprintln!("ERROR: Could not stage pinned reading files for '{slug}': {e}");
@@ -2344,28 +2540,41 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                 if expected_sha.len() != 64 {
                     continue;
                 }
-                let sec_url = payload
-                    .get("secondary_url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| s.to_ascii_lowercase().starts_with("https://"))
-                    .map(ToString::to_string);
-                let sec_sha = payload
-                    .get("secondary_sha256")
-                    .or_else(|| payload.get("secondary_expected_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s.len() == 64);
+                // VB-M85: Full parity with AgentRunner — extract nested secondary URL/SHA,
+                // sanitize context via `build_task_context_for_methodology`, enforce UB1
+                // secondary-document gating, and stamp observed SHAs + digest verification flags.
+                let sec_url = extract_secondary_url(payload, false, false)
+                    .filter(|s| s.to_ascii_lowercase().starts_with("https://"));
+                let sec_sha_raw = extract_expected_secondary_sha256(payload, None);
+                let sec_sha = (sec_sha_raw.len() == 64).then_some(sec_sha_raw);
+                let as_of_date = extract_as_of_date(payload, None, false);
 
-                let mut ctx = payload
-                    .get("context")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut load_ctx = build_task_context_for_methodology(
+                    payload,
+                    Some(&method),
+                    false,
+                    as_of_date.as_deref(),
+                    false,
+                );
+                enforce_secondary_document_gating(&mut load_ctx, &method, true);
+                load_ctx.insert("expected_sha256".to_string(), json!(expected_sha));
+                if let Some(ref ssha) = sec_sha {
+                    load_ctx.insert("secondary_expected_sha256".to_string(), json!(ssha));
+                    load_ctx.insert("secondary_sha256".to_string(), json!(ssha));
+                }
+
+                let mut ctx = build_task_context_for_methodology(
+                    payload,
+                    Some(&method),
+                    false,
+                    as_of_date.as_deref(),
+                    false,
+                );
+                enforce_secondary_document_gating(&mut ctx, &method, false);
                 ctx.insert("expected_sha256".to_string(), json!(expected_sha));
-                if let Some(d) = payload.get("as_of_date").and_then(Value::as_str) {
-                    ctx.entry("as_of_date".to_string())
-                        .or_insert_with(|| json!(d.trim()));
+                if let Some(ref ssha) = sec_sha {
+                    ctx.insert("secondary_expected_sha256".to_string(), json!(ssha));
+                    ctx.insert("secondary_sha256".to_string(), json!(ssha));
                 }
 
                 let tid = tobj.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -2377,7 +2586,7 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                     allow_private_urls: false,
                     require_https: true,
                     use_cache: true,
-                    context: ctx.clone(),
+                    context: load_ctx,
                     ..LoadDatasetOptions::default()
                 };
                 let ds = match load_dataset(&target_url, &load_opts).await {
@@ -2389,7 +2598,23 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                ctx.insert("observed_sha256".to_string(), json!(ds.sha256));
+                let obs_sha = if !ds.observed_sha256.trim().is_empty() {
+                    ds.observed_sha256.trim().to_ascii_lowercase()
+                } else {
+                    ds.sha256.trim().to_ascii_lowercase()
+                };
+                ctx.insert("observed_sha256".to_string(), json!(obs_sha));
+                if let Some(dv) = ds.digest_verified {
+                    ctx.insert("digest_verified".to_string(), json!(dv));
+                }
+                let obs_sec = extract_observed_secondary_sha256(&ds);
+                if !obs_sec.is_empty() {
+                    ctx.insert("secondary_observed_sha256".to_string(), json!(obs_sec));
+                    ctx.insert("secondary_sha256".to_string(), json!(obs_sec));
+                }
+                if let Some(sdv) = ds.secondary_digest_verified {
+                    ctx.insert("secondary_digest_verified".to_string(), json!(sdv));
+                }
                 if let Err(msg) = evaluate_live_replay_result(
                     slug,
                     tid,
@@ -2435,10 +2660,23 @@ fn cmd_project(cmd: ProjectCmd) -> ExitCode {
             if !files.is_empty() {
                 let mut had_error = false;
                 for file in &files {
-                    let raw = match fs::read_to_string(file) {
-                        Ok(s) => s,
+                    // VB-I17: Bounded O_NOFOLLOW regular-file read for manifest validation.
+                    let raw_bytes = match read_bounded_regular_file_nofollow(
+                        file,
+                        MAX_PROJECT_MANIFEST_BYTES,
+                        "project manifest",
+                    ) {
+                        Ok(b) => b,
                         Err(e) => {
                             eprintln!("ERROR: Could not read {}: {e}", file.display());
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    let raw = match String::from_utf8(raw_bytes) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("ERROR: Invalid UTF-8 in {}: {e}", file.display());
                             had_error = true;
                             continue;
                         }
@@ -2635,6 +2873,13 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
+                // W3-AWD-L01: Scan JSON object keys for forbidden BNS Sec 356 terms
+                // before the verbatim-quote value skip check (matching reconcile.rs).
+                for hit in scan_forbidden_terms(k) {
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
+                    }
+                }
                 // CL-21a: Skip verbatim quoted official-document excerpts (matching reconcile.rs).
                 if matches!(
                     k.as_str(),
@@ -2650,11 +2895,15 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
 }
 
 fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
-    for (line_idx, line) in text.lines().enumerate() {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut saw_first_non_empty = false;
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let is_first_non_empty = !saw_first_non_empty;
+        saw_first_non_empty = true;
         let first_col = trimmed
             .split(',')
             .next()
@@ -2662,7 +2911,7 @@ fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
             .trim()
             .trim_matches('"')
             .to_ascii_lowercase();
-        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
+        if is_first_non_empty && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
             continue;
         }
         if !first_col.is_empty() {
@@ -2782,22 +3031,47 @@ fn resolve_w1_expected_domains(
             continue;
         };
         let candidate = root.join(file_name);
-        let Ok(file_canon) = candidate.canonicalize() else {
-            continue;
+        // VB-L56: Check `symlink_metadata` first and FAIL CLOSED if an authoritative batch CSV
+        // exists in a higher-priority root as a symlink, non-regular file, escaping link, or
+        // oversized file, rather than silently falling through to lower-priority directories.
+        let sym_meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly: failed stat on '{}': {e}",
+                    candidate.display()
+                ));
+            }
         };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(format!(
+                "Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly: refusing symlink or non-regular file at '{}'",
+                candidate.display()
+            ));
+        }
+        let file_canon = candidate.canonicalize().map_err(|e| {
+            format!(
+                "Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly: canonicalize failed on '{}': {e}",
+                candidate.display()
+            )
+        })?;
         if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
-            continue;
+            return Err(format!(
+                "Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly: path escapes root '{}'",
+                root_canon.display()
+            ));
         }
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || meta.len() > MAX_PROTOCOL_UNIT_BYTES as u64 {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&file_canon) {
-            raw_bytes = Some(bytes);
-            break;
-        }
+        let bytes = read_bounded_regular_file_nofollow(
+            &candidate,
+            MAX_PROTOCOL_UNIT_BYTES,
+            "W1 domain batch CSV",
+        )
+        .map_err(|e| {
+            format!("Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly: {e}")
+        })?;
+        raw_bytes = Some(bytes);
+        break;
     }
 
     let bytes = raw_bytes.ok_or_else(|| {
@@ -3105,7 +3379,9 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -3157,11 +3433,40 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
 }
 
 async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
+    let clean_opt = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let arg_iid = clean_opt(&args.instance_id);
+    let arg_ca = clean_opt(&args.coding_agent);
+    let arg_cm = clean_opt(&args.coding_agent_model);
+
+    // VB-M83: Fail closed instead of broadcasting a destructive wildcard-ALL disconnect when
+    // `--all` is omitted and no explicit selector or detected session `instance_id` is available.
+    let (eff_instance_id, eff_ca, eff_cm) = if args.all {
+        (None, None, None)
+    } else if arg_iid.is_some() {
+        (arg_iid, arg_ca, arg_cm)
+    } else if arg_ca.is_some() || arg_cm.is_some() {
+        (None, arg_ca, arg_cm)
+    } else if let Some(sess_iid) = resolve_explicit_or_session_instance_id(None) {
+        (Some(sess_iid), None, None)
+    } else {
+        eprintln!(
+            "ERROR: Refusing wildcard disconnect without --all because no session instance_id could be detected. Specify --instance-id, --coding-agent, --coding-agent-model, or pass --all explicitly."
+        );
+        return ExitCode::from(2);
+    };
+
     let (cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -3182,24 +3487,6 @@ async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
             eprintln!("ERROR: {e}");
             return ExitCode::from(1);
         }
-    };
-
-    let (eff_instance_id, eff_ca, eff_cm) = if args.all {
-        (None, None, None)
-    } else if args.instance_id.is_some() {
-        (
-            args.instance_id.clone(),
-            args.coding_agent.clone(),
-            args.coding_agent_model.clone(),
-        )
-    } else if args.coding_agent.is_some() || args.coding_agent_model.is_some() {
-        (
-            None,
-            args.coding_agent.clone(),
-            args.coding_agent_model.clone(),
-        )
-    } else {
-        (resolve_explicit_or_session_instance_id(None), None, None)
     };
 
     match runner
@@ -3228,6 +3515,10 @@ async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
 const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
 
 fn resolve_connectors_cache_dir() -> PathBuf {
+    resolve_connectors_cache_dir_in(&std::env::temp_dir())
+}
+
+fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
@@ -3240,10 +3531,69 @@ fn resolve_connectors_cache_dir() -> PathBuf {
             return PathBuf::from(trimmed).join("aiwatchdogs");
         }
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".cache")
-        .join("aiwatchdogs")
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(home) = dirs::home_dir().filter(|p| !p.as_os_str().is_empty()) {
+        return home.join(".cache").join("aiwatchdogs");
+    }
+    let suffix = match current_process_uid() {
+        Some(uid) => uid.to_string(),
+        None => format!("pid-{}", std::process::id()),
+    };
+    let candidate = temp_base.join(format!("aiwatchdogs-cache-{suffix}"));
+    if ensure_private_dir(&candidate, true).is_ok() {
+        return candidate;
+    }
+    let pid_fallback = temp_base.join(format!("aiwatchdogs-cache-pid-{}", std::process::id()));
+    let _ = ensure_private_dir(&pid_fallback, true);
+    pid_fallback
+}
+
+fn is_owned_non_symlink_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = current_process_uid() else {
+            return false;
+        };
+        if meta.uid() != uid {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_pdf_bytes(bytes: &[u8]) -> bool {
+    let without_bom = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    without_bom.trim_ascii_start().starts_with(b"%PDF-")
+}
+
+fn maybe_decompress_pdf_gzip(bytes: Vec<u8>, source_ref: &str) -> Vec<u8> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(decompressed) = aiwatchdogs_connectors::decompress_gzip_bounded(
+            &bytes,
+            source_ref,
+            MAX_SCAN_PDF_BYTES,
+            aiwatchdogs_connectors::DEFAULT_MAX_COMPRESSION_RATIO,
+            None,
+        ) {
+            if looks_like_pdf_bytes(&decompressed) {
+                return decompressed;
+            }
+        }
+    }
+    bytes
 }
 
 fn read_bounded_regular_file_nofollow(
@@ -3298,62 +3648,124 @@ async fn load_pdf_bytes_for_scan_render(
     retrieval_url: Option<&str>,
     expected_sha256: &str,
     allow_local_files: bool,
+    allowed_local_dir: Option<&Path>,
+    allow_private_urls: bool,
+    allow_insecure_source_http: bool,
 ) -> Result<Vec<u8>, String> {
     let exp = expected_sha256.trim().to_ascii_lowercase();
     let eff_url = retrieval_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(target_ref);
+        .unwrap_or(target_ref)
+        .to_string();
+    let target_ref_owned = target_ref.to_string();
 
     // CL-20: Reuse the SHA-256-verified cached PDF written by `load_dataset` when available
     // instead of issuing a second redundant HTTP GET.
-    if is_http_url(eff_url) && exp.len() == 64 {
-        let cdir = resolve_connectors_cache_dir();
-        for cand_url in [Some(eff_url), Some(target_ref)].into_iter().flatten() {
-            if !is_http_url(cand_url) {
-                continue;
-            }
-            let url_hash = compute_sha256(cand_url.as_bytes());
-            let cached_bin = cdir.join(format!("{url_hash}.bin"));
-            if let Ok(cached_bytes) =
-                read_bounded_regular_file_nofollow(&cached_bin, MAX_SCAN_PDF_BYTES, "cached PDF")
-            {
-                if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp {
-                    return Ok(cached_bytes);
+    if is_http_url(&eff_url) && exp.len() == 64 {
+        let candidate_urls: Vec<String> = [eff_url.clone(), target_ref_owned]
+            .into_iter()
+            .filter(|u| is_http_url(u))
+            .collect();
+        if !candidate_urls.is_empty() {
+            let exp_clone = exp.clone();
+            let eff_url_clone = eff_url.clone();
+            let cached_opt = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+                let cdir = resolve_connectors_cache_dir();
+                if !is_owned_non_symlink_dir(&cdir) {
+                    return None;
                 }
+                for cand_url in candidate_urls {
+                    let url_hash = compute_sha256(cand_url.as_bytes());
+                    let cached_bin = cdir.join(format!("{url_hash}.bin"));
+                    if let Ok(cached_bytes) = read_bounded_regular_file_nofollow(
+                        &cached_bin,
+                        MAX_SCAN_PDF_BYTES,
+                        "cached PDF",
+                    ) {
+                        if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp_clone {
+                            return Some(maybe_decompress_pdf_gzip(cached_bytes, &eff_url_clone));
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .map_err(|e| format!("Scan render cache task failed: {e}"))?;
+            if let Some(cached_bytes) = cached_opt {
+                return Ok(cached_bytes);
             }
         }
     }
 
-    let bytes = if is_http_url(eff_url) {
+    // VB-H48: Decouple remote SSRF/HTTPS policy from `--allow-local-files` and confine local
+    // PDF reads strictly inside `--allowed-local-dir`.
+    let allowed_local_root = allowed_local_dir.map(Path::to_path_buf);
+    let fetched_bytes = if is_http_url(&eff_url) {
         let opts = FetchOptions {
-            allow_private: allow_local_files,
-            require_https: !allow_local_files,
+            allow_private: allow_private_urls,
+            require_https: !allow_insecure_source_http,
             ..FetchOptions::default()
         };
-        let fetched = fetch_url(eff_url, &opts)
+        let fetched = fetch_url(&eff_url, &opts)
             .await
             .map_err(|e| format!("Could not fetch remote PDF for scan rendering: {e}"))?;
-        fetched.bytes
+        Some(fetched.bytes)
     } else {
-        if !allow_local_files {
-            return Err("Local PDF scan rendering requires --allow-local-files.".to_string());
+        if !allow_local_files || allowed_local_root.is_none() {
+            return Err(
+                "Local PDF scan rendering requires --allow-local-files and --allowed-local-dir."
+                    .to_string(),
+            );
         }
-        read_bounded_regular_file_nofollow(Path::new(eff_url), MAX_SCAN_PDF_BYTES, "local PDF")?
+        None
     };
 
-    if bytes.is_empty() {
-        return Err("Fetched PDF for scan rendering is empty.".to_string());
-    }
-    if exp.len() == 64 {
-        let actual = compute_sha256(&bytes);
-        if actual != exp {
-            return Err(format!(
-                "PDF SHA-256 mismatch during scan rendering (expected {exp}, got {actual})."
-            ));
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let bytes = match fetched_bytes {
+            Some(b) => b,
+            None => {
+                let root = allowed_local_root.as_deref().ok_or_else(|| {
+                    "Local PDF scan rendering requires --allowed-local-dir.".to_string()
+                })?;
+                let root_canon = fs::canonicalize(root).map_err(|e| {
+                    format!(
+                        "Could not canonicalize --allowed-local-dir '{}': {e}",
+                        root.display()
+                    )
+                })?;
+                let target_path = Path::new(&eff_url);
+                let target_canon = fs::canonicalize(target_path).map_err(|e| {
+                    format!(
+                        "Could not canonicalize local PDF '{}': {e}",
+                        target_path.display()
+                    )
+                })?;
+                if !target_canon.starts_with(&root_canon) {
+                    return Err(format!(
+                        "Refusing local PDF '{}' outside --allowed-local-dir '{}'.",
+                        target_path.display(),
+                        root_canon.display()
+                    ));
+                }
+                read_bounded_regular_file_nofollow(target_path, MAX_SCAN_PDF_BYTES, "local PDF")?
+            }
+        };
+        if bytes.is_empty() {
+            return Err("Fetched PDF for scan rendering is empty.".to_string());
         }
-    }
-    Ok(bytes)
+        if exp.len() == 64 {
+            let actual = compute_sha256(&bytes);
+            if actual != exp {
+                return Err(format!(
+                    "PDF SHA-256 mismatch during scan rendering (expected {exp}, got {actual})."
+                ));
+            }
+        }
+        Ok(maybe_decompress_pdf_gzip(bytes, &eff_url))
+    })
+    .await
+    .map_err(|e| format!("Scan render PDF validation task failed: {e}"))?
 }
 
 fn json_value_is_zero_number(v: &Value) -> bool {
@@ -3387,6 +3799,53 @@ fn cleanup_rendered_pngs(rendered_pngs: &BTreeMap<usize, String>) {
     for path_str in rendered_pngs.values() {
         let _ = fs::remove_file(path_str);
     }
+}
+
+/// Run `pdftoppm` page rendering with cooperative cancellation (`VB-H52`).
+/// When `cancel_rx` fires, flips the shared `AtomicBool` immediately and awaits the blocking
+/// render worker so `pdftoppm` is killed/reaped and partial PNGs + `source.pdf` are cleaned up
+/// before returning `None` (preventing detached 600s Tokio runtime drop hangs).
+async fn run_scan_render_cancellable(
+    pdf_bytes: Vec<u8>,
+    pages: Vec<usize>,
+    scan_dir: PathBuf,
+    dpi: u32,
+    max_pages: usize,
+    stop_on_missing_page: bool,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Option<Result<BTreeMap<usize, String>, String>> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_for_watch = Arc::clone(&cancel_flag);
+    let mut rx_watch = cancel_rx.clone();
+    let watcher = tokio::spawn(async move {
+        while !*rx_watch.borrow() {
+            if rx_watch.changed().await.is_err() {
+                return;
+            }
+        }
+        flag_for_watch.store(true, AtomicOrdering::SeqCst);
+    });
+    let res = render_pdf_pages_to_pngs_with_options_cancelable_async(
+        pdf_bytes,
+        pages,
+        scan_dir,
+        dpi,
+        max_pages,
+        stop_on_missing_page,
+        Arc::clone(&cancel_flag),
+    )
+    .await;
+    watcher.abort();
+    if cancel_flag.load(AtomicOrdering::SeqCst) || *cancel_rx.borrow() {
+        if let Ok(pngs) = res {
+            cleanup_rendered_pngs(&pngs);
+        }
+        return None;
+    }
+    Some(res)
 }
 
 async fn release_claimed_lease_and_disconnect(
@@ -3500,7 +3959,9 @@ async fn cmd_read_claim_with_cancel(
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -3529,6 +3990,9 @@ async fn cmd_read_claim_with_cancel(
             config_path,
             allow_insecure_http: args.allow_insecure_http,
             allow_local_files: args.allow_local_files,
+            allowed_local_dir: args.allowed_local_dir.clone(),
+            allow_private_urls: args.allow_private_urls,
+            allow_insecure_source_http: args.allow_insecure_source_http,
             enable_document_reading: true,
             // D-18: Manual reading claims outlive this short-lived CLI process; never write a
             // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
@@ -3562,7 +4026,9 @@ async fn cmd_read_claim_with_cancel(
     {
         Ok(opt) => opt,
         Err(HubError::Stopped) => {
-            runner.disconnect_best_effort(true).await;
+            if !runner.disconnected_on_cancel() {
+                runner.disconnect_best_effort(true).await;
+            }
             eprintln!("[read-claim] interrupted during claim; cleaned up.");
             return ExitCode::from(130);
         }
@@ -3687,13 +4153,16 @@ async fn cmd_read_claim_with_cancel(
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
-    if args.render_scans {
+    if args.render_scans && dataset.format.eq_ignore_ascii_case("pdf") {
         let Some(pdf_res) = run_cancellable(
             load_pdf_bytes_for_scan_render(
                 &target_ref,
                 dataset.retrieval_url.as_deref(),
                 &dataset.sha256,
                 args.allow_local_files,
+                args.allowed_local_dir.as_deref(),
+                args.allow_private_urls,
+                args.allow_insecure_source_http,
             ),
             &cancel_rx,
         )
@@ -3717,72 +4186,78 @@ async fn cmd_read_claim_with_cancel(
                 return ExitCode::from(1);
             }
         };
-        let parent_dir = target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(&e),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
-            &page_texts,
-            table_pages.as_deref(),
-            target_pages.as_deref(),
-        );
-        let Some(render_res) = run_cancellable(
-            render_pdf_pages_to_pngs_with_options_async(
+        if !looks_like_pdf_bytes(&pdf_bytes) {
+            eprintln!(
+                "[read-claim] skipping --render-scans: source bytes do not have a %PDF- header."
+            );
+        } else {
+            let parent_dir = target_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let scan_dir = match safe_child_path(parent_dir, &format!("scans-{safe_task_id}")) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(&e),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans rejected unsafe scan directory: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
+                &page_texts,
+                table_pages.as_deref(),
+                target_pages.as_deref(),
+            );
+            let Some(render_res) = run_scan_render_cancellable(
                 pdf_bytes,
                 pages,
                 scan_dir,
                 200,
                 MAX_SCAN_RENDER_PAGES,
                 is_fallback_probe,
-            ),
-            &cancel_rx,
-        )
-        .await
-        else {
-            abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-            eprintln!("[read-claim] interrupted during scan render; released lease {lease_id}.");
-            return ExitCode::from(130);
-        };
-        match render_res {
-            Ok(pngs) if !pngs.is_empty() => {
-                rendered_pngs = pngs;
-            }
-            Ok(_) => {
-                let msg = "Scan rendering produced 0 page images.";
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(msg),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans failed: {msg}");
-                return ExitCode::from(1);
-            }
-            Err(e) => {
-                let _ = release_claimed_lease_and_disconnect(
-                    &runner,
-                    &lease_id,
-                    "execution_error",
-                    Some(&format!("Scan rendering failed: {e}")),
-                )
-                .await;
-                eprintln!("ERROR: --render-scans failed: {e}");
-                return ExitCode::from(1);
+                &cancel_rx,
+            )
+            .await
+            else {
+                abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
+                eprintln!(
+                    "[read-claim] interrupted during scan render; released lease {lease_id}."
+                );
+                return ExitCode::from(130);
+            };
+            match render_res {
+                Ok(pngs) if !pngs.is_empty() => {
+                    rendered_pngs = pngs;
+                }
+                Ok(_) => {
+                    let msg = "Scan rendering produced 0 page images.";
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(msg),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans failed: {msg}");
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    let _ = release_claimed_lease_and_disconnect(
+                        &runner,
+                        &lease_id,
+                        "execution_error",
+                        Some(&format!("Scan rendering failed: {e}")),
+                    )
+                    .await;
+                    eprintln!("ERROR: --render-scans failed: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     }
@@ -3852,6 +4327,15 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
         }
     };
 
+    // VB-I16: Fall back to top-level JSON `"whisper"` when `--whisper` flag is omitted.
+    let json_whisper = raw_obj
+        .get("whisper")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let eff_whisper = args.whisper.as_deref().or(json_whisper.as_deref());
+
     // Avoid double-wrapping `{"extraction": {...}}`!
     let extraction = if let Some(inner) = raw_obj.get("extraction").and_then(Value::as_object) {
         Value::Object(inner.clone())
@@ -3863,7 +4347,9 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -3890,7 +4376,7 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
         .submit(
             &args.lease_id,
             "reading_extraction",
-            args.whisper.as_deref(),
+            eff_whisper,
             None,
             None,
             None,
@@ -4003,11 +4489,19 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                     num_fields = Some(nf.clone());
                 }
             }
-            if let Some(pc) = rctx.get("page_count").and_then(Value::as_u64) {
-                max_page = Some(pc as usize);
+            if let Some(pc) = rctx
+                .get("page_count")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                max_page = Some(pc);
             }
-            if let Some(mr) = rctx.get("min_rows").and_then(Value::as_u64) {
-                min_rows = mr as usize;
+            if let Some(mr) = rctx
+                .get("min_rows")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                min_rows = mr;
             }
         }
     }
@@ -4047,11 +4541,12 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                     );
                     return ExitCode::from(1);
                 }
-                max_page = Some(pages.len());
                 page_texts.clear();
                 for p in pages {
                     page_texts.insert(p.page, p.raw_text);
                 }
+                // VB-L60: Use highest actual page number rather than `pages.len()` for sparse/1-indexed pages.
+                max_page = page_texts.keys().copied().max();
             }
             Err(e) => {
                 eprintln!(
@@ -4250,7 +4745,9 @@ async fn cmd_swarm_claim_with_cancel(
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -4279,6 +4776,9 @@ async fn cmd_swarm_claim_with_cancel(
             config_path,
             allow_insecure_http: args.allow_insecure_http,
             allow_local_files: args.allow_local_files,
+            allowed_local_dir: args.allowed_local_dir.clone(),
+            allow_private_urls: args.allow_private_urls,
+            allow_insecure_source_http: args.allow_insecure_source_http,
             enable_document_reading: true,
             enable_swarm_tasks: true,
             // D-18: Manual swarm claims outlive this short-lived CLI process; never write a
@@ -4353,15 +4853,16 @@ async fn cmd_swarm_claim_with_cancel(
                 err_strikes = err_strikes.saturating_add(1);
                 let raw_delay = retry_after
                     .unwrap_or_else(|| (10.0 * 2.0_f64.powi(err_strikes.min(3) as i32)).min(60.0));
+                let safe_body = sanitize_error_body_for_display(&raw_body, 300);
                 let Some(delay) = clamp_wait_delay(raw_delay) else {
-                    eprintln!("ERROR: Rate limited while waiting for swarm task: {raw_body}");
+                    eprintln!("ERROR: Rate limited while waiting for swarm task: {safe_body}");
                     break ClaimLoopExit::Disconnect {
                         code: ExitCode::from(1),
                         release_leases: false,
                     };
                 };
                 eprintln!(
-                    "[swarm-claim] Hub busy/rate-limited ({raw_body}); retrying in {delay:.0}s"
+                    "[swarm-claim] Hub busy/rate-limited ({safe_body}); retrying in {delay:.0}s"
                 );
                 if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
                     .await
@@ -4423,8 +4924,11 @@ async fn cmd_swarm_claim_with_cancel(
                 continue;
             }
             Err(HubError::Stopped) => {
-                // Hub may have already committed POST /api/desk/next during cancellation;
-                // instruct disconnect to release any lease bound to this instance.
+                // VB-L54: `claim_next_with_cancel` already called `disconnect_best_effort(true)`
+                // if the request had been dispatched; avoid sending a duplicate disconnect.
+                if runner.disconnected_on_cancel() {
+                    break ClaimLoopExit::WaitTimeout(ExitCode::from(130));
+                }
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(130),
                     release_leases: true,
@@ -4578,13 +5082,16 @@ async fn cmd_swarm_claim_with_cancel(
                             25,
                         ) {
                             Ok(pages_out) => {
-                                if args.render_scans {
+                                if args.render_scans && ds.format.eq_ignore_ascii_case("pdf") {
                                     match run_cancellable(
                                         load_pdf_bytes_for_scan_render(
                                             &target_ref,
                                             ds.retrieval_url.as_deref(),
                                             &ds.sha256,
                                             args.allow_local_files,
+                                            args.allowed_local_dir.as_deref(),
+                                            args.allow_private_urls,
+                                            args.allow_insecure_source_http,
                                         ),
                                         &cancel_rx,
                                     )
@@ -4594,67 +5101,71 @@ async fn cmd_swarm_claim_with_cancel(
                                             cancelled_post_claim = true;
                                         }
                                         Some(Ok(pdf_bytes)) => {
-                                            let parent_dir = target_path
-                                                .parent()
-                                                .filter(|p| !p.as_os_str().is_empty())
-                                                .unwrap_or_else(|| Path::new("."));
-                                            match safe_child_path(
-                                                parent_dir,
-                                                &format!("scans-{safe_task_id}"),
-                                            ) {
-                                                Ok(scan_dir) => {
-                                                    let (pnums, is_fallback_probe) =
-                                                        select_pages_to_render_scans_with_mode(
-                                                            &pages_out.pages,
-                                                            table_pages.as_deref(),
-                                                            target_pages.as_deref(),
-                                                        );
-                                                    match run_cancellable(
-                                                        render_pdf_pages_to_pngs_with_options_async(
+                                            if !looks_like_pdf_bytes(&pdf_bytes) {
+                                                eprintln!(
+                                                    "[swarm-claim] skipping --render-scans on {raw_task_id}: source bytes do not have a %PDF- header."
+                                                );
+                                            } else {
+                                                let parent_dir = target_path
+                                                    .parent()
+                                                    .filter(|p| !p.as_os_str().is_empty())
+                                                    .unwrap_or_else(|| Path::new("."));
+                                                match safe_child_path(
+                                                    parent_dir,
+                                                    &format!("scans-{safe_task_id}"),
+                                                ) {
+                                                    Ok(scan_dir) => {
+                                                        let (pnums, is_fallback_probe) =
+                                                            select_pages_to_render_scans_with_mode(
+                                                                &pages_out.pages,
+                                                                table_pages.as_deref(),
+                                                                target_pages.as_deref(),
+                                                            );
+                                                        match run_scan_render_cancellable(
                                                             pdf_bytes,
                                                             pnums,
                                                             scan_dir,
                                                             200,
                                                             MAX_SCAN_RENDER_PAGES,
                                                             is_fallback_probe,
-                                                        ),
-                                                        &cancel_rx,
-                                                    )
-                                                    .await
-                                                    {
-                                                        None => {
-                                                            cancelled_post_claim = true;
-                                                        }
-                                                        Some(Ok(pngs)) if !pngs.is_empty() => {
-                                                            rendered_pngs = pngs;
-                                                        }
-                                                        Some(Ok(_)) => {
-                                                            skip_err = Some((
-                                                                "execution_error".to_string(),
-                                                                "Scan rendering produced 0 page images."
-                                                                    .to_string(),
-                                                                true,
-                                                            ));
-                                                        }
-                                                        Some(Err(e)) => {
-                                                            skip_err = Some((
-                                                                "execution_error".to_string(),
-                                                                format!(
-                                                                    "Scan rendering failed: {e}"
-                                                                ),
-                                                                true,
-                                                            ));
+                                                            &cancel_rx,
+                                                        )
+                                                        .await
+                                                        {
+                                                            None => {
+                                                                cancelled_post_claim = true;
+                                                            }
+                                                            Some(Ok(pngs)) if !pngs.is_empty() => {
+                                                                rendered_pngs = pngs;
+                                                            }
+                                                            Some(Ok(_)) => {
+                                                                skip_err = Some((
+                                                                    "execution_error".to_string(),
+                                                                    "Scan rendering produced 0 page images."
+                                                                        .to_string(),
+                                                                    true,
+                                                                ));
+                                                            }
+                                                            Some(Err(e)) => {
+                                                                skip_err = Some((
+                                                                    "execution_error".to_string(),
+                                                                    format!(
+                                                                        "Scan rendering failed: {e}"
+                                                                    ),
+                                                                    true,
+                                                                ));
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                Err(e) => {
-                                                    skip_err = Some((
-                                                        "execution_error".to_string(),
-                                                        format!(
-                                                            "--render-scans rejected unsafe scan directory: {e}"
-                                                        ),
-                                                        true,
-                                                    ));
+                                                    Err(e) => {
+                                                        skip_err = Some((
+                                                            "execution_error".to_string(),
+                                                            format!(
+                                                                "--render-scans rejected unsafe scan directory: {e}"
+                                                            ),
+                                                            true,
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -4788,27 +5299,90 @@ async fn cmd_swarm_claim_with_cancel(
             .cloned()
             .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
 
+        // VB-M88: Never emit a broken X1 peer_verify bundle with `finding_detail: null` or
+        // waste contributor tokens on a missing/closed/quarantined finding or Hub fetch error.
+        let mut x1_skip_err: Option<(String, String, bool)> = None;
         if method == "X1" && task_type_low == "peer_verify" {
-            let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
-                v.get("verifications").is_none() || v.get("title").and_then(Value::as_str).is_none()
-            });
-            if needs_fetch {
-                if let Some(fid) = task
-                    .get("target_finding_id")
-                    .or_else(|| payload.get("finding_id"))
-                    .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
-                        None => {
-                            cancelled_post_claim = true;
+            if let Some(closed_reason) = finding_detail
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(finding_closed_for_peer_verify)
+            {
+                x1_skip_err = Some((
+                    "released".to_string(),
+                    format!(
+                        "Target finding is already {closed_reason}; skipping peer verification."
+                    ),
+                    false,
+                ));
+            } else {
+                let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
+                    v.get("verifications").is_none()
+                        || v.get("title").and_then(Value::as_str).is_none()
+                });
+                if needs_fetch {
+                    if let Some(fid) = task
+                        .get("target_finding_id")
+                        .or_else(|| payload.get("finding_id"))
+                        .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
+                            None => {
+                                cancelled_post_claim = true;
+                            }
+                            Some(Ok(Some(fetched))) => {
+                                if let Some(closed_reason) =
+                                    finding_closed_for_peer_verify(&fetched)
+                                {
+                                    x1_skip_err = Some((
+                                        "released".to_string(),
+                                        format!(
+                                            "Target finding {fid} is already {closed_reason}; skipping peer verification."
+                                        ),
+                                        false,
+                                    ));
+                                } else {
+                                    finding_detail = Some(Value::Object(fetched));
+                                }
+                            }
+                            Some(Ok(None)) => {
+                                x1_skip_err = Some((
+                                    "released".to_string(),
+                                    format!(
+                                        "Target finding {fid} is missing or closed on Hub; skipping peer verification."
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Some(Err(err)) => {
+                                let is_auth_err = matches!(
+                                    err,
+                                    HubError::HttpStatus {
+                                        status: 401 | 403,
+                                        ..
+                                    }
+                                );
+                                let (reason, safe_note) =
+                                    AgentRunner::release_reason_for_task_error(
+                                        &TaskExecError::Hub(err),
+                                    );
+                                x1_skip_err = Some((
+                                    reason.to_string(),
+                                    format!("Failed fetching target finding {fid}: {safe_note}"),
+                                    is_auth_err,
+                                ));
+                            }
                         }
-                        Some(Ok(Some(fetched))) => {
-                            finding_detail = Some(Value::Object(fetched));
-                        }
-                        Some(_) => {}
+                    } else if finding_detail.is_none() {
+                        x1_skip_err = Some((
+                            "execution_error".to_string(),
+                            "X1 peer_verify task missing target_finding_id and finding payload."
+                                .to_string(),
+                            false,
+                        ));
                     }
                 }
             }
@@ -4822,6 +5396,60 @@ async fn cmd_swarm_claim_with_cancel(
                 code: ExitCode::from(130),
                 release_leases: true,
             };
+        }
+
+        if let Some((reason, note, is_local_error)) = x1_skip_err {
+            cleanup_rendered_pngs(&rendered_pngs);
+            let released = runner
+                .release(&lease_id, &reason, Some(&note), None, 1, 1)
+                .await
+                .is_some();
+            if !released {
+                eprintln!(
+                    "ERROR: Failed releasing lease {lease_id} after X1 peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
+                );
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: true,
+                };
+            }
+            if is_local_error || args.task_id.is_some() {
+                eprintln!("ERROR: X1 peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
+                break ClaimLoopExit::Disconnect {
+                    code: ExitCode::from(1),
+                    release_leases: false,
+                };
+            }
+            consecutive_skips += 1;
+            eprintln!(
+                "[swarm-claim] skipped {raw_task_id} ({reason}: {note}); released lease {lease_id} ({consecutive_skips}/{max_skips})"
+            );
+            if consecutive_skips >= max_skips {
+                if !args.wait {
+                    eprintln!(
+                        "ERROR: Could not claim actionable swarm task after {consecutive_skips} consecutive skipped tasks (latest {raw_task_id}: {reason}: {note})"
+                    );
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::from(1),
+                        release_leases: false,
+                    };
+                }
+                let Some(delay) = clamp_wait_delay(15.0) else {
+                    println!("No loadable swarm tasks found before wait timeout.");
+                    break ClaimLoopExit::WaitTimeout(ExitCode::SUCCESS);
+                };
+                consecutive_skips = 0;
+                if HubClient::sleep_or_stop(delay, Some(&cancel_rx))
+                    .await
+                    .is_err()
+                {
+                    break ClaimLoopExit::Disconnect {
+                        code: ExitCode::SUCCESS,
+                        release_leases: false,
+                    };
+                }
+            }
+            continue;
         }
 
         let bundle = build_coding_agent_swarm_bundle_with_meta(
@@ -4922,6 +5550,10 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         || has_non_null("cleared_count")
         || has_non_null("metrics");
 
+    // VB-I16: Check explicit `outcome`, then unambiguous wrappers (`discovered_sources`,
+    // `verification`, `finding`/`findings`, `extraction`/`rows`, `observations`) before bare
+    // `"verdict"` so findings/extractions that also carry an engine `"verdict"` key are not
+    // misclassified as peer verifications.
     let outcome = if let Some(explicit) = args
         .outcome
         .as_deref()
@@ -4932,7 +5564,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         explicit
     } else if has_non_null("discovered_sources") {
         "source_discovery".to_string()
-    } else if has_non_null("verification") || has_non_null("verdict") {
+    } else if has_non_null("verification") {
         "verification".to_string()
     } else if has_non_null("finding") || has_non_null("findings") || looks_like_flat_finding {
         "finding".to_string()
@@ -4943,6 +5575,8 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         "reading_extraction".to_string()
     } else if has_non_null("observations") {
         "observations".to_string()
+    } else if has_non_null("verdict") {
+        "verification".to_string()
     } else if looks_like_cleared {
         "cleared".to_string()
     } else {
@@ -4956,7 +5590,9 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -5127,7 +5763,9 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
-    ) {
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -5409,7 +6047,9 @@ async fn cmd_hub(args: HubServerArgs) -> ExitCode {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let _ = desk.reclaim_expired_leases().await;
+                if let Err(err) = desk.reclaim_expired_leases().await {
+                    tracing::warn!(error = %err, "Background expired-lease reclamation failed");
+                }
             }
         }))
     } else {
@@ -5995,7 +6635,15 @@ mod tests {
             cache_dir.to_string_lossy().as_ref(),
         );
         let loaded = rt
-            .block_on(load_pdf_bytes_for_scan_render(url, Some(url), &sha, false))
+            .block_on(load_pdf_bytes_for_scan_render(
+                url,
+                Some(url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
             .expect("CL-20: must reuse SHA-256 verified cached PDF without HTTP refetch");
         match prev_cache {
             Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
@@ -6011,7 +6659,15 @@ mod tests {
             std::os::unix::fs::symlink(&real_pdf, &sym_pdf).expect("symlink");
             let sym_str = sym_pdf.to_string_lossy().to_string();
             let err = rt
-                .block_on(load_pdf_bytes_for_scan_render(&sym_str, None, &sha, true))
+                .block_on(load_pdf_bytes_for_scan_render(
+                    &sym_str,
+                    None,
+                    &sha,
+                    true,
+                    Some(tmp.path()),
+                    false,
+                    false,
+                ))
                 .expect_err("CL-20/CL-13: local symlink PDF must be rejected");
             assert!(err.to_lowercase().contains("symlink"));
         }
@@ -6211,11 +6867,15 @@ mod tests {
         std::env::set_var(ENV_HUB_URL, "http://127.0.0.1:9999");
         std::env::set_var(ENV_HANDLE, "env_override_user");
 
-        let res = load_authenticated_config(
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let res = rt.block_on(load_authenticated_config(
             Some("env_override_user"),
             Some("http://127.0.0.1:9999"),
             true,
-        );
+        ));
 
         for (k, v) in saved {
             match v {
@@ -6509,6 +7169,9 @@ mod tests {
                 render_scans: false,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx_a,
         ));
@@ -6539,6 +7202,9 @@ mod tests {
                 render_scans: false,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx_b,
         ));
@@ -6573,6 +7239,9 @@ mod tests {
                 max_skip_retries: 5,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx_c,
         ));
@@ -6617,6 +7286,9 @@ mod tests {
                     max_skip_retries: 3,
                     allow_insecure_http: true,
                     allow_local_files: false,
+                    allowed_local_dir: None,
+                    allow_private_urls: false,
+                    allow_insecure_source_http: false,
                 },
                 rx_d,
             )
@@ -6788,6 +7460,9 @@ mod tests {
                 max_skip_retries: 3,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx1,
         ));
@@ -6824,6 +7499,9 @@ mod tests {
                 max_skip_retries: 2,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx2,
         ));
@@ -6865,6 +7543,9 @@ mod tests {
                     max_skip_retries: 3,
                     allow_insecure_http: true,
                     allow_local_files: false,
+                    allowed_local_dir: None,
+                    allow_private_urls: false,
+                    allow_insecure_source_http: false,
                 },
                 rx3,
             )
@@ -6901,6 +7582,9 @@ mod tests {
                 max_skip_retries: 3,
                 allow_insecure_http: true,
                 allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
             },
             rx4,
         ));
@@ -6916,5 +7600,734 @@ mod tests {
             None => std::env::remove_var(ENV_CONFIG_PATH),
         }
         srv.abort();
+    }
+
+    #[test]
+    fn aw006_parse_domains_csv_strips_bom_and_leading_blank_lines() {
+        let csv = "\u{feff}\n   \n\"Domain\",status\nExample.GOV.IN,ok\nportal.nic.in,ok\n";
+        let mut out = HashSet::new();
+        parse_domains_from_csv_text(csv, &mut out);
+        assert!(!out.contains("domain"));
+        assert!(!out.contains("\u{feff}domain"));
+        assert!(out.contains("example.gov.in"));
+        assert!(out.contains("portal.nic.in"));
+        assert_eq!(out.len(), 2);
+
+        // Header keyword on a subsequent line after a real domain must not be dropped.
+        let mut out2 = HashSet::new();
+        parse_domains_from_csv_text("\nfirst.gov.in\ndomain\n", &mut out2);
+        assert!(out2.contains("first.gov.in"));
+        assert!(out2.contains("domain"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aw005_w1_expected_domains_rejects_symlink_and_oversized_csv() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let proj_dir = tmp.path().join("projects").join("gov-pages");
+        fs::create_dir_all(&proj_dir).expect("mkdir");
+        let target = proj_dir.join("real.csv");
+        fs::write(&target, "domain\nministry.gov.in\n").expect("write real");
+        let link = proj_dir.join("batch.csv");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let unit = json!({
+            "project_slug": "gov-pages",
+            "payload": {
+                "retrieval_url": "https://example.org/batch.csv"
+            }
+        });
+        let err = resolve_w1_expected_domains(&unit, None, Some("gov-pages"), Some(tmp.path()))
+            .expect_err("symlink W1 CSV must be rejected via O_NOFOLLOW");
+        assert!(err.contains("could not be located cleanly"));
+
+        let valid_unit = json!({
+            "project_slug": "gov-pages",
+            "payload": {
+                "retrieval_url": "https://example.org/real.csv"
+            }
+        });
+        let domains =
+            resolve_w1_expected_domains(&valid_unit, None, Some("gov-pages"), Some(tmp.path()))
+                .expect("regular W1 CSV must load cleanly");
+        assert_eq!(domains.len(), 1);
+        assert!(domains.contains("ministry.gov.in"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aw007_resolve_connectors_cache_dir_empty_home_uses_uid_scoped_0700_and_pdf_header_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+
+        let prev_cache = std::env::var("AIWATCHDOGS_CACHE_DIR").ok();
+        let prev_xdg = std::env::var("XDG_CACHE_HOME").ok();
+        let prev_home = std::env::var("HOME").ok();
+
+        std::env::remove_var("AIWATCHDOGS_CACHE_DIR");
+        std::env::remove_var("XDG_CACHE_HOME");
+        std::env::set_var("HOME", "");
+
+        let uid = current_process_uid().expect("uid");
+        let resolved_empty = resolve_connectors_cache_dir_in(tmp.path());
+        let expected = tmp.path().join(format!("aiwatchdogs-cache-{uid}"));
+        assert_eq!(resolved_empty, expected);
+        let mode = fs::metadata(&resolved_empty)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        std::env::remove_var("HOME");
+        let resolved_unset = resolve_connectors_cache_dir_in(tmp.path());
+        assert_eq!(resolved_unset, expected);
+
+        // Production wrapper resolves inside std::env::temp_dir()
+        assert_eq!(
+            resolve_connectors_cache_dir(),
+            std::env::temp_dir().join(format!("aiwatchdogs-cache-{uid}"))
+        );
+
+        match prev_cache {
+            Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
+            None => std::env::remove_var("AIWATCHDOGS_CACHE_DIR"),
+        }
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert!(looks_like_pdf_bytes(b"%PDF-1.7\n"));
+        assert!(looks_like_pdf_bytes(b"\xEF\xBB\xBF  \n%PDF-1.4\n"));
+        assert!(!looks_like_pdf_bytes(b"PK\x03\x04not a raw pdf"));
+        assert!(!looks_like_pdf_bytes(b"col1,col2\n1,2\n"));
+    }
+
+    #[test]
+    fn vb_m88_l54_x1_peer_verify_release_and_single_cancel_disconnect() {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct X1MockState {
+            mode: Arc<AtomicUsize>, // 0 = 404, 1 = 500, 2 = quarantined
+            releases: Arc<parking_lot::Mutex<Vec<Value>>>,
+            disconnects: Arc<parking_lot::Mutex<Vec<Value>>>,
+            claim_entered: Arc<tokio::sync::Notify>,
+            block_claim: Arc<AtomicBool>,
+        }
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let st = X1MockState {
+            mode: Arc::new(AtomicUsize::new(0)),
+            releases: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            disconnects: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            claim_entered: Arc::new(tokio::sync::Notify::new()),
+            block_claim: Arc::new(AtomicBool::new(false)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(s): State<X1MockState>| async move {
+                    s.claim_entered.notify_waiters();
+                    if s.block_claim.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "lease_id": "lse-x1-m88",
+                            "lease_expires_at": "2099-01-01T00:00:00Z",
+                            "task": {
+                                "id": "tsk-x1-m88",
+                                "methodology_code": "X1",
+                                "task_type": "peer_verify",
+                                "target_finding_id": "f-m88",
+                                "mission_slug": "x1-test",
+                                "title": "Verify f-m88",
+                                "payload": {}
+                            }
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/findings/f-m88",
+                get(|State(s): State<X1MockState>| async move {
+                    match s.mode.load(Ordering::SeqCst) {
+                        0 => (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({"detail": "not found"})),
+                        )
+                            .into_response(),
+                        1 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"detail": "db error"})),
+                        )
+                            .into_response(),
+                        _ => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": "f-m88",
+                                "title": "Closed finding",
+                                "status": "quarantined",
+                                "quarantined": true,
+                                "verifications": []
+                            })),
+                        )
+                            .into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(s): State<X1MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        s.releases.lock().push(body);
+                        axum::Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .route(
+                "/api/agents/disconnect",
+                post(
+                    |State(s): State<X1MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        s.disconnects.lock().push(body);
+                        axum::Json(json!({"status": "disconnected"}))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("x1_m88_cfg.json");
+        let mut cfg = AgentConfig::new("m88_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_m88_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        // VB-M88: All 3 failure modes (404 missing, 500 error, quarantined) must release lease and write NO bundle!
+        for mode in [0usize, 1, 2] {
+            st.mode.store(mode, Ordering::SeqCst);
+            st.releases.lock().clear();
+            let out_path = tmp.path().join(format!("x1-bundle-{mode}.json"));
+            let (_tx, rx) = watch::channel(false);
+            let code = rt.block_on(cmd_swarm_claim_with_cancel(
+                SwarmClaimArgs {
+                    stage: Some("X1".to_string()),
+                    project: None,
+                    task_id: Some("tsk-x1-m88".to_string()),
+                    out: Some(out_path.clone()),
+                    handle: Some("m88_tester".to_string()),
+                    hub: Some(format!("http://{addr}")),
+                    coding_agent: Some("Claude Code".to_string()),
+                    coding_agent_model: Some("claude-opus-4-6".to_string()),
+                    instance_id: Some("inst-m88".to_string()),
+                    render_scans: false,
+                    wait: false,
+                    wait_timeout: 0,
+                    max_skip_retries: 2,
+                    allow_insecure_http: true,
+                    allow_local_files: false,
+                    allowed_local_dir: None,
+                    allow_private_urls: false,
+                    allow_insecure_source_http: false,
+                },
+                rx,
+            ));
+            assert_eq!(code, ExitCode::from(1), "mode={mode} must exit 1");
+            assert!(
+                !out_path.exists(),
+                "VB-M88: mode={mode} must NOT emit a broken bundle"
+            );
+            assert_eq!(
+                st.releases.lock().len(),
+                1,
+                "VB-M88: mode={mode} must release the claimed lease"
+            );
+        }
+
+        // VB-L54: Cancelling during in-flight claim must disconnect at most ONCE (no duplicate POST)
+        st.block_claim.store(true, Ordering::SeqCst);
+        st.disconnects.lock().clear();
+        let (tx, rx) = watch::channel(false);
+        let notify = Arc::clone(&st.claim_entered);
+        let cancel_code = rt.block_on(async {
+            let t = tokio::spawn(async move {
+                notify.notified().await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = tx.send(true);
+            });
+            let c = cmd_swarm_claim_with_cancel(
+                SwarmClaimArgs {
+                    stage: Some("X1".to_string()),
+                    project: None,
+                    task_id: None,
+                    out: Some(tmp.path().join("x1-cancel.json")),
+                    handle: Some("m88_tester".to_string()),
+                    hub: Some(format!("http://{addr}")),
+                    coding_agent: Some("Claude Code".to_string()),
+                    coding_agent_model: Some("claude-opus-4-6".to_string()),
+                    instance_id: Some("inst-l54".to_string()),
+                    render_scans: false,
+                    wait: false,
+                    wait_timeout: 0,
+                    max_skip_retries: 2,
+                    allow_insecure_http: true,
+                    allow_local_files: false,
+                    allowed_local_dir: None,
+                    allow_private_urls: false,
+                    allow_insecure_source_http: false,
+                },
+                rx,
+            )
+            .await;
+            let _ = t.await;
+            c
+        });
+        assert_eq!(cancel_code, ExitCode::from(130));
+        assert_eq!(
+            st.disconnects.lock().len(),
+            1,
+            "VB-L54: cancelled in-flight claim must disconnect exactly once"
+        );
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vb_l56_w1_expected_domains_symlink_fails_closed_without_fallback() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let hi_root = tmp.path().join("hi");
+        let lo_dir = tmp.path().join("lo_unit_dir");
+        let hi_proj = hi_root.join("projects").join("gov-pages");
+        fs::create_dir_all(&hi_proj).expect("mkdir hi");
+        fs::create_dir_all(&lo_dir).expect("mkdir lo");
+        // Lower-priority unit_path parent dir has a valid regular batch.csv
+        let lo_csv = lo_dir.join("batch.csv");
+        fs::write(&lo_csv, "domain\nministry.gov.in\n").expect("write lo");
+        let lo_unit = lo_dir.join("unit.json");
+        fs::write(&lo_unit, "{}").expect("write unit");
+        // Higher-priority base_dir has a symlink at projects/gov-pages/batch.csv
+        std::os::unix::fs::symlink(&lo_csv, hi_proj.join("batch.csv")).expect("symlink hi");
+
+        let unit = json!({
+            "project_slug": "gov-pages",
+            "payload": { "retrieval_url": "https://example.org/batch.csv" }
+        });
+        let err =
+            resolve_w1_expected_domains(&unit, Some(&lo_unit), Some("gov-pages"), Some(&hi_root))
+                .expect_err(
+                    "VB-L56: symlink in higher-priority root must fail closed without falling back",
+                );
+        assert!(
+            err.to_ascii_lowercase().contains("symlink")
+                || err.to_ascii_lowercase().contains("refusing"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn vb_i16_read_submit_whisper_fallback_and_swarm_submit_finding_beats_verdict() {
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let submits = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let app = Router::new()
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(s): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+                     axum::Json(b): axum::Json<Value>| async move {
+                        s.lock().push(b);
+                        axum::Json(json!({"status": "submitted"}))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&submits));
+
+        let (addr, srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, srv)
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("i16_cfg.json");
+        let mut cfg = AgentConfig::new("i16_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_i16_tok_12345678".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+
+        // 1. cmd_read_submit falls back to top-level JSON `"whisper"` when --whisper is omitted
+        let ext_path = tmp.path().join("ext.json");
+        fs::write(
+            &ext_path,
+            json!({
+                "whisper": "Extracted 2 verified rows from Demand 1.",
+                "extraction": {
+                    "rows": [{"page": 1, "label": "A", "total": 10.0, "verbatim_quote": "A 10.0"}]
+                }
+            })
+            .to_string(),
+        )
+        .expect("write ext");
+        let rc1 = rt.block_on(cmd_read_submit(ReadSubmitArgs {
+            lease_id: "lse-r1-i16".to_string(),
+            extraction_file: ext_path,
+            whisper: None,
+            hub: Some(format!("http://{addr}")),
+            handle: Some("i16_tester".to_string()),
+            allow_insecure_http: true,
+        }));
+        assert_eq!(rc1, ExitCode::SUCCESS);
+
+        // 2. cmd_swarm_submit classifies a finding payload carrying `"verdict"` as `"finding"`, NOT `"verification"`
+        let find_path = tmp.path().join("finding_with_verdict.json");
+        fs::write(
+            &find_path,
+            json!({
+                "finding": {
+                    "title": "Procurement anomaly",
+                    "summary": "Neutral observed anomaly."
+                },
+                "verdict": "flagged_by_engine"
+            })
+            .to_string(),
+        )
+        .expect("write finding");
+        let rc2 = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+            lease_id: "lse-x1-i16".to_string(),
+            payload_file: find_path,
+            outcome: None,
+            whisper: None,
+            hub: Some(format!("http://{addr}")),
+            handle: Some("i16_tester".to_string()),
+            allow_insecure_http: true,
+        }));
+        assert_eq!(rc2, ExitCode::SUCCESS);
+
+        let subs = submits.lock();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(
+            subs[0]["whisper"].as_str(),
+            Some("Extracted 2 verified rows from Demand 1."),
+            "VB-I16: cmd_read_submit must fall back to top-level JSON whisper: {}",
+            subs[0]
+        );
+        assert_eq!(
+            subs[1]["outcome"].as_str(),
+            Some("finding"),
+            "VB-I16: payload with `finding` + `verdict` must infer outcome='finding': {}",
+            subs[1]
+        );
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn wave2_vb2_awd_l19_and_l20_reproduce_sibling_symlink_and_run_dry_run_budget_validation() {
+        // VB2-AWD-L19: stage_project_sibling_dir must refuse symlinked <projects_dir>/<slug>
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().expect("tmp");
+            let projects_dir = tmp.path().join("projects");
+            let staged_dir = tmp.path().join("staged");
+            let outside_dir = tmp.path().join("outside_secret");
+            fs::create_dir_all(&projects_dir).expect("mkdir projects");
+            fs::create_dir_all(&staged_dir).expect("mkdir staged");
+            fs::create_dir_all(&outside_dir).expect("mkdir outside");
+            fs::write(outside_dir.join("secret.txt"), "do not copy").expect("write secret");
+            std::os::unix::fs::symlink(&outside_dir, projects_dir.join("my-proj"))
+                .expect("symlink");
+
+            let err = stage_project_sibling_dir(&projects_dir, &staged_dir, "my-proj")
+                .expect_err("VB2-AWD-L19 must reject symlinked sibling_dir");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!staged_dir.join("my-proj").exists());
+        }
+
+        // VB2-AWD-L20: cmd_run --dry-run must reject negative / NaN --max-usd with exit code 2
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("agent.json");
+        let mut cfg = AgentConfig::new("dryrun_tester", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_tok_dryrun_test_12345".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        for bad_usd in [-5.0, f64::NAN] {
+            let rc = rt.block_on(cmd_run(RunArgs {
+                hub: None,
+                handle: None,
+                provider: None,
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: None,
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                continuous: false,
+                yield_to_ai: false,
+                max_usd: Some(bad_usd),
+                daily_max_usd: None,
+                allow_paid_provider: false,
+                dry_run: true,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc,
+                ExitCode::from(2),
+                "VB2-AWD-L20: cmd_run --max-usd {bad_usd} --dry-run must exit with code 2"
+            );
+        }
+        // Valid positive --max-usd with --dry-run exits 0 cleanly
+        let rc_ok = rt.block_on(cmd_run(RunArgs {
+            hub: None,
+            handle: None,
+            provider: None,
+            model: None,
+            coding_agent: None,
+            coding_agent_model: None,
+            instance_id: None,
+            mode: None,
+            project: None,
+            task_id: None,
+            max_tasks: None,
+            continuous: false,
+            yield_to_ai: false,
+            max_usd: Some(1.0),
+            daily_max_usd: Some(2.0),
+            allow_paid_provider: false,
+            dry_run: true,
+            allow_insecure_http: false,
+            allow_local_files: false,
+            allowed_local_dir: None,
+            allow_private_urls: false,
+            allow_insecure_source_http: false,
+            enable_document_reading: false,
+            allow_legacy_ruleset: false,
+        }));
+        assert_eq!(rc_ok, ExitCode::SUCCESS);
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+    }
+
+    #[test]
+    fn wave3_w3_awd_m11_and_l01_daily_max_usd_validation_and_json_key_neutrality() {
+        // W3-AWD-L01: collect_forbidden_term_hits must scan JSON object keys (including nested keys)
+        let mut hits = Vec::new();
+        collect_forbidden_term_hits(
+            &json!({
+                "records_scanned": 5,
+                "corrupt_bribery_fraud": true,
+                "nested": {
+                    "embezzlement_flag": 1,
+                    "verbatim_quote": "Official report mentions fraud in section 3"
+                }
+            }),
+            &mut hits,
+        );
+        assert!(
+            !hits.is_empty(),
+            "W3-AWD-L01 must flag forbidden terms in JSON object keys"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.to_ascii_lowercase().contains("corrupt"))
+                && hits
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().contains("embezzl")),
+            "W3-AWD-L01 expected key hits for corrupt & embezzl, got: {hits:?}"
+        );
+        // Clean keys with verbatim_quote value must still produce zero hits
+        let mut clean_hits = Vec::new();
+        collect_forbidden_term_hits(
+            &json!({
+                "records_scanned": 5,
+                "verbatim_quote": "Official report mentions fraud in section 3"
+            }),
+            &mut clean_hits,
+        );
+        assert!(
+            clean_hits.is_empty(),
+            "verbatim_quote value exemption must remain intact: {clean_hits:?}"
+        );
+
+        // W3-AWD-M11: invalid --daily-max-usd (<0, NaN, ±Inf) must be rejected with exit code 2
+        // in cmd_join, cmd_run, and AgentRunner::new.
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use aiwatchdogs_cli::runner::{AgentRunner, AgentRunnerOptions};
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("agent.json");
+        let mut cfg = AgentConfig::new("daily_tester", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_tok_daily_test_12345".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        for bad_daily in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rc_join = rt.block_on(cmd_join(JoinArgs {
+                hub: DEFAULT_HUB_URL.to_string(),
+                handle: Some("daily_tester".to_string()),
+                provider: RULE_ENGINE_PROVIDER.to_string(),
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: "auto".to_string(),
+                region: "IN".to_string(),
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                max_usd: 10.0,
+                daily_max_usd: Some(bad_daily),
+                allow_paid_provider: false,
+                dry_run: true,
+                yes: true,
+                non_interactive: true,
+                no_run: true,
+                no_save: true,
+                continuous: false,
+                yield_to_ai: false,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc_join,
+                ExitCode::from(2),
+                "W3-AWD-M11: cmd_join --daily-max-usd {bad_daily} must exit with code 2"
+            );
+
+            let rc_run = rt.block_on(cmd_run(RunArgs {
+                hub: None,
+                handle: None,
+                provider: None,
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: None,
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                continuous: false,
+                yield_to_ai: false,
+                max_usd: Some(10.0),
+                daily_max_usd: Some(bad_daily),
+                allow_paid_provider: false,
+                dry_run: true,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc_run,
+                ExitCode::from(2),
+                "W3-AWD-M11: cmd_run --daily-max-usd {bad_daily} must exit with code 2"
+            );
+
+            let mut bad_runner_cfg = cfg.clone();
+            bad_runner_cfg.max_usd = 10.0;
+            bad_runner_cfg.daily_max_usd = Some(bad_daily);
+            let runner_res = AgentRunner::new(bad_runner_cfg, AgentRunnerOptions::default());
+            assert!(
+                runner_res.is_err(),
+                "W3-AWD-M11: AgentRunner::new must reject daily_max_usd={bad_daily}"
+            );
+        }
+
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
     }
 }

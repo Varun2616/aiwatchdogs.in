@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -33,11 +33,12 @@ use crate::decompress::{
 };
 use crate::formats::{
     check_xml_safe, decode_text_bytes, decode_utf16_be, decode_utf16_le, decode_utf8_sig_lossy,
-    extract_html_visible_text, extract_pdf_metadata_strings, extract_pdf_pages_with_extractor,
-    infer_format_with_override, parse_csv_bytes_with_opts, parse_html_bytes,
-    parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
+    extract_html_visible_text, extract_pdf_pages_with_extractor, has_pdf_magic,
+    infer_format_with_override, inspect_pdf_metadata_and_structures, parse_csv_bytes_with_opts,
+    parse_html_bytes, parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
     parse_xlsx_bytes_with_opts, parse_xlsx_rels, parse_xlsx_shared_strings,
-    parse_xlsx_workbook_sheets, read_xlsx_sheet, truncate_chars, PdfPage, DEFAULT_MAX_PARSE_ROWS,
+    parse_xlsx_workbook_sheets, pdf_contains_image_or_inline_image_with_cap, read_xlsx_sheet,
+    scan_xlsx_xml_containers_for_pii, truncate_chars, PdfPage, DEFAULT_MAX_PARSE_ROWS,
     DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_XLSX_MATERIALIZED_BYTES,
     MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
 };
@@ -90,7 +91,7 @@ pub(crate) struct CachedArtifact {
 #[derive(Debug, Clone)]
 struct MemCacheEntry {
     key: (String, String), // (url, expected_sha256_lower)
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     content_type: String,
     fetched_at: String,
     final_url: String,
@@ -183,26 +184,51 @@ fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
+fn fallback_private_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let scope = match current_process_uid() {
+            Some(uid) => uid.to_string(),
+            None => format!("pid-{}", std::process::id()),
+        };
+        std::env::temp_dir().join(format!("aiwatchdogs-cache-{scope}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("aiwatchdogs-cache-pid-{}", std::process::id()))
+    }
+}
+
+fn resolve_cache_dir_with_lookup(
+    explicit: Option<&Path>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
     }
-    if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
+    if let Some(env_dir) = get_env("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+    if let Some(xdg) = get_env("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("aiwatchdogs");
         }
     }
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    home.join(".cache").join("aiwatchdogs")
+    if let Some(home) = get_env("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
+        }
+    }
+    fallback_private_cache_dir()
+}
+
+fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
+    resolve_cache_dir_with_lookup(explicit, |k| std::env::var(k).ok())
 }
 
 fn cache_disabled_by_env() -> bool {
@@ -335,6 +361,16 @@ fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
 
 fn lock_cache_dir_file(cdir: &Path) -> Option<File> {
     let lock_path = cdir.join(".cache.lock");
+    let pre_meta = match fs::symlink_metadata(&lock_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return None;
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -346,6 +382,23 @@ fn lock_cache_dir_file(cdir: &Path) -> Option<File> {
         }
     }
     let file = opts.open(&lock_path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = current_process_uid()?;
+        if opened_meta.uid() != my_uid {
+            return None;
+        }
+        if let Some(ref pre) = pre_meta {
+            if opened_meta.dev() != pre.dev() || opened_meta.ino() != pre.ino() {
+                return None;
+            }
+        }
+    }
     file.lock_exclusive().ok()?;
     Some(file)
 }
@@ -454,31 +507,58 @@ pub(crate) fn read_pinned_mem_cache(
         return Ok(None);
     };
     let key = (url.to_string(), exp.to_ascii_lowercase());
-    let mut cache = PINNED_MEM_CACHE.lock();
-    let Some(pos) = cache.entries.iter().position(|e| e.key == key) else {
-        return Ok(None);
+    // Snapshot only the Arc handle + small metadata under the mutex so SHA-256 hashing and
+    // payload copying never run while holding `PINNED_MEM_CACHE`.
+    let (bytes_arc, content_type, fetched_at, final_url) = {
+        let cache = PINNED_MEM_CACHE.lock();
+        let Some(entry) = cache.entries.iter().find(|e| e.key == key) else {
+            return Ok(None);
+        };
+        (
+            Arc::clone(&entry.bytes),
+            entry.content_type.clone(),
+            entry.fetched_at.clone(),
+            entry.final_url.clone(),
+        )
     };
-    let observed = compute_sha256(&cache.entries[pos].bytes);
+
+    let observed = compute_sha256(&bytes_arc);
     if observed != key.1 {
-        let removed = cache.entries.remove(pos);
-        cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes.len());
+        let mut cache = PINNED_MEM_CACHE.lock();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.key == key && Arc::ptr_eq(&e.bytes, &bytes_arc))
+        {
+            let removed = cache.entries.remove(pos);
+            cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes.len());
+        }
         return Ok(None);
     }
     // Never evict a valid shared cache entry just because THIS caller passed a smaller cap!
-    if cache.entries[pos].bytes.len() > max_download_bytes {
+    if bytes_arc.len() > max_download_bytes {
         return Err(ConnectorError::SizeLimitExceeded(format!(
             "Cached artifact {url} size {} bytes exceeds limit of {max_download_bytes} bytes.",
-            cache.entries[pos].bytes.len()
+            bytes_arc.len()
         )));
     }
-    let entry = cache.entries.remove(pos);
+    {
+        let mut cache = PINNED_MEM_CACHE.lock();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.key == key && Arc::ptr_eq(&e.bytes, &bytes_arc))
+        {
+            let entry = cache.entries.remove(pos);
+            cache.entries.push(entry); // LRU move-to-back
+        }
+    }
     let out = CachedArtifact {
-        bytes: entry.bytes.clone(),
-        content_type: entry.content_type.clone(),
-        fetched_at: entry.fetched_at.clone(),
-        final_url: entry.final_url.clone(),
+        bytes: (*bytes_arc).clone(),
+        content_type,
+        fetched_at,
+        final_url,
     };
-    cache.entries.push(entry); // LRU move-to-back
     Ok(Some(out))
 }
 
@@ -505,22 +585,12 @@ pub(crate) fn store_pinned_mem_cache(
     if compute_sha256(raw_bytes) != key.1 {
         return;
     }
-    let mut cache = PINNED_MEM_CACHE.lock();
-    if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
-        let prev = cache.entries.remove(pos);
-        cache.total_bytes = cache.total_bytes.saturating_sub(prev.bytes.len());
-    }
-    while !cache.entries.is_empty()
-        && (cache.entries.len() >= PINNED_MEM_CACHE_MAX_ENTRIES
-            || cache.total_bytes + raw_bytes.len() > PINNED_MEM_CACHE_MAX_BYTES)
-    {
-        let evicted = cache.entries.remove(0);
-        cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes.len());
-    }
-    cache.total_bytes += raw_bytes.len();
-    cache.entries.push(MemCacheEntry {
-        key,
-        bytes: raw_bytes.to_vec(),
+    // Allocate the Arc<Vec<u8>> outside the mutex lock to minimize critical-section duration.
+    let bytes_arc = Arc::new(raw_bytes.to_vec());
+    let byte_len = bytes_arc.len();
+    let entry = MemCacheEntry {
+        key: key.clone(),
+        bytes: bytes_arc,
         content_type: content_type.to_string(),
         fetched_at: fetched_at.to_string(),
         final_url: if final_url.is_empty() {
@@ -528,7 +598,21 @@ pub(crate) fn store_pinned_mem_cache(
         } else {
             final_url.to_string()
         },
-    });
+    };
+    let mut cache = PINNED_MEM_CACHE.lock();
+    if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
+        let prev = cache.entries.remove(pos);
+        cache.total_bytes = cache.total_bytes.saturating_sub(prev.bytes.len());
+    }
+    while !cache.entries.is_empty()
+        && (cache.entries.len() >= PINNED_MEM_CACHE_MAX_ENTRIES
+            || cache.total_bytes + byte_len > PINNED_MEM_CACHE_MAX_BYTES)
+    {
+        let evicted = cache.entries.remove(0);
+        cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes.len());
+    }
+    cache.total_bytes += byte_len;
+    cache.entries.push(entry);
 }
 
 pub(crate) fn read_validated_disk_cache(
@@ -542,7 +626,9 @@ pub(crate) fn read_validated_disk_cache(
     if !ensure_private_cache_dir(cdir, false) {
         return Ok(None);
     }
-    let _file_lock = lock_cache_dir_file(cdir);
+    let Some(_file_lock) = lock_cache_dir_file(cdir) else {
+        return Ok(None);
+    };
     let data_cache = cdir.join(format!("{url_hash}.bin"));
     let meta_cache = cdir.join(format!("{url_hash}.meta.json"));
     if !data_cache.exists() || !meta_cache.exists() {
@@ -664,16 +750,19 @@ pub(crate) fn persist_raw_cache_if_clean(
 
     if has_pii {
         if ensure_private_cache_dir(cdir, false) {
-            let _file_lock = lock_cache_dir_file(cdir);
-            unlink_quiet(&data_cache);
-            unlink_quiet(&meta_cache);
+            if let Some(_file_lock) = lock_cache_dir_file(cdir) {
+                unlink_quiet(&data_cache);
+                unlink_quiet(&meta_cache);
+            }
         }
         return;
     }
     if raw_bytes.is_empty() || !ensure_private_cache_dir(cdir, true) {
         return;
     }
-    let _file_lock = lock_cache_dir_file(cdir);
+    let Some(_file_lock) = lock_cache_dir_file(cdir) else {
+        return;
+    };
     if atomic_write_private(&data_cache, raw_bytes, &format!("{url_hash}_"), cdir).is_err() {
         return;
     }
@@ -872,27 +961,50 @@ fn pdf_contains_image_or_blank_page_with_cap(
     if pages.is_empty() || pages.iter().any(|p| p.raw_text.trim().is_empty()) {
         return true;
     }
-    let Ok(doc) = lopdf::Document::load_mem_with_options(
-        raw_bytes,
-        lopdf::LoadOptions::with_max_decompressed_size(max_decompress_bytes),
-    ) else {
-        return true;
+    pdf_contains_image_or_inline_image_with_cap(raw_bytes, max_decompress_bytes)
+}
+
+fn inspect_pdf_bytes_for_pii(
+    pdf_bytes: &[u8],
+    source_label: &str,
+    preextracted_pdf_pages: Option<&[PdfPage]>,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    allow_pdftotext_fallback: Option<bool>,
+) -> (bool, bool) {
+    let Some(meta) = inspect_pdf_metadata_and_structures(pdf_bytes) else {
+        return (false, false);
     };
-    for obj in doc.objects.values() {
-        let dict_opt = match obj {
-            lopdf::Object::Stream(st) => Some(&st.dict),
-            lopdf::Object::Dictionary(d) => Some(d),
-            _ => None,
-        };
-        if let Some(dict) = dict_opt {
-            if let Ok(lopdf::Object::Name(subtype)) = dict.get(b"Subtype") {
-                if subtype.as_slice() == b"Image" {
-                    return true;
-                }
-            }
+    for m in &meta.strings {
+        if decoded_text_has_pii(m, true) {
+            return (true, true);
         }
     }
-    false
+    let owned_pages: Vec<PdfPage>;
+    let pages: &[PdfPage] = if let Some(existing) = preextracted_pdf_pages {
+        existing
+    } else {
+        let Ok((extracted, _)) = extract_pdf_pages_with_extractor(
+            pdf_bytes,
+            source_label,
+            max_pdf_pages,
+            max_pdf_chars,
+            allow_pdftotext_fallback,
+        ) else {
+            return (false, false);
+        };
+        owned_pages = extracted;
+        &owned_pages
+    };
+    for p in pages {
+        if text_has_pii(&p.raw_text) {
+            return (true, true);
+        }
+    }
+    if meta.must_fail_closed || pdf_contains_image_or_blank_page(pdf_bytes, pages) {
+        return (false, false);
+    }
+    (false, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -916,33 +1028,15 @@ fn inspect_archive_member_for_pii(
         // Nested archives are treated as unscanned -> refuse raw caching.
         return (false, false);
     }
-    if low.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
-        let Some(meta_strings) = extract_pdf_metadata_strings(inner) else {
-            return (false, false);
-        };
-        for m in meta_strings {
-            if decoded_text_has_pii(&m, true) {
-                return (true, true);
-            }
-        }
-        let Ok((pages, _)) = extract_pdf_pages_with_extractor(
+    if low.ends_with(".pdf") || has_pdf_magic(inner) {
+        return inspect_pdf_bytes_for_pii(
             inner,
             member_name,
+            None,
             max_pdf_pages,
             max_pdf_chars,
             allow_pdftotext_fallback,
-        ) else {
-            return (false, false);
-        };
-        for p in &pages {
-            if text_has_pii(&p.raw_text) {
-                return (true, true);
-            }
-        }
-        if pdf_contains_image_or_blank_page(inner, &pages) {
-            return (false, false);
-        }
-        return (false, true);
+        );
     }
     let is_markup = low.ends_with(".html") || low.ends_with(".htm") || low.ends_with(".xml");
     let (has_pii, ok) = scan_text_bytes_for_pii(inner, is_markup);
@@ -1080,6 +1174,397 @@ fn inspect_gzip_headers_with_limits(
     (false, true)
 }
 
+fn bytes_have_pii_any_encoding(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if text_has_pii(&decode_text_bytes(bytes)) {
+        return true;
+    }
+    if bytes.contains(&0u8) {
+        if text_has_pii(&decode_utf16_le(bytes)) || text_has_pii(&decode_utf16_be(bytes)) {
+            return true;
+        }
+        let stripped: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+        if text_has_pii(&decode_text_bytes(&stripped)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_standard_binary_zip_extra_field(header_id: u16, data: &[u8]) -> bool {
+    match header_id {
+        // ZIP64 Extended Information (0x0001): up to 3x u64 + 1x u32 = 28 bytes (4-byte aligned)
+        0x0001 => data.len() <= 28 && data.len().is_multiple_of(4),
+        // NTFS timestamps (0x000a): 4B reserved + tag(0x0001) + size(0x0018) + 3x8B FILETIME = 32B
+        0x000a => data.len() == 32 && data.get(4..8) == Some(&[0x01, 0x00, 0x18, 0x00]),
+        // Extended Timestamp (0x5455 "UT"): 1B flags + 0..=3 x 4B Unix timestamps
+        0x5455 => matches!(data.len(), 1 | 5 | 9 | 13),
+        // Info-ZIP Old Unix (0x5855 "UX"): atime + mtime (+ optional uid/gid)
+        0x5855 => matches!(data.len(), 8 | 12),
+        // Info-ZIP Unix2 (0x7855 "Ux"): empty in central header or 4B uid+gid
+        0x7855 => matches!(data.len(), 0 | 4),
+        // Info-ZIP New Unix (0x7875 "ux"): [ver=1, uid_len(1..=8), uid..., gid_len(1..=8), gid...]
+        0x7875 => {
+            if data.is_empty() {
+                true
+            } else if data.len() >= 3 && data[0] == 1 {
+                let uid_len = usize::from(data[1]);
+                let gid_len_idx = 2 + uid_len;
+                if (1..=8).contains(&uid_len) && gid_len_idx < data.len() {
+                    let gid_len = usize::from(data[gid_len_idx]);
+                    (1..=8).contains(&gid_len) && gid_len_idx + 1 + gid_len == data.len()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        // Data Stream Alignment / Android APK alignment (0xa11e, 0xd935): 2B align + zero padding
+        0xa11e | 0xd935 => data.len() >= 2 && data[2..].iter().all(|&b| b == 0),
+        _ => false,
+    }
+}
+
+/// Scan raw ZIP extra-field TLV bytes for DPDP PII while preserving legitimate standard binary
+/// ZIP extra headers (`0x5455` Extended Timestamp, `0x7875` Info-ZIP Unix, `0x0001` Zip64,
+/// `0x000a` NTFS, etc.) and failing closed on malformed or opaque binary custom extra fields.
+fn scan_zip_extra_block_for_pii(extra: &[u8]) -> (bool, bool) {
+    if extra.is_empty() {
+        return (false, true);
+    }
+    if extra.len() > RAW_PII_SCAN_MAX_BYTES {
+        return (false, false);
+    }
+    if bytes_have_pii_any_encoding(extra) {
+        return (true, true);
+    }
+    let mut pos = 0usize;
+    while pos < extra.len() {
+        if extra.len() - pos < 4 {
+            return (false, false);
+        }
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let field_len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if extra.len() - pos < field_len {
+            return (false, false);
+        }
+        let data = &extra[pos..pos + field_len];
+        pos += field_len;
+
+        if bytes_have_pii_any_encoding(data) {
+            return (true, true);
+        }
+        match header_id {
+            // Info-ZIP Unicode Comment (0x6375) and Unicode Path (0x7075): [ver: u8, crc32: u32, utf8...]
+            0x6375 | 0x7075 => {
+                if data.len() < 5 {
+                    return (false, false);
+                }
+                let text_bytes = &data[5..];
+                let (has_pii, ok) = scan_text_bytes_for_pii(text_bytes, false);
+                if has_pii {
+                    return (true, true);
+                }
+                if !ok || std::str::from_utf8(text_bytes).is_err() {
+                    return (false, false);
+                }
+            }
+            _ if is_valid_standard_binary_zip_extra_field(header_id, data) => {}
+            _ => {
+                let (has_pii, ok) = scan_text_bytes_for_pii(data, false);
+                if has_pii {
+                    return (true, true);
+                }
+                if !ok || std::str::from_utf8(data).is_err() {
+                    return (false, false);
+                }
+            }
+        }
+    }
+    (false, true)
+}
+
+fn match_zip_data_descriptor_len(
+    tail: &[u8],
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+) -> usize {
+    let crc_le = crc32.to_le_bytes();
+    // 1. Optional signature `PK\x07\x08` + 64-bit ZIP64 descriptor (24 bytes)
+    if tail.len() >= 24
+        && &tail[0..4] == b"PK\x07\x08"
+        && tail[4..8] == crc_le
+        && tail[8..16] == comp_size.to_le_bytes()
+        && tail[16..24] == uncomp_size.to_le_bytes()
+    {
+        return 24;
+    }
+    // 2. Optional signature `PK\x07\x08` + 32-bit descriptor (16 bytes)
+    if let (Ok(c32), Ok(u32_sz)) = (u32::try_from(comp_size), u32::try_from(uncomp_size)) {
+        if tail.len() >= 16
+            && &tail[0..4] == b"PK\x07\x08"
+            && tail[4..8] == crc_le
+            && tail[8..12] == c32.to_le_bytes()
+            && tail[12..16] == u32_sz.to_le_bytes()
+        {
+            return 16;
+        }
+    }
+    // 3. Signature-less 64-bit ZIP64 descriptor (20 bytes)
+    if tail.len() >= 20
+        && tail[0..4] == crc_le
+        && tail[4..12] == comp_size.to_le_bytes()
+        && tail[12..20] == uncomp_size.to_le_bytes()
+    {
+        return 20;
+    }
+    // 4. Signature-less 32-bit descriptor (12 bytes)
+    if let (Ok(c32), Ok(u32_sz)) = (u32::try_from(comp_size), u32::try_from(uncomp_size)) {
+        if tail.len() >= 12
+            && tail[0..4] == crc_le
+            && tail[4..8] == c32.to_le_bytes()
+            && tail[8..12] == u32_sz.to_le_bytes()
+        {
+            return 12;
+        }
+    }
+    0
+}
+
+type ZipEntryByteRanges = ((usize, usize), (usize, usize));
+
+fn scan_zip_entry_headers_for_pii(
+    payload_bytes: &[u8],
+    entry: &zip::read::ZipFile<'_, Cursor<&[u8]>>,
+) -> (bool, bool, Option<ZipEntryByteRanges>) {
+    let (n_pii, n_ok) = scan_text_bytes_for_pii(entry.name_raw(), false);
+    if n_pii {
+        return (true, true, None);
+    }
+    if !n_ok {
+        return (false, false, None);
+    }
+
+    if !entry.comment_raw().is_empty() {
+        let (c_pii, c_ok) = scan_text_bytes_for_pii(entry.comment_raw(), false);
+        if c_pii {
+            return (true, true, None);
+        }
+        if !c_ok {
+            return (false, false, None);
+        }
+    }
+    if !entry.comment().is_empty() && text_has_pii(entry.comment()) {
+        return (true, true, None);
+    }
+
+    if let Some(extra) = entry.extra_data() {
+        let (e_pii, e_ok) = scan_zip_extra_block_for_pii(&extra);
+        if e_pii {
+            return (true, true, None);
+        }
+        if !e_ok {
+            return (false, false, None);
+        }
+    }
+
+    // Also inspect the raw Local File Header (filename + extra field) directly in `payload_bytes`,
+    // since `ZipArchive` reads extra fields from the central directory and skips local extras.
+    let Ok(lh_off) = usize::try_from(entry.header_start()) else {
+        return (false, false, None);
+    };
+    let Some(lh) = payload_bytes.get(lh_off..lh_off.saturating_add(30)) else {
+        return (false, false, None);
+    };
+    if lh.len() < 30 || &lh[0..4] != b"PK\x03\x04" {
+        return (false, false, None);
+    }
+    let lh_gp_flags = u16::from_le_bytes([lh[6], lh[7]]);
+    let lh_fname_len = u16::from_le_bytes([lh[26], lh[27]]) as usize;
+    let lh_extra_len = u16::from_le_bytes([lh[28], lh[29]]) as usize;
+    let lh_fname_start = lh_off.saturating_add(30);
+    let Some(lh_fname_end) = lh_fname_start.checked_add(lh_fname_len) else {
+        return (false, false, None);
+    };
+    let Some(lh_extra_end) = lh_fname_end.checked_add(lh_extra_len) else {
+        return (false, false, None);
+    };
+    let (Some(lh_fname), Some(lh_extra)) = (
+        payload_bytes.get(lh_fname_start..lh_fname_end),
+        payload_bytes.get(lh_fname_end..lh_extra_end),
+    ) else {
+        return (false, false, None);
+    };
+    let (lfn_pii, lfn_ok) = scan_text_bytes_for_pii(lh_fname, false);
+    if lfn_pii {
+        return (true, true, None);
+    }
+    if !lfn_ok {
+        return (false, false, None);
+    }
+    let (lex_pii, lex_ok) = scan_zip_extra_block_for_pii(lh_extra);
+    if lex_pii {
+        return (true, true, None);
+    }
+    if !lex_ok {
+        return (false, false, None);
+    }
+    if let Some(ds) = entry.data_start() {
+        if ds != lh_extra_end as u64 {
+            return (false, false, None);
+        }
+    }
+    let Ok(comp_sz) = usize::try_from(entry.compressed_size()) else {
+        return (false, false, None);
+    };
+    let Some(data_end) = lh_extra_end.checked_add(comp_sz) else {
+        return (false, false, None);
+    };
+    if data_end > payload_bytes.len() {
+        return (false, false, None);
+    }
+    let dd_len = if (lh_gp_flags & 0x0008) != 0 {
+        match_zip_data_descriptor_len(
+            &payload_bytes[data_end..],
+            entry.crc32(),
+            entry.compressed_size(),
+            entry.size(),
+        )
+    } else {
+        0
+    };
+    let Some(local_end) = data_end.checked_add(dd_len) else {
+        return (false, false, None);
+    };
+
+    // Also inspect the raw Central Directory extra field and comment slice in `payload_bytes`.
+    let Ok(cd_off) = usize::try_from(entry.central_header_start()) else {
+        return (false, false, None);
+    };
+    let Some(cd) = payload_bytes.get(cd_off..cd_off.saturating_add(46)) else {
+        return (false, false, None);
+    };
+    if cd.len() < 46 || &cd[0..4] != b"PK\x01\x02" {
+        return (false, false, None);
+    }
+    let cd_fname_len = u16::from_le_bytes([cd[28], cd[29]]) as usize;
+    let cd_extra_len = u16::from_le_bytes([cd[30], cd[31]]) as usize;
+    let cd_comment_len = u16::from_le_bytes([cd[32], cd[33]]) as usize;
+    let cd_fname_start = cd_off.saturating_add(46);
+    let Some(cd_extra_start) = cd_fname_start.checked_add(cd_fname_len) else {
+        return (false, false, None);
+    };
+    let Some(cd_comment_start) = cd_extra_start.checked_add(cd_extra_len) else {
+        return (false, false, None);
+    };
+    let Some(cd_comment_end) = cd_comment_start.checked_add(cd_comment_len) else {
+        return (false, false, None);
+    };
+    let (Some(cd_extra), Some(cd_comment)) = (
+        payload_bytes.get(cd_extra_start..cd_comment_start),
+        payload_bytes.get(cd_comment_start..cd_comment_end),
+    ) else {
+        return (false, false, None);
+    };
+    let (cex_pii, cex_ok) = scan_zip_extra_block_for_pii(cd_extra);
+    if cex_pii {
+        return (true, true, None);
+    }
+    if !cex_ok {
+        return (false, false, None);
+    }
+    if !cd_comment.is_empty() {
+        let (cc_pii, cc_ok) = scan_text_bytes_for_pii(cd_comment, false);
+        if cc_pii {
+            return (true, true, None);
+        }
+        if !cc_ok {
+            return (false, false, None);
+        }
+    }
+
+    (
+        false,
+        true,
+        Some(((lh_off, local_end), (cd_off, cd_comment_end))),
+    )
+}
+
+fn scan_tar_cstr_field_for_pii(field: &[u8]) -> (bool, bool) {
+    let nul_pos = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let prefix = &field[..nul_pos];
+    if !prefix.is_empty() {
+        let (has_pii, ok) = scan_text_bytes_for_pii(prefix, false);
+        if has_pii {
+            return (true, true);
+        }
+        if !ok {
+            return (false, false);
+        }
+    }
+    let tail = &field[nul_pos..];
+    if tail.iter().any(|&b| b != 0) {
+        if bytes_have_pii_any_encoding(tail) {
+            return (true, true);
+        }
+        return (false, false);
+    }
+    (false, true)
+}
+
+fn scan_tar_header_block_for_pii(hdr: &tar::Header) -> (bool, bool) {
+    let raw = hdr.as_bytes();
+    for field in [&raw[0..100], &raw[157..257], &raw[265..297], &raw[297..329]] {
+        let (pii, ok) = scan_tar_cstr_field_for_pii(field);
+        if pii || !ok {
+            return (pii, ok);
+        }
+    }
+    if hdr.as_ustar().is_some() {
+        let (pii, ok) = scan_tar_cstr_field_for_pii(&raw[345..500]);
+        if pii || !ok {
+            return (pii, ok);
+        }
+        let pad = &raw[500..512];
+        if pad.iter().any(|&b| b != 0) {
+            if bytes_have_pii_any_encoding(pad) {
+                return (true, true);
+            }
+            return (false, false);
+        }
+    } else if hdr.as_gnu().is_some() {
+        for unused in [&raw[381..386], &raw[495..512]] {
+            if unused.iter().any(|&b| b != 0) {
+                if bytes_have_pii_any_encoding(unused) {
+                    return (true, true);
+                }
+                return (false, false);
+            }
+        }
+        if !hdr.entry_type().is_gnu_sparse() && raw[386..495].iter().any(|&b| b != 0) {
+            if bytes_have_pii_any_encoding(&raw[386..495]) {
+                return (true, true);
+            }
+            return (false, false);
+        }
+    } else if raw[257..512].iter().any(|&b| b != 0) {
+        if bytes_have_pii_any_encoding(&raw[257..512]) {
+            return (true, true);
+        }
+        return (false, false);
+    }
+    (false, true)
+}
+
+fn round_up_tar_block(n: usize) -> Option<usize> {
+    n.checked_add(511).map(|v| v & !511)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_raw_payload_for_pii(
     payload_bytes: &[u8],
@@ -1111,44 +1596,17 @@ fn inspect_raw_payload_for_pii(
     }
 
     match initial_fmt {
-        "pdf" => {
-            let Some(meta_strings) = extract_pdf_metadata_strings(payload_bytes) else {
-                return (false, false);
-            };
-            for m in meta_strings {
-                if decoded_text_has_pii(&m, true) {
-                    return (true, true);
-                }
-            }
-            let owned_pages: Vec<PdfPage>;
-            let pages: &[PdfPage] = if let Some(existing) = preextracted_pdf_pages {
-                existing
-            } else {
-                let Ok((extracted, _)) = extract_pdf_pages_with_extractor(
-                    payload_bytes,
-                    "raw-pdf-scan",
-                    max_pdf_pages,
-                    max_pdf_chars,
-                    allow_pdftotext_fallback,
-                ) else {
-                    return (false, false);
-                };
-                owned_pages = extracted;
-                &owned_pages
-            };
-            for p in pages {
-                if text_has_pii(&p.raw_text) {
-                    return (true, true);
-                }
-            }
-            if pdf_contains_image_or_blank_page(payload_bytes, pages) {
-                return (false, false);
-            }
-            (false, true)
-        }
+        "pdf" => inspect_pdf_bytes_for_pii(
+            payload_bytes,
+            "raw-pdf-scan",
+            preextracted_pdf_pages,
+            max_pdf_pages,
+            max_pdf_chars,
+            allow_pdftotext_fallback,
+        ),
         "json" | "jsonl" | "csv" | "txt" => {
-            if initial_fmt == "json" && parsed_json.is_some() && payload_bytes.len() > scan_limit {
-                return (false, true);
+            if payload_bytes.len() > scan_limit {
+                return (false, false);
             }
             scan_text_bytes_for_pii(payload_bytes, false)
         }
@@ -1163,6 +1621,27 @@ fn inspect_raw_payload_for_pii(
             if archive.has_duplicate_names() || archive.len() > max_zip_members {
                 return (false, false);
             }
+            // Reject prepended prefix bytes before ZIP start (`archive.offset() > 0`) after
+            // scanning them for PII so SFX/polyglot prefixes cannot hide PII in raw cache.
+            if archive.offset() > 0 {
+                if let Ok(prefix_len) = usize::try_from(archive.offset()) {
+                    if let Some(prefix) = payload_bytes.get(..prefix_len) {
+                        if bytes_have_pii_any_encoding(prefix) {
+                            return (true, true);
+                        }
+                    }
+                }
+                return (false, false);
+            }
+            // Reject non-empty ZIP64 extensible data sector after scanning it for PII.
+            if let Some(extensible) = archive.raw_zip64_extensible_data_sector() {
+                if !extensible.is_empty() {
+                    if bytes_have_pii_any_encoding(extensible) {
+                        return (true, true);
+                    }
+                    return (false, false);
+                }
+            }
             if !archive.comment().is_empty() {
                 let (c_pii, c_ok) = scan_text_bytes_for_pii(archive.comment(), false);
                 if c_pii {
@@ -1175,6 +1654,9 @@ fn inspect_raw_payload_for_pii(
             let mut names: Vec<String> = Vec::with_capacity(archive.len());
             let mut name_set: HashSet<String> = HashSet::with_capacity(archive.len());
             let mut norm_name_set: HashSet<String> = HashSet::with_capacity(archive.len());
+            let mut entry_dir_flags: Vec<(bool, bool)> = Vec::with_capacity(archive.len());
+            let mut local_ranges: Vec<(usize, usize)> = Vec::with_capacity(archive.len());
+            let mut cd_ranges: Vec<(usize, usize)> = Vec::with_capacity(archive.len());
             let mut is_xlsx = initial_fmt == "xlsx";
             for i in 0..archive.len() {
                 let Some(Ok(n)) = archive.name_for_index(i) else {
@@ -1196,18 +1678,91 @@ fn inspect_raw_payload_for_pii(
                     // Fail closed on duplicate/shadowing ZIP member names.
                     return (false, false);
                 }
+                let Ok(entry) = archive.by_index(i) else {
+                    return (false, false);
+                };
+                let (hdr_pii, hdr_ok, ranges_opt) =
+                    scan_zip_entry_headers_for_pii(payload_bytes, &entry);
+                if hdr_pii {
+                    return (true, true);
+                }
+                if !hdr_ok {
+                    return (false, false);
+                }
+                let Some((local_range, cd_range)) = ranges_opt else {
+                    return (false, false);
+                };
+                local_ranges.push(local_range);
+                cd_ranges.push(cd_range);
+                let is_dir_entry = owned.ends_with('/') || entry.is_dir();
+                let has_payload = entry.size() > 0 || entry.compressed_size() > 0;
+                entry_dir_flags.push((is_dir_entry, has_payload));
                 names.push(owned);
+            }
+
+            // Verify zero unoccupied gaps between local entries, before the central directory,
+            // between central directory records, or after EOCD (scanning any gap for PII first).
+            let Ok(cd_start) = usize::try_from(archive.central_directory_start()) else {
+                return (false, false);
+            };
+            if cd_start > payload_bytes.len() {
+                return (false, false);
+            }
+            local_ranges.sort_unstable();
+            let mut local_cursor = 0usize;
+            for &(start, end) in &local_ranges {
+                if start < local_cursor || end > cd_start {
+                    return (false, false);
+                }
+                if start > local_cursor {
+                    if bytes_have_pii_any_encoding(&payload_bytes[local_cursor..start]) {
+                        return (true, true);
+                    }
+                    return (false, false);
+                }
+                local_cursor = end;
+            }
+            if local_cursor < cd_start {
+                if bytes_have_pii_any_encoding(&payload_bytes[local_cursor..cd_start]) {
+                    return (true, true);
+                }
+                return (false, false);
+            }
+            cd_ranges.sort_unstable();
+            let mut cd_cursor = cd_start;
+            for &(start, end) in &cd_ranges {
+                if start < cd_cursor || end > payload_bytes.len() {
+                    return (false, false);
+                }
+                if start > cd_cursor {
+                    if bytes_have_pii_any_encoding(&payload_bytes[cd_cursor..start]) {
+                        return (true, true);
+                    }
+                    return (false, false);
+                }
+                cd_cursor = end;
+            }
+            let tail = &payload_bytes[cd_cursor..];
+            let comment_len = archive.comment().len();
+            let standard_eocd_ok = tail.len() == 22usize.saturating_add(comment_len)
+                && tail.starts_with(b"PK\x05\x06");
+            let zip64_eocd_ok = tail.len() == 98usize.saturating_add(comment_len)
+                && tail.starts_with(b"PK\x06\x06")
+                && &tail[56..60] == b"PK\x06\x07"
+                && &tail[76..80] == b"PK\x05\x06";
+            if !standard_eocd_ok && !zip64_eocd_ok {
+                if bytes_have_pii_any_encoding(tail) {
+                    return (true, true);
+                }
+                return (false, false);
             }
 
             if is_xlsx {
                 let mut shared_strings: Vec<String> = Vec::new();
                 let mut wb_bytes: Option<Vec<u8>> = None;
                 let mut rels_bytes: Option<Vec<u8>> = None;
-                for i in 0..archive.len() {
-                    let Some(Ok(raw_n)) = archive.name_for_index(i) else {
-                        return (false, false);
-                    };
-                    if raw_n.ends_with('/') {
+                for (i, &(is_dir_entry, has_payload)) in entry_dir_flags.iter().enumerate() {
+                    if is_dir_entry && !has_payload {
                         continue;
                     }
                     let Ok((member_name, data)) = read_zip_member_bounded(
@@ -1219,6 +1774,21 @@ fn inspect_raw_payload_for_pii(
                     ) else {
                         return (false, false);
                     };
+                    if is_dir_entry {
+                        let (has_pii, _) = inspect_archive_member_for_pii(
+                            &data,
+                            &member_name,
+                            max_parse_rows,
+                            max_pdf_pages,
+                            max_pdf_chars,
+                            allow_pdftotext_fallback,
+                        );
+                        if has_pii {
+                            return (true, true);
+                        }
+                        // Non-empty directory entry in XLSX: fail closed so it is never cached raw.
+                        return (false, false);
+                    }
                     let low = member_name.to_ascii_lowercase();
                     if low.ends_with(".xml")
                         || low.ends_with(".rels")
@@ -1235,6 +1805,15 @@ fn inspect_raw_payload_for_pii(
                         }
                         if !ok {
                             return (false, false);
+                        }
+                        if low.ends_with(".xml") {
+                            match scan_xlsx_xml_containers_for_pii(&data, &member_name, |s| {
+                                decoded_text_has_pii(s, true)
+                            }) {
+                                Ok(true) => return (true, true),
+                                Ok(false) => {}
+                                Err(_) => return (false, false),
+                            }
                         }
                         if member_name == "xl/sharedStrings.xml" {
                             let Ok(ss) = parse_xlsx_shared_strings(&data) else {
@@ -1256,7 +1835,7 @@ fn inspect_raw_payload_for_pii(
                     }
                 }
                 // Key-aware scan across EVERY worksheet (both relationship-resolved and xl/worksheets/*)
-                // using a single shared cumulative budget + materialized-byte cap!
+                // using a single shared cumulative budget + materialized-byte/cell cap!
                 let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
                 for name in &names {
                     let low = name.to_ascii_lowercase();
@@ -1280,6 +1859,7 @@ fn inspect_raw_payload_for_pii(
                 let mut sheet_scan_budget =
                     DecompressionBudget::new(ratio_root_len, scan_limit, max_compression_ratio);
                 let mut materialized_bytes: usize = 0;
+                let mut materialized_cells: usize = 0;
                 let max_materialized = scan_limit.min(DEFAULT_MAX_XLSX_MATERIALIZED_BYTES);
                 for name in &worksheet_paths {
                     let Ok((rows, _)) = read_xlsx_sheet(
@@ -1293,6 +1873,7 @@ fn inspect_raw_payload_for_pii(
                         Some(&mut sheet_scan_budget),
                         &mut materialized_bytes,
                         max_materialized,
+                        &mut materialized_cells,
                     ) else {
                         return (false, false);
                     };
@@ -1303,13 +1884,9 @@ fn inspect_raw_payload_for_pii(
                 return (false, true);
             }
 
-            // Regular ZIP archive: scan ALL non-directory members (NO __MACOSX / ._* exemptions!)
-            for i in 0..archive.len() {
-                let Some(Ok(raw_n)) = archive.name_for_index(i) else {
-                    return (false, false);
-                };
-                let raw_name = raw_n.into_owned();
-                if raw_name.ends_with('/') {
+            // Regular ZIP archive: scan ALL members (NO __MACOSX / ._* / non-empty dir exemptions!)
+            for (i, &(is_dir_entry, has_payload)) in entry_dir_flags.iter().enumerate() {
+                if is_dir_entry && !has_payload {
                     continue;
                 }
                 let Ok((mname, inner)) = read_zip_member_bounded(
@@ -1332,7 +1909,7 @@ fn inspect_raw_payload_for_pii(
                 if m_pii {
                     return (true, true);
                 }
-                if !m_ok {
+                if is_dir_entry || !m_ok {
                     return (false, false);
                 }
             }
@@ -1358,21 +1935,98 @@ fn inspect_raw_payload_for_pii(
             if tar_slice.len() > scan_limit {
                 return (false, false);
             }
-            // Scan EVERY raw TAR entry (including __MACOSX/ and ._* metadata files) without skipping!
+            // Scan EVERY raw TAR entry (including __MACOSX/, ._*, USTAR/GNU/PAX/LongLink metadata,
+            // PAX `size=` overrides on directories, block padding, and post-EOF trailing bytes)!
             let mut archive = tar::Archive::new(Cursor::new(tar_slice));
             let Ok(entries) = archive.entries() else {
                 return (false, false);
             };
             let mut total_entries = 0usize;
             let mut total_scanned = 0usize;
+            let mut expected_pos = 0usize;
             for entry_res in entries {
                 total_entries += 1;
                 if total_entries > max_zip_members {
                     return (false, false);
                 }
-                let Ok(entry) = entry_res else {
+                let Ok(mut entry) = entry_res else {
                     return (false, false);
                 };
+                let Ok(hdr_pos) = usize::try_from(entry.raw_header_position()) else {
+                    return (false, false);
+                };
+                let Ok(file_pos) = usize::try_from(entry.raw_file_position()) else {
+                    return (false, false);
+                };
+                if hdr_pos < expected_pos || hdr_pos > tar_slice.len() || file_pos > tar_slice.len()
+                {
+                    return (false, false);
+                }
+                // Inspect any consumed GNU LongName (`L`), GNU LongLink (`K`), or PAX (`x`)
+                // extension header blocks between `expected_pos` and `hdr_pos`.
+                let mut ext_pos = expected_pos;
+                while ext_pos < hdr_pos {
+                    let Some(ext_hdr_slice) = tar_slice.get(ext_pos..ext_pos.saturating_add(512))
+                    else {
+                        return (false, false);
+                    };
+                    if ext_hdr_slice.len() < 512 {
+                        return (false, false);
+                    }
+                    let ext_hdr = tar::Header::from_byte_slice(ext_hdr_slice);
+                    let (eh_pii, eh_ok) = scan_tar_header_block_for_pii(ext_hdr);
+                    if eh_pii {
+                        return (true, true);
+                    }
+                    if !eh_ok {
+                        return (false, false);
+                    }
+                    let Ok(ext_sz_u64) = ext_hdr.entry_size() else {
+                        return (false, false);
+                    };
+                    let Ok(ext_sz) = usize::try_from(ext_sz_u64) else {
+                        return (false, false);
+                    };
+                    let ext_data_start = ext_pos + 512;
+                    let Some(ext_data_end) = ext_data_start.checked_add(ext_sz) else {
+                        return (false, false);
+                    };
+                    let Some(ext_aligned_end) = round_up_tar_block(ext_data_end) else {
+                        return (false, false);
+                    };
+                    if ext_aligned_end > hdr_pos {
+                        return (false, false);
+                    }
+                    if bytes_have_pii_any_encoding(&tar_slice[ext_data_start..ext_data_end]) {
+                        return (true, true);
+                    }
+                    let ext_pad = &tar_slice[ext_data_end..ext_aligned_end];
+                    if ext_pad.iter().any(|&b| b != 0) {
+                        if bytes_have_pii_any_encoding(ext_pad) {
+                            return (true, true);
+                        }
+                        return (false, false);
+                    }
+                    ext_pos = ext_aligned_end;
+                }
+
+                // Scan raw USTAR/GNU header fields (`name`, `linkname`, `uname`, `gname`, `prefix`,
+                // post-NUL hidden bytes, and unused header padding).
+                let (hdr_pii, hdr_ok) = scan_tar_header_block_for_pii(entry.header());
+                if hdr_pii {
+                    return (true, true);
+                }
+                if !hdr_ok {
+                    return (false, false);
+                }
+
+                let (pb_pii, pb_ok) = scan_text_bytes_for_pii(entry.path_bytes().as_ref(), false);
+                if pb_pii {
+                    return (true, true);
+                }
+                if !pb_ok {
+                    return (false, false);
+                }
                 let Ok(raw_path) = entry.path() else {
                     return (false, false);
                 };
@@ -1380,17 +2034,100 @@ fn inspect_raw_payload_for_pii(
                 if text_has_pii(&name) {
                     return (true, true);
                 }
+                if let Some(link_bytes) = entry.link_name_bytes() {
+                    let (lb_pii, lb_ok) = scan_text_bytes_for_pii(link_bytes.as_ref(), false);
+                    if lb_pii {
+                        return (true, true);
+                    }
+                    if !lb_ok {
+                        return (false, false);
+                    }
+                }
+                match entry.pax_extensions() {
+                    Ok(Some(pax_exts)) => {
+                        for ext_res in pax_exts {
+                            let Ok(ext) = ext_res else {
+                                return (false, false);
+                            };
+                            if bytes_have_pii_any_encoding(ext.key_bytes())
+                                || bytes_have_pii_any_encoding(ext.value_bytes())
+                            {
+                                return (true, true);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return (false, false),
+                }
+
+                // Authoritative payload size MUST use `entry.size()` (which reflects PAX `size=`
+                // overrides), NOT `entry.header().size()`.
                 let entry_type = entry.header().entry_type();
-                if entry_type.is_dir() {
-                    continue;
-                }
-                if !entry_type.is_file() {
-                    return (false, false);
-                }
-                let Ok(declared) = entry.header().size() else {
+                let declared = entry.size();
+                let Ok(declared_usize) = usize::try_from(declared) else {
                     return (false, false);
                 };
-                if total_scanned.saturating_add(declared as usize) > scan_limit {
+                let Some(file_end) = file_pos.checked_add(declared_usize) else {
+                    return (false, false);
+                };
+                let Some(aligned_end) = round_up_tar_block(file_end) else {
+                    return (false, false);
+                };
+                if aligned_end > tar_slice.len() {
+                    return (false, false);
+                }
+                let block_pad = &tar_slice[file_end..aligned_end];
+                if block_pad.iter().any(|&b| b != 0) {
+                    if bytes_have_pii_any_encoding(block_pad) {
+                        return (true, true);
+                    }
+                    return (false, false);
+                }
+                expected_pos = aligned_end;
+
+                if entry_type.is_dir() {
+                    if declared == 0 {
+                        continue;
+                    }
+                    if total_scanned.saturating_add(declared_usize) > scan_limit {
+                        return (false, false);
+                    }
+                    let rem = scan_limit.saturating_sub(total_scanned);
+                    let mut inner = Vec::new();
+                    if entry
+                        .take((rem as u64).saturating_add(1))
+                        .read_to_end(&mut inner)
+                        .is_err()
+                    {
+                        return (false, false);
+                    }
+                    total_scanned = total_scanned.saturating_add(inner.len());
+                    if total_scanned > scan_limit {
+                        return (false, false);
+                    }
+                    let (m_pii, _) = inspect_archive_member_for_pii(
+                        &inner,
+                        &name,
+                        max_parse_rows,
+                        max_pdf_pages,
+                        max_pdf_chars,
+                        allow_pdftotext_fallback,
+                    );
+                    if m_pii {
+                        return (true, true);
+                    }
+                    // Fail closed on non-empty TAR directory entries.
+                    return (false, false);
+                }
+                if !entry_type.is_file() {
+                    if declared_usize > 0
+                        && bytes_have_pii_any_encoding(&tar_slice[file_pos..file_end])
+                    {
+                        return (true, true);
+                    }
+                    return (false, false);
+                }
+                if total_scanned.saturating_add(declared_usize) > scan_limit {
                     return (false, false);
                 }
                 let rem = scan_limit.saturating_sub(total_scanned);
@@ -1420,6 +2157,15 @@ fn inspect_raw_payload_for_pii(
                 if !m_ok {
                     return (false, false);
                 }
+            }
+            // Scan/reject any non-zero trailing bytes after the final parsed TAR entry (e.g.
+            // payload smuggled after the first 512-byte all-zero EOF block).
+            let trailing = &tar_slice[expected_pos..];
+            if trailing.iter().any(|&b| b != 0) {
+                if bytes_have_pii_any_encoding(trailing) {
+                    return (true, true);
+                }
+                return (false, false);
             }
             (false, true)
         }
@@ -1459,9 +2205,7 @@ fn parse_archive_member_bytes(
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<ParsedArchiveMember, ConnectorError> {
     let lower_m = member_name.to_ascii_lowercase();
-    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf")
-        || inner.starts_with(b"%PDF-")
-    {
+    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf") || has_pdf_magic(inner) {
         let (r, p, _) = parse_pdf_bytes(
             inner,
             source_ref,
@@ -1704,6 +2448,11 @@ fn parse_zip_bytes(
 ) -> Result<DispatchResult, ConnectorError> {
     let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
         .map_err(|e| ConnectorError::Parse(format!("Invalid ZIP archive: {e}")))?;
+    if archive.has_duplicate_names() {
+        return Err(ConnectorError::UnsafeArchivePath(
+            "ZIP archive contains duplicate member names.".to_string(),
+        ));
+    }
     if archive.len() > max_zip_members {
         return Err(ConnectorError::SizeLimitExceeded(format!(
             "ZIP archive has {} members, exceeding cap of {max_zip_members}.",
@@ -1711,11 +2460,26 @@ fn parse_zip_bytes(
         )));
     }
     let mut members: Vec<String> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(archive.len());
+    let mut seen_norm_names: HashSet<String> = HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
-        if let Some(Ok(name)) = archive.name_for_index(i) {
-            if !name.ends_with('/') && !is_ignorable_archive_entry(name.as_ref()) {
-                members.push(name.into_owned());
-            }
+        let Some(Ok(name)) = archive.name_for_index(i) else {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "ZIP archive contains unreadable member name.".to_string(),
+            ));
+        };
+        let owned = name.into_owned();
+        let norm = owned
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !seen_names.insert(owned.clone()) || !seen_norm_names.insert(norm) {
+            return Err(ConnectorError::UnsafeArchivePath(
+                "ZIP archive contains duplicate or shadowing member names.".to_string(),
+            ));
+        }
+        if !owned.ends_with('/') && !is_ignorable_archive_entry(&owned) {
+            members.push(owned);
         }
     }
 
@@ -3467,20 +4231,30 @@ async fn load_dataset_with_validator_inner(
 
         let mut cached_hit: Option<CachedArtifact> = None;
         if cache_enabled {
-            if let Some(hit) = read_pinned_mem_cache(
-                source_ref,
-                resolved_expected_sha.as_deref(),
-                max_download_bytes,
-            )? {
-                cached_hit = Some(hit);
-            } else if let Some(hit) = read_validated_disk_cache(
-                source_ref,
-                resolved_expected_sha.as_deref(),
-                max_download_bytes,
-                &cdir,
-            )? {
-                cached_hit = Some(hit);
-            }
+            let source_owned = source_ref.to_string();
+            let exp_sha_owned = resolved_expected_sha.clone();
+            let cdir_owned = cdir.clone();
+            cached_hit = tokio::task::spawn_blocking(
+                move || -> Result<Option<CachedArtifact>, ConnectorError> {
+                    if let Some(hit) = read_pinned_mem_cache(
+                        &source_owned,
+                        exp_sha_owned.as_deref(),
+                        max_download_bytes,
+                    )? {
+                        return Ok(Some(hit));
+                    }
+                    read_validated_disk_cache(
+                        &source_owned,
+                        exp_sha_owned.as_deref(),
+                        max_download_bytes,
+                        &cdir_owned,
+                    )
+                },
+            )
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Cache read task panicked or cancelled: {e}"))
+            })??;
         }
 
         if let Some(hit) = cached_hit {
@@ -3531,55 +4305,63 @@ async fn load_dataset_with_validator_inner(
                 "Local file loading is disabled in unattended mode (allow_local_files=false): {source_ref:?}."
             )));
         }
-        let path = Path::new(source_ref);
-        if !path.exists() {
-            return Err(ConnectorError::NotFound(format!(
-                "Dataset path does not exist: {source_ref}"
-            )));
-        }
-        let target_path = if let Some(ref allowed_dir) = opts.allowed_local_dir {
-            let canon_dir = fs::canonicalize(allowed_dir).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Allowed local directory {:?} could not be resolved: {e}",
-                    allowed_dir
-                ))
-            })?;
-            let canon_target = fs::canonicalize(path).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} could not be resolved: {e}"
-                ))
-            })?;
-            if !canon_target.starts_with(&canon_dir) {
-                return Err(ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} escapes allowed directory {:?}.",
-                    allowed_dir
+        let source_owned = source_ref.to_string();
+        let allowed_dir_owned = opts.allowed_local_dir.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ConnectorError> {
+            let path = Path::new(&source_owned);
+            if !path.exists() {
+                return Err(ConnectorError::NotFound(format!(
+                    "Dataset path does not exist: {source_owned}"
                 )));
             }
-            canon_target
-        } else {
-            fs::canonicalize(path).map_err(|e| {
-                ConnectorError::AccessDenied(format!(
-                    "Local dataset path {source_ref:?} could not be resolved: {e}"
+            let target_path = if let Some(ref allowed_dir) = allowed_dir_owned {
+                let canon_dir = fs::canonicalize(allowed_dir).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Allowed local directory {:?} could not be resolved: {e}",
+                        allowed_dir
+                    ))
+                })?;
+                let canon_target = fs::canonicalize(path).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} could not be resolved: {e}"
+                    ))
+                })?;
+                if !canon_target.starts_with(&canon_dir) {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} escapes allowed directory {:?}.",
+                        allowed_dir
+                    )));
+                }
+                canon_target
+            } else {
+                fs::canonicalize(path).map_err(|e| {
+                    ConnectorError::AccessDenied(format!(
+                        "Local dataset path {source_owned:?} could not be resolved: {e}"
+                    ))
+                })?
+            };
+            let meta = fs::symlink_metadata(&target_path)?;
+            if !meta.file_type().is_file() {
+                return Err(ConnectorError::Parse(format!(
+                    "Local dataset path is not a regular file: {source_owned}"
+                )));
+            }
+            if meta.len() > max_download_bytes as u64 {
+                return Err(ConnectorError::SizeLimitExceeded(format!(
+                    "Local file {source_owned} size {} bytes exceeds limit of {max_download_bytes} bytes.",
+                    meta.len()
+                )));
+            }
+            read_regular_file_bounded(&target_path, max_download_bytes, true).ok_or_else(|| {
+                ConnectorError::SizeLimitExceeded(format!(
+                    "Local file {source_owned} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
                 ))
-            })?
-        };
-        let meta = fs::symlink_metadata(&target_path)?;
-        if !meta.file_type().is_file() {
-            return Err(ConnectorError::Parse(format!(
-                "Local dataset path is not a regular file: {source_ref}"
-            )));
-        }
-        if meta.len() > max_download_bytes as u64 {
-            return Err(ConnectorError::SizeLimitExceeded(format!(
-                "Local file {source_ref} size {} bytes exceeds limit of {max_download_bytes} bytes.",
-                meta.len()
-            )));
-        }
-        let Some(bytes) = read_regular_file_bounded(&target_path, max_download_bytes, true) else {
-            return Err(ConnectorError::SizeLimitExceeded(format!(
-                "Local file {source_ref} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
-            )));
-        };
+            })
+        })
+        .await
+        .map_err(|e| {
+            ConnectorError::Parse(format!("Local dataset read task panicked or cancelled: {e}"))
+        })??;
         raw_bytes = bytes;
         content_type = String::new();
         fetched_at = utc_now_iso();
@@ -3656,37 +4438,62 @@ async fn load_dataset_with_validator_inner(
     // Mandatory pre-cache PII gate (also purges pre-existing disk + memory caches on cache hit!)
     if let Some((raw_has_pii, scan_complete)) = cache_pii_gate {
         if raw_has_pii || !scan_complete {
-            evict_pinned_mem_cache(source_ref, None);
-            persist_raw_cache_if_clean(
-                source_ref,
-                &raw_bytes,
-                &content_type,
-                &processed.sha256,
-                &fetched_at,
-                true,
-                &final_url,
-                &cdir,
-            );
+            let source_owned = source_ref.to_string();
+            let content_type_owned = content_type.clone();
+            let sha_owned = processed.sha256.clone();
+            let fetched_at_owned = fetched_at.clone();
+            let final_url_owned = final_url.clone();
+            let cdir_owned = cdir.clone();
+            tokio::task::spawn_blocking(move || {
+                evict_pinned_mem_cache(&source_owned, None);
+                persist_raw_cache_if_clean(
+                    &source_owned,
+                    &[],
+                    &content_type_owned,
+                    &sha_owned,
+                    &fetched_at_owned,
+                    true,
+                    &final_url_owned,
+                    &cdir_owned,
+                );
+            })
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Cache purge task panicked or cancelled: {e}"))
+            })?;
         } else if !from_cache {
-            store_pinned_mem_cache(
-                source_ref,
-                processed.resolved_expected_sha.as_deref(),
-                &raw_bytes,
-                &content_type,
-                &fetched_at,
-                false,
-                &final_url,
-            );
-            persist_raw_cache_if_clean(
-                source_ref,
-                &raw_bytes,
-                &content_type,
-                &processed.sha256,
-                &fetched_at,
-                false,
-                &final_url,
-                &cdir,
-            );
+            let source_owned = source_ref.to_string();
+            let expected_sha_owned = processed.resolved_expected_sha.clone();
+            let content_type_owned = content_type.clone();
+            let sha_owned = processed.sha256.clone();
+            let fetched_at_owned = fetched_at.clone();
+            let final_url_owned = final_url.clone();
+            let cdir_owned = cdir.clone();
+            tokio::task::spawn_blocking(move || {
+                store_pinned_mem_cache(
+                    &source_owned,
+                    expected_sha_owned.as_deref(),
+                    &raw_bytes,
+                    &content_type_owned,
+                    &fetched_at_owned,
+                    false,
+                    &final_url_owned,
+                );
+                persist_raw_cache_if_clean(
+                    &source_owned,
+                    &raw_bytes,
+                    &content_type_owned,
+                    &sha_owned,
+                    &fetched_at_owned,
+                    false,
+                    &final_url_owned,
+                    &cdir_owned,
+                );
+            })
+            .await
+            .map_err(|e| {
+                ConnectorError::Parse(format!("Disk cache write task panicked or cancelled: {e}"))
+            })?;
         }
     }
 
@@ -5694,5 +6501,1316 @@ mod tests {
             cci.official_publisher.as_deref(),
             Some("Competition Commission of India (CCI)")
         );
+    }
+
+    #[test]
+    fn resolve_cache_dir_and_lock_file_fail_closed_aw010() {
+        // 1. Empty or unset HOME must fall back to UID-scoped temp directory (never relative `.cache` or `/tmp/.cache`)
+        let expected_fallback = fallback_private_cache_dir();
+        #[cfg(unix)]
+        if let Some(uid) = current_process_uid() {
+            assert_eq!(
+                expected_fallback,
+                std::env::temp_dir().join(format!("aiwatchdogs-cache-{uid}"))
+            );
+        }
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some(String::new()),
+                _ => None,
+            }),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some("   ".to_string()),
+                _ => None,
+            }),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |_| None),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_cache_dir_with_lookup(None, |k| match k {
+                "HOME" => Some("/home/tester".to_string()),
+                _ => None,
+            }),
+            PathBuf::from("/home/tester")
+                .join(".cache")
+                .join("aiwatchdogs")
+        );
+
+        // 2. Non-regular .cache.lock (directory or symlink) must fail closed on read & write
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cdir_dirlock = tmp.path().join("dir_lock_cache");
+        fs::create_dir_all(cdir_dirlock.join(".cache.lock")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cdir_dirlock, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(lock_cache_dir_file(&cdir_dirlock).is_none());
+
+        let body = b"k,v\n1,2\n";
+        let sha = compute_sha256(body);
+        let url = "https://portal.gov.in/lock-fail-closed.csv";
+        let now = utc_now_iso();
+        persist_raw_cache_if_clean(url, body, "text/csv", &sha, &now, false, url, &cdir_dirlock);
+        let url_hash = compute_sha256(url.as_bytes());
+        assert!(
+            !cdir_dirlock.join(format!("{url_hash}.bin")).exists(),
+            "persist must fail closed when .cache.lock is not a regular file"
+        );
+        assert!(
+            read_validated_disk_cache(url, Some(&sha), 10_000, &cdir_dirlock)
+                .unwrap()
+                .is_none(),
+            "read must fail closed when .cache.lock cannot be locked"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let cdir_symlock = tmp.path().join("sym_lock_cache");
+            fs::create_dir_all(&cdir_symlock).unwrap();
+            fs::set_permissions(&cdir_symlock, fs::Permissions::from_mode(0o700)).unwrap();
+            let decoy = tmp.path().join("decoy.txt");
+            fs::write(&decoy, b"decoy").unwrap();
+            symlink(&decoy, cdir_symlock.join(".cache.lock")).unwrap();
+            assert!(lock_cache_dir_file(&cdir_symlock).is_none());
+            persist_raw_cache_if_clean(
+                url,
+                body,
+                "text/csv",
+                &sha,
+                &now,
+                false,
+                url,
+                &cdir_symlock,
+            );
+            assert!(!cdir_symlock.join(format!("{url_hash}.bin")).exists());
+        }
+    }
+
+    #[test]
+    fn pdf_image_scanner_enforces_cumulative_objstm_cap_vb_h55() {
+        use lopdf::{dictionary, Document as PdfDocument, Object, SaveOptions, Stream};
+
+        let mut doc = PdfDocument::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT (Clean) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        // 3 separate /ObjStm streams, each ~40 KiB (< 64 KiB individually, ~120 KiB cumulatively).
+        let mut info = dictionary! { "Title" => Object::string_literal("Multi ObjStm") };
+        for i in 0..3 {
+            let d_id = doc.add_object(dictionary! {
+                "Pad" => Object::string_literal("M".repeat(40 * 1024)),
+            });
+            info.set(format!("Extra{i}"), d_id);
+        }
+        let info_id = doc.add_object(info);
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+
+        let save_opts = SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .max_objects_per_stream(1)
+            .compression_level(1)
+            .build();
+        let mut pdf_bytes = Vec::new();
+        doc.save_with_options(&mut pdf_bytes, save_opts).unwrap();
+
+        let pre_pages = vec![PdfPage {
+            page: 1,
+            raw_text: "Clean".to_string(),
+        }];
+        assert!(
+            !pdf_contains_image_or_blank_page_with_cap(&pdf_bytes, &pre_pages, 512 * 1024),
+            "control: cumulative cap above 120 KiB loads cleanly and detects no images"
+        );
+        assert!(
+            pdf_contains_image_or_blank_page_with_cap(&pdf_bytes, &pre_pages, 64 * 1024),
+            "cumulative multi-/ObjStm bomb (3 x 40 KiB > 64 KiB cap) must fail closed (true)"
+        );
+    }
+
+    #[test]
+    fn oversized_json_with_shadowed_duplicate_key_pii_fails_closed_vb_m78() {
+        // Duplicate key `"a"`: serde_json overwrites earlier PII value with `"clean"`,
+        // so `parsed_json` looks clean even though raw bytes carry email PII.
+        let raw_json = br#"{"a":"shadowed.pii@example.com","a":"clean","note":"padding payload exceeding scan limit"}"#;
+        let parsed: Value = serde_json::from_slice(raw_json).expect("valid json");
+        assert_eq!(parsed.get("a"), Some(&json!("clean")));
+
+        // When payload_bytes.len() > scan_limit, JSON MUST fail closed `(false, false)` (refuse caching).
+        let (has_pii_over, scan_ok_over) = inspect_raw_payload_for_pii(
+            raw_json,
+            raw_json.len(),
+            "json",
+            Some(&parsed),
+            None,
+            32, // scan_limit = 32 < raw_json.len()
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert_eq!(
+            (has_pii_over, scan_ok_over),
+            (false, false),
+            "JSON exceeding scan_limit must fail closed so shadowed duplicate-key PII cannot be cached"
+        );
+
+        // Within scan_limit, raw-byte scan detects the shadowed duplicate-key PII.
+        let (has_pii_under, scan_ok_under) = inspect_raw_payload_for_pii(
+            raw_json,
+            raw_json.len(),
+            "json",
+            Some(&parsed),
+            None,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            DEFAULT_MAX_PDF_PAGES,
+            DEFAULT_MAX_PDF_CHARS,
+            Some(false),
+        );
+        assert_eq!((has_pii_under, scan_ok_under), (true, true));
+    }
+
+    #[tokio::test]
+    async fn pinned_mem_cache_arc_storage_and_async_offload_vb_m79() {
+        let body = b"department,amount\nfinance,5000\n";
+        let sha = compute_sha256(body);
+        let url = "https://portal.gov.in/vb-m79-arc-cache.csv";
+        let now = utc_now_iso();
+
+        evict_pinned_mem_cache(url, None);
+        store_pinned_mem_cache(url, Some(&sha), body, "text/csv", &now, false, url);
+
+        // Verify MemCacheEntry stores Arc<Vec<u8>> and reading returns exact bytes cleanly.
+        {
+            let cache = PINNED_MEM_CACHE.lock();
+            let entry = cache
+                .entries
+                .iter()
+                .find(|e| e.key == (url.to_string(), sha.clone()))
+                .expect("stored mem cache entry");
+            assert_eq!(entry.bytes.as_slice(), body);
+            assert_eq!(Arc::strong_count(&entry.bytes), 1);
+        }
+
+        let hit = read_pinned_mem_cache(url, Some(&sha), 10_000)
+            .expect("mem cache read ok")
+            .expect("mem cache hit");
+        assert_eq!(hit.bytes, body);
+
+        // End-to-end async load_dataset hits spawn_blocking mem cache without network I/O.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ds = load_dataset(
+            url,
+            &LoadDatasetOptions {
+                expected_sha256: Some(sha.clone()),
+                use_cache: true,
+                cache_dir: Some(tmp.path().to_path_buf()),
+                require_https: true,
+                allow_private_urls: false,
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("async load_dataset from pinned mem cache must succeed");
+        assert_eq!(ds.records.len(), 1);
+        assert_eq!(ds.records[0].get("department"), Some(&json!("finance")));
+        evict_pinned_mem_cache(url, None);
+    }
+
+    #[test]
+    fn parse_zip_rejects_duplicate_and_shadowing_members_vb_l51() {
+        use zip::write::SimpleFileOptions;
+
+        // 1. Exact duplicate ZIP member name (use_cache = false).
+        let mut cur_dup = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dup);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n1,2\n").unwrap();
+            zw.start_file("datX.csv", opts).unwrap();
+            zw.write_all(b"a,b\n9,9\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut dup_bytes = cur_dup.into_inner();
+        let needle = b"datX.csv";
+        let repl = b"data.csv";
+        for i in 0..=dup_bytes.len().saturating_sub(needle.len()) {
+            if &dup_bytes[i..i + needle.len()] == needle {
+                dup_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+        let err_dup = load_dataset_from_bytes(
+            &dup_bytes,
+            "dup.zip",
+            "application/zip",
+            &LoadDatasetOptions {
+                use_cache: false,
+                file_format: Some("zip".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ZIP with duplicate member names must be rejected unconditionally");
+        assert!(matches!(err_dup, ConnectorError::UnsafeArchivePath(_)));
+
+        // 2. Normalized shadowing alias (`./data.csv`).
+        let mut cur_alias = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_alias);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n1,2\n").unwrap();
+            zw.start_file("./data.csv", opts).unwrap();
+            zw.write_all(b"a,b\n9,9\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let err_alias = load_dataset_from_bytes(
+            &cur_alias.into_inner(),
+            "alias.zip",
+            "application/zip",
+            &LoadDatasetOptions {
+                use_cache: false,
+                file_format: Some("zip".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ZIP with ./-shadowing member names must be rejected unconditionally");
+        assert!(matches!(err_alias, ConnectorError::UnsafeArchivePath(_)));
+    }
+
+    #[test]
+    fn precache_pii_gate_nonempty_dirs_and_zip_entry_comment_extra_vb2_awd_m23() {
+        use zip::write::{FullFileOptions, SimpleFileOptions};
+
+        let scan = |bytes: &[u8], fmt: &str| -> (bool, bool) {
+            inspect_raw_payload_for_pii(
+                bytes,
+                bytes.len(),
+                fmt,
+                None,
+                None,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                DEFAULT_MAX_PARSE_ROWS,
+                DEFAULT_MAX_PDF_PAGES,
+                DEFAULT_MAX_PDF_CHARS,
+                Some(false),
+            )
+        };
+
+        // 1. Non-empty trailing-`/` ZIP entry carrying PII must be caught as `(true, true)`.
+        let mut cur_dir_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dir_pii);
+            zw.start_file("clean.csv", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"dept,amt\nhealth,100\n").unwrap();
+            zw.start_file("dir/", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"citizen email: citizen.secret@example.org\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_dir_pii.into_inner(), "zip"),
+            (true, true),
+            "non-empty trailing-/ ZIP entry containing PII must be caught"
+        );
+
+        // 2. Non-empty trailing-`/` ZIP entry without direct PII must still fail closed `(false, false)`.
+        let mut cur_dir_nonempty = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_dir_nonempty);
+            zw.start_file("dir/", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"{\"bank_account\":\"12345678901\"}").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_dir_nonempty.into_inner(), "zip"),
+            (false, false),
+            "non-empty trailing-/ ZIP entry must fail closed"
+        );
+
+        // 3. Genuine empty directory entry (`size == 0 && compressed_size == 0`) with standard
+        //    binary extra fields (`0x5455` Extended Timestamp, `0x7875` Info-ZIP New Unix) must
+        //    pass cleanly `(false, true)` without false failures!
+        let mut cur_std_extra = Cursor::new(Vec::new());
+        let ux_payload = [
+            0x01u8, 0x04, 0xe8, 0x03, 0x00, 0x00, 0x04, 0xe8, 0x03, 0x00, 0x00,
+        ];
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_std_extra);
+            zw.add_directory("subdir/", SimpleFileOptions::default())
+                .unwrap();
+            let mut opts = FullFileOptions::default();
+            // Extended Timestamp (0x5455): flags=1 (mtime present) + 4B Unix timestamp containing 0x00.
+            opts.add_extra_field(0x5455, [0x01u8, 0x00, 0x10, 0x20, 0x65], false)
+                .unwrap();
+            // Write temporary unreserved ID 0x9998 then patch header ID to Info-ZIP New Unix (0x7875),
+            // since zip::ZipWriter rejects writing 0x7875 without the `unreserved` crate feature.
+            opts.add_extra_field(0x9998, ux_payload, false).unwrap();
+            zw.start_file("subdir/clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nfinance,500\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut std_extra_bytes = cur_std_extra.into_inner();
+        let needle_ux = [0x98u8, 0x99, 0x0b, 0x00];
+        let repl_ux = [0x75u8, 0x78, 0x0b, 0x00];
+        let mut patched_ux = 0usize;
+        for i in 0..=std_extra_bytes.len().saturating_sub(4) {
+            if std_extra_bytes[i..i + 4] == needle_ux {
+                std_extra_bytes[i..i + 4].copy_from_slice(&repl_ux);
+                patched_ux += 1;
+            }
+        }
+        assert!(
+            patched_ux >= 2,
+            "expected both local and central 0x7875 headers patched"
+        );
+        assert_eq!(
+            scan(&std_extra_bytes, "zip"),
+            (false, true),
+            "legitimate ZIP with empty dir and 0x5455/0x7875 extra headers must pass cleanly"
+        );
+
+        // 4. Non-empty trailing-`/` entry inside XLSX containing PII must be caught as `(true, true)`.
+        let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row></sheetData></worksheet>"#;
+        let mut cur_xlsx_dir = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_xlsx_dir);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            zw.start_file("xl/hidden/", opts).unwrap();
+            zw.write_all(b"PAN: ABCDE1234F").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_xlsx_dir.into_inner(), "xlsx"),
+            (true, true),
+            "non-empty trailing-/ entry inside XLSX containing PII must be caught"
+        );
+
+        // 5. ZIP per-entry `comment_raw()` containing PII must be caught as `(true, true)`.
+        let mut cur_comment_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_comment_pii);
+            let opts = FullFileOptions::default().with_file_comment("owner: leak.user@example.com");
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\neducation,250\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_comment_pii.into_inner(), "zip"),
+            (true, true),
+            "ZIP per-entry comment carrying email PII must be caught"
+        );
+
+        // 6. ZIP per-entry custom extra field (`0x9999`) containing PII must be caught as `(true, true)`,
+        //    and opaque non-UTF-8 binary data in a custom extra field must fail closed `(false, false)`.
+        let mut cur_extra_pii = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_extra_pii);
+            let mut opts = FullFileOptions::default();
+            opts.add_extra_field(0x9999, b"contact: hidden.extra@example.org", false)
+                .unwrap();
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nwater,100\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_extra_pii.into_inner(), "zip"),
+            (true, true),
+            "ZIP per-entry extra_data carrying PII must be caught"
+        );
+
+        let mut cur_extra_bin = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur_extra_bin);
+            let mut opts = FullFileOptions::default();
+            opts.add_extra_field(0x9999, [0xffu8, 0xfe, 0x80, 0x90, 0x00, 0xaa], false)
+                .unwrap();
+            zw.start_file("clean.csv", opts).unwrap();
+            zw.write_all(b"dept,amt\nwater,100\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&cur_extra_bin.into_inner(), "zip"),
+            (false, false),
+            "ZIP per-entry opaque binary custom extra field must fail closed"
+        );
+
+        // 7. Non-empty TAR `EntryType::Directory` carrying PII must be caught as `(true, true)`,
+        //    while a clean empty TAR directory entry passes `(false, true)`.
+        let mut tar_dir_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_dir_pii);
+            let payload = b"hidden email: tar.dir.pii@example.com";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Directory);
+            hdr.set_size(payload.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "dir/", &payload[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_dir_pii, "tar"),
+            (true, true),
+            "non-empty TAR directory entry carrying PII must be caught"
+        );
+
+        let mut tar_dir_clean = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_dir_clean);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            tb.append_data(&mut dir_hdr, "dir/", &[][..]).unwrap();
+            let csv = b"dept,amt\nroads,99\n";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(csv.len() as u64);
+            file_hdr.set_cksum();
+            tb.append_data(&mut file_hdr, "dir/clean.csv", &csv[..])
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_dir_clean, "tar"),
+            (false, true),
+            "clean TAR with empty directory entry must pass"
+        );
+    }
+
+    #[test]
+    fn w3_m05_precache_pii_gate_tar_pax_metadata_trailing_zip_gaps_and_xlsx_richtext() {
+        use zip::write::SimpleFileOptions;
+
+        let scan = |bytes: &[u8], fmt: &str| -> (bool, bool) {
+            inspect_raw_payload_for_pii(
+                bytes,
+                bytes.len(),
+                fmt,
+                None,
+                None,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                DEFAULT_MAX_PARSE_ROWS,
+                DEFAULT_MAX_PDF_PAGES,
+                DEFAULT_MAX_PDF_CHARS,
+                Some(false),
+            )
+        };
+
+        let make_pax_record = |key: &str, val: &str| -> Vec<u8> {
+            let body = format!(" {key}={val}\n");
+            let mut len = body.len() + 1;
+            loop {
+                let s = format!("{len}{body}");
+                if s.len() == len {
+                    return s.into_bytes();
+                }
+                len = s.len();
+            }
+        };
+
+        // --- A. TAR bypasses ---
+        // 1. TAR directory with USTAR `size = 0` overridden by PAX `size = N` carrying PII
+        //    must be caught via `entry.size()` as `(true, true)`.
+        let dir_payload = b"PAX dir hidden email: pax.dir.leak@example.com";
+        let pax_size_rec = make_pax_record("size", &dir_payload.len().to_string());
+        let mut tar_pax_dir_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_pax_dir_pii);
+            let mut pax_hdr = tar::Header::new_ustar();
+            pax_hdr.set_entry_type(tar::EntryType::XHeader);
+            pax_hdr.set_size(pax_size_rec.len() as u64);
+            pax_hdr.set_cksum();
+            tb.append_data(&mut pax_hdr, "PaxHeaders/dir", &pax_size_rec[..])
+                .unwrap();
+
+            // Write raw directory header with USTAR size = 0 followed directly by `dir_payload`
+            // (padded to 512 bytes) — exact representation of a PAX size override on a directory.
+            let mut dir_hdr = tar::Header::new_ustar();
+            dir_hdr.set_path("dir/").unwrap();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            drop(tb);
+            tar_pax_dir_pii.truncate(1024); // keep PAX header (512) + PAX data block (512)
+            tar_pax_dir_pii.extend_from_slice(dir_hdr.as_bytes());
+            tar_pax_dir_pii.extend_from_slice(dir_payload);
+            let pad = (512 - (dir_payload.len() % 512)) % 512;
+            tar_pax_dir_pii.resize(tar_pax_dir_pii.len() + pad + 1024, 0u8);
+        }
+        assert_eq!(
+            scan(&tar_pax_dir_pii, "tar"),
+            (true, true),
+            "TAR directory with USTAR size=0 and PAX size=N carrying PII must be caught"
+        );
+
+        // 2. USTAR `username` (`uname`) and `groupname` (`gname`) metadata PII must be caught.
+        let mut tar_uname_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_uname_pii);
+            let mut hdr = tar::Header::new_ustar();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_username("u.pii@example.com").unwrap();
+            let body = b"dept,amt\nwater,10\n";
+            hdr.set_size(body.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "clean.csv", &body[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_uname_pii, "tar"),
+            (true, true),
+            "TAR USTAR username containing PII must be caught"
+        );
+
+        let mut tar_gname_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_gname_pii);
+            let mut hdr = tar::Header::new_ustar();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_groupname("g.pii@example.com").unwrap();
+            let body = b"dept,amt\nwater,10\n";
+            hdr.set_size(body.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "clean.csv", &body[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_gname_pii, "tar"),
+            (true, true),
+            "TAR USTAR groupname containing PII must be caught"
+        );
+
+        // 3. GNU LongLink (`K`) carrying PII must be caught.
+        let mut tar_longlink_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_longlink_pii);
+            let long_target = format!("{}longlink.pii@example.com", "a/".repeat(60));
+            let mut lk_hdr = tar::Header::new_gnu();
+            lk_hdr.set_entry_type(tar::EntryType::GNULongLink);
+            lk_hdr.set_size(long_target.len() as u64);
+            lk_hdr.set_cksum();
+            tb.append_data(&mut lk_hdr, "././@LongLink", long_target.as_bytes())
+                .unwrap();
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_cksum();
+            tb.append_data(&mut sym_hdr, "clean_link", &[][..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_longlink_pii, "tar"),
+            (true, true),
+            "TAR GNU LongLink carrying PII must be caught"
+        );
+
+        // 4. PAX extension (`comment=...`) carrying PII must be caught.
+        let mut tar_pax_comment_pii = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_pax_comment_pii);
+            let pax_rec = make_pax_record("comment", "officer pax.comment@example.org");
+            let mut pax_hdr = tar::Header::new_ustar();
+            pax_hdr.set_entry_type(tar::EntryType::XHeader);
+            pax_hdr.set_size(pax_rec.len() as u64);
+            pax_hdr.set_cksum();
+            tb.append_data(&mut pax_hdr, "PaxHeaders/clean.csv", &pax_rec[..])
+                .unwrap();
+            let body = b"dept,amt\nroads,20\n";
+            let mut hdr = tar::Header::new_ustar();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(body.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "clean.csv", &body[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_pax_comment_pii, "tar"),
+            (true, true),
+            "TAR PAX comment extension carrying PII must be caught"
+        );
+
+        // 5. Trailing non-zero bytes after first 512-byte all-zero EOF block: PII -> `(true, true)`,
+        //    opaque binary -> fail closed `(false, false)`.
+        let mut tar_clean_base = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_clean_base);
+            let body = b"dept,amt\nroads,20\n";
+            let mut hdr = tar::Header::new_ustar();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(body.len() as u64);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "clean.csv", &body[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert_eq!(
+            scan(&tar_clean_base, "tar"),
+            (false, true),
+            "clean USTAR TAR must pass"
+        );
+        let mut tar_trailing_pii = tar_clean_base.clone();
+        tar_trailing_pii.extend_from_slice(b"smuggled after EOF: trailing.tar@example.com");
+        assert_eq!(
+            scan(&tar_trailing_pii, "tar"),
+            (true, true),
+            "TAR trailing bytes after EOF containing PII must be caught"
+        );
+        let mut tar_trailing_bin = tar_clean_base.clone();
+        tar_trailing_bin.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        assert_eq!(
+            scan(&tar_trailing_bin, "tar"),
+            (false, false),
+            "TAR opaque trailing bytes after EOF must fail closed"
+        );
+
+        // --- B. ZIP / XLSX structural bypasses ---
+        let mut base_zip_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut base_zip_cur);
+            zw.start_file("a.csv", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"dept,amt\nhealth,10\n").unwrap();
+            zw.start_file("b.csv", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"dept,amt\nwater,20\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let base_zip = base_zip_cur.into_inner();
+        assert_eq!(
+            scan(&base_zip, "zip"),
+            (false, true),
+            "clean two-file ZIP must pass"
+        );
+
+        // 6. Prepended prefix (`archive.offset() > 0`): PII -> `(true, true)`, clean -> `(false, false)`.
+        let mut prefixed_pii = b"prepended prefix.pii@example.com\n".to_vec();
+        prefixed_pii.extend_from_slice(&base_zip);
+        assert_eq!(
+            scan(&prefixed_pii, "zip"),
+            (true, true),
+            "ZIP with prepended PII prefix (offset > 0) must be caught"
+        );
+        let mut prefixed_opaque = b"SFX_STUB_NO_PII_BYTES".to_vec();
+        prefixed_opaque.extend_from_slice(&base_zip);
+        assert_eq!(
+            scan(&prefixed_opaque, "zip"),
+            (false, false),
+            "ZIP with prepended prefix (offset > 0) must fail closed"
+        );
+
+        // 7. Inter-entry gap & pre-CD gap: inject gap bytes and shift CD/EOCD offsets validly so
+        //    `ZipArchive::new` parses cleanly while hiding bytes in the gap.
+        let inject_zip_gap = |src: &[u8], gap_at: usize, gap: &[u8]| -> Vec<u8> {
+            let mut arch = ZipArchive::new(Cursor::new(src)).unwrap();
+            let cd_start = arch.central_directory_start() as usize;
+            let mut cd_offsets: Vec<usize> = Vec::new();
+            let mut lh_offsets: Vec<usize> = Vec::new();
+            for i in 0..arch.len() {
+                let f = arch.by_index(i).unwrap();
+                cd_offsets.push(f.central_header_start() as usize);
+                lh_offsets.push(f.header_start() as usize);
+            }
+            let mut out = Vec::with_capacity(src.len() + gap.len());
+            out.extend_from_slice(&src[..gap_at]);
+            out.extend_from_slice(gap);
+            out.extend_from_slice(&src[gap_at..]);
+            let shift = gap.len() as u32;
+            // Shift local-header offsets in CD records pointing at or after `gap_at`.
+            for (&cd_off, &lh_off) in cd_offsets.iter().zip(lh_offsets.iter()) {
+                if lh_off >= gap_at {
+                    let new_cd_off = cd_off + gap.len();
+                    let old_lh = u32::from_le_bytes(
+                        out[new_cd_off + 42..new_cd_off + 46].try_into().unwrap(),
+                    );
+                    out[new_cd_off + 42..new_cd_off + 46]
+                        .copy_from_slice(&(old_lh + shift).to_le_bytes());
+                }
+            }
+            // Shift CD start offset in EOCD (`PK\x05\x06` at tail).
+            let eocd_pos = out
+                .windows(4)
+                .rposition(|w| w == b"PK\x05\x06")
+                .expect("EOCD");
+            let old_cd = u32::from_le_bytes(out[eocd_pos + 16..eocd_pos + 20].try_into().unwrap());
+            assert_eq!(old_cd as usize, cd_start);
+            out[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&(old_cd + shift).to_le_bytes());
+            out
+        };
+
+        let (second_lh_start, cd_start_pos) = {
+            let mut arch = ZipArchive::new(Cursor::new(&base_zip)).unwrap();
+            let lh2 = arch.by_index(1).unwrap().header_start() as usize;
+            (lh2, arch.central_directory_start() as usize)
+        };
+        let inter_gap_pii =
+            inject_zip_gap(&base_zip, second_lh_start, b"gap inter.pii@example.com");
+        assert_eq!(
+            scan(&inter_gap_pii, "zip"),
+            (true, true),
+            "ZIP inter-entry gap carrying PII must be caught"
+        );
+        let inter_gap_opaque = inject_zip_gap(&base_zip, second_lh_start, b"OPAQUE_GAP");
+        assert_eq!(
+            scan(&inter_gap_opaque, "zip"),
+            (false, false),
+            "ZIP inter-entry opaque gap must fail closed"
+        );
+        let pre_cd_gap_pii = inject_zip_gap(&base_zip, cd_start_pos, b"precd.pii@example.com");
+        assert_eq!(
+            scan(&pre_cd_gap_pii, "zip"),
+            (true, true),
+            "ZIP pre-CD gap carrying PII must be caught"
+        );
+        let pre_cd_gap_opaque = inject_zip_gap(&base_zip, cd_start_pos, b"PRE_CD_JUNK");
+        assert_eq!(
+            scan(&pre_cd_gap_opaque, "zip"),
+            (false, false),
+            "ZIP pre-CD opaque gap must fail closed"
+        );
+
+        // 8. ZIP64 extensible data sector: PII -> `(true, true)`, opaque -> `(false, false)`,
+        //    and empty ZIP64 extensible data sector -> clean `(false, true)`.
+        let build_zip64_with_extensible = |extensible: &[u8]| -> Vec<u8> {
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("clean.csv", SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"dept,amt\nhealth,10\n").unwrap();
+                zw.finish().unwrap();
+            }
+            let raw = cur.into_inner();
+            let eocd_pos = raw
+                .windows(4)
+                .rposition(|w| w == b"PK\x05\x06")
+                .expect("EOCD");
+            let cd_size = u32::from_le_bytes(raw[eocd_pos + 12..eocd_pos + 16].try_into().unwrap());
+            let cd_start =
+                u32::from_le_bytes(raw[eocd_pos + 16..eocd_pos + 20].try_into().unwrap());
+            let z64_eocd_offset = eocd_pos as u64;
+            let mut out = Vec::with_capacity(raw.len() + 56 + extensible.len() + 20);
+            out.extend_from_slice(&raw[..eocd_pos]);
+            // ZIP64 EOCD record (56 bytes + extensible sector)
+            out.extend_from_slice(b"PK\x06\x06");
+            out.extend_from_slice(&(44u64 + extensible.len() as u64).to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u32.to_le_bytes()); // disk number
+            out.extend_from_slice(&0u32.to_le_bytes()); // CD start disk
+            out.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+            out.extend_from_slice(&1u64.to_le_bytes()); // total entries
+            out.extend_from_slice(&u64::from(cd_size).to_le_bytes());
+            out.extend_from_slice(&u64::from(cd_start).to_le_bytes());
+            out.extend_from_slice(extensible);
+            // ZIP64 EOCD locator (20 bytes)
+            out.extend_from_slice(b"PK\x06\x07");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            // Standard EOCD (22 bytes) with ZIP64 sentinel cd_start = 0xFFFF_FFFF
+            let mut eocd = raw[eocd_pos..].to_vec();
+            eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&eocd);
+
+            let parsed = ZipArchive::new(Cursor::new(out.as_slice())).expect("valid ZIP64");
+            if extensible.is_empty() {
+                assert!(
+                    parsed
+                        .raw_zip64_extensible_data_sector()
+                        .is_none_or(|s| s.is_empty()),
+                    "empty ZIP64 extensible data sector expected"
+                );
+            } else {
+                assert_eq!(
+                    parsed.raw_zip64_extensible_data_sector(),
+                    Some(extensible),
+                    "test builder must populate ZIP64 extensible data sector"
+                );
+            }
+            out
+        };
+        let z64_clean = build_zip64_with_extensible(b"");
+        assert_eq!(
+            scan(&z64_clean, "zip"),
+            (false, true),
+            "clean ZIP64 with empty extensible data sector must pass"
+        );
+        let z64_pii = build_zip64_with_extensible(b"zip64.ext.pii@example.com");
+        assert_eq!(
+            scan(&z64_pii, "zip"),
+            (true, true),
+            "ZIP64 extensible data sector carrying PII must be caught"
+        );
+        let z64_opaque = build_zip64_with_extensible(b"ZIP64_EXT_OPAQUE");
+        assert_eq!(
+            scan(&z64_opaque, "zip"),
+            (false, false),
+            "ZIP64 non-empty extensible data sector must fail closed"
+        );
+
+        // --- C. XLSX split rich-text inline strings ---
+        let build_xlsx = |sst: Option<&str>, sheet_xml: &str| -> Vec<u8> {
+            let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+            let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let opts = SimpleFileOptions::default();
+                zw.start_file("xl/workbook.xml", opts).unwrap();
+                zw.write_all(wb.as_bytes()).unwrap();
+                zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+                zw.write_all(rels.as_bytes()).unwrap();
+                if let Some(s) = sst {
+                    zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+                    zw.write_all(s.as_bytes()).unwrap();
+                }
+                zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+                zw.write_all(sheet_xml.as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        // 9. Split rich-text inlineStr in an UNHEADERED column (C2, while row 1 only has A1, B1).
+        let unheadered_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>dept</t></is></c><c r="B1" t="inlineStr"><is><t>amount</t></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>health</t></is></c><c r="B2"><v>100</v></c><c r="C2" t="inlineStr"><is><r><t>unhdr.alice</t></r><r><t>@example.com</t></r></is></c></row>
+</sheetData></worksheet>"#;
+        assert_eq!(
+            scan(&build_xlsx(None, unheadered_sheet), "xlsx"),
+            (true, true),
+            "XLSX split rich-text inlineStr PII in unheadered column must be caught"
+        );
+
+        // 10. Split rich-text inlineStr in a DISCARDED single-cell banner row before multi-col header.
+        let banner_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><r><t>Banner banner.bob</t></r><r><t>@example.org</t></r></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>dept</t></is></c><c r="B2" t="inlineStr"><is><t>amount</t></is></c></row>
+<row r="3"><c r="A3" t="inlineStr"><is><t>health</t></is></c><c r="B3"><v>100</v></c></row>
+</sheetData></worksheet>"#;
+        assert_eq!(
+            scan(&build_xlsx(None, banner_sheet), "xlsx"),
+            (true, true),
+            "XLSX split rich-text inlineStr PII in discarded banner row must be caught"
+        );
+
+        // 11. Split PII inside `<rPh>` phonetic runs in both worksheet inlineStr and sharedStrings.xml.
+        let rph_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>dept</t></is></c><c r="B1" t="inlineStr"><is><t>amount</t></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>health</t><rPh sb="0" eb="1"><t>rph.cell</t><t>@example.com</t></rPh></is></c><c r="B2"><v>100</v></c></row>
+</sheetData></worksheet>"#;
+        assert_eq!(
+            scan(&build_xlsx(None, rph_sheet), "xlsx"),
+            (true, true),
+            "XLSX split PII inside worksheet <rPh> phonetic run must be caught"
+        );
+
+        let rph_sst = r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>health</t><rPh sb="0" eb="1"><t>rph.sst</t></rPh><rPh sb="1" eb="2"><t>@example.com</t></rPh></si></sst>"#;
+        let clean_ref_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>dept</t></is></c><c r="B1" t="inlineStr"><is><t>amount</t></is></c></row>
+<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><v>100</v></c></row>
+</sheetData></worksheet>"#;
+        assert_eq!(
+            scan(&build_xlsx(Some(rph_sst), clean_ref_sheet), "xlsx"),
+            (true, true),
+            "XLSX split PII inside sharedStrings.xml <rPh> phonetic run must be caught"
+        );
+
+        // 12. Positive control: clean XLSX with rich-text inlineStr, banner row, and clean `<rPh>` passes.
+        let clean_rt_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><r><t>Union Budget </t></r><r><t>2025-26</t></r></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>dept</t></is></c><c r="B2" t="inlineStr"><is><t>amount</t></is></c></row>
+<row r="3"><c r="A3" t="inlineStr"><is><r><t>Public </t></r><r><t>Health</t></r><rPh sb="0" eb="1"><t>ph</t></rPh></is></c><c r="B3"><v>500</v></c></row>
+</sheetData></worksheet>"#;
+        assert_eq!(
+            scan(&build_xlsx(None, clean_rt_sheet), "xlsx"),
+            (false, true),
+            "clean XLSX with rich-text inlineStr, banner row, and clean <rPh> must pass"
+        );
+    }
+
+    #[test]
+    fn w3_m06_precache_pdf_pii_gate_indirect_image_inline_image_nested_info_and_structures() {
+        use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
+
+        let scan_pdf = |pdf: &[u8]| -> (bool, bool) {
+            inspect_raw_payload_for_pii(
+                pdf,
+                pdf.len(),
+                "pdf",
+                None,
+                None,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                DEFAULT_MAX_PARSE_ROWS,
+                DEFAULT_MAX_PDF_PAGES,
+                DEFAULT_MAX_PDF_CHARS,
+                Some(false),
+            )
+        };
+
+        let build_base_doc = |content: &[u8]| -> (PdfDocument, (u32, u16), (u32, u16)) {
+            let mut doc = PdfDocument::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let cid = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => cid,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let cat_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", cat_id);
+            (doc, cat_id, page_id)
+        };
+        let save = |doc: &mut PdfDocument| -> Vec<u8> {
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+
+        // 1. Indirect `/Subtype 10 0 R` -> `/Image` must block raw caching `(false, false)`.
+        {
+            let (mut doc, _, _) =
+                build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Government Notice) Tj ET");
+            let img_name_id = doc.add_object(Object::Name(b"Image".to_vec()));
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => img_name_id,
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                vec![0xFF],
+            ));
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (false, false),
+                "indirect /Subtype -> /Image must fail closed and refuse raw PDF caching"
+            );
+        }
+
+        // 2. Unresolvable (dangling) and cyclic `/Subtype` references must fail closed.
+        {
+            let (mut doc, _, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Notice) Tj ET");
+            doc.add_object(Stream::new(
+                dictionary! { "Type" => "XObject", "Subtype" => Object::Reference((999, 0)) },
+                vec![0x00],
+            ));
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (false, false),
+                "dangling indirect /Subtype must fail closed"
+            );
+        }
+        {
+            let (mut doc, _, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Notice) Tj ET");
+            let cyc_a = doc.new_object_id();
+            let cyc_b = doc.new_object_id();
+            doc.objects.insert(cyc_a, Object::Reference(cyc_b));
+            doc.objects.insert(cyc_b, Object::Reference(cyc_a));
+            doc.add_object(dictionary! { "Type" => "XObject", "Subtype" => cyc_a });
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (false, false),
+                "cyclic indirect /Subtype must fail closed"
+            );
+        }
+
+        // 3. Inline `BI`/`ID` image inside page content stream must fail closed `(false, false)`.
+        {
+            let (mut doc, _, _) = build_base_doc(
+                b"BT /F1 12 Tf 72 720 Td (Clean Text Plus Inline Image) Tj ET\nq 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \xff EI Q",
+            );
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (false, false),
+                "inline BI/ID raster image inside page content stream must fail closed"
+            );
+        }
+
+        // 4. Multi-hop indirect `/Info`, Array in `/Info`, and nested Dict in `/Info` PII caught!
+        {
+            let (mut doc, _, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let hop2 = doc.add_object(Object::string_literal("multihop.info@example.com"));
+            let hop1 = doc.add_object(Object::Reference(hop2));
+            let info_id = doc.add_object(dictionary! { "Author" => hop1 });
+            doc.trailer.set("Info", info_id);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "2-hop indirect reference inside /Info carrying PII must be caught"
+            );
+        }
+        {
+            let (mut doc, _, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let info_id = doc.add_object(dictionary! {
+                "Keywords" => Object::Array(vec![Object::string_literal("array.info@example.org")]),
+            });
+            doc.trailer.set("Info", info_id);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "Array inside /Info carrying PII must be caught"
+            );
+        }
+        {
+            let (mut doc, _, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let info_id = doc.add_object(dictionary! {
+                "Custom" => dictionary! { "Owner" => Object::string_literal("nested.info@example.net") },
+            });
+            doc.trailer.set("Info", info_id);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "nested Dictionary inside /Info carrying PII must be caught"
+            );
+        }
+
+        // 5. `/Annots -> /Contents` PII caught; clean Link annot with `/P` back-pointer passes.
+        {
+            let (mut doc, _, page_id) =
+                build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let annot_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Text",
+                "P" => page_id,
+                "Contents" => Object::string_literal("Reviewer note: annot.pii@example.com"),
+            });
+            doc.get_object_mut(page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Annots", Object::Array(vec![annot_id.into()]));
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "/Annots -> /Contents carrying PII must be caught"
+            );
+        }
+
+        // 6. `/Outlines -> /Title` PII caught; clean 2-item Outlines tree with `/Parent`/`/Prev` passes.
+        {
+            let (mut doc, cat_id, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let outlines_id = doc.new_object_id();
+            let item1 = doc.add_object(dictionary! {
+                "Title" => Object::string_literal("Section 1: outline.pii@example.com"),
+                "Parent" => outlines_id,
+            });
+            doc.objects.insert(
+                outlines_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Outlines",
+                    "First" => item1,
+                    "Last" => item1,
+                    "Count" => 1,
+                }),
+            );
+            doc.get_object_mut(cat_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Outlines", outlines_id);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "/Outlines -> /Title carrying PII must be caught"
+            );
+        }
+
+        // 7. `/AcroForm -> /Fields -> /V` PII caught.
+        {
+            let (mut doc, cat_id, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let field_id = doc.add_object(dictionary! {
+                "FT" => "Tx",
+                "T" => Object::string_literal("applicant_contact"),
+                "V" => Object::string_literal("acroform.pii@example.com"),
+            });
+            let acro_id = doc.add_object(dictionary! {
+                "Fields" => Object::Array(vec![field_id.into()]),
+            });
+            doc.get_object_mut(cat_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("AcroForm", acro_id);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (true, true),
+                "/AcroForm -> /Fields -> /V carrying PII must be caught"
+            );
+        }
+
+        // 8. `/Names -> /EmbeddedFiles`: plaintext PII -> `(true, true)`, clean binary -> `(false, false)`.
+        for (label, payload, expected) in [
+            (
+                "embedded_pii",
+                b"Attached roster: embedded.pii@example.com".as_slice(),
+                (true, true),
+            ),
+            (
+                "embedded_clean_fail_closed",
+                b"Opaque attachment bytes without email".as_slice(),
+                (false, false),
+            ),
+        ] {
+            let (mut doc, cat_id, _) = build_base_doc(b"BT /F1 12 Tf 72 720 Td (Clean Text) Tj ET");
+            let ef_stream = doc.add_object(Stream::new(
+                dictionary! { "Type" => "EmbeddedFile" },
+                payload.to_vec(),
+            ));
+            let filespec = doc.add_object(dictionary! {
+                "Type" => "Filespec",
+                "F" => Object::string_literal("attachment.txt"),
+                "EF" => dictionary! { "F" => ef_stream },
+            });
+            let ef_tree = doc.add_object(dictionary! {
+                "Names" => Object::Array(vec![
+                    Object::string_literal("attachment.txt"),
+                    filespec.into(),
+                ]),
+            });
+            let names = doc.add_object(dictionary! { "EmbeddedFiles" => ef_tree });
+            doc.get_object_mut(cat_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Names", names);
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                expected,
+                "{label}: unexpected EmbeddedFiles PII gate verdict"
+            );
+        }
+
+        // 9. Positive control: clean PDF with clean `/Info`, clean `/Outlines` (with `/Parent`,
+        //    `/Prev`, `/Next` cycles), and clean `/Subtype /Link` `/Annots` (with `/P` back-pointer)
+        //    must still pass `(false, true)`.
+        {
+            let (mut doc, cat_id, page_id) =
+                build_base_doc(b"BT /F1 12 Tf 72 720 Td (Union Budget Overview 2025) Tj ET");
+            let info_id = doc.add_object(dictionary! {
+                "Title" => Object::string_literal("Budget Report"),
+                "Keywords" => Object::Array(vec![Object::string_literal("Public Finance")]),
+            });
+            doc.trailer.set("Info", info_id);
+
+            let outlines_id = doc.new_object_id();
+            let o1 = doc.new_object_id();
+            let o2 = doc.new_object_id();
+            doc.objects.insert(
+                o1,
+                Object::Dictionary(dictionary! {
+                    "Title" => Object::string_literal("Chapter 1"),
+                    "Parent" => outlines_id,
+                    "Next" => o2,
+                }),
+            );
+            doc.objects.insert(
+                o2,
+                Object::Dictionary(dictionary! {
+                    "Title" => Object::string_literal("Chapter 2"),
+                    "Parent" => outlines_id,
+                    "Prev" => o1,
+                }),
+            );
+            doc.objects.insert(
+                outlines_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Outlines",
+                    "First" => o1,
+                    "Last" => o2,
+                    "Count" => 2,
+                }),
+            );
+            doc.get_object_mut(cat_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Outlines", outlines_id);
+
+            let link_annot = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Link",
+                "P" => page_id,
+                "A" => dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal("https://indiabudget.gov.in/"),
+                },
+            });
+            doc.get_object_mut(page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Annots", Object::Array(vec![link_annot.into()]));
+
+            assert_eq!(
+                scan_pdf(&save(&mut doc)),
+                (false, true),
+                "clean PDF with clean /Info, /Outlines, and Link /Annots must remain cacheable"
+            );
+        }
     }
 }

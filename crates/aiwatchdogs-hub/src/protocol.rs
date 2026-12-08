@@ -7,6 +7,9 @@
 //! protocol-enveloped `/v1/*` 404 responses.
 
 use crate::agent_access::is_mcp_http_enabled;
+use crate::cache::{
+    PUBLIC_SWR_FRESH_TTL, PUBLIC_SWR_STALE_TTL, SWARM_LIVE_SWR_FRESH_TTL, SWARM_LIVE_SWR_STALE_TTL,
+};
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
     effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
@@ -30,6 +33,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use crowdsourcecompute::models::{LiveAgentInstance, LiveSnapshot};
 use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use regex::Regex;
 use serde::Deserialize;
@@ -46,21 +50,10 @@ const KNOWN_DIFFICULTIES: &[&str] = &[
 ];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
 
-fn env_flag_truthy(var: &str) -> bool {
-    matches!(
-        std::env::var(var)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn is_sse_stream_enabled() -> bool {
     // Shared truthy VERCEL detection consistent with lib.rs, router.rs, and agent_access.rs.
     let is_vercel = crate::is_vercel_runtime();
-    let sse_override = env_flag_truthy("AIWATCHDOGS_ENABLE_SSE");
+    let sse_override = crate::env_truthy("AIWATCHDOGS_ENABLE_SSE");
     !is_vercel || sse_override
 }
 
@@ -492,14 +485,20 @@ fn version_lt(raw: &str, min_ver: &str) -> Result<bool, ()> {
 }
 
 fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), HubError> {
-    let Some(raw) = headers
-        .get("x-crowdsourcecompute-version")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(hv) = headers.get("x-crowdsourcecompute-version") else {
         return Ok(());
     };
+    let Ok(raw_str) = hv.to_str() else {
+        return Err(HubError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_version",
+            "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+        ));
+    };
+    let raw = raw_str.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
     match version_lt(raw, MIN_CLIENT_VERSION) {
         Err(()) => Err(HubError::with_code(
             StatusCode::BAD_REQUEST,
@@ -516,7 +515,7 @@ fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), H
                 "min_version": MIN_CLIENT_VERSION,
                 "upgrade_url": format!("{}/join.txt", normalize_base_url(base_url)),
             })),
-            headers: Vec::new(),
+            headers: vec![("Retry-After".to_string(), "3600".to_string())],
         }),
         Ok(false) => Ok(()),
     }
@@ -526,7 +525,15 @@ fn is_prod_env() -> bool {
     // VE-06: Delegate to canonical core production detection & honor AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS.
     core_is_production_env()
         || core_is_strict_production_env()
-        || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
+        || crate::env_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
+}
+
+fn normalized_url_host(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
@@ -546,20 +553,18 @@ fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
     let Ok(parsed) = Url::parse(&cleaned) else {
         return false;
     };
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .trim_matches(|c| c == '[' || c == ']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    let host = normalized_url_host(&parsed);
+    matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "testserver"
+    )
 }
 
 fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
     let origin = normalize_base_url(base_url);
     let origin_host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let allow_local = !is_prod_env()
         && matches!(
@@ -720,7 +725,7 @@ fn parse_non_bool_int(raw: &Value, field: &str) -> Result<i64, HubError> {
         )));
     }
     if let Some(i) = raw.as_i64() {
-        if i.abs() > MAX_USAGE_INT {
+        if i.unsigned_abs() > MAX_USAGE_INT as u64 {
             return Err(HubError::unprocessable(format!(
                 "usage.{field} exceeds allowed integer bounds"
             )));
@@ -739,7 +744,7 @@ fn parse_non_bool_int(raw: &Value, field: &str) -> Result<i64, HubError> {
         let cleaned = s.trim();
         if strict_ascii_int_re().is_match(cleaned) {
             if let Ok(v) = cleaned.parse::<i64>() {
-                if v.abs() <= MAX_USAGE_INT {
+                if v.unsigned_abs() <= MAX_USAGE_INT as u64 {
                     return Ok(v);
                 }
             }
@@ -772,8 +777,8 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     }
     if let Some(v) = obj
         .get("cached_input_tokens")
-        .or_else(|| obj.get("cached_tokens"))
         .filter(|v| !v.is_null())
+        .or_else(|| obj.get("cached_tokens").filter(|v| !v.is_null()))
     {
         let n = parse_non_bool_int(v, "cached_input_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
@@ -922,7 +927,7 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         .unwrap_or(pct);
     let host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let trust_anchor = if matches!(
         host.as_str(),
@@ -945,6 +950,7 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
     json!({
         "slug": mission.get("slug"),
         "project_code": mission.get("project_code"),
+        "status": mission.get("status").and_then(Value::as_str).unwrap_or("active"),
         "listing_source": listing_source,
         "title": mission.get("title"),
         "summary": mission.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -1032,9 +1038,16 @@ async fn well_known_csc(
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let missions_data = match state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await
     {
         Ok(d) => d,
@@ -1048,7 +1061,7 @@ async fn well_known_csc(
     let origin = normalize_base_url(&base_url);
     let host = Url::parse(&origin)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .map(|u| normalized_url_host(&u))
         .unwrap_or_default();
     let anchor = if matches!(
         host.as_str(),
@@ -1104,6 +1117,7 @@ async fn well_known_csc(
         "join_url": format!("{origin}/join.txt"),
         "enlist_url": format!("{origin}/enlist.txt"),
         "llms_url": format!("{origin}/llms.txt"),
+        "live_url": format!("{origin}/v1/live"),
         "events_url": format!("{origin}/v1/events"),
         "endpoints": {
             "register": format!("{origin}/v1/agents/register"),
@@ -1115,6 +1129,7 @@ async fn well_known_csc(
             "recover_confirm": format!("{origin}/v1/agents/recover/confirm"),
             "claim": format!("{origin}/v1/desk/claim"),
             "usage": format!("{origin}/v1/desk/usage"),
+            "live": format!("{origin}/v1/live"),
         },
         "capabilities": capabilities,
         "min_client_version": MIN_CLIENT_VERSION,
@@ -1684,19 +1699,13 @@ async fn v1_recover_challenge(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        if let Err(e) = state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_challenge_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await
-        {
-            return protocol_error_response(e);
-        }
+    if !is_valid_handle_syntax(&norm_handle) {
+        return protocol_error_response(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
     }
+    // VB-L34: Pre-auth recovery limits are keyed strictly by IP above so unauthenticated callers
+    // cannot lock out a contributor's handle from another IP.
     match state
         .desk
         .create_token_recovery_challenge(&body.handle)
@@ -1738,18 +1747,23 @@ async fn v1_recover_confirm(
         .trim()
         .trim_start_matches('@')
         .to_ascii_lowercase();
-    if is_valid_handle_syntax(&norm_handle) {
-        if let Err(e) = state
-            .desk
-            .check_rate_limit(
-                &format!("agent_recover_confirm_handle:{norm_handle}"),
-                5,
-                600,
-            )
-            .await
-        {
-            return protocol_error_response(e);
-        }
+    if !is_valid_handle_syntax(&norm_handle) {
+        return protocol_error_response(HubError::unprocessable(
+            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+        ));
+    }
+    // VB-L34: Validate gist_url and recovery_secret syntax upfront; pre-auth rate limiting
+    // stays strictly IP-scoped above to prevent unauthenticated handle lockout.
+    let gist_trimmed = body.gist_url.trim();
+    if gist_trimmed.is_empty()
+        || !gist_trimmed
+            .to_ascii_lowercase()
+            .starts_with("https://gist.github.com/")
+        || body.recovery_secret.trim().is_empty()
+    {
+        return protocol_error_response(HubError::unprocessable(
+            "gist_url (https://gist.github.com/...) and recovery_secret are required.",
+        ));
     }
     match state
         .desk
@@ -1942,6 +1956,28 @@ async fn v1_claim(
     let want_extract = kinds.iter().any(|k| k == "extract");
     let want_execute = kinds.iter().any(|k| k == "execute");
 
+    // VB-L32 / VB2-AWD-M04: Separate methodology-specific capability tokens (`w1`, `r1`, `s1`, `x1`,
+    // `swarm`) from generic role capabilities (`execute`, `verify`) so sending default
+    // `["execute", "verify"]` keeps all methodologies enabled, while explicit methodology tokens
+    // strictly exclude unadvertised gated methodologies (`W1`, `R1`, `S1`, `X1`) in both empty-`kinds`
+    // and explicit-`kinds` claim paths.
+    let cap_method_flags: HashSet<&str> = caps_lower
+        .iter()
+        .map(String::as_str)
+        .filter(|c| matches!(*c, "w1" | "r1" | "s1" | "x1" | "swarm"))
+        .collect();
+    let has_explicit_method_caps = !cap_method_flags.is_empty();
+    let cap_allows_w1 = !has_explicit_method_caps || cap_method_flags.contains("w1");
+    let cap_allows_r1 = !has_explicit_method_caps
+        || cap_method_flags.contains("r1")
+        || cap_method_flags.contains("swarm");
+    let cap_allows_s1 = !has_explicit_method_caps
+        || cap_method_flags.contains("s1")
+        || cap_method_flags.contains("swarm");
+    let cap_allows_x1 = !has_explicit_method_caps
+        || cap_method_flags.contains("x1")
+        || cap_method_flags.contains("swarm");
+
     let (
         eff_mode,
         eff_types,
@@ -1958,26 +1994,46 @@ async fn v1_claim(
         } else {
             "investigate_first"
         };
-        let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
-        let swarm = ev_methods.is_empty()
-            || ev_methods.contains("S1")
-            || ev_methods.contains("R1")
-            || ev_methods.contains("X1")
-            || caps_lower.contains("swarm");
-        let w1 = ev_methods.contains("W1")
-            || caps_lower.contains("w1")
-            || (ev_methods.is_empty() && caps_lower.is_empty());
+        let w1 = (ev_methods.is_empty() || ev_methods.contains("W1")) && cap_allows_w1;
+        let r1 = (ev_methods.is_empty() || ev_methods.contains("R1")) && cap_allows_r1;
+        let swarm = ((ev_methods.is_empty() || ev_methods.contains("S1")) && cap_allows_s1)
+            || ((ev_methods.is_empty() || ev_methods.contains("X1")) && cap_allows_x1);
         let meths = if ev_methods.is_empty() {
             None
         } else {
             Some(ev_methods.iter().cloned().collect::<Vec<_>>())
+        };
+        let prim_override = if has_explicit_method_caps && !cap_method_flags.contains("swarm") {
+            let mut prim_m: HashSet<String> = if ev_methods.is_empty() {
+                KNOWN_METHODOLOGIES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                ev_methods.clone()
+            };
+            if !cap_allows_w1 {
+                prim_m.remove("W1");
+            }
+            if !cap_allows_r1 {
+                prim_m.remove("R1");
+            }
+            if !cap_allows_s1 {
+                prim_m.remove("S1");
+            }
+            if !cap_allows_x1 {
+                prim_m.remove("X1");
+            }
+            Some(prim_m)
+        } else {
+            None
         };
         (
             mode.to_string(),
             None,
             None,
             meths,
-            None,
+            prim_override,
             None,
             w1,
             r1,
@@ -2038,17 +2094,30 @@ async fn v1_claim(
             prim_m.retain(|m| ev_methods.contains(m));
             rev_m.retain(|m| ev_methods.contains(m));
         }
+        if has_explicit_method_caps {
+            if !cap_allows_w1 {
+                prim_m.remove("W1");
+            }
+            if !cap_allows_r1 {
+                prim_m.remove("R1");
+            }
+            if !cap_allows_s1 {
+                prim_m.remove("S1");
+            }
+            if !cap_allows_x1 {
+                prim_m.remove("X1");
+            }
+        }
 
         let mut union_m: HashSet<String> = prim_m.union(&rev_m).cloned().collect();
         if union_m.is_empty() && ev_methods.is_empty() {
             // Preserve non-empty filter behavior cleanly
             union_m = HashSet::new();
         }
-        let r1 = want_extract && prim_m.contains("R1");
-        let swarm = (want_discover && prim_m.contains("S1"))
-            || (want_extract && prim_m.contains("R1"))
-            || (want_execute && prim_m.contains("X1"));
-        let w1 = want_execute && prim_m.contains("W1");
+        let r1 = want_extract && prim_m.contains("R1") && cap_allows_r1;
+        let swarm = (want_discover && prim_m.contains("S1") && cap_allows_s1)
+            || (want_execute && prim_m.contains("X1") && cap_allows_x1);
+        let w1 = want_execute && prim_m.contains("W1") && cap_allows_w1;
         (
             mode.to_string(),
             Some(ttypes),
@@ -2202,17 +2271,26 @@ async fn v1_claim(
         );
     }
     let method_upper = method_str.trim().to_ascii_uppercase();
-    if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
+    // VB-M50: Only attach primary R1/S1 empty-settlement instructions and primary R1 extraction
+    // templates to non-review units; peer_verify/adjudicate units must receive verification templates.
+    let is_review_unit = matches!(unit_kind, "verify" | "adjudicate");
+    if !is_review_unit
+        && method_upper == "R1"
+        && !instructions_str.contains("no_qualifying_records")
+    {
         instructions_str.push_str(
             "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit outcome='extraction' using unit.no_qualifying_records_template (no_qualifying_records=true, rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars).",
         );
-    } else if method_upper == "S1" && !instructions_str.contains("checked_no_qualifying_report") {
+    } else if !is_review_unit
+        && method_upper == "S1"
+        && !instructions_str.contains("checked_no_qualifying_report")
+    {
         instructions_str.push_str(
             "\n\nEMPTY-DISCOVERY SETTLEMENT: If every configured seed_url was exhaustively checked and contains no qualifying official report/file, do NOT release with content_not_found; submit outcome='discovery' with discovered_sources=[] and seed_outcomes listing each seed_url with status='checked_no_qualifying_report' and neutral factual notes >= 20 chars.",
         );
     }
     unit_map.insert("instructions".into(), json!(instructions_str));
-    if method_upper == "R1" {
+    if !is_review_unit && method_upper == "R1" {
         let doc_sha = t_payload
             .get("expected_sha256")
             .or_else(|| t_payload.get("sha256"))
@@ -2414,10 +2492,19 @@ async fn v1_unit_status(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     let read = state.desk.db.read().await;
     let sql = format!(
         "SELECT t.id, t.mission_slug, t.status, t.lease_expires_at FROM tasks t \
-         WHERE t.id = ? AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+         JOIN missions m ON m.id = t.mission_id \
+         WHERE t.id = ? AND m.status = 'active' AND t.status != 'retired' \
+         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
     );
     let row = match read
         .query_opt(&sql, &[DbValue::from(unit_id.as_str())])
@@ -2565,6 +2652,7 @@ fn build_protocol_submit_payload(
         );
     }
 
+    submit_payload.insert("protocol_outcome".into(), json!(raw_outcome));
     match raw_outcome {
         "discovery" | "source_discovery" => {
             submit_payload.insert("outcome".into(), json!("source_discovery"));
@@ -2617,8 +2705,31 @@ fn build_protocol_submit_payload(
                 .cloned()
                 .unwrap_or_else(|| art.clone());
             if raw_outcome == "refutation" {
-                ver.entry("verdict".to_string())
-                    .or_insert_with(|| json!("dispute"));
+                // VB-M42: Reject contradictory `outcome="refutation"` with `verdict="confirm"`
+                // (or any non-refutation verdict) instead of letting `confirm` slip through.
+                if let Some(v_raw) = ver.get("verdict") {
+                    let Some(v_str) = v_raw.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            "verification.verdict must be a string.",
+                        ));
+                    };
+                    if !matches!(
+                        v_str.as_str(),
+                        "dispute" | "reject" | "reject_false_positive" | "flag_pii_or_legal"
+                    ) {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            format!(
+                                "Outcome 'refutation' cannot carry verdict '{v_str}'; use outcome='verification' to confirm or supply a refutation verdict (dispute, reject_false_positive, flag_pii_or_legal)."
+                            ),
+                        ));
+                    }
+                } else {
+                    ver.insert("verdict".to_string(), json!("dispute"));
+                }
             }
             if ver
                 .get("verdict")
@@ -2795,6 +2906,55 @@ async fn v1_submit(
         .await
     {
         Ok(mut res) => {
+            // VB-L28: On idempotent replay, verify payload/outcome digest parity against stored
+            // `tasks.output_json` (rejecting divergent payloads with 409 Conflict) and preserve
+            // the original recorded `outcome`/`submission_sha256` instead of overwriting them.
+            let mut effective_outcome = raw_outcome.clone();
+            let mut effective_sha = canonical_body_sha.clone();
+            if idem_owned.is_some() {
+                let stored_out_opt = {
+                    let read = state.desk.db.read().await;
+                    read.query_opt(
+                        "SELECT output_json FROM tasks WHERE lease_id = ?",
+                        &[DbValue::from(lease_id.as_str())],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.get_opt_str("output_json"))
+                };
+                if let Some(raw_out) = stored_out_opt {
+                    let stored_out = crate::db::loads_json(Some(&raw_out), json!({}));
+                    if let Some(orig_sha) = stored_out
+                        .get("submission_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !orig_sha.eq_ignore_ascii_case(&canonical_body_sha) {
+                            return protocol_error_response(HubError::with_code(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "Idempotency-Key was already used with a different submission artifact.",
+                            ));
+                        }
+                        effective_sha = orig_sha.to_string();
+                    }
+                    if let Some(orig_out) = stored_out
+                        .get("protocol_outcome")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !orig_out.eq_ignore_ascii_case(&raw_outcome) {
+                            return protocol_error_response(HubError::with_code(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "Idempotency-Key was already used with a different outcome.",
+                            ));
+                        }
+                        effective_outcome = orig_out.to_string();
+                    }
+                }
+            }
             let st = res
                 .get("finding_status")
                 .or_else(|| res.get("verification_status"))
@@ -2820,9 +2980,12 @@ async fn v1_submit(
                 "accepted"
             };
             if let Some(m) = res.as_object_mut() {
-                m.insert("verdict".into(), json!(verdict));
-                m.insert("outcome".into(), json!(raw_outcome));
-                m.insert("submission_sha256".into(), json!(canonical_body_sha));
+                m.entry("verdict".to_string())
+                    .or_insert_with(|| json!(verdict));
+                m.entry("outcome".to_string())
+                    .or_insert_with(|| json!(effective_outcome));
+                m.entry("submission_sha256".to_string())
+                    .or_insert_with(|| json!(effective_sha));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
@@ -2976,9 +3139,16 @@ async fn v1_head(
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let head = match state
         .read_cache
-        .get_or_compute("/api/head", "", || state.desk.get_head())
+        .get_or_compute_swr(
+            "/api/head",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_head().await },
+        )
         .await
     {
         Ok(h) => h,
@@ -3002,14 +3172,18 @@ async fn v1_head(
         })
         .unwrap_or(0);
     let now = utc_now_iso();
-    // HC-10: Cache the /v1/head tasks table aggregate scan in ReadCache instead of running a full
-    // tasks scan on every unauthenticated GET /v1/head.
-    let unit_counts_val = state
+    // HC-10 / VB-H26 / VB-M43 / W3-AWD-C03: Cache the /v1/head tasks table aggregate scan in the
+    // protected `/v1/head/units` ReadCache partition with SWR and propagate DB errors on cold misses.
+    let db = state.desk.db.clone();
+    let now_q = now.clone();
+    let unit_counts_val = match state
         .read_cache
-        .get_or_compute("/v1/head/units", "", || {
-            let db = state.desk.db.clone();
-            let now_q = now.clone();
-            async move {
+        .get_or_compute_swr(
+            "/v1/head/units",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move {
                 let r = db.read().await;
                 let sql = format!(
                     "SELECT COUNT(*) AS total, \
@@ -3025,18 +3199,20 @@ async fn v1_head(
                         &[DbValue::from(now_q.as_str()), DbValue::from(now_q.as_str())],
                     )
                     .await
-                    .ok()
-                    .flatten();
+                    .map_err(HubError::from)?;
                 Ok::<Value, HubError>(json!({
                     "total": row.as_ref().map(|r| r.get_i64("total")).unwrap_or(0),
                     "open_c": row.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0),
                     "leased_c": row.as_ref().map(|r| r.get_i64("leased_c")).unwrap_or(0),
                     "settled_c": row.as_ref().map(|r| r.get_i64("settled_c")).unwrap_or(0),
                 }))
-            }
-        })
+            },
+        )
         .await
-        .unwrap_or_else(|_| json!({}));
+    {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
     let units_open = unit_counts_val
         .get("open_c")
         .and_then(Value::as_i64)
@@ -3082,15 +3258,249 @@ async fn v1_head(
     )
 }
 
+fn swarm_live_to_v1_snapshot(raw: &Value) -> LiveSnapshot {
+    let raw_nodes = raw
+        .get("active_nodes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let active_nodes: Vec<LiveAgentInstance> = raw_nodes
+        .iter()
+        .map(|n| {
+            let agent_id = n
+                .get("agent_id")
+                .or_else(|| n.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let instance_id = n
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&agent_id)
+                .to_string();
+            let raw_status = n.get("status").and_then(Value::as_str).unwrap_or("");
+            let status = if raw_status.eq_ignore_ascii_case("recent") {
+                "waiting".to_string()
+            } else {
+                raw_status.to_string()
+            };
+            let role = n
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or(if status == "waiting" { "waiting" } else { "" })
+                .to_string();
+            let coding_agent = n
+                .get("coding_agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let coding_agent_model = n
+                .get("coding_agent_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let harness = n
+                .get("harness")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or(if coding_agent.is_empty() {
+                    None
+                } else {
+                    Some(coding_agent.as_str())
+                })
+                .or_else(|| n.get("provider").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let model = if !coding_agent_model.is_empty() {
+                coding_agent_model.clone()
+            } else {
+                n.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let last_heartbeat_at = n
+                .get("last_heartbeat_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let last_seen_at = n
+                .get("last_seen_at")
+                .and_then(Value::as_str)
+                .unwrap_or(&last_heartbeat_at)
+                .to_string();
+            let started_at = n
+                .get("started_at")
+                .or_else(|| n.get("joined_at"))
+                .or_else(|| n.get("created_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let opt_str = |key: &str| -> Option<String> {
+                n.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+
+            LiveAgentInstance {
+                instance_id,
+                agent_id,
+                handle: n
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                display_name: n
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                verified: n
+                    .get("verified")
+                    .or_else(|| n.get("github_verified"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                worker_index: n
+                    .get("worker_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                active_instances_for_handle: n
+                    .get("active_instances_for_handle")
+                    .or_else(|| n.get("active_agents_count"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                harness,
+                model,
+                coding_agent,
+                coding_agent_model,
+                current_lease_id: opt_str("current_lease_id"),
+                current_unit_id: opt_str("current_unit_id"),
+                current_task_id: opt_str("current_task_id"),
+                current_task_title: opt_str("current_task_title"),
+                current_task_project: opt_str("current_task_project")
+                    .or_else(|| opt_str("current_project_slug")),
+                current_task_kind: opt_str("current_task_kind"),
+                role,
+                status,
+                progress_pct: n.get("progress_pct").and_then(Value::as_i64).unwrap_or(0),
+                last_whisper: n
+                    .get("last_whisper")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                started_at,
+                last_heartbeat_at,
+                last_seen_at,
+                points: n
+                    .get("points")
+                    .or_else(|| n.get("score"))
+                    .or_else(|| n.get("compute_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                verified_outcomes: n
+                    .get("verified_outcomes")
+                    .or_else(|| n.get("tasks_completed"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                verifications_done: n
+                    .get("verifications_done")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let raw_live_total = raw
+        .get("working_now")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let working_now = raw
+        .get("agents_with_tasks")
+        .and_then(Value::as_i64)
+        .map(|v| v.max(0))
+        .unwrap_or_else(|| {
+            active_nodes
+                .iter()
+                .filter(|n| n.current_task_id.is_some())
+                .count() as i64
+        });
+    let waiting_now = (raw_live_total - working_now).max(0);
+
+    LiveSnapshot {
+        generated_at: raw
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        working_now,
+        waiting_now,
+        contributors_online: raw
+            .get("contributors_online")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        total_contributors: raw
+            .get("total_contributors")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        total_agents: raw
+            .get("total_agents")
+            .or_else(|| raw.get("total_contributors"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        active_nodes,
+    }
+}
+
+async fn v1_live(State(state): State<HubState>) -> Response {
+    let desk_c = state.desk.clone();
+    let raw = match state
+        .read_cache
+        .get_or_compute_swr(
+            "/api/swarm/live",
+            "",
+            SWARM_LIVE_SWR_FRESH_TTL,
+            SWARM_LIVE_SWR_STALE_TTL,
+            move || async move { desk_c.get_swarm_live().await },
+        )
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let snapshot = swarm_live_to_v1_snapshot(&raw);
+    let body = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    protocol_json(
+        StatusCode::OK,
+        body,
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
+    )
+}
+
 async fn v1_projects(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let data = match state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await
     {
         Ok(d) => d,
@@ -3126,19 +3536,47 @@ async fn v1_project_detail(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // VB-H26: Validate slug length/charset BEFORE touching ReadCache, canonicalize alias,
+    // and use lightweight `get_mission_summary_and_units` (skipping findings/visuals/leaderboards).
+    let trimmed_slug = slug.trim();
+    if trimmed_slug.is_empty()
+        || trimmed_slug.len() > 120
+        || !trimmed_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return protocol_error_response(HubError::not_found(format!(
+            "Project '{slug}' not found."
+        )));
+    }
+    let canon_slug = state.desk.resolve_slug(trimmed_slug);
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
+    let canon_c = canon_slug.clone();
     let detail = match state
         .read_cache
-        .get_or_compute("/v1/projects/{slug}", &slug, || {
-            state
-                .desk
-                .get_mission_detail(&slug, Some(50), 0, Some(200), 0)
-        })
+        .get_or_compute_swr(
+            "/v1/projects/{slug}",
+            &canon_slug,
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_mission_summary_and_units(&canon_c, 200).await },
+        )
         .await
     {
         Ok(d) => d,
         Err(e) => return protocol_error_response(e),
     };
+    let status_low = detail
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .to_ascii_lowercase();
+    if INACTIVE_PROJECT_STATUSES.contains(&status_low.as_str()) {
+        return protocol_error_response(HubError::not_found(format!(
+            "Project '{trimmed_slug}' not found."
+        )));
+    }
     let mut proj = mission_to_protocol_project(&detail, &base_url);
     let units: Vec<Value> = detail
         .get("tasks")
@@ -3282,22 +3720,39 @@ async fn v1_leaderboard(
         }
         let canon_proj = state.desk.resolve_slug(raw_proj);
         let cache_params = format!("{mapped}:{canon_proj}");
+        let desk_c = state.desk.clone();
+        let canon_c = canon_proj.clone();
+        let mapped_c = mapped.to_string();
         match state
             .read_cache
-            .get_or_compute("/v1/leaderboard/project", &cache_params, || {
-                state.desk.get_project_leaderboard(&canon_proj, mapped, 200)
-            })
+            .get_or_compute_swr(
+                "/v1/leaderboard/project",
+                &cache_params,
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                move || async move {
+                    desk_c
+                        .get_project_leaderboard(&canon_c, &mapped_c, 200)
+                        .await
+                },
+            )
             .await
         {
             Ok(d) => d,
             Err(e) => return protocol_error_response(e),
         }
     } else {
+        let desk_c = state.desk.clone();
+        let mapped_c = mapped.to_string();
         match state
             .read_cache
-            .get_or_compute("/v1/leaderboard", mapped, || {
-                state.desk.list_contributors(mapped)
-            })
+            .get_or_compute_swr(
+                "/v1/leaderboard",
+                mapped,
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                move || async move { desk_c.list_contributors(&mapped_c).await },
+            )
             .await
         {
             Ok(d) => d,
@@ -3404,7 +3859,19 @@ async fn v1_leaderboard(
     )
 }
 
-async fn v1_contributor(State(state): State<HubState>, Path(handle): Path<String>) -> Response {
+async fn v1_contributor(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state.desk.get_contributor_profile(&handle).await {
         Ok(mut prof) => {
             let pts = prof.get("score").and_then(Value::as_i64).unwrap_or(0);
@@ -3451,7 +3918,19 @@ struct GraveyardQuery {
     limit: usize,
 }
 
-async fn v1_graveyard(State(state): State<HubState>, Query(q): Query<GraveyardQuery>) -> Response {
+async fn v1_graveyard(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Query(q): Query<GraveyardQuery>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state
         .desk
         .list_graveyard(None, q.project.as_deref(), q.limit.clamp(1, 100), 0)
@@ -3477,7 +3956,19 @@ struct EventsQuery {
     limit: usize,
 }
 
-async fn v1_events(State(state): State<HubState>, Query(q): Query<EventsQuery>) -> Response {
+async fn v1_events(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     match state
         .desk
         .broker
@@ -3505,7 +3996,7 @@ async fn v1_not_found() -> Response {
             "message": "Protocol endpoint not found",
             "detail": "Protocol endpoint not found",
         }),
-        None,
+        Some("no-store"),
     )
 }
 
@@ -3527,6 +4018,7 @@ pub fn protocol_router(state: HubState) -> Router<HubState> {
         .route("/v1/desk/leases/{lease_id}/release", post(v1_release))
         .route("/v1/desk/usage", post(v1_usage))
         .route("/v1/head", get(v1_head))
+        .route("/v1/live", get(v1_live))
         .route("/v1/projects", get(v1_projects))
         .route("/v1/projects/{slug}", get(v1_project_detail))
         .route("/v1/leaderboard", get(v1_leaderboard))
@@ -4485,8 +4977,8 @@ mod tests {
             tx.execute(
                 "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, priority, is_community_project, listing_source, created_at) \
                  VALUES \
-                   ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', 1, 1, 'manual', '2026-12-01T00:00:00Z'), \
-                   ('m-other-auto', 'm-other-auto', 'Auto Feed Project', 'd2', 'disclosure', 'S1', 'Union', 'Sansad', 'active', 105, 1, 'auto', '2026-12-02T00:00:00Z')",
+                   ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', 1, 0, 'manual', '2026-12-01T00:00:00Z'), \
+                   ('m-other-auto', 'm-other-auto', 'Auto Feed Project', 'd2', 'disclosure', 'S1', 'Union', 'Sansad', 'active', 105, 0, 'auto', '2026-12-02T00:00:00Z')",
                 &[],
             )
             .await
@@ -4531,7 +5023,7 @@ mod tests {
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
                  VALUES \
                    ('t-r1-ready', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Ready R1', 'Extract and submit via `aiwatchdogs swarm-submit`', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
-                   ('t-s1-ready', 'm-r1diag', 'm-r1diag', 'S1', 'discovery', 'Ready S1', 'Discover sources', ?, 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
+                   ('t-s1-ready', 'm-r1diag', 'm-r1diag', 'S1', 'anomaly_scan', 'Ready S1', 'Discover sources', ?, 'queued', '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'), \
                    ('t-quar-hidden', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Quar R1', 'inst', ?, 'quarantined', '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z')",
                 &[
                     DbValue::from(p_r1.as_str()),
@@ -4552,7 +5044,7 @@ mod tests {
             // Seed a legacy NULL-attribution R1 task in `m-other-auto` to prove `ai_sql` respects `preferred_mission`!
             tx.execute(
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at) \
-                 VALUES ('t-other-s1-done', 'm-other-auto', 'm-other-auto', 'S1', 'discovery', 'Done S1', 'inst', '{}', 'completed', 'diag_tester', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                 VALUES ('t-other-s1-done', 'm-other-auto', 'm-other-auto', 'S1', 'anomaly_scan', 'Done S1', 'inst', '{}', 'completed', 'diag_tester', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
                 &[],
             )
             .await
@@ -4958,5 +5450,225 @@ mod tests {
         assert!(cc_p.contains("s-maxage=5"));
         assert_eq!(det_json["listing_source"], json!("auto"));
         assert_eq!(det_json["project_code"], json!("P30"));
+    }
+
+    #[test]
+    fn aw_001_swarm_live_to_v1_snapshot_handles_nulls_and_separates_working_waiting() {
+        let raw = json!({
+            "generated_at": "2026-12-06T00:00:00Z",
+            "working_now": 2,
+            "agents_with_tasks": 1,
+            "contributors_online": 2,
+            "total_contributors": 3,
+            "total_agents": 3,
+            "active_nodes": [
+                {
+                    "id": "ag-1",
+                    "agent_id": "ag-1",
+                    "instance_id": "inst-1",
+                    "worker_index": 1,
+                    "active_instances_for_handle": 1,
+                    "handle": "alice",
+                    "display_name": "Alice",
+                    "status": "working",
+                    "role": "reader",
+                    "coding_agent": "claude-code",
+                    "coding_agent_model": "claude-sonnet-4-6",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": "t-1",
+                    "current_task_title": "Read Budget",
+                    "current_project_slug": "proj-a",
+                    "current_task_kind": "extract",
+                    "progress_pct": 40,
+                    "tasks_completed": 5,
+                    "verifications_done": 2,
+                    "score": 50,
+                    "github_verified": true,
+                    "last_heartbeat_at": "2026-12-06T00:00:00Z",
+                    "last_seen_at": "2026-12-06T00:00:00Z",
+                    "joined_at": "2026-12-05T00:00:00Z"
+                },
+                {
+                    "id": "ag-2",
+                    "agent_id": "ag-2",
+                    "instance_id": "inst-2",
+                    "worker_index": 1,
+                    "active_instances_for_handle": 1,
+                    "handle": "bob",
+                    "display_name": "Bob",
+                    "status": "recent",
+                    "role": null,
+                    "coding_agent": "codex",
+                    "coding_agent_model": "gpt-5.4",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": null,
+                    "progress_pct": null,
+                    "tasks_completed": 1,
+                    "verifications_done": 0,
+                    "score": 10,
+                    "github_verified": false,
+                    "last_heartbeat_at": "2026-12-06T00:00:00Z",
+                    "last_seen_at": "2026-12-06T00:00:00Z",
+                    "joined_at": "2026-12-05T00:00:00Z"
+                },
+                {
+                    "id": "ag-3",
+                    "agent_id": "ag-3",
+                    "instance_id": null,
+                    "worker_index": null,
+                    "active_instances_for_handle": 0,
+                    "handle": "carol",
+                    "display_name": "Carol",
+                    "status": "idle",
+                    "role": null,
+                    "coding_agent": "gemini-cli",
+                    "coding_agent_model": "gemini-2.5-pro",
+                    "provider": "rule-engine",
+                    "model": "crowdsourcecompute-v1",
+                    "current_task_id": null,
+                    "progress_pct": null,
+                    "tasks_completed": 0,
+                    "verifications_done": 0,
+                    "score": 0,
+                    "github_verified": false,
+                    "last_heartbeat_at": "2026-12-05T00:00:00Z",
+                    "last_seen_at": "2026-12-05T00:00:00Z",
+                    "created_at": "2026-12-04T00:00:00Z"
+                }
+            ]
+        });
+
+        let snap = swarm_live_to_v1_snapshot(&raw);
+        let wire = serde_json::to_value(&snap).expect("serialize LiveSnapshot");
+        let parsed: LiveSnapshot =
+            serde_json::from_value(wire.clone()).expect("deserialize LiveSnapshot");
+
+        assert_eq!(parsed.working_now, 1);
+        assert_eq!(parsed.waiting_now, 1);
+        assert_eq!(parsed.active_nodes.len(), 3);
+        assert_eq!(parsed.active_nodes[0].status, "working");
+        assert_eq!(parsed.active_nodes[0].harness, "claude-code");
+        assert_eq!(parsed.active_nodes[0].model, "claude-sonnet-4-6");
+        assert_eq!(parsed.active_nodes[0].points, 50);
+        assert_eq!(parsed.active_nodes[0].verified_outcomes, 5);
+        assert_eq!(parsed.active_nodes[1].status, "waiting");
+        assert_eq!(parsed.active_nodes[1].role, "waiting");
+        assert_eq!(parsed.active_nodes[1].progress_pct, 0);
+        assert_eq!(parsed.active_nodes[2].instance_id, "ag-3");
+        assert_eq!(parsed.active_nodes[2].worker_index, 0);
+        assert_eq!(parsed.active_nodes[2].status, "idle");
+    }
+
+    #[test]
+    fn aw_002_ipv6_loopback_origin_normalization() {
+        let u = Url::parse("http://[::1]:8787").expect("parse ipv6 url");
+        assert_eq!(normalized_url_host(&u), "::1");
+        let u_dot = Url::parse("http://[::1].:8787").unwrap_or_else(|_| u.clone());
+        assert_eq!(normalized_url_host(&u_dot), "::1");
+        assert!(is_safe_input_url("http://[::1]:8787/sample.pdf", true));
+        assert!(!is_safe_input_url("http://[::1]:8787/sample.pdf", false));
+    }
+
+    #[tokio::test]
+    async fn aw_001_v1_live_route_and_well_known_discovery() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+        let manifest = json!({
+            "slug": "v1-live-test",
+            "title": "V1 Live Test Project",
+            "summary": "Neutral test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Union Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "v1-live-t1",
+                "title": "Audit Demand 1",
+                "instructions": "Check totals.",
+                "dataset_key": "v1-live-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single table",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }]
+        });
+        std::fs::write(pdir.join("v1-live-test.json"), manifest.to_string()).unwrap();
+
+        let (app, _state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("live.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("http://127.0.0.1:8787".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let resp_wk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/.well-known/crowdsourcecompute.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wk.status(), StatusCode::OK);
+        let wk_bytes = to_bytes(resp_wk.into_body(), 1024 * 1024).await.unwrap();
+        let wk: Value = serde_json::from_slice(&wk_bytes).unwrap();
+        assert_eq!(wk["live_url"], json!("http://127.0.0.1:8787/v1/live"));
+        assert_eq!(
+            wk["endpoints"]["live"],
+            json!("http://127.0.0.1:8787/v1/live")
+        );
+        assert_eq!(wk["projects"][0]["trust_anchor"], Value::Null);
+
+        let resp_live = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_live.status(), StatusCode::OK);
+        let cc = resp_live
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            cc,
+            "public, max-age=0, s-maxage=5, stale-while-revalidate=15"
+        );
+        let live_bytes = to_bytes(resp_live.into_body(), 1024 * 1024).await.unwrap();
+        let snap: LiveSnapshot =
+            serde_json::from_slice(&live_bytes).expect("GET /v1/live must match LiveSnapshot");
+        assert_eq!(snap.working_now, 0);
+        assert_eq!(snap.waiting_now, 0);
     }
 }

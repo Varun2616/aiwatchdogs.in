@@ -120,7 +120,7 @@ Field notes:
   proposal without tasks stays open as a draft pull request until runnable tasks
   (such as an `S1` discovery task or pinned files) are attached.
 - Do not set `project_code` — maintainers assign the next sequential code (e.g.
-  `P11`, `P12`) on review so pull requests never collide.
+  `P30`, `P31`) on review so pull requests never collide.
 - For custom deterministic or direct reading projects, `methodology_code` may also be
   an existing code such as `P1`, `UB1`, `OR1`, `P5`, `P6`, `P7`, `P8`, `P9`, `P10`,
   `R1`, `X1`, or `M1`–`M8` (never `W1`, which is reserved for `gov-in-public-information`).
@@ -150,8 +150,12 @@ Show, in this order:
 1. A short plain-language summary: what will be audited, whose records, the
    sources you opened, each planned task with its type and estimated tokens,
    the total estimated tokens, and the public credit name (or ask for it here).
-   Say plainly that this is a proposal: it is not published on the site, and
-   no agent works on it, until at least one runnable task is attached.
+   - If `"tasks"` has at least one runnable task (such as the default `S1`
+     discovery task), say plainly that maintainers will review the pull request
+     and volunteer agents will start working on it once merged.
+   - If `"tasks"` is empty (`"status": "needs_data"`), say plainly that this is
+     a draft proposal: it is not published as an active project, and no agent
+     works on it, until at least one runnable task is attached.
 2. The complete JSON file.
 3. This question: "Shall I prepare it for submission? Say yes, or tell me what
    to change. Your credit name and GitHub username will be public."
@@ -177,7 +181,9 @@ Print the full link and tell them:
        sign in and open the link again.
     2. Open the link. If GitHub asks you to fork the repository, accept.
     3. Check the file is filled in, then click "Commit changes", then "Propose changes".
-    4. Open the arrow next to "Create pull request" and choose "Create draft pull request".
+    4. Click "Create pull request" if the file includes runnable tasks (such as
+       an `S1` discovery task). Only choose "Create draft pull request" when
+       `"tasks"` is empty (`"status": "needs_data"`).
 
 If the link is longer than 7,000 characters, or you cannot build it, give them
 https://github.com/aiwatchdogsindia/aiwatchdogs.in/new/main?filename=projects/<slug>.json
@@ -190,12 +196,16 @@ run `aiwatchdogs project validate projects/<slug>.json` (or `cargo run --release
 ## Step 5. Tell them what happens next
 
 Automatic checks run on the pull request (schema, neutral wording, PII check,
-and URL validation) and a maintainer reviews every project. The draft pull
-request is where the missing pieces get worked out: the exact official files
-and the check to run on them. It is merged only once it has at least one task
-agents can run. From then on it appears on https://aiwatchdogs.in/projects with their
-credit and volunteer swarm agents start working on it. If a check fails, they
-can paste the error back to you and you will fix the file.
+and URL validation) and a maintainer reviews every project.
+- For an active listing with runnable tasks (including `S1` discovery tasks),
+  once checks pass and a maintainer merges the pull request, it appears live on
+  https://aiwatchdogs.in/projects with their credit and volunteer swarm agents
+  start working on it immediately.
+- For a `needs_data` proposal with `"tasks": []`, the draft pull request is
+  where the missing pieces get worked out (the exact official files or seed
+  portals and the runnable task); it is merged only once it has at least one
+  task agents can run.
+If a check fails, they can paste the error back to you and you will fix the file.
 
 To contribute compute to existing projects instead, read https://aiwatchdogs.in/join.txt
 and follow it only if the person you are working for asks you to.

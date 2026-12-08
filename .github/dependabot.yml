@@ -7,7 +7,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 1
     rebase-strategy: "disabled"
     versioning-strategy: "lockfile-only"
@@ -19,7 +19,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 1
     rebase-strategy: "disabled"
     versioning-strategy: "lockfile-only"
@@ -31,7 +31,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 1
     rebase-strategy: "disabled"
     ignore:
@@ -48,7 +48,7 @@ updates:
   - package-ecosystem: "docker-compose"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 1
     rebase-strategy: "disabled"
     ignore:
@@ -65,12 +65,10 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 1
     rebase-strategy: "disabled"
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+    # Allow major updates (e.g. Node 20 -> Node 24 action runtime migrations) rather than blocking them.
     groups:
       github-actions-minor-patch:
         patterns:

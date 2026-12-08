@@ -3,7 +3,7 @@ import { api, normalizeGraveyardCause } from '../api/client';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type { GraveyardCause, GraveyardEntry } from '../types';
-import { formatRelativeTime, safeExternalUrl } from '../utils';
+import { formatRelativeTime, safeExternalUrl, truncateChars } from '../utils';
 
 interface GraveyardPageProps {
   onSelectFinding: (id: string | number) => void;
@@ -22,10 +22,11 @@ const CAUSE_OPTIONS: Array<{ key: '' | GraveyardCause; label: string }> = [
 
 function clip(text: string, max: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  const cut = clean.slice(0, max - 1);
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
   const space = cut.lastIndexOf(' ');
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return space > cut.length * 0.6 ? `${cut.slice(0, space).trimEnd()}…` : truncateChars(clean, max);
 }
 
 /** Short project name, the way the Projects page and Findings trending line name it. */
@@ -55,6 +56,12 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
   const tag = causeTag(entry);
   return (
     <li className="pulse-item" title={entry.title}>
+      <div className="pulse-top">
+        <span className={`pulse-status ${tag.badgeClass}`} title={tag.description}>
+          {entry.cause_label || tag.label}
+        </span>
+        <span className="pulse-when">{formatRelativeTime(entry.ended_at)}</span>
+      </div>
       <a
         className="pulse-headline"
         href={`/findings/${encodeURIComponent(entry.id)}`}
@@ -68,15 +75,9 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
       </a>
       {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
       <div className="pulse-meta">
-        <span className="pulse-when">
-          {formatRelativeTime(entry.ended_at)} —{' '}
-          <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`}>
-            {shortProject(entry.project_title, entry.mission_slug)}
-          </Link>
-        </span>
-        <span className="pulse-status" title={tag.description}>
-          {entry.cause_label || tag.label}
-        </span>
+        <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`} className="pulse-entity">
+          {shortProject(entry.project_title, entry.mission_slug)}
+        </Link>
         {evidence && (
           <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
             Source evidence

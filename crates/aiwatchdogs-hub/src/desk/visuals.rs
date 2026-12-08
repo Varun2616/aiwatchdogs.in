@@ -1,5 +1,23 @@
 use super::*;
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
+
+const MAX_SAFE_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53 exact integer range
+const MAX_MONETARY_INR: f64 = 1e14; // ₹1 crore crore (100 lakh crore) hard domain cap
+const MAX_SCHOOLS_OR_ENROLMENT: i64 = 500_000_000;
+const MAX_EXAM_CANDIDATES: i64 = 500_000_000;
+const MAX_OVERRUN_DAYS: i64 = 36_500;
+const MAX_RELATED_TENDERS_PER_WINNER: usize = 25;
+const PROTECTED_ANCHOR_KEYS: &[&str] = &[
+    "source_url",
+    "secondary_url",
+    "portal_url",
+    "source_sha256",
+    "secondary_sha256",
+    "archive_url",
+    "record_url",
+];
 
 fn jstr(obj: &Value, key: &str) -> String {
     obj.get(key)
@@ -25,8 +43,20 @@ fn jopt_i64(obj: &Value, key: &str) -> Option<i64> {
     obj.get(key).and_then(|v| {
         v.as_i64()
             .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .or_else(|| v.as_f64().map(|f| f.round() as i64))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && f.abs() <= MAX_SAFE_F64_INT)
+                    .map(|f| f.round() as i64)
+            })
     })
+}
+
+fn clamp_f64_nonneg(val: f64, max: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(0.0, max)
+    } else {
+        0.0
+    }
 }
 
 fn jopt_f64(obj: &Value, key: &str) -> Option<f64> {
@@ -124,9 +154,40 @@ fn is_in_review_finding_status(status: &str) -> bool {
 }
 
 async fn load_project_coverage(projects_dir: &std::path::Path, canon_slug: &str) -> Option<Value> {
-    let path = projects_dir.join(canon_slug).join("coverage.json");
-    let raw = tokio::fs::read_to_string(path).await.ok()?;
+    let slug = canon_slug.trim();
+    if slug.is_empty()
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains("..")
+        || slug.contains('\0')
+    {
+        return None;
+    }
+    let canon_dir = tokio::fs::canonicalize(projects_dir).await.ok()?;
+    let candidate = canon_dir.join(slug).join("coverage.json");
+    let canon_path = tokio::fs::canonicalize(&candidate).await.ok()?;
+    if !canon_path.starts_with(&canon_dir) {
+        return None;
+    }
+    let raw = tokio::fs::read_to_string(canon_path).await.ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn sanitize_visual_url(raw: Option<String>) -> Option<String> {
+    let u = raw?;
+    let trimmed = u.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    aiwatchdogs_core::safety::validate_safe_http_url_opts(trimmed, false, false, 2048).ok()
+}
+
+fn is_trusted_anchor_case(t_spec: &Value, f: &FindingRecord, key: &str) -> bool {
+    if jbool(t_spec, key) {
+        return true;
+    }
+    // Never let an unverified peer_review/raw_lead submission self-promote into a curated anchor.
+    is_verified_finding_status(&f.status) && jbool(&f.metrics, key)
 }
 
 fn task_for_finding<'a>(c: &'a LoadedVisualCorpus, f: &FindingRecord) -> Option<&'a TaskRecord> {
@@ -140,19 +201,30 @@ fn finding_source_urls(
     f: &FindingRecord,
 ) -> (Option<String>, Option<String>) {
     let t_opt = task_for_finding(c, f);
-    let primary = (!f.source_url.trim().is_empty())
-        .then(|| f.source_url.trim().to_string())
-        .or_else(|| jopt_str(&f.metrics, "source_url"))
-        .or_else(|| t_opt.and_then(|t| jopt_str(&t.payload, "retrieval_url")));
-    let secondary = jopt_str(&f.metrics, "secondary_url")
-        .or_else(|| t_opt.and_then(|t| jopt_str(&t.payload, "secondary_url")));
+    // Prefer trusted task-pinned official URLs over untrusted finding metrics, and validate all URLs.
+    let primary = t_opt
+        .and_then(|t| sanitize_visual_url(jopt_str(&t.payload, "retrieval_url")))
+        .or_else(|| {
+            sanitize_visual_url(
+                (!f.source_url.trim().is_empty()).then(|| f.source_url.trim().to_string()),
+            )
+        })
+        .or_else(|| sanitize_visual_url(jopt_str(&f.metrics, "source_url")));
+    let secondary = t_opt
+        .and_then(|t| sanitize_visual_url(jopt_str(&t.payload, "secondary_url")))
+        .or_else(|| sanitize_visual_url(jopt_str(&f.metrics, "secondary_url")));
     (primary, secondary)
 }
 
 /// Merge finding-derived anchor updates into a task-derived anchor object without
 /// overwriting official URLs (`source_url`, `secondary_url`, `portal_url`, `source_sha256`,
-/// `record_url`) or losing higher-priority anchor data (`WV-11`).
-fn merge_anchor_case(slot: &mut Option<Value>, task_opt: Option<&TaskRecord>, updates: Value) {
+/// `record_url`) or losing higher-priority anchor data (`WV-11`, `VB-H13`).
+fn merge_anchor_case(
+    slot: &mut Option<Value>,
+    task_opt: Option<&TaskRecord>,
+    allow_replace_task: bool,
+    updates: Value,
+) {
     let upd_task_id = jstr(&updates, "task_id");
     let mut replace_different_task = false;
     if let Some(existing) = slot.as_ref() {
@@ -161,7 +233,7 @@ fn merge_anchor_case(slot: &mut Option<Value>, task_opt: Option<&TaskRecord>, up
         let is_different_task =
             !ex_task_id.is_empty() && !upd_task_id.is_empty() && ex_task_id != upd_task_id;
         if is_different_task {
-            if ex_has_finding {
+            if ex_has_finding || !allow_replace_task {
                 return;
             }
             replace_different_task = true;
@@ -177,18 +249,24 @@ fn merge_anchor_case(slot: &mut Option<Value>, task_opt: Option<&TaskRecord>, up
         }
     };
     if let Some(t) = task_opt {
-        for (dst, src) in [
-            ("source_url", "retrieval_url"),
-            ("secondary_url", "secondary_url"),
-            ("portal_url", "source_landing_page"),
-            ("source_sha256", "expected_sha256"),
+        for (dst, src, is_url) in [
+            ("source_url", "retrieval_url", true),
+            ("secondary_url", "secondary_url", true),
+            ("portal_url", "source_landing_page", true),
+            ("source_sha256", "expected_sha256", false),
         ] {
             let missing = base
                 .get(dst)
                 .map(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
                 .unwrap_or(true);
             if missing {
-                if let Some(val) = jopt_str(&t.payload, src) {
+                let raw = jopt_str(&t.payload, src);
+                let val = if is_url {
+                    sanitize_visual_url(raw)
+                } else {
+                    raw
+                };
+                if let Some(val) = val {
                     base.insert(dst.to_string(), Value::String(val));
                 }
             }
@@ -202,6 +280,20 @@ fn merge_anchor_case(slot: &mut Option<Value>, task_opt: Option<&TaskRecord>, up
             });
             if is_empty_update && has_existing {
                 continue;
+            }
+            // VB-H13: Never allow finding updates to overwrite an existing curated official URL or SHA-256.
+            if PROTECTED_ANCHOR_KEYS.contains(&k.as_str()) {
+                if has_existing {
+                    continue;
+                }
+                if k.ends_with("_url") {
+                    if let Some(s) = v.as_str() {
+                        if let Some(clean) = sanitize_visual_url(Some(s.to_string())) {
+                            base.insert(k, Value::String(clean));
+                        }
+                    }
+                    continue;
+                }
             }
             base.insert(k, v);
         }
@@ -301,6 +393,55 @@ fn format_p9_audit_window_label(
     }
 }
 
+fn canonical_p9_disruption_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cancelled_after_conduct" => Some("cancelled_after_conduct"),
+        "cancelled_before_conduct" => Some("cancelled_before_conduct"),
+        "postponed" => Some("postponed"),
+        "rescheduled" => Some("rescheduled"),
+        "delayed" => Some("delayed"),
+        "partial_reexam_or_glitch" => Some("partial_reexam_or_glitch"),
+        "flawless_conduct" => Some("flawless_conduct"),
+        _ => None,
+    }
+}
+
+fn canonical_p9_reason_category(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paper_integrity_compromise" => Some("paper_integrity_compromise"),
+        "technical_or_cbt_glitch" => Some("technical_or_cbt_glitch"),
+        "administrative_or_logistical" => Some("administrative_or_logistical"),
+        "election_or_calendar_clash" => Some("election_or_calendar_clash"),
+        "judicial_or_policy_review" => Some("judicial_or_policy_review"),
+        "weather_or_disaster" => Some("weather_or_disaster"),
+        "none_flawless" => Some("none_flawless"),
+        _ => None,
+    }
+}
+
+fn p9_disruption_severity_rank(dtype: &str) -> u8 {
+    match dtype {
+        "cancelled_after_conduct" => 7,
+        "cancelled_before_conduct" => 6,
+        "postponed" => 5,
+        "rescheduled" => 4,
+        "delayed" => 3,
+        "partial_reexam_or_glitch" => 2,
+        "flawless_conduct" => 0,
+        _ => 1,
+    }
+}
+
+fn canonical_p10_chain_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full_4_stage_chain" => Some("full_4_stage_chain"),
+        "partial_3_stage" => Some("partial_3_stage"),
+        "institutional_record" => Some("institutional_record"),
+        "compliant_control" => Some("compliant_control"),
+        _ => None,
+    }
+}
+
 fn derive_p10_chain_status(mech: &str, s1: bool, s2: bool, s3: bool, s4: bool) -> &'static str {
     if mech == "timely_release_or_compliant" {
         "compliant_control"
@@ -314,6 +455,377 @@ fn derive_p10_chain_status(mech: &str, s1: bool, s2: bool, s3: bool, s4: bool) -
             "institutional_record"
         }
     }
+}
+
+/// W3-AWD-H21: Strip leading single-state/UT prefix (e.g. `"Andhra Pradesh — "` or `"Rajasthan "`)
+/// from a P8 scheme name when aggregating a multi-state scheme cohort.
+fn strip_p8_state_prefix(name: &str, state_or_ut: Option<&str>, jurisdiction: &str) -> String {
+    let trimmed = name.trim();
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(st) = state_or_ut.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(st);
+    }
+    if let Some(rest) = jurisdiction
+        .trim()
+        .strip_prefix("State:")
+        .or_else(|| jurisdiction.trim().strip_prefix("UT:"))
+    {
+        let clean = rest.trim();
+        if !clean.is_empty() && !candidates.iter().any(|c| c.eq_ignore_ascii_case(clean)) {
+            candidates.push(clean);
+        }
+    }
+    for prefix in candidates {
+        if trimmed.len() > prefix.len()
+            && trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            let rest = &trimmed[prefix.len()..];
+            let sep_stripped = rest
+                .trim_start()
+                .strip_prefix('—')
+                .or_else(|| rest.trim_start().strip_prefix('–'))
+                .or_else(|| rest.trim_start().strip_prefix('-'))
+                .or_else(|| rest.trim_start().strip_prefix(':'))
+                .map(str::trim_start);
+            if let Some(after) = sep_stripped {
+                if !after.is_empty() {
+                    return after.to_string();
+                }
+            } else if rest.starts_with(char::is_whitespace) {
+                let after = rest.trim_start();
+                if !after.is_empty() {
+                    return after.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// W3-AWD-H21: Compute a clean scheme cohort title across multi-state variants (stripping
+/// per-state trailing parenthetical percentages like `(97.3%)` when variants share a common stem).
+fn canonicalize_p8_multistate_scheme_name(stripped_counts: &BTreeMap<String, i64>) -> String {
+    if stripped_counts.is_empty() {
+        return "Scheme".to_string();
+    }
+    if stripped_counts.len() == 1 {
+        return stripped_counts
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "Scheme".to_string());
+    }
+    let names: Vec<&str> = stripped_counts.keys().map(String::as_str).collect();
+    let first_chars: Vec<char> = names[0].chars().collect();
+    let mut lcp_len = first_chars.len();
+    for other in &names[1..] {
+        let mut matched = 0usize;
+        for (a, b) in first_chars.iter().take(lcp_len).zip(other.chars()) {
+            if *a == b {
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        lcp_len = matched;
+    }
+    if lcp_len >= 12 {
+        let raw_stem: String = first_chars[..lcp_len].iter().collect();
+        let next_char = first_chars.get(lcp_len).copied();
+        let clean_stem = raw_stem
+            .trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | '-' | '—' | '–' | ':' | ',')
+            })
+            .trim();
+        let ends_cleanly = raw_stem.ends_with('(')
+            || raw_stem.ends_with(char::is_whitespace)
+            || next_char.is_none_or(|c| c == '(' || c.is_whitespace());
+        if ends_cleanly && clean_stem.chars().count() >= 12 {
+            return clean_stem.to_string();
+        }
+    }
+    stripped_counts
+        .iter()
+        .max_by(|a, b| {
+            a.1.cmp(b.1)
+                .then_with(|| b.0.len().cmp(&a.0.len()))
+                .then_with(|| b.0.cmp(a.0))
+        })
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| "Scheme".to_string())
+}
+
+fn is_central_p9_authority_type(atype: &str) -> bool {
+    matches!(
+        atype.trim().to_ascii_lowercase().as_str(),
+        "central_testing_agency"
+            | "union_psc_or_recruitment"
+            | "railway_banking_psu"
+            | "defence_medical_technical"
+    )
+}
+
+fn p9_tier_priority(jlevel: &str) -> u8 {
+    match jlevel.trim().to_ascii_lowercase().as_str() {
+        "union" => 3,
+        "ut" => 2,
+        "state" => 1,
+        _ => 0,
+    }
+}
+
+struct P9AnchorCandidate {
+    severity_rank: u8,
+    candidates: i64,
+    tier_rank: u8,
+    jlevel: String,
+    state_or_ut: Option<String>,
+    task_id: String,
+    card: Value,
+}
+
+/// W3-AWD-H22: Deterministically rank and select up to `cap` P9 flagship anchor cases
+/// prioritizing highest disruption severity, affected candidate count, and Union/State/UT
+/// diversity (capping any single State/UT to 2 cards so one state's notices cannot crowd out
+/// national anchors like UGC-NET June 2024).
+fn select_p9_anchor_cases(mut candidates: Vec<P9AnchorCandidate>, cap: usize) -> Vec<Value> {
+    if candidates.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| {
+        b.severity_rank
+            .cmp(&a.severity_rank)
+            .then_with(|| b.candidates.cmp(&a.candidates))
+            .then_with(|| b.tier_rank.cmp(&a.tier_rank))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    if candidates.len() <= cap {
+        return candidates.into_iter().map(|c| c.card).collect();
+    }
+
+    let mut picked = vec![false; candidates.len()];
+    let mut selected_idx: Vec<usize> = Vec::with_capacity(cap);
+    let mut state_counts: HashMap<String, usize> = HashMap::new();
+
+    // Pass 1: Guarantee top-ranked Union, State, and UT anchors when present.
+    for target_tier in ["union", "state", "ut"] {
+        if selected_idx.len() >= cap {
+            break;
+        }
+        if let Some(idx) = candidates
+            .iter()
+            .enumerate()
+            .position(|(i, c)| !picked[i] && c.jlevel.eq_ignore_ascii_case(target_tier))
+        {
+            picked[idx] = true;
+            selected_idx.push(idx);
+            if !candidates[idx].jlevel.eq_ignore_ascii_case("union") {
+                if let Some(st) = candidates[idx]
+                    .state_or_ut
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    *state_counts.entry(st).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Fill remaining slots in severity/candidate rank order with max 2 per State/UT.
+    for (i, c) in candidates.iter().enumerate() {
+        if selected_idx.len() >= cap {
+            break;
+        }
+        if picked[i] {
+            continue;
+        }
+        if !c.jlevel.eq_ignore_ascii_case("union") {
+            if let Some(st) = c
+                .state_or_ut
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                if state_counts.get(&st).copied().unwrap_or(0) >= 2 {
+                    continue;
+                }
+                *state_counts.entry(st).or_insert(0) += 1;
+            }
+        }
+        picked[i] = true;
+        selected_idx.push(i);
+    }
+
+    // Pass 3: Backfill if per-state cap left open slots.
+    for (i, _) in candidates.iter().enumerate() {
+        if selected_idx.len() >= cap {
+            break;
+        }
+        if !picked[i] {
+            picked[i] = true;
+            selected_idx.push(i);
+        }
+    }
+
+    // Preserve canonical rank order across the selected flagship strip.
+    selected_idx.sort_unstable();
+    selected_idx
+        .into_iter()
+        .map(|i| candidates[i].card.clone())
+        .collect()
+}
+
+fn p10_prison_ocr_clause_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\s+(?:advocate\s+fo\w*|counsel\s+for\b.*|and\s+another\b.*|and\s+anr\b.*|opposite\s+party\b.*|respondent\b.*|on\s+dated\b.*|on\s+the\s+grounds\b.*|for\s+(?:a\s+period|six\s+months|three\s+mont|an\s+initial|information)\b.*|and\s+(?:quash|set\s+aside|also\s+to\s+the\s+jail|to\s+the\s+jail|it\s+is\s+likely|has\s+remained|then\s+transferred|others|tehsildar)\b.*|so\s+as\s+to\b.*|by\s+allegedly\b.*|to\s+(?:be\s+detained|release|any\s+jail)\b.*|that\s+no\s+family\b.*|has\s+been\s+filed\b.*|with\s+a\s+direction\b.*|which\s+(?:has\s+been|is\s+against)\b.*|submits\s+that\b.*|where\s+properly\b.*|declaring\s+him\b.*|in\s+the\s+night\s+of\b.*|serving\s+sentence\b.*|under\s+psa\b.*|since\b.*|and$|at$|on$|supdt$)).*$",
+        )
+        .expect("p10 prison ocr clause regex")
+    })
+}
+
+fn p10_prison_generic_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:prison\s*/\s*correctional\s+authority|correctional\s+institutions?.*|state\s+prison(?:s)?\s*/\s*jail.*|all[\s-]india\s+prison.*|unspecified.*|not\s+specified.*|jail\s+authorities.*|prison\s+authorities.*|concerned\s+(?:jail|prison).*|state\s+prisons\s+and\s+correctional.*|union\s*/\s*state\s+prison.*|indian\s+prison.*|police\s*/\s*custody.*|custody\s*/\s*prison.*)$",
+        )
+        .expect("p10 prison generic regex")
+    })
+}
+
+fn p10_prison_bare_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:the\s+)?(?:central|district|sub[\s-]?district|sub|circle|special|open|model|women(?:'s)?|modern)\s+(?:jail|prison|correctional\s+home)s?(?:\s+for\s+women|\s+and\s+correctional\s+home)?$",
+        )
+        .expect("p10 prison bare regex")
+    })
+}
+
+fn p10_prison_trailing_single_cap_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+[A-Z]$").expect("p10 trailing single cap regex"))
+}
+
+/// W3-AWD-M13: Clean OCR-bleed legal clauses from P10 `prison_name` values and exclude
+/// generic/un-located placeholders (matching `_is_named_prison` in the P10 corpus builder)
+/// so `prisons_named` and `top_prisons` never emit corrupted court-header fragments.
+fn clean_p10_prison_name(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut s = collapsed
+        .replace("Am- bikapur", "Ambikapur")
+        .replace("Rajamahendra- varam", "Rajamahendravaram")
+        .replace("Kot- Bhalwal", "Kot Bhalwal")
+        .replace("NAGALAN ", "NAGALAND ")
+        .replace("AGRAHAR ", "AGRAHARA ");
+    if s.ends_with("NAGALAN") {
+        s.push('D');
+    }
+    // Strip doubled leading prefix like "Central Jail, Central Jail" or "Central Prison Central Prison ..."
+    for prefix in ["Central Jail", "Central Prison"] {
+        let low = s.to_ascii_lowercase();
+        let p_low = prefix.to_ascii_lowercase();
+        if let Some(rest_low) = low.strip_prefix(&p_low) {
+            let trimmed_rest = rest_low.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+            if trimmed_rest.starts_with(&p_low) {
+                let offset = s.len() - trimmed_rest.len();
+                if let Some(tail) = s.get(offset..) {
+                    s = tail.to_string();
+                }
+            }
+        }
+    }
+    s = p10_prison_ocr_clause_re().replace(&s, "").into_owned();
+    s = p10_prison_trailing_single_cap_re()
+        .replace(&s, "")
+        .into_owned();
+    // Collapse immediate consecutive duplicate tokens (e.g. "DIMAPUR DIMAPUR", "Coimbatore Coimbatore")
+    let mut dedup_words: Vec<&str> = Vec::new();
+    for w in s.split_whitespace() {
+        if let Some(&prev) = dedup_words.last() {
+            let prev_clean = prev.trim_matches(',');
+            let cur_clean = w.trim_matches(',');
+            if !cur_clean.is_empty() && prev_clean.eq_ignore_ascii_case(cur_clean) {
+                continue;
+            }
+        }
+        dedup_words.push(w);
+    }
+    let clean = dedup_words
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
+        .to_string();
+    if clean.len() < 5 {
+        return None;
+    }
+    if p10_prison_generic_re().is_match(&clean) {
+        return None;
+    }
+    let low = clean.to_ascii_lowercase();
+    const GENERIC_PHRASES: &[&str] = &[
+        "prison administration",
+        "prison / correctional",
+        "prison / custody",
+        "custody facility",
+        "correctional authority",
+        "state prisons",
+        "indian prisons",
+        "all-india",
+        "union / state",
+        "undertrial prisoners",
+        "custodial institutions",
+        "jails department",
+        "jail administration",
+        "jail authorities",
+        "prison authorities",
+        "prisons across",
+        "concerned jail",
+        "concerned prison",
+        "concerned superintendent",
+        "not specified",
+        "unspecified",
+        "police custody",
+        "judicial custody",
+    ];
+    if GENERIC_PHRASES.iter().any(|p| low.contains(p)) {
+        return None;
+    }
+    if p10_prison_bare_re().is_match(&low) {
+        return None;
+    }
+    const NAMED_KEYWORDS: &[&str] = &[
+        "jail",
+        "prison",
+        "correctional home",
+        "tihar",
+        "mandoli",
+        "rohini",
+        "yerwada",
+        "yerawada",
+        "arthur road",
+        "sabarmati",
+        "puzhal",
+        "kot bhalwal",
+        "amphalla",
+        "beur",
+        "dasna",
+        "naini",
+        "burail",
+        "parappana",
+    ];
+    if !NAMED_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+        return None;
+    }
+    Some(clean)
 }
 
 async fn load_visual_corpus(
@@ -357,13 +869,22 @@ async fn load_visual_corpus(
         })
         .collect();
 
+    // VB2-AWD-C02: Exclude findings belonging to retired manifest tasks so removed tasks never
+    // leak into published_leads/verified/visual metrics even if legacy finding rows remain.
     let f_rows = read
         .query_all(
-            "SELECT id, task_id, entity_name, jurisdiction, title, summary, status, severity, \
-             fiscal_year, rule_triggered, source_url, monetary_exposure_inr, anomaly_metrics_json \
-             FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-             AND status != 'quarantined' \
-             ORDER BY COALESCE(monetary_exposure_inr, 0) DESC, created_at ASC",
+            "SELECT f.id, f.task_id, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
+             f.severity, f.fiscal_year, f.rule_triggered, f.source_url, f.monetary_exposure_inr, \
+             f.anomaly_metrics_json \
+             FROM findings f \
+             WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 \
+             AND f.status != 'quarantined' \
+             AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+             AND COALESCE(f.is_demo_sample, 0) = 0 \
+             AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
+                 SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+             )) \
+             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC",
             &[DbValue::from(mid)],
         )
         .await?;
@@ -666,20 +1187,32 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
         let yr = jopt_str(&f.metrics, "academic_year")
             .or_else(|| jopt_str(t_spec, "academic_year"))
             .unwrap_or_else(|| f.fiscal_year.clone());
-        let st_schools = jopt_i64(&f.metrics, "single_teacher_schools").unwrap_or(0);
-        let st_enr = jopt_i64(&f.metrics, "single_teacher_enrolments").unwrap_or(0);
-        let tot_sch = jopt_i64(&f.metrics, "total_schools").unwrap_or(0);
-        let gp_sch = jopt_i64(&f.metrics, "gov_primary_1_5_schools").unwrap_or(0);
-        let gp_tch = jopt_f64(&f.metrics, "gov_primary_1_5_teachers").unwrap_or(0.0);
+        let st_schools = jopt_i64(&f.metrics, "single_teacher_schools")
+            .unwrap_or(0)
+            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
+        let st_enr = jopt_i64(&f.metrics, "single_teacher_enrolments")
+            .unwrap_or(0)
+            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
+        let tot_sch = jopt_i64(&f.metrics, "total_schools")
+            .unwrap_or(0)
+            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
+        let gp_sch = jopt_i64(&f.metrics, "gov_primary_1_5_schools")
+            .unwrap_or(0)
+            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
+        let gp_tch = clamp_f64_nonneg(
+            jopt_f64(&f.metrics, "gov_primary_1_5_teachers").unwrap_or(0.0),
+            MAX_SCHOOLS_OR_ENROLMENT as f64,
+        );
         let share_pct = jopt_f64(&f.metrics, "single_teacher_share_pct")
+            .map(|v| clamp_f64_nonneg(v, 100.0))
             .unwrap_or_else(|| pct_of(st_schools, tot_sch));
-        flagged_students_total += st_enr;
+        flagged_students_total = flagged_students_total.saturating_add(st_enr);
         let y = by_year.entry(yr.clone()).or_default();
         y.leads += 1;
-        y.single_schools += st_schools;
-        y.single_enrolments += st_enr;
-        y.total_schools += tot_sch;
-        y.gov_primary_schools += gp_sch;
+        y.single_schools = y.single_schools.saturating_add(st_schools);
+        y.single_enrolments = y.single_enrolments.saturating_add(st_enr);
+        y.total_schools = y.total_schools.saturating_add(tot_sch);
+        y.gov_primary_schools = y.gov_primary_schools.saturating_add(gp_sch);
         y.gov_primary_teachers += gp_tch;
 
         let sname = jopt_str(&f.metrics, "state_name")
@@ -1013,11 +1546,12 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
                 m.verified += 1;
             }
         }
-        if jbool(&f.metrics, "is_anchor_case") {
+        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
             let (src_url, sec_url) = finding_source_urls(c, f);
             merge_anchor_case(
                 &mut anchor_case,
                 t_opt,
+                is_verified_finding_status(&f.status),
                 json!({
                     "task_id": f.task_id,
                     "finding_id": f.id,
@@ -1393,27 +1927,35 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         // WV-14: Aggregate ALL findings for each (authority_key, winner_key) pair instead of ignoring after first.
         if !wname.is_empty() {
             let rw_key = format!("{akey}::{wkey}");
-            let total_wins = jopt_i64(&f.metrics, "winner_total_wins").unwrap_or(1);
-            let sb_wins = jopt_i64(&f.metrics, "winner_single_bid_wins").unwrap_or(0);
-            let cohort_total = jopt_f64(&f.metrics, "winner_cohort_total_inr");
-            let share_cnt = jopt_f64(&f.metrics, "winner_share_by_count_pct");
-            let share_val = jopt_f64(&f.metrics, "winner_share_by_value_pct");
-            let streak = jopt_i64(&f.metrics, "consecutive_win_streak");
+            let total_wins = jopt_i64(&f.metrics, "winner_total_wins")
+                .unwrap_or(1)
+                .clamp(0, 10_000_000);
+            let sb_wins = jopt_i64(&f.metrics, "winner_single_bid_wins")
+                .unwrap_or(0)
+                .clamp(0, 10_000_000);
+            let cohort_total = jopt_f64(&f.metrics, "winner_cohort_total_inr")
+                .map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR));
+            let share_cnt = jopt_f64(&f.metrics, "winner_share_by_count_pct")
+                .map(|v| clamp_f64_nonneg(v, 100.0));
+            let share_val = jopt_f64(&f.metrics, "winner_share_by_value_pct")
+                .map(|v| clamp_f64_nonneg(v, 100.0));
+            let streak =
+                jopt_i64(&f.metrics, "consecutive_win_streak").map(|v| v.clamp(0, 10_000_000));
             let mut new_tenders: Vec<String> = Vec::new();
             if let Some(arr) = f
                 .metrics
                 .get("related_tender_ids")
                 .and_then(Value::as_array)
             {
-                for item in arr {
+                for item in arr.iter().take(MAX_RELATED_TENDERS_PER_WINNER) {
                     if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        new_tenders.push(s.to_string());
+                        new_tenders.push(s.chars().take(128).collect());
                     }
                 }
             }
             let own_tid = jstr(&f.metrics, "tender_id");
-            if !own_tid.is_empty() {
-                new_tenders.push(own_tid);
+            if !own_tid.is_empty() && new_tenders.len() < MAX_RELATED_TENDERS_PER_WINNER {
+                new_tenders.push(own_tid.chars().take(128).collect());
             }
             repeat_winners
                 .entry(rw_key)
@@ -1439,6 +1981,9 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                         agg.portal = portal.clone();
                     }
                     for tid in &new_tenders {
+                        if agg.related_tender_ids.len() >= MAX_RELATED_TENDERS_PER_WINNER {
+                            break;
+                        }
                         if agg.related_seen.insert(tid.clone()) {
                             agg.related_tender_ids.push(tid.clone());
                         }
@@ -1448,6 +1993,9 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                     let mut related_tender_ids = Vec::new();
                     let mut related_seen = HashSet::new();
                     for tid in new_tenders {
+                        if related_tender_ids.len() >= MAX_RELATED_TENDERS_PER_WINNER {
+                            break;
+                        }
                         if related_seen.insert(tid.clone()) {
                             related_tender_ids.push(tid);
                         }
@@ -1473,10 +2021,11 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                 });
         }
         let (src_url, sec_url) = finding_source_urls(c, f);
-        if jbool(&f.metrics, "is_anchor_case") {
+        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
             merge_anchor_case(
                 &mut anchor_case,
                 t_opt,
+                is_verified_finding_status(&f.status),
                 json!({
                     "task_id": f.task_id,
                     "case_key": jopt_str(&f.metrics, "case_key").or_else(|| jopt_str(t_spec, "case_key")),
@@ -1738,6 +2287,10 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         jurisdiction: String,
         level: String,
         state_or_ut: Option<String>,
+        distinct_jurs: BTreeSet<String>,
+        distinct_states_uts: BTreeSet<String>,
+        levels: BTreeSet<String>,
+        stripped_name_counts: BTreeMap<String, i64>,
         category: String,
         mechanism: String,
         impact: String,
@@ -1778,7 +2331,8 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         let impact = jopt_str(spec, "retroactive_impact")
             .unwrap_or_else(|| "mid_stream_active_scheme".to_string());
         let is_sgb = jbool(spec, "is_sgb_anchor");
-        if is_sgb {
+        // W3-AWD-H21: Count all SGB cohort tasks (`is_sgb_anchor` OR `scheme_slug == "sovereign-gold-bond"`).
+        if is_sgb || sslug.eq_ignore_ascii_case("sovereign-gold-bond") {
             sgb_tasks_count += 1;
         }
         if mech == "grandfathered_or_honored" || impact == "grandfathered_or_honored" {
@@ -1837,6 +2391,20 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
             is_sgb_anchor: is_sgb,
             ..Default::default()
         });
+        sc.distinct_jurs.insert(jur.clone());
+        sc.levels.insert(jlevel.to_ascii_lowercase());
+        if let Some(ref s) = st_ut {
+            sc.distinct_states_uts.insert(s.clone());
+        } else if let Some(rest) = jur
+            .strip_prefix("State:")
+            .or_else(|| jur.strip_prefix("UT:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sc.distinct_states_uts.insert(rest.to_string());
+        }
+        let stripped_sname = strip_p8_state_prefix(&sname, st_ut.as_deref(), &jur);
+        *sc.stripped_name_counts.entry(stripped_sname).or_insert(0) += 1;
         sc.tasks += 1;
         if is_done {
             sc.done += 1;
@@ -1916,12 +2484,16 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "sovereign_lies"))
             .unwrap_or(&Value::Null);
+        // VB2-AWD-L05 / HR-15: Share P8 task-loop canonical default bucket keys.
         let jlevel = jopt_str(&f.metrics, "jurisdiction_level")
-            .unwrap_or_else(|| jstr(t_spec, "jurisdiction_level"));
+            .or_else(|| jopt_str(t_spec, "jurisdiction_level"))
+            .unwrap_or_else(|| "union".to_string());
         let mech = jopt_str(&f.metrics, "walkback_mechanism")
-            .unwrap_or_else(|| jstr(t_spec, "walkback_mechanism"));
+            .or_else(|| jopt_str(t_spec, "walkback_mechanism"))
+            .unwrap_or_else(|| "midstream_benefit_cut".to_string());
         let cat = jopt_str(&f.metrics, "scheme_category")
-            .unwrap_or_else(|| jstr(t_spec, "scheme_category"));
+            .or_else(|| jopt_str(t_spec, "scheme_category"))
+            .unwrap_or_else(|| "welfare_health_public_services".to_string());
         let jur = jopt_str(&f.metrics, "jurisdiction")
             .or_else(|| jopt_str(t_spec, "jurisdiction"))
             .unwrap_or_else(|| f.jurisdiction.clone());
@@ -1959,10 +2531,11 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         if let Some(sc) = by_scheme.get_mut(&sslug) {
             sc.leads += 1;
         }
-        if jbool(&f.metrics, "is_sgb_anchor") {
+        if is_trusted_anchor_case(t_spec, f, "is_sgb_anchor") {
             merge_anchor_case(
                 &mut sgb_anchor_case,
                 t_opt,
+                is_verified_finding_status(&f.status),
                 json!({
                     "task_id": f.task_id,
                     "finding_id": f.id,
@@ -2014,7 +2587,8 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                 "revised_metric": jopt_str(&f.metrics, "revised_metric").or_else(|| jopt_str(t_spec, "revised_metric")),
                 "metric_unit": jopt_str(&f.metrics, "metric_unit").or_else(|| jopt_str(t_spec, "metric_unit")),
                 "affected_group": jopt_str(&f.metrics, "affected_group").or_else(|| jopt_str(t_spec, "affected_group")),
-                "is_sgb_anchor": jbool(&f.metrics, "is_sgb_anchor"),
+                // VB2-AWD-M13 / HR-11: Enforce `is_trusted_anchor_case` on P8 `top_leads`.
+                "is_sgb_anchor": is_trusted_anchor_case(t_spec, f, "is_sgb_anchor"),
                 "monetary_exposure_inr": f.exposure_inr,
                 "flagged_inr_cr": round2(f.exposure_inr / 1e7),
                 "source_url": src_url,
@@ -2096,16 +2670,42 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
             .then(b.leads.cmp(&a.leads))
             .then(b.tasks.cmp(&a.tasks))
     });
-    // WV-13: Return all tracked schemes so State/UT cross-filters never empty out.
+    // WV-13 & W3-AWD-H21: Return all tracked schemes so State/UT cross-filters never empty out,
+    // and emit accurate `multi_state` metadata + stripped cohort title for multi-state schemes.
     let top_schemes: Vec<Value> = sch_vec
         .into_iter()
         .map(|s| {
+            let (scheme_name, jurisdiction, jurisdiction_level, state_or_ut) =
+                if s.distinct_jurs.len() > 1 {
+                    if s.distinct_states_uts.len() > 1 || !s.levels.contains("union") {
+                        let n = if !s.distinct_states_uts.is_empty() {
+                            s.distinct_states_uts.len()
+                        } else {
+                            s.distinct_jurs.len()
+                        };
+                        (
+                            canonicalize_p8_multistate_scheme_name(&s.stripped_name_counts),
+                            format!("Multi-State ({n} States & UTs)"),
+                            "multi_state".to_string(),
+                            None,
+                        )
+                    } else {
+                        (
+                            canonicalize_p8_multistate_scheme_name(&s.stripped_name_counts),
+                            "Union of India".to_string(),
+                            "union".to_string(),
+                            None,
+                        )
+                    }
+                } else {
+                    (s.scheme_name, s.jurisdiction, s.level, s.state_or_ut)
+                };
             json!({
-                "scheme_name": s.scheme_name,
+                "scheme_name": scheme_name,
                 "scheme_slug": s.scheme_slug,
-                "jurisdiction": s.jurisdiction,
-                "jurisdiction_level": s.level,
-                "state_or_ut": s.state_or_ut,
+                "jurisdiction": jurisdiction,
+                "jurisdiction_level": jurisdiction_level,
+                "state_or_ut": state_or_ut,
                 "scheme_category": s.category,
                 "walkback_mechanism": s.mechanism,
                 "retroactive_impact": s.impact,
@@ -2161,18 +2761,205 @@ struct P9Agg {
     delayed: i64,
     cancelled_before: i64,
     partial_glitch: i64,
-    affected_candidates: i64,
+    cohort_candidates: HashMap<String, i64>,
+}
+
+fn p9_cohort_dedup_key(spec: &Value, task_id: &str, eyear: Option<i64>) -> String {
+    if let Some(explicit) = jopt_str(spec, "cohort_dedup_key") {
+        let low = explicit.to_ascii_lowercase();
+        if !low.is_empty() {
+            return low;
+        }
+    }
+    let exam_key = jopt_str(spec, "exam_slug")
+        .or_else(|| jopt_str(spec, "exam_name"))
+        .map(|s| {
+            s.trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string()
+        })
+        .unwrap_or_default();
+    if exam_key.is_empty() {
+        return format!("task:{task_id}");
+    }
+    let cycle_raw = jstr(spec, "cycle_or_stage").to_ascii_lowercase();
+    let cycle_year = cycle_raw
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|tok| tok.len() == 4 && tok.starts_with("20"));
+    let cycle_month = [
+        ("january", "january"),
+        ("february", "february"),
+        ("march", "march"),
+        ("april", "april"),
+        ("may", "may"),
+        ("june", "june"),
+        ("july", "july"),
+        ("august", "august"),
+        ("september", "september"),
+        ("october", "october"),
+        ("november", "november"),
+        ("december", "december"),
+        ("jan", "january"),
+        ("feb", "february"),
+        ("mar", "march"),
+        ("apr", "april"),
+        ("jun", "june"),
+        ("jul", "july"),
+        ("aug", "august"),
+        ("sep", "september"),
+        ("oct", "october"),
+        ("nov", "november"),
+        ("dec", "december"),
+    ]
+    .iter()
+    .find_map(|(needle, canon)| {
+        cycle_raw
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w == *needle)
+            .then_some(*canon)
+    });
+    let cycle_token = match (cycle_year, cycle_month, eyear) {
+        (Some(yr), Some(mon), _) => format!("{yr}-{mon}"),
+        (Some(yr), None, _) => format!("{yr}-cycle"),
+        (None, Some(mon), Some(yr)) => format!("{yr}-{mon}"),
+        (None, None, Some(yr)) => format!("{yr}-cycle"),
+        _ => return format!("task:{task_id}"),
+    };
+    format!("{exam_key}:{cycle_token}")
+}
+
+/// Stratify P9 corpus-fallback `sample_leads` across every disruption type and every exam year
+/// so clicking top disruption/year filter cards never returns 0 rows (`VF-H03`).
+fn stratify_p9_sample_leads(samples: &[Value], cap: usize) -> Vec<Value> {
+    if samples.len() <= cap {
+        return samples.to_vec();
+    }
+    let mut picked = vec![false; samples.len()];
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(cap);
+
+    let mut seen_years: HashSet<i64> = HashSet::new();
+    let mut seen_dtypes: HashSet<String> = HashSet::new();
+
+    // Pass 1: Guarantee at least 2 leads per distinct exam_year present in samples.
+    let mut year_order: Vec<i64> = Vec::new();
+    for s in samples {
+        if let Some(yr) = jopt_i64(s, "exam_year") {
+            if seen_years.insert(yr) {
+                year_order.push(yr);
+            }
+        }
+    }
+    year_order.sort_unstable();
+    for pass in 0..2 {
+        for &yr in &year_order {
+            if selected_indices.len() >= cap {
+                break;
+            }
+            if let Some(idx) = samples
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| {
+                    (!picked[i]
+                        && jopt_i64(s, "exam_year") == Some(yr)
+                        && (pass > 0 || !seen_dtypes.contains(&jstr(s, "disruption_type"))))
+                    .then_some(i)
+                })
+                .or_else(|| {
+                    samples.iter().enumerate().find_map(|(i, s)| {
+                        (!picked[i] && jopt_i64(s, "exam_year") == Some(yr)).then_some(i)
+                    })
+                })
+            {
+                picked[idx] = true;
+                selected_indices.push(idx);
+                let dt = jstr(&samples[idx], "disruption_type");
+                if !dt.is_empty() {
+                    seen_dtypes.insert(dt);
+                }
+            }
+        }
+    }
+
+    // Pass 2: Group remaining indices by disruption_type and fill round-robin up to `cap`.
+    let mut by_dtype: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, s) in samples.iter().enumerate() {
+        if !picked[i] {
+            let dt = jopt_str(s, "disruption_type").unwrap_or_else(|| "other".to_string());
+            by_dtype.entry(dt).or_default().push(i);
+        }
+    }
+    let priority_order = [
+        "cancelled_after_conduct",
+        "delayed",
+        "partial_reexam_or_glitch",
+        "postponed",
+        "rescheduled",
+        "cancelled_before_conduct",
+        "flawless_conduct",
+    ];
+    let mut dtype_keys: Vec<String> = priority_order
+        .iter()
+        .map(|s| (*s).to_string())
+        .filter(|k| by_dtype.contains_key(k))
+        .collect();
+    for k in by_dtype.keys() {
+        if !dtype_keys.contains(k) {
+            dtype_keys.push(k.clone());
+        }
+    }
+    let mut cursors: HashMap<String, usize> = HashMap::new();
+    while selected_indices.len() < cap {
+        let mut progressed = false;
+        for dt in &dtype_keys {
+            if selected_indices.len() >= cap {
+                break;
+            }
+            if let Some(list) = by_dtype.get(dt) {
+                let cur = cursors.entry(dt.clone()).or_insert(0);
+                if *cur < list.len() {
+                    let idx = list[*cur];
+                    *cur += 1;
+                    if !picked[idx] {
+                        picked[idx] = true;
+                        selected_indices.push(idx);
+                        progressed = true;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    selected_indices
+        .into_iter()
+        .map(|i| samples[i].clone())
+        .collect()
 }
 
 impl P9Agg {
-    fn record_task(&mut self, status: &str, dtype: &str, candidates: i64) {
+    fn record_task(&mut self, status: &str, dtype: &str, cohort_key: &str, candidates: i64) {
         self.tasks += 1;
         match status {
             "completed" => self.done += 1,
             "claimed" => self.claimed += 1,
             _ => self.open += 1,
         }
-        self.affected_candidates += candidates.max(0);
+        let clamped = candidates.clamp(0, MAX_EXAM_CANDIDATES);
+        if clamped > 0 {
+            let entry = self
+                .cohort_candidates
+                .entry(cohort_key.to_string())
+                .or_insert(0);
+            if clamped > *entry {
+                *entry = clamped;
+            }
+        }
         match dtype {
             "flawless_conduct" => self.flawless += 1,
             "cancelled_after_conduct" => {
@@ -2202,6 +2989,13 @@ impl P9Agg {
             _ => self.not_flawless += 1,
         }
     }
+
+    fn affected_candidates_total(&self) -> i64 {
+        self.cohort_candidates
+            .values()
+            .copied()
+            .fold(0i64, |acc, v| acc.saturating_add(v))
+    }
 }
 
 fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
@@ -2212,15 +3006,33 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     let mut auth_name_to_key: HashMap<String, String> = HashMap::new();
     let mut completed_tasks = 0i64;
     let mut headline = P9Agg::default();
+    let mut cohort_primary_dtype: HashMap<String, (u8, String)> = HashMap::new();
     let mut by_disruption: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_level: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_auth_type: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_exam_cat: BTreeMap<String, P9Agg> = BTreeMap::new();
     let mut by_year: BTreeMap<i64, P9Agg> = BTreeMap::new();
     let mut by_reason: BTreeMap<String, P9Agg> = BTreeMap::new();
+    #[derive(Default)]
+    struct P9AuthAgg {
+        first_auth: String,
+        first_atype: String,
+        first_jur: String,
+        first_level: String,
+        distinct_jurs: BTreeSet<String>,
+        distinct_states_uts: BTreeSet<String>,
+        levels: BTreeSet<String>,
+        union_tasks: i64,
+        name_counts: BTreeMap<String, i64>,
+        union_name_counts: BTreeMap<String, i64>,
+        atype_counts: BTreeMap<String, i64>,
+        state_partner_name_hits: i64,
+        agg: P9Agg,
+    }
+
     let mut by_jur: BTreeMap<String, (String, Option<String>, P9Agg)> = BTreeMap::new();
-    let mut by_auth: BTreeMap<String, (String, String, String, String, P9Agg)> = BTreeMap::new();
-    let mut anchor_cases = Vec::new();
+    let mut by_auth: BTreeMap<String, P9AuthAgg> = BTreeMap::new();
+    let mut anchor_candidates: Vec<P9AnchorCandidate> = Vec::new();
     let mut min_date: Option<String> = None;
     let mut max_date: Option<String> = None;
 
@@ -2251,6 +3063,10 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         {
             docs_set.insert(doc);
         }
+        // W3-AWD-M15: Include secondary SHA-256-pinned documents in unique_documents_count.
+        if let Some(sec_doc) = jopt_str(&t.payload, "secondary_expected_sha256") {
+            docs_set.insert(sec_doc);
+        }
         let auth = jopt_str(spec, "authority").unwrap_or_else(|| "Authority".to_string());
         let raw_akey = jopt_str(spec, "authority_key").unwrap_or_default();
         let akey = resolve_auth_key(&mut auth_name_to_key, &raw_akey, &auth);
@@ -2265,27 +3081,44 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             .unwrap_or_else(|| "central_testing_agency".to_string());
         let ecat =
             jopt_str(spec, "exam_category").unwrap_or_else(|| "board_and_other_public".to_string());
-        // WV-17: Reconcile live finding/cleared verdicts into headline & breakdowns.
+        // WV-17 / VB2-AWD-M14 (HR-12): Reconcile live verdicts into headline & breakdowns ONLY
+        // when the finding is verified (or cleared) AND uses a canonical bucket key, so unverified
+        // `peer_review`/`raw_lead` findings cannot distort headline disruption metrics or inject
+        // arbitrary breakdown buckets.
         let active_f = c
             .by_task_id
             .get(&t.id)
             .and_then(|&idx| c.active_findings.get(idx));
+        let verified_active_f = active_f.filter(|f| is_verified_finding_status(&f.status));
         let cleared_f = c
             .cleared_by_task_id
             .get(&t.id)
             .and_then(|&idx| c.cleared_findings.get(idx));
-        let dtype = active_f
-            .and_then(|f| jopt_str(&f.metrics, "disruption_type"))
-            .or_else(|| {
-                cleared_f.map(|cf| {
-                    jopt_str(&cf.metrics, "disruption_type")
-                        .unwrap_or_else(|| "flawless_conduct".to_string())
+        // W3-AWD-H01 / VB2-AWD-M14: Prefer curated manifest `disruption_type` and
+        // `disruption_reason_category` when not cleared (falling back to verified finding metrics
+        // only when the manifest omits them), so stale pre-correction findings never drift the scorecard.
+        let dtype = if let Some(cf) = cleared_f {
+            jopt_str(&cf.metrics, "disruption_type")
+                .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
+                .unwrap_or_else(|| "flawless_conduct".to_string())
+        } else {
+            jopt_str(spec, "disruption_type")
+                .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
+                .or_else(|| {
+                    verified_active_f
+                        .and_then(|f| jopt_str(&f.metrics, "disruption_type"))
+                        .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
                 })
+                .or_else(|| jopt_str(spec, "disruption_type"))
+                .unwrap_or_else(|| "delayed".to_string())
+        };
+        let rcat = jopt_str(spec, "disruption_reason_category")
+            .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
+            .or_else(|| {
+                verified_active_f
+                    .and_then(|f| jopt_str(&f.metrics, "disruption_reason_category"))
+                    .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
             })
-            .or_else(|| jopt_str(spec, "disruption_type"))
-            .unwrap_or_else(|| "delayed".to_string());
-        let rcat = active_f
-            .and_then(|f| jopt_str(&f.metrics, "disruption_reason_category"))
             .or_else(|| jopt_str(spec, "disruption_reason_category"))
             .unwrap_or_else(|| "administrative_or_logistical".to_string());
         // HD-16: Do not fabricate exam_year = 2024 when absent; omit missing year from by_year.
@@ -2294,10 +3127,39 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 .or_else(|| jopt_str(spec, "actual_or_event_date"))
                 .and_then(|d| d.get(0..4).and_then(|s| s.parse::<i64>().ok()))
         });
-        let cand = active_f
-            .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
-            .or_else(|| jopt_i64(spec, "affected_candidates_count"))
-            .unwrap_or(0);
+        // VB2-AWD-C02 & VB2-AWD-M14 (HR-12): Honor explicit manifest `affected_candidates_count: null`
+        // (never letting stale pre-correction finding metrics override a cleared manifest figure),
+        // prefer curated manifest counts, and only fall back to verified finding metrics when the
+        // manifest omits the key entirely (never accepting unverified `peer_review`/`raw_lead` counts).
+        let spec_explicitly_clears_cand = spec
+            .as_object()
+            .and_then(|m| m.get("affected_candidates_count"))
+            .is_some_and(Value::is_null);
+        let cand = if spec_explicitly_clears_cand {
+            0
+        } else {
+            jopt_i64(spec, "affected_candidates_count")
+                .filter(|&n| n >= 0)
+                .or_else(|| {
+                    verified_active_f
+                        .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
+                        .filter(|&n| (1..=MAX_EXAM_CANDIDATES).contains(&n))
+                })
+                .unwrap_or(0)
+        }
+        .clamp(0, MAX_EXAM_CANDIDATES);
+        let cohort_key = p9_cohort_dedup_key(spec, &t.id, eyear);
+        if cand > 0 {
+            let rank = p9_disruption_severity_rank(&dtype);
+            cohort_primary_dtype
+                .entry(cohort_key.clone())
+                .and_modify(|cur| {
+                    if rank > cur.0 || (rank == cur.0 && dtype < cur.1) {
+                        *cur = (rank, dtype.clone());
+                    }
+                })
+                .or_insert_with(|| (rank, dtype.clone()));
+        }
         if t.status == "completed" {
             completed_tasks += 1;
         }
@@ -2317,39 +3179,39 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         }
 
         let is_cleared = cleared_f.is_some();
-        headline.record_task(&t.status, &dtype, cand);
+        headline.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             headline.cleared += 1;
         }
         let d_agg = by_disruption.entry(dtype.clone()).or_default();
-        d_agg.record_task(&t.status, &dtype, cand);
+        d_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             d_agg.cleared += 1;
         }
         let l_agg = by_level.entry(jlevel.clone()).or_default();
-        l_agg.record_task(&t.status, &dtype, cand);
+        l_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             l_agg.cleared += 1;
         }
         let at_agg = by_auth_type.entry(atype.clone()).or_default();
-        at_agg.record_task(&t.status, &dtype, cand);
+        at_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             at_agg.cleared += 1;
         }
         let ec_agg = by_exam_cat.entry(ecat.clone()).or_default();
-        ec_agg.record_task(&t.status, &dtype, cand);
+        ec_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             ec_agg.cleared += 1;
         }
         if let Some(yr) = eyear {
             let y_agg = by_year.entry(yr).or_default();
-            y_agg.record_task(&t.status, &dtype, cand);
+            y_agg.record_task(&t.status, &dtype, &cohort_key, cand);
             if is_cleared {
                 y_agg.cleared += 1;
             }
         }
         let r_agg = by_reason.entry(rcat.clone()).or_default();
-        r_agg.record_task(&t.status, &dtype, cand);
+        r_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             r_agg.cleared += 1;
         }
@@ -2357,29 +3219,55 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             .entry(jur.clone())
             .or_insert_with(|| (jlevel.clone(), st_ut.clone(), P9Agg::default()))
             .2;
-        j_agg.record_task(&t.status, &dtype, cand);
+        j_agg.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             j_agg.cleared += 1;
         }
-        let a_agg = &mut by_auth
-            .entry(akey.clone())
-            .or_insert_with(|| {
-                (
-                    auth.clone(),
-                    atype.clone(),
-                    jur.clone(),
-                    jlevel.clone(),
-                    P9Agg::default(),
-                )
-            })
-            .4;
-        a_agg.record_task(&t.status, &dtype, cand);
+        let a_entry = by_auth.entry(akey.clone()).or_insert_with(|| P9AuthAgg {
+            first_auth: auth.clone(),
+            first_atype: atype.clone(),
+            first_jur: jur.clone(),
+            first_level: jlevel.clone(),
+            ..Default::default()
+        });
+        a_entry.distinct_jurs.insert(jur.clone());
+        let jlevel_low = jlevel.to_ascii_lowercase();
+        a_entry.levels.insert(jlevel_low.clone());
+        if jlevel_low == "union" {
+            a_entry.union_tasks += 1;
+            *a_entry.union_name_counts.entry(auth.clone()).or_insert(0) += 1;
+        }
+        if let Some(ref s) = st_ut {
+            a_entry.distinct_states_uts.insert(s.clone());
+        } else if let Some(rest) = jur
+            .strip_prefix("State:")
+            .or_else(|| jur.strip_prefix("UT:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            a_entry.distinct_states_uts.insert(rest.to_string());
+        }
+        *a_entry.name_counts.entry(auth.clone()).or_insert(0) += 1;
+        *a_entry.atype_counts.entry(atype.clone()).or_insert(0) += 1;
+        if auth.contains("Counselling Authority")
+            || (auth.contains('&')
+                && st_ut
+                    .as_deref()
+                    .is_some_and(|st| !st.is_empty() && auth.contains(st)))
+        {
+            a_entry.state_partner_name_hits += 1;
+        }
+        a_entry
+            .agg
+            .record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
-            a_agg.cleared += 1;
+            a_entry.agg.cleared += 1;
         }
 
-        if jbool(spec, "is_anchor_case") && anchor_cases.len() < 12 {
-            anchor_cases.push(json!({
+        // W3-AWD-H22: Collect ALL `is_anchor_case` candidates first, then deterministically rank
+        // & select top 12 instead of latching the first 12 alphabetically by `t.id ASC`.
+        if jbool(spec, "is_anchor_case") {
+            let card = json!({
                 "task_id": t.id,
                 "case_key": jstr(spec, "case_key"),
                 "finding_id": active_f.map(|f| f.id.as_str()),
@@ -2396,7 +3284,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "exam_category": ecat,
                 "scheduled_date": jopt_str(spec, "scheduled_date"),
                 "actual_or_event_date": jopt_str(spec, "actual_or_event_date"),
-                "delay_days": jopt_i64(spec, "delay_days"),
+                "delay_days": jopt_i64(spec, "delay_days").map(|d| d.clamp(0, 36_500)),
                 "disruption_type": dtype,
                 "disruption_reason_category": rcat,
                 "students_took_exam_before_cancellation": jbool(spec, "students_took_exam_before_cancellation"),
@@ -2404,13 +3292,22 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "schedule_document_ref": jopt_str(spec, "schedule_document_ref"),
                 "outcome_summary": jstr(spec, "outcome_summary"),
                 "outcome_document_ref": jopt_str(spec, "outcome_document_ref"),
-                "affected_candidates_count": jopt_i64(spec, "affected_candidates_count"),
+                "affected_candidates_count": jopt_i64(spec, "affected_candidates_count").map(|n| n.clamp(0, MAX_EXAM_CANDIDATES)),
                 "affected_candidates_basis": jopt_str(spec, "affected_candidates_basis"),
                 "statutory_anchor": jopt_str(spec, "statutory_anchor"),
                 "source_url": jopt_str(&t.payload, "retrieval_url"),
                 "secondary_url": jopt_str(&t.payload, "secondary_url"),
                 "severity": active_f.map(|f| f.severity.as_str()),
-            }));
+            });
+            anchor_candidates.push(P9AnchorCandidate {
+                severity_rank: p9_disruption_severity_rank(&dtype),
+                candidates: cand,
+                tier_rank: p9_tier_priority(&jlevel),
+                jlevel,
+                state_or_ut: st_ut,
+                task_id: t.id.clone(),
+                card,
+            });
         }
     }
 
@@ -2436,7 +3333,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             j.2.cleared += 1;
         }
         if let Some(a) = by_auth.get_mut(&akey) {
-            a.4.cleared += 1;
+            a.agg.cleared += 1;
         }
     }
 
@@ -2446,16 +3343,42 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "auditing_government_exams"))
             .unwrap_or(&Value::Null);
-        let dtype = jopt_str(&f.metrics, "disruption_type")
-            .unwrap_or_else(|| jstr(t_spec, "disruption_type"));
+        // W3-AWD-H01 / VB2-AWD-L05 / HR-12: Prefer curated manifest `disruption_type` and
+        // `disruption_reason_category`, falling back to verified finding metrics only when omitted.
+        let is_verified_f = is_verified_finding_status(&f.status);
+        let dtype = jopt_str(t_spec, "disruption_type")
+            .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
+            .or_else(|| {
+                is_verified_f
+                    .then(|| {
+                        jopt_str(&f.metrics, "disruption_type")
+                            .and_then(|s| canonical_p9_disruption_type(&s).map(ToString::to_string))
+                    })
+                    .flatten()
+            })
+            .or_else(|| jopt_str(t_spec, "disruption_type"))
+            .unwrap_or_else(|| "delayed".to_string());
         let jlevel = jopt_str(&f.metrics, "jurisdiction_level")
-            .unwrap_or_else(|| jstr(t_spec, "jurisdiction_level"));
+            .or_else(|| jopt_str(t_spec, "jurisdiction_level"))
+            .unwrap_or_else(|| "union".to_string());
         let atype = jopt_str(&f.metrics, "authority_type")
-            .unwrap_or_else(|| jstr(t_spec, "authority_type"));
-        let ecat =
-            jopt_str(&f.metrics, "exam_category").unwrap_or_else(|| jstr(t_spec, "exam_category"));
-        let rcat = jopt_str(&f.metrics, "disruption_reason_category")
-            .unwrap_or_else(|| jstr(t_spec, "disruption_reason_category"));
+            .or_else(|| jopt_str(t_spec, "authority_type"))
+            .unwrap_or_else(|| "central_testing_agency".to_string());
+        let ecat = jopt_str(&f.metrics, "exam_category")
+            .or_else(|| jopt_str(t_spec, "exam_category"))
+            .unwrap_or_else(|| "board_and_other_public".to_string());
+        let rcat = jopt_str(t_spec, "disruption_reason_category")
+            .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
+            .or_else(|| {
+                is_verified_f
+                    .then(|| {
+                        jopt_str(&f.metrics, "disruption_reason_category")
+                            .and_then(|s| canonical_p9_reason_category(&s).map(ToString::to_string))
+                    })
+                    .flatten()
+            })
+            .or_else(|| jopt_str(t_spec, "disruption_reason_category"))
+            .unwrap_or_else(|| "administrative_or_logistical".to_string());
         let eyear = jopt_i64(&f.metrics, "exam_year")
             .or_else(|| jopt_i64(t_spec, "exam_year"))
             .or_else(|| {
@@ -2498,66 +3421,107 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             j.2.leads += 1;
         }
         if let Some(a) = by_auth.get_mut(&akey) {
-            a.4.leads += 1;
+            a.agg.leads += 1;
         }
 
-        if leads.len() < 50 {
-            leads.push(json!({
-                "finding_id": f.id,
-                "task_id": f.task_id,
-                "case_key": jopt_str(&f.metrics, "case_key").unwrap_or_else(|| jstr(t_spec, "case_key")),
-                "title": f.title,
-                "exam_name": jopt_str(&f.metrics, "exam_name").unwrap_or_else(|| jstr(t_spec, "exam_name")),
-                "exam_slug": jopt_str(&f.metrics, "exam_slug").or_else(|| jopt_str(t_spec, "exam_slug")),
-                "cycle_or_stage": jopt_str(&f.metrics, "cycle_or_stage").or_else(|| jopt_str(t_spec, "cycle_or_stage")),
-                "exam_year": eyear,
-                "jurisdiction": jur,
-                "jurisdiction_level": jlevel,
-                "state_or_ut": jopt_str(&f.metrics, "state_or_ut").or_else(|| jopt_str(t_spec, "state_or_ut")),
-                "authority": auth,
-                "authority_key": akey,
-                "authority_type": atype,
-                "exam_category": ecat,
-                "scheduled_date": jopt_str(&f.metrics, "scheduled_date").or_else(|| jopt_str(t_spec, "scheduled_date")),
-                "actual_or_event_date": jopt_str(&f.metrics, "actual_or_event_date").or_else(|| jopt_str(t_spec, "actual_or_event_date")),
-                "delay_days": jopt_i64(&f.metrics, "delay_days").or_else(|| jopt_i64(t_spec, "delay_days")),
-                "disruption_type": dtype,
-                "disruption_reason_category": rcat,
-                "signal_category": jstr(&f.metrics, "signal_category"),
-                "rule_triggered": f.rule_triggered,
-                "students_took_exam_before_cancellation": jbool(&f.metrics, "students_took_exam_before_cancellation"),
-                "schedule_summary": jopt_str(&f.metrics, "schedule_summary").or_else(|| jopt_str(t_spec, "schedule_summary")),
-                "schedule_document_ref": jopt_str(&f.metrics, "schedule_document_ref").or_else(|| jopt_str(t_spec, "schedule_document_ref")),
-                "outcome_summary": jopt_str(&f.metrics, "outcome_summary").or_else(|| jopt_str(t_spec, "outcome_summary")),
-                "outcome_document_ref": jopt_str(&f.metrics, "outcome_document_ref").or_else(|| jopt_str(t_spec, "outcome_document_ref")),
-                "affected_candidates_count": jopt_i64(&f.metrics, "affected_candidates_count").or_else(|| jopt_i64(t_spec, "affected_candidates_count")),
-                "affected_candidates_basis": jopt_str(&f.metrics, "affected_candidates_basis").or_else(|| jopt_str(t_spec, "affected_candidates_basis")),
-                "statutory_anchor": jopt_str(&f.metrics, "statutory_anchor").or_else(|| jopt_str(t_spec, "statutory_anchor")),
-                "source_url": src_url,
-                "secondary_url": sec_url,
-                "is_anchor_case": jbool(&f.metrics, "is_anchor_case"),
-                "severity": f.severity,
-                "status": f.status,
-            }));
-        }
+        let lead_delay_days = jopt_i64(&f.metrics, "delay_days")
+            .filter(|&d| (0..=36_500).contains(&d))
+            .or_else(|| jopt_i64(t_spec, "delay_days"))
+            .or_else(|| jopt_i64(&f.metrics, "delay_days"))
+            .map(|d| d.clamp(0, 36_500));
+        let lead_spec_explicitly_null = t_spec
+            .as_object()
+            .and_then(|m| m.get("affected_candidates_count"))
+            .is_some_and(Value::is_null);
+        let lead_affected = if lead_spec_explicitly_null {
+            None
+        } else {
+            jopt_i64(t_spec, "affected_candidates_count")
+                .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
+                .or_else(|| {
+                    is_verified_f
+                        .then(|| jopt_i64(&f.metrics, "affected_candidates_count"))
+                        .flatten()
+                        .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
+                })
+                .map(|n| n.clamp(0, MAX_EXAM_CANDIDATES))
+        };
+
+        leads.push(json!({
+            "finding_id": f.id,
+            "task_id": f.task_id,
+            "case_key": jopt_str(&f.metrics, "case_key").unwrap_or_else(|| jstr(t_spec, "case_key")),
+            "title": f.title,
+            "exam_name": jopt_str(&f.metrics, "exam_name").unwrap_or_else(|| jstr(t_spec, "exam_name")),
+            "exam_slug": jopt_str(&f.metrics, "exam_slug").or_else(|| jopt_str(t_spec, "exam_slug")),
+            "cycle_or_stage": jopt_str(&f.metrics, "cycle_or_stage").or_else(|| jopt_str(t_spec, "cycle_or_stage")),
+            "exam_year": eyear,
+            "jurisdiction": jur,
+            "jurisdiction_level": jlevel,
+            "state_or_ut": jopt_str(&f.metrics, "state_or_ut").or_else(|| jopt_str(t_spec, "state_or_ut")),
+            "authority": auth,
+            "authority_key": akey,
+            "authority_type": atype,
+            "exam_category": ecat,
+            "scheduled_date": jopt_str(&f.metrics, "scheduled_date").or_else(|| jopt_str(t_spec, "scheduled_date")),
+            "actual_or_event_date": jopt_str(&f.metrics, "actual_or_event_date").or_else(|| jopt_str(t_spec, "actual_or_event_date")),
+            "delay_days": lead_delay_days,
+            "disruption_type": dtype,
+            "disruption_reason_category": rcat,
+            "signal_category": jstr(&f.metrics, "signal_category"),
+            "rule_triggered": f.rule_triggered,
+            // VB2-AWD-L05 / HR-15: Fall back to `t_spec` when finding metrics omit boolean flag.
+            "students_took_exam_before_cancellation": f
+                .metrics
+                .get("students_took_exam_before_cancellation")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| jbool(t_spec, "students_took_exam_before_cancellation")),
+            "schedule_summary": jopt_str(&f.metrics, "schedule_summary").or_else(|| jopt_str(t_spec, "schedule_summary")),
+            "schedule_document_ref": jopt_str(&f.metrics, "schedule_document_ref").or_else(|| jopt_str(t_spec, "schedule_document_ref")),
+            "outcome_summary": jopt_str(&f.metrics, "outcome_summary").or_else(|| jopt_str(t_spec, "outcome_summary")),
+            "outcome_document_ref": jopt_str(&f.metrics, "outcome_document_ref").or_else(|| jopt_str(t_spec, "outcome_document_ref")),
+            "affected_candidates_count": lead_affected,
+            "affected_candidates_basis": jopt_str(&f.metrics, "affected_candidates_basis").or_else(|| jopt_str(t_spec, "affected_candidates_basis")),
+            "statutory_anchor": jopt_str(&f.metrics, "statutory_anchor").or_else(|| jopt_str(t_spec, "statutory_anchor")),
+            "source_url": src_url,
+            "secondary_url": sec_url,
+            "is_anchor_case": is_trusted_anchor_case(t_spec, f, "is_anchor_case"),
+            "severity": f.severity,
+            "status": f.status,
+        }));
     }
 
-    // WV-17: Use corpus_fallback & preview sample_leads when no live findings exist yet.
+    // WV-17 & VF-H03: Stratify live leads (>50) and corpus_fallback sample_leads across all
+    // disruption types and years so minority types/years are always represented in the 50-row cap.
     let leads_source = if c.active_findings.is_empty() {
         "corpus_fallback"
     } else {
         "live"
     };
-    if leads.is_empty() {
+    let mut sample_leads_total = c.active_findings.len();
+    if leads.len() > 50 {
+        leads = stratify_p9_sample_leads(&leads, 50);
+    } else if leads.is_empty() {
         if let Some(samples) = c
             .coverage
             .as_ref()
             .and_then(|cov| cov.get("sample_leads"))
             .and_then(Value::as_array)
         {
-            leads = samples.iter().take(50).cloned().collect();
+            sample_leads_total = samples.len();
+            leads = stratify_p9_sample_leads(samples, 50);
         }
     }
+    let hook = c
+        .coverage
+        .as_ref()
+        .and_then(|cov| jopt_str(cov, "hook"))
+        .unwrap_or_else(|| {
+            format!(
+                "Out of {} Indian government exams audited, {} were disrupted.",
+                headline.tasks, headline.not_flawless
+            )
+        });
 
     let years_nums: Vec<i64> = by_year.keys().copied().collect();
     let cov_window = c.coverage.as_ref().and_then(|cov| cov.get("audit_window"));
@@ -2603,11 +3567,24 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         "delayed": headline.delayed,
         "cancelled_before_conduct": headline.cancelled_before,
         "partial_reexam_or_glitch": headline.partial_glitch,
-        "documented_affected_candidates_total": headline.affected_candidates,
+        "documented_affected_candidates_total": headline.affected_candidates_total(),
     });
+    // VF-W2-M10 alignment: Attribute each deduplicated cohort's candidates once to its highest-
+    // severity disruption type so `sum(by_disruption_type[*].documented_affected_candidates)`
+    // equals `headline_counts.documented_affected_candidates_total` identically to `coverage.json`.
+    let mut primary_disruption_cands: HashMap<String, i64> = HashMap::new();
+    for (cohort_key, &max_cand) in &headline.cohort_candidates {
+        if let Some((_, primary_dt)) = cohort_primary_dtype.get(cohort_key) {
+            let entry = primary_disruption_cands
+                .entry(primary_dt.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(max_cand);
+        }
+    }
     let disruption_out: serde_json::Map<String, Value> = by_disruption
         .into_iter()
         .map(|(k, b)| {
+            let attributed_cands = primary_disruption_cands.get(&k).copied().unwrap_or(0);
             (
                 k.clone(),
                 json!({
@@ -2617,7 +3594,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                     "leads": b.leads,
                     "cleared": b.cleared,
                     "pct": pct_of(b.tasks, headline.tasks),
-                    "documented_affected_candidates": b.affected_candidates,
+                    "documented_affected_candidates": attributed_cands,
                 }),
             )
         })
@@ -2713,22 +3690,108 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "cancelled_before_conduct": b.cancelled_before,
                 "partial_reexam_or_glitch": b.partial_glitch,
                 "not_flawless_rate_pct": pct_of(b.not_flawless, b.tasks),
-                "documented_affected_candidates": b.affected_candidates,
+                "documented_affected_candidates": b.affected_candidates_total(),
             })
         })
         .collect();
-    // WV-17 & WV-13: Rank authorities by not_flawless DESC (matching UI caption) and keep all authorities.
-    let mut auth_vec: Vec<_> = by_auth.into_iter().collect();
+    let anchor_cases = select_p9_anchor_cases(anchor_candidates, 12);
+
+    // WV-17, WV-13 & W3-AWD-H20: Rank authorities by not_flawless DESC (matching UI caption),
+    // promote Union / central agencies spanning multiple jurisdictions to `"Union of India"` /
+    // `"union"` with their canonical name, and label multi-state partnerships (`marb-nmc`) as
+    // `"Multi-State (N States & UTs)"` / `"multi_state"`.
+    let pick_best_name = |counts: &BTreeMap<String, i64>, fallback: &str| -> String {
+        counts
+            .iter()
+            .max_by(|a, b| {
+                a.1.cmp(b.1)
+                    .then_with(|| b.0.len().cmp(&a.0.len()))
+                    .then_with(|| b.0.cmp(a.0))
+            })
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let mut auth_vec: Vec<(String, P9AuthAgg)> = by_auth.into_iter().collect();
     auth_vec.sort_by(|a, b| {
-        b.1 .4
+        b.1.agg
             .not_flawless
-            .cmp(&a.1 .4.not_flawless)
-            .then(b.1 .4.leads.cmp(&a.1 .4.leads))
-            .then(b.1 .4.tasks.cmp(&a.1 .4.tasks))
+            .cmp(&a.1.agg.not_flawless)
+            .then(b.1.agg.leads.cmp(&a.1.agg.leads))
+            .then(b.1.agg.tasks.cmp(&a.1.agg.tasks))
+            .then(a.0.cmp(&b.0))
     });
     let top_authorities: Vec<Value> = auth_vec
         .into_iter()
-        .map(|(akey, (auth, atype, jur, level, b))| {
+        .map(|(akey, a)| {
+            let (auth, atype, jur, level) = if a.distinct_jurs.len() > 1 {
+                let best_central_atype = a
+                    .atype_counts
+                    .iter()
+                    .filter(|(k, _)| is_central_p9_authority_type(k))
+                    .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
+                    .map(|(k, _)| k.clone());
+                let best_atype = best_central_atype.clone().unwrap_or_else(|| {
+                    a.atype_counts
+                        .iter()
+                        .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_else(|| a.first_atype.clone())
+                });
+                let is_multistate_partnership = (a.distinct_states_uts.len() > 1
+                    && a.state_partner_name_hits > 1
+                    && a.union_tasks * 2 < a.agg.tasks)
+                    || (!a.levels.contains("union") && best_central_atype.is_none());
+                if is_multistate_partnership {
+                    let n = if !a.distinct_states_uts.is_empty() {
+                        a.distinct_states_uts.len()
+                    } else {
+                        a.distinct_jurs.len()
+                    };
+                    let canon_name = if !a.union_name_counts.is_empty() {
+                        pick_best_name(&a.union_name_counts, &a.first_auth)
+                    } else {
+                        let non_partner: BTreeMap<String, i64> = a
+                            .name_counts
+                            .iter()
+                            .filter(|(k, _)| !k.contains("Counselling Authority"))
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        if !non_partner.is_empty() {
+                            pick_best_name(&non_partner, &a.first_auth)
+                        } else {
+                            let stripped = a
+                                .first_auth
+                                .split('&')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&a.first_auth);
+                            format!("{stripped} — State & UT Counselling Authorities")
+                        }
+                    };
+                    (
+                        canon_name,
+                        best_atype,
+                        format!("Multi-State ({n} States & UTs)"),
+                        "multi_state".to_string(),
+                    )
+                } else {
+                    let canon_name = if !a.union_name_counts.is_empty() {
+                        pick_best_name(&a.union_name_counts, &a.first_auth)
+                    } else {
+                        pick_best_name(&a.name_counts, &a.first_auth)
+                    };
+                    (
+                        canon_name,
+                        best_atype,
+                        "Union of India".to_string(),
+                        "union".to_string(),
+                    )
+                }
+            } else {
+                (a.first_auth, a.first_atype, a.first_jur, a.first_level)
+            };
+            let b = a.agg;
             json!({
                 "authority": auth,
                 "authority_key": akey,
@@ -2748,7 +3811,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "cancelled_before_conduct": b.cancelled_before,
                 "partial_reexam_or_glitch": b.partial_glitch,
                 "not_flawless_rate_pct": pct_of(b.not_flawless, b.tasks),
-                "documented_affected_candidates": b.affected_candidates,
+                "documented_affected_candidates": b.affected_candidates_total(),
             })
         })
         .collect();
@@ -2756,6 +3819,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     json!({
         "generated_on": c.generated_on,
         "as_of_date": c.generated_on,
+        "hook": hook,
         "audit_window": audit_window,
         "total_tasks": c.tasks.len(),
         "completed_tasks": completed_tasks,
@@ -2769,10 +3833,13 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         "unique_documents_count": unique_documents_count,
         "states_and_uts_covered": state_set.len(),
         "leads_source": leads_source,
+        "sample_leads_total": sample_leads_total,
+        "preview_capped": leads.len() < sample_leads_total,
         "dry_run_summary": dry_run_summary,
         "documents_url": c.documents_url,
         "coverage_url": c.coverage_url,
         "headline_counts": headline_counts,
+        "disruption_candidate_attribution": "primary_highest_severity_cohort",
         "by_disruption_type": disruption_out,
         "by_jurisdiction_level": level_out,
         "by_authority_type": auth_types_out,
@@ -2836,14 +3903,23 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             state_set.insert(st.clone());
         }
         let doc_ref = jstr(spec, "document_ref");
-        if !doc_ref.is_empty() {
-            docs_set.insert(doc_ref.clone());
+        // W3-AWD-M15: Count primary SHA-256 (falling back to URL/document_ref) AND
+        // secondary_expected_sha256 so unique_documents_covered matches documents.csv & coverage.json (1,002).
+        if let Some(doc) = jopt_str(&t.payload, "expected_sha256")
+            .or_else(|| jopt_str(&t.payload, "retrieval_url"))
+            .or_else(|| (!doc_ref.is_empty()).then(|| doc_ref.clone()))
+        {
+            docs_set.insert(doc);
+        }
+        if let Some(sec_doc) = jopt_str(&t.payload, "secondary_expected_sha256") {
+            docs_set.insert(sec_doc);
         }
         let court = jopt_str(spec, "acquittal_court").or_else(|| jopt_str(spec, "contempt_court"));
         if let Some(ref ct) = court {
             court_set.insert(ct.clone());
         }
-        let prison = jopt_str(spec, "prison_name");
+        // W3-AWD-M13: Clean OCR-bleed clauses and filter generic placeholders from `prison_name`.
+        let prison = jopt_str(spec, "prison_name").and_then(|raw| clean_p10_prison_name(&raw));
         if let Some(ref pr) = prison {
             prison_set.insert(pr.clone());
         }
@@ -2865,23 +3941,24 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         let s3 = jbool(spec, "stage_3_contempt_verified");
         let s4 = jbool(spec, "stage_4_release_verified") || jbool(spec, "release_verified");
         let stages_cnt = i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4);
-        let is_full4 = s1 && s2 && s3 && s4;
-        if is_full4 {
-            full_4_tasks += 1;
-        }
         if s3 {
             contempt_tasks += 1;
         }
         if s4 {
             verified_release_tasks += 1;
         }
-        let odays = jopt_i64(spec, "overrun_days").unwrap_or(0).max(0);
+        let odays = jopt_i64(spec, "overrun_days")
+            .unwrap_or(0)
+            .clamp(0, MAX_OVERRUN_DAYS);
         if odays > 0 {
             overrun_days_samples.push(odays);
-            total_overrun_days += odays;
+            total_overrun_days = total_overrun_days.saturating_add(odays);
             max_overrun_days = Some(max_overrun_days.map_or(odays, |m| m.max(odays)));
         }
-        let comp = jopt_f64(spec, "compensation_inr").unwrap_or(0.0).max(0.0);
+        let comp = clamp_f64_nonneg(
+            jopt_f64(spec, "compensation_inr").unwrap_or(0.0),
+            MAX_MONETARY_INR,
+        );
         total_comp_inr += comp;
 
         let is_done = t.status == "completed";
@@ -2891,16 +3968,17 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             .by_task_id
             .get(&t.id)
             .and_then(|&idx| c.active_findings.get(idx));
-        // WV-15: Seed by_chain_status from task stage structure & compliant_control, reconciled with live findings.
-        let task_chain = active_f
-            .and_then(|f| jopt_str(&f.metrics, "chain_status"))
-            .unwrap_or_else(|| {
-                if is_cleared_task {
-                    "compliant_control".to_string()
-                } else {
-                    derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
-                }
-            });
+        // W3-AWD-M13: Derive `full_4_stage_tasks` and `by_chain_status` from the exact same
+        // canonical manifest stage structure so headline counts and filter pills never contradict.
+        let task_chain = if is_cleared_task {
+            "compliant_control".to_string()
+        } else {
+            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
+        };
+        let is_full4 = task_chain == "full_4_stage_chain";
+        if is_full4 {
+            full_4_tasks += 1;
+        }
         *by_chain.entry(task_chain.clone()).or_insert(0) += 1;
 
         let bump = |a: &mut Agg| {
@@ -2918,7 +3996,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             if is_full4 {
                 a.full_4 += 1;
             }
-            a.overrun_days += odays;
+            a.overrun_days = a.overrun_days.saturating_add(odays);
             a.comp_inr += comp;
         };
         bump(by_portal.entry(pcat.clone()).or_default());
@@ -2962,9 +4040,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "year": yr_num,
                 "document_ref": doc_ref,
                 "overrun_mechanism": mech,
-                "stages_verified_count": active_f
-                    .and_then(|f| jopt_i64(&f.metrics, "stages_verified_count"))
-                    .unwrap_or(stages_cnt),
+                "stages_verified_count": stages_cnt,
                 "chain_status": task_chain,
                 "stage_1_acquittal_verified": s1,
                 "stage_2_continued_detention_verified": s2,
@@ -2975,10 +4051,10 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "acquittal_case_number": jopt_str(spec, "acquittal_case_number"),
                 "acquittal_order_type": jopt_str(spec, "acquittal_order_type"),
                 "acquittal_quote": jopt_str(spec, "acquittal_quote"),
-                "prison_name": jopt_str(spec, "prison_name"),
+                "prison_name": prison.clone().or_else(|| jopt_str(spec, "prison_name")),
                 "custody_authority": jopt_str(spec, "custody_authority"),
                 "non_release_reason": jopt_str(spec, "non_release_reason"),
-                "overrun_days": jopt_i64(spec, "overrun_days"),
+                "overrun_days": jopt_i64(spec, "overrun_days").map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
                 "overrun_window": jopt_str(spec, "overrun_window"),
                 "contempt_case_number": jopt_str(spec, "contempt_case_number"),
                 "contempt_court": jopt_str(spec, "contempt_court"),
@@ -2987,7 +4063,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "contempt_quote": jopt_str(spec, "contempt_quote"),
                 "release_date": jopt_str(spec, "release_date"),
                 "release_verified": s4,
-                "compensation_inr": jopt_f64(spec, "compensation_inr"),
+                "compensation_inr": jopt_f64(spec, "compensation_inr").map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
                 "judicial_direction_summary": jopt_str(spec, "judicial_direction_summary"),
                 "source_url": jopt_str(&t.payload, "retrieval_url"),
                 "secondary_url": jopt_str(&t.payload, "secondary_url"),
@@ -3007,7 +4083,14 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         let yr_str = cf
             .metrics
             .get("year")
-            .and_then(|v| v.as_i64().map(|n| n.to_string()))
+            .and_then(|v| {
+                v.as_i64().map(|n| n.to_string()).or_else(|| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+            })
             .unwrap_or_else(|| cf.fiscal_year.clone());
         let ctier = jstr(&cf.metrics, "court_tier");
         let mech = jstr(&cf.metrics, "overrun_mechanism");
@@ -3037,8 +4120,11 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "innocent_but_locked_up"))
             .unwrap_or(&Value::Null);
+        // VB2-AWD-L05 / HR-15 & HR-12: Share P10 task-loop canonical default bucket keys and
+        // restrict orphan `by_chain` updates to verified findings with canonical chain_status.
         let pcat = jopt_str(&f.metrics, "portal_category")
-            .unwrap_or_else(|| jstr(t_spec, "portal_category"));
+            .or_else(|| jopt_str(t_spec, "portal_category"))
+            .unwrap_or_else(|| "court_portal".to_string());
         let yr_val = f
             .metrics
             .get("year")
@@ -3053,18 +4139,27 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                     .or_else(|| v.as_str().map(String::from))
             })
             .unwrap_or_else(|| f.fiscal_year.clone());
-        let ctier =
-            jopt_str(&f.metrics, "court_tier").unwrap_or_else(|| jstr(t_spec, "court_tier"));
+        let ctier = jopt_str(&f.metrics, "court_tier")
+            .or_else(|| jopt_str(t_spec, "court_tier"))
+            .unwrap_or_else(|| "high_court".to_string());
         let mech = jopt_str(&f.metrics, "overrun_mechanism")
-            .unwrap_or_else(|| jstr(t_spec, "overrun_mechanism"));
-        let cstat = jopt_str(&f.metrics, "chain_status").unwrap_or_default();
+            .or_else(|| jopt_str(t_spec, "overrun_mechanism"))
+            .unwrap_or_else(|| "post_acquittal_contempt_overrun".to_string());
+        let cstat = is_verified_finding_status(&f.status)
+            .then(|| {
+                jopt_str(&f.metrics, "chain_status")
+                    .and_then(|s| canonical_p10_chain_status(&s).map(ToString::to_string))
+            })
+            .flatten()
+            .unwrap_or_default();
         if !cstat.is_empty() && !c.task_by_id.contains_key(&f.task_id) {
             *by_chain.entry(cstat.clone()).or_insert(0) += 1;
         }
-        // WV-16: Accumulate flagged compensation strictly over active findings.
-        let finding_comp = jopt_f64(&f.metrics, "compensation_inr")
-            .unwrap_or(f.exposure_inr)
-            .max(0.0);
+        // WV-16 & VB-M23: Accumulate flagged compensation strictly over active findings with domain cap.
+        let finding_comp = clamp_f64_nonneg(
+            jopt_f64(&f.metrics, "compensation_inr").unwrap_or(f.exposure_inr),
+            MAX_MONETARY_INR,
+        );
         flagged_comp_inr += finding_comp;
 
         if let Some(a) = by_portal.get_mut(&pcat) {
@@ -3096,43 +4191,63 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 entry.2.leads += 1;
             }
         }
-        if let Some(pr) =
-            jopt_str(&f.metrics, "prison_name").or_else(|| jopt_str(t_spec, "prison_name"))
-        {
-            if let Some(entry) = by_prison.get_mut(&pr) {
+        let lead_prison = jopt_str(t_spec, "prison_name")
+            .or_else(|| jopt_str(&f.metrics, "prison_name"))
+            .and_then(|raw| clean_p10_prison_name(&raw));
+        if let Some(ref pr) = lead_prison {
+            if let Some(entry) = by_prison.get_mut(pr) {
                 entry.1.leads += 1;
             }
         }
 
-        let s1 = f
-            .metrics
-            .get("stage_1_acquittal_verified")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| jbool(t_spec, "stage_1_acquittal_verified"));
-        let s2 = f
-            .metrics
-            .get("stage_2_continued_detention_verified")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| jbool(t_spec, "stage_2_continued_detention_verified"));
-        let s3 = f
-            .metrics
-            .get("stage_3_contempt_verified")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| jbool(t_spec, "stage_3_contempt_verified"));
-        let s4 = f
-            .metrics
-            .get("stage_4_release_verified")
-            .and_then(Value::as_bool)
-            .or_else(|| f.metrics.get("release_verified").and_then(Value::as_bool))
-            .unwrap_or_else(|| {
-                jbool(t_spec, "stage_4_release_verified") || jbool(t_spec, "release_verified")
-            });
+        let s1 = if t_opt.is_some() {
+            jbool(t_spec, "stage_1_acquittal_verified")
+        } else {
+            f.metrics
+                .get("stage_1_acquittal_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let s2 = if t_opt.is_some() {
+            jbool(t_spec, "stage_2_continued_detention_verified")
+        } else {
+            f.metrics
+                .get("stage_2_continued_detention_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let s3 = if t_opt.is_some() {
+            jbool(t_spec, "stage_3_contempt_verified")
+        } else {
+            f.metrics
+                .get("stage_3_contempt_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let s4 = if t_opt.is_some() {
+            jbool(t_spec, "stage_4_release_verified") || jbool(t_spec, "release_verified")
+        } else {
+            f.metrics
+                .get("stage_4_release_verified")
+                .and_then(Value::as_bool)
+                .or_else(|| f.metrics.get("release_verified").and_then(Value::as_bool))
+                .unwrap_or(false)
+        };
+        let lead_chain_status = if t_opt.is_some() {
+            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
+        } else if !cstat.is_empty() {
+            cstat.clone()
+        } else {
+            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
+        };
+        let lead_stages_cnt = i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4);
         let (src_url, sec_url) = finding_source_urls(c, f);
 
-        if jbool(&f.metrics, "is_anchor_case") {
+        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
             merge_anchor_case(
                 &mut anchor_case,
                 t_opt,
+                is_verified_finding_status(&f.status),
                 json!({
                     "task_id": f.task_id,
                     "finding_id": f.id,
@@ -3144,8 +4259,8 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                     "year": yr_val.clone().unwrap_or(Value::Null),
                     "document_ref": jopt_str(&f.metrics, "document_ref").or_else(|| jopt_str(t_spec, "document_ref")),
                     "overrun_mechanism": mech,
-                    "stages_verified_count": jopt_i64(&f.metrics, "stages_verified_count").unwrap_or(i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4)),
-                    "chain_status": if cstat.is_empty() { derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string() } else { cstat.clone() },
+                    "stages_verified_count": lead_stages_cnt,
+                    "chain_status": lead_chain_status.clone(),
                     "stage_1_acquittal_verified": s1,
                     "stage_2_continued_detention_verified": s2,
                     "stage_3_contempt_verified": s3,
@@ -3155,10 +4270,10 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                     "acquittal_case_number": jopt_str(&f.metrics, "acquittal_case_number").or_else(|| jopt_str(t_spec, "acquittal_case_number")),
                     "acquittal_order_type": jopt_str(&f.metrics, "acquittal_order_type").or_else(|| jopt_str(t_spec, "acquittal_order_type")),
                     "acquittal_quote": jopt_str(&f.metrics, "acquittal_quote").or_else(|| jopt_str(t_spec, "acquittal_quote")),
-                    "prison_name": jopt_str(&f.metrics, "prison_name").or_else(|| jopt_str(t_spec, "prison_name")),
+                    "prison_name": lead_prison.clone().or_else(|| jopt_str(t_spec, "prison_name")).or_else(|| jopt_str(&f.metrics, "prison_name")),
                     "custody_authority": jopt_str(&f.metrics, "custody_authority").or_else(|| jopt_str(t_spec, "custody_authority")),
                     "non_release_reason": jopt_str(&f.metrics, "non_release_reason").or_else(|| jopt_str(t_spec, "non_release_reason")),
-                    "overrun_days": jopt_i64(&f.metrics, "overrun_days").or_else(|| jopt_i64(t_spec, "overrun_days")),
+                    "overrun_days": jopt_i64(&f.metrics, "overrun_days").filter(|&d| (0..=MAX_OVERRUN_DAYS).contains(&d)).or_else(|| jopt_i64(t_spec, "overrun_days")).or_else(|| jopt_i64(&f.metrics, "overrun_days")).map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
                     "overrun_window": jopt_str(&f.metrics, "overrun_window").or_else(|| jopt_str(t_spec, "overrun_window")),
                     "contempt_case_number": jopt_str(&f.metrics, "contempt_case_number").or_else(|| jopt_str(t_spec, "contempt_case_number")),
                     "contempt_court": jopt_str(&f.metrics, "contempt_court").or_else(|| jopt_str(t_spec, "contempt_court")),
@@ -3167,7 +4282,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                     "contempt_quote": jopt_str(&f.metrics, "contempt_quote").or_else(|| jopt_str(t_spec, "contempt_quote")),
                     "release_date": jopt_str(&f.metrics, "release_date").or_else(|| jopt_str(t_spec, "release_date")),
                     "release_verified": s4,
-                    "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").or_else(|| jopt_f64(t_spec, "compensation_inr")),
+                    "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_MONETARY_INR).or_else(|| jopt_f64(t_spec, "compensation_inr")).or_else(|| jopt_f64(&f.metrics, "compensation_inr")).map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
                     "judicial_direction_summary": jopt_str(&f.metrics, "judicial_direction_summary").or_else(|| jopt_str(t_spec, "judicial_direction_summary")),
                     "source_url": src_url,
                     "secondary_url": sec_url,
@@ -3190,8 +4305,8 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "document_ref": jopt_str(&f.metrics, "document_ref").or_else(|| jopt_str(t_spec, "document_ref")),
                 "overrun_mechanism": mech,
                 "signal_category": jstr(&f.metrics, "signal_category"),
-                "stages_verified_count": jopt_i64(&f.metrics, "stages_verified_count").unwrap_or(i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4)),
-                "chain_status": if cstat.is_empty() { derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string() } else { cstat },
+                "stages_verified_count": lead_stages_cnt,
+                "chain_status": lead_chain_status,
                 "stage_1_acquittal_verified": s1,
                 "stage_2_continued_detention_verified": s2,
                 "stage_3_contempt_verified": s3,
@@ -3201,10 +4316,10 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "acquittal_case_number": jopt_str(&f.metrics, "acquittal_case_number").or_else(|| jopt_str(t_spec, "acquittal_case_number")),
                 "acquittal_order_type": jopt_str(&f.metrics, "acquittal_order_type").or_else(|| jopt_str(t_spec, "acquittal_order_type")),
                 "acquittal_quote": jopt_str(&f.metrics, "acquittal_quote").or_else(|| jopt_str(t_spec, "acquittal_quote")),
-                "prison_name": jopt_str(&f.metrics, "prison_name").or_else(|| jopt_str(t_spec, "prison_name")),
+                "prison_name": lead_prison.or_else(|| jopt_str(t_spec, "prison_name")).or_else(|| jopt_str(&f.metrics, "prison_name")),
                 "custody_authority": jopt_str(&f.metrics, "custody_authority").or_else(|| jopt_str(t_spec, "custody_authority")),
                 "non_release_reason": jopt_str(&f.metrics, "non_release_reason").or_else(|| jopt_str(t_spec, "non_release_reason")),
-                "overrun_days": jopt_i64(&f.metrics, "overrun_days").or_else(|| jopt_i64(t_spec, "overrun_days")),
+                "overrun_days": jopt_i64(&f.metrics, "overrun_days").filter(|&d| (0..=MAX_OVERRUN_DAYS).contains(&d)).or_else(|| jopt_i64(t_spec, "overrun_days")).or_else(|| jopt_i64(&f.metrics, "overrun_days")).map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
                 "overrun_window": jopt_str(&f.metrics, "overrun_window").or_else(|| jopt_str(t_spec, "overrun_window")),
                 "contempt_case_number": jopt_str(&f.metrics, "contempt_case_number").or_else(|| jopt_str(t_spec, "contempt_case_number")),
                 "contempt_court": jopt_str(&f.metrics, "contempt_court").or_else(|| jopt_str(t_spec, "contempt_court")),
@@ -3213,18 +4328,18 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "contempt_quote": jopt_str(&f.metrics, "contempt_quote").or_else(|| jopt_str(t_spec, "contempt_quote")),
                 "release_date": jopt_str(&f.metrics, "release_date").or_else(|| jopt_str(t_spec, "release_date")),
                 "release_verified": s4,
-                "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").or_else(|| jopt_f64(t_spec, "compensation_inr")),
+                "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_MONETARY_INR).or_else(|| jopt_f64(t_spec, "compensation_inr")).or_else(|| jopt_f64(&f.metrics, "compensation_inr")).map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
                 "judicial_direction_summary": jopt_str(&f.metrics, "judicial_direction_summary").or_else(|| jopt_str(t_spec, "judicial_direction_summary")),
                 "source_url": src_url,
                 "secondary_url": sec_url,
-                "is_anchor_case": jbool(&f.metrics, "is_anchor_case"),
+                "is_anchor_case": is_trusted_anchor_case(t_spec, f, "is_anchor_case"),
                 "severity": f.severity,
                 "status": f.status,
             }));
         }
     }
 
-    // WV-16: True statistical median (midpoint average for even sample sizes).
+    // WV-16 & VB-M23: True statistical median (overflow-safe midpoint average for even sample sizes).
     overrun_days_samples.sort_unstable();
     let median_overrun_days: Value = if overrun_days_samples.is_empty() {
         Value::Null
@@ -3233,7 +4348,9 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         if n % 2 == 1 {
             json!(overrun_days_samples[n / 2])
         } else {
-            let avg = (overrun_days_samples[n / 2 - 1] + overrun_days_samples[n / 2]) as f64 / 2.0;
+            let a = overrun_days_samples[n / 2 - 1] as f64;
+            let b = overrun_days_samples[n / 2] as f64;
+            let avg = a / 2.0 + b / 2.0;
             json!((avg * 10.0).round() / 10.0)
         }
     };

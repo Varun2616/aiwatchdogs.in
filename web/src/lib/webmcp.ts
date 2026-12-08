@@ -196,9 +196,9 @@ export function routeToMarkdownPath(pathname: string, search?: string): string {
   if (normalized === '/changelog') return '/changelog.md';
   if (normalized === '/graveyard') return '/graveyard.md';
   if (normalized === '/releases') return '/releases.md';
-  if (normalized === '/back' || normalized === '/sponsors' || normalized === '/ledger') {
-    return '/back.md';
-  }
+  if (normalized === '/back') return '/back.md';
+  if (normalized === '/sponsors') return '/sponsors.md';
+  if (normalized === '/ledger') return '/ledger.md';
 
   return '/index.md';
 }
@@ -280,7 +280,8 @@ export const WEBMCP_TOOL_MANIFEST: readonly WebMcpToolManifestItem[] = [
       properties: {
         status: {
           type: 'string',
-          description: 'Optional status filter: verified, peer_review, cleared, disputed.',
+          description: 'Optional status filter: verified, in_review, cleared, disputed, retracted.',
+          enum: ['verified', 'in_review', 'cleared', 'disputed', 'retracted'],
         },
         project: {
           type: 'string',
@@ -391,12 +392,63 @@ let runtimeState: WebMcpRuntimeInfo = {
   toolCount: WEBMCP_TOOL_MANIFEST.length,
 };
 
-async function fetchJsonResult(url: string): Promise<unknown> {
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${url}`);
+const WEBMCP_FETCH_TIMEOUT_MS = 15000;
+const HTML_FALLBACK_RE = /^\s*(?:<!doctype\s+html|<html\b)/i;
+
+export async function fetchWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  consume: (res: Response) => Promise<T>,
+  timeoutMs: number = WEBMCP_FETCH_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(`Request timed out after ${timeoutMs}ms fetching ${url}`));
+    }, timeoutMs);
+  });
+  try {
+    const workPromise = (async () => {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      return await consume(res);
+    })();
+    workPromise.catch(() => {});
+    return await Promise.race([workPromise, timeoutPromise]);
+  } catch (err) {
+    if (timedOut || controller.signal.aborted) {
+      throw new Error(`Request timed out after ${timeoutMs}ms fetching ${url}`);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+    }
   }
-  return res.json();
+}
+
+async function fetchJsonResult(url: string): Promise<unknown> {
+  return fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, async (res) => {
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from ${url}`);
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
+    }
+    if (typeof res.text === 'function') {
+      const bodyText = await res.text();
+      if (HTML_FALLBACK_RE.test(bodyText)) {
+        throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
+      }
+      if (!bodyText.trim()) return {};
+      return JSON.parse(bodyText);
+    }
+    return await res.json();
+  });
 }
 
 function asString(val: unknown): string {
@@ -459,7 +511,8 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
 
   map.set('list_findings', async (args) => {
     const qs = new URLSearchParams();
-    const status = asString(args.status);
+    const rawStatus = asString(args.status);
+    const status = rawStatus.toLowerCase() === 'peer_review' ? 'in_review' : rawStatus;
     const project = asString(args.project || args.mission_slug);
     const limitRaw = typeof args.limit === 'number' ? args.limit : Number(args.limit);
     const limit =
@@ -493,21 +546,28 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
         ? `${window.location.pathname}${window.location.search || ''}`
         : '/');
     const mdPath = routeToMarkdownPath(requestedPath);
-    const res = await fetch(mdPath, {
-      headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching ${mdPath}`);
-    }
-    const contentType = res.headers.get('content-type') || 'text/markdown';
-    const markdown = await res.text();
+    const { contentType, markdown, tokenHeader } = await fetchWithTimeout(
+      mdPath,
+      { headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' } },
+      async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} fetching ${mdPath}`);
+        }
+        const ct = res.headers.get('content-type') || 'text/markdown';
+        const text = await res.text();
+        return {
+          contentType: ct,
+          markdown: text,
+          tokenHeader: res.headers.get('x-markdown-tokens'),
+        };
+      },
+    );
     if (
       contentType.toLowerCase().includes('text/html') ||
       /^\s*(?:<!doctype\s+html|<html\b)/i.test(markdown)
     ) {
       throw new Error(`Markdown endpoint ${mdPath} returned an HTML fallback instead of Markdown.`);
     }
-    const tokenHeader = res.headers.get('x-markdown-tokens');
     const parsedTokens = tokenHeader != null && tokenHeader.trim() !== '' ? Number(tokenHeader) : Number.NaN;
     const estimatedTokens =
       Number.isFinite(parsedTokens) && parsedTokens >= 0

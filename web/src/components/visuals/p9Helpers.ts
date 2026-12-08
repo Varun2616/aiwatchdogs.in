@@ -29,7 +29,14 @@ import {
 export const P9_METHOD_URL =
   'https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/projects/auditing-government-exams/METHODOLOGY.md';
 export const P9_DEFAULT_HOOK =
-  'Out of 1,000 Indian government exams scheduled over the past 3 years, how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat?';
+  'Out of Indian government exams audited over the past 3 years, how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat?';
+export function p9FormatDefaultHook(totalTasks?: number | null): string {
+  const n = safeNum(totalTasks, 0);
+  if (n > 0) {
+    return `Out of ${fmtCount(n)} Indian government exams audited over the past 3 years, how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat?`;
+  }
+  return P9_DEFAULT_HOOK;
+}
 export const P9_INITIAL_ANCHORS = 4;
 export const P9_INITIAL_JURISDICTIONS = 12;
 export const P9_INITIAL_AUTHORITIES = 12;
@@ -118,11 +125,37 @@ export function p9Plural(n: number, singular: string, plural?: string): string {
   return `${fmtCount(n)} ${word}`;
 }
 
+export function p9IsMultiState(
+  jurisdictionLevel?: string | null,
+  jurisdiction?: string | null,
+): boolean {
+  const lvl = safeStr(jurisdictionLevel).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (lvl === 'multi_state' || lvl === 'multistate') return true;
+  const jur = safeStr(jurisdiction).trim().toLowerCase();
+  return jur.startsWith('multi-state') || jur.startsWith('multi_state');
+}
+
+export function p9MatchesTierFilter(
+  jurisdictionLevel: string | null | undefined,
+  jurisdiction: string | null | undefined,
+  tierFilter: 'all' | P9TierKey,
+): boolean {
+  if (tierFilter === 'all') return true;
+  if (p9IsMultiState(jurisdictionLevel, jurisdiction)) {
+    if (tierFilter === 'union') return false;
+    if (tierFilter === 'state') return true;
+    const jur = safeStr(jurisdiction).trim();
+    return !/\bstates\b/i.test(jur) || /\buts?\b|union territor/i.test(jur);
+  }
+  return inferP9Tier(jurisdictionLevel, jurisdiction) === tierFilter;
+}
+
 export function p9TierLabel(tier: string): string {
-  const k = (tier || '').trim().toLowerCase();
+  const k = (tier || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (k === 'union' || k === 'central') return 'Union of India';
   if (k === 'state' || k === 'states') return 'States';
   if (k === 'ut' || k === 'uts' || k === 'union_territory') return 'Union Territories';
+  if (k === 'multi_state' || k === 'multistate') return 'Multi-State';
   return tier || 'Jurisdiction';
 }
 
@@ -145,14 +178,31 @@ export function p9ReasonLabel(reason: string): string {
   return formatExamDisruptionReason(reason).label;
 }
 
+/** Clean search token to jump to an authority's tasks in the project task queue. */
+export function p9AuthorityFilterQuery(
+  authority?: string | null,
+  jurisdictionLevel?: string | null,
+): string {
+  const clean = (authority || '').trim();
+  if (!clean) return '';
+  if (p9IsMultiState(jurisdictionLevel, null) || /\s*&\s*state\/ut\b/i.test(clean)) {
+    const base = clean.split(/\s+&\s+/)[0].trim();
+    const abbr = base.match(/\([A-Z][A-Za-z0-9./-]{1,12}\)/);
+    if (abbr) return abbr[0];
+    return base || clean;
+  }
+  return clean;
+}
+
 /** Exact jurisdiction prefix token matching P9 task titles without substring collisions (e.g. Goa vs Goal). */
 export function p9JurisdictionFilterQuery(
   jurisdiction?: string | null,
   stateOrUt?: string | null,
 ): string {
+  const cleanJur = (jurisdiction || '').trim();
+  if (p9IsMultiState(null, cleanJur)) return '';
   const cleanState = (stateOrUt || '').trim();
   if (cleanState) return `${cleanState} ·`;
-  const cleanJur = (jurisdiction || '').trim();
   if (!cleanJur) return '';
   if (/^state:/i.test(cleanJur)) {
     const name = cleanJur.slice(6).trim();
@@ -176,16 +226,11 @@ export function p9ReconcileJurisdictionForTier(
   }
   const matched = jurisdictions.find((j) => j.jurisdiction === selectedJurisdiction);
   if (matched) {
-    return (matched.jurisdiction_level || '').trim().toLowerCase() === nextTier
+    return inferP9Tier(matched.jurisdiction_level, matched.jurisdiction) === nextTier
       ? selectedJurisdiction
       : 'all';
   }
-  const lower = selectedJurisdiction.trim().toLowerCase();
-  const inferredTier: P9TierKey = lower.startsWith('state:')
-    ? 'state'
-    : lower.startsWith('ut:')
-      ? 'ut'
-      : 'union';
+  const inferredTier = inferP9Tier(null, selectedJurisdiction) || 'union';
   return inferredTier === nextTier ? selectedJurisdiction : 'all';
 }
 
@@ -250,20 +295,21 @@ export function p9NormalizeDisruptions(
     let explicitPct: number | null = null;
     let documentedAffectedCandidates = 0;
 
+    const finiteNonNeg = (v: unknown) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
     if (typeof raw === 'number') {
-      tasks = Math.max(0, raw);
+      tasks = finiteNonNeg(raw);
     } else if (raw && typeof raw === 'object') {
-      tasks = Math.max(0, Number(raw.tasks) || 0);
-      done = Math.max(0, Number(raw.done) || 0);
-      leads = Math.max(0, Number(raw.leads) || 0);
-      cleared = Math.max(0, Number(raw.cleared) || 0);
+      tasks = finiteNonNeg(raw.tasks);
+      done = finiteNonNeg(raw.done);
+      leads = finiteNonNeg(raw.leads);
+      cleared = finiteNonNeg(raw.cleared);
       if (raw.pct != null && Number.isFinite(Number(raw.pct))) {
-        explicitPct = Math.max(0, Number(raw.pct));
+        explicitPct = Math.min(100, Math.max(0, Number(raw.pct)));
       }
-      documentedAffectedCandidates = Math.max(
-        0,
-        Number(raw.documented_affected_candidates) || 0,
-      );
+      documentedAffectedCandidates = finiteNonNeg(raw.documented_affected_candidates);
     }
 
     if (tasks === 0 && headlineFallback > 0) {
@@ -327,25 +373,23 @@ export function p9NormalizeHeadline(
   const disruptions = p9NormalizeDisruptions(p9?.by_disruption_type, hc);
   const byKey = new Map(disruptions.items.map((item) => [item.key, item.tasks]));
 
-  const cancelledAfterConduct = Math.max(
-    0,
-    Number(hc?.cancelled_after_conduct ?? byKey.get('cancelled_after_conduct') ?? 0),
+  const finiteNonNeg = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const cancelledAfterConduct = finiteNonNeg(
+    hc?.cancelled_after_conduct ?? byKey.get('cancelled_after_conduct') ?? 0,
   );
-  const postponed = Math.max(0, Number(hc?.postponed ?? byKey.get('postponed') ?? 0));
-  const rescheduled = Math.max(0, Number(hc?.rescheduled ?? byKey.get('rescheduled') ?? 0));
-  const delayed = Math.max(0, Number(hc?.delayed ?? byKey.get('delayed') ?? 0));
-  const cancelledBeforeConduct = Math.max(
-    0,
-    Number(hc?.cancelled_before_conduct ?? byKey.get('cancelled_before_conduct') ?? 0),
+  const postponed = finiteNonNeg(hc?.postponed ?? byKey.get('postponed') ?? 0);
+  const rescheduled = finiteNonNeg(hc?.rescheduled ?? byKey.get('rescheduled') ?? 0);
+  const delayed = finiteNonNeg(hc?.delayed ?? byKey.get('delayed') ?? 0);
+  const cancelledBeforeConduct = finiteNonNeg(
+    hc?.cancelled_before_conduct ?? byKey.get('cancelled_before_conduct') ?? 0,
   );
-  const partialReexamOrGlitch = Math.max(
-    0,
-    Number(hc?.partial_reexam_or_glitch ?? byKey.get('partial_reexam_or_glitch') ?? 0),
+  const partialReexamOrGlitch = finiteNonNeg(
+    hc?.partial_reexam_or_glitch ?? byKey.get('partial_reexam_or_glitch') ?? 0,
   );
-  const flawlessCount = Math.max(
-    0,
-    Number(hc?.flawless_count ?? byKey.get('flawless_conduct') ?? 0),
-  );
+  const flawlessCount = finiteNonNeg(hc?.flawless_count ?? byKey.get('flawless_conduct') ?? 0);
 
   const summedDisrupted =
     cancelledAfterConduct +
@@ -354,30 +398,24 @@ export function p9NormalizeHeadline(
     delayed +
     cancelledBeforeConduct +
     partialReexamOrGlitch;
-  const notFlawlessCount = Math.max(0, Number(hc?.not_flawless_count ?? summedDisrupted));
-  const totalAudited = Math.max(
-    0,
-    Number(
-      hc?.total_audited ??
-        (notFlawlessCount + flawlessCount > 0
-          ? notFlawlessCount + flawlessCount
-          : (p9?.total_tasks ?? fallbackTotalTasks)),
-    ),
+  const notFlawlessCount = finiteNonNeg(hc?.not_flawless_count ?? summedDisrupted);
+  const totalAudited = finiteNonNeg(
+    hc?.total_audited ??
+      (notFlawlessCount + flawlessCount > 0
+        ? notFlawlessCount + flawlessCount
+        : (p9?.total_tasks ?? fallbackTotalTasks)),
   );
 
   const notFlawlessRatePct =
     hc?.not_flawless_rate_pct != null && Number.isFinite(Number(hc.not_flawless_rate_pct))
-      ? Math.max(0, Number(hc.not_flawless_rate_pct))
+      ? Math.min(100, Math.max(0, Number(hc.not_flawless_rate_pct)))
       : calcPct(notFlawlessCount, totalAudited);
   const flawlessRatePct =
     hc?.flawless_rate_pct != null && Number.isFinite(Number(hc.flawless_rate_pct))
-      ? Math.max(0, Number(hc.flawless_rate_pct))
+      ? Math.min(100, Math.max(0, Number(hc.flawless_rate_pct)))
       : calcPct(flawlessCount, totalAudited);
 
-  const documentedAffectedCandidatesTotal = Math.max(
-    0,
-    Number(hc?.documented_affected_candidates_total) || 0,
-  );
+  const documentedAffectedCandidatesTotal = finiteNonNeg(hc?.documented_affected_candidates_total);
 
   return {
     totalAudited,
@@ -417,8 +455,12 @@ export function p9NormalizeTiers(
         break;
       }
     }
+    const finiteNonNeg = (v: unknown) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
     if (typeof raw === 'number') {
-      const tasks = Math.max(0, raw);
+      const tasks = finiteNonNeg(raw);
       return {
         key,
         label: p9TierLabel(key),
@@ -436,14 +478,14 @@ export function p9NormalizeTiers(
       };
     }
     const obj = raw && typeof raw === 'object' ? raw : null;
-    const tasks = Math.max(0, Number(obj?.tasks) || 0);
-    const done = Math.max(0, Number(obj?.done) || 0);
-    const claimed = Math.max(0, Number(obj?.claimed) || 0);
+    const tasks = finiteNonNeg(obj?.tasks);
+    const done = finiteNonNeg(obj?.done);
+    const claimed = finiteNonNeg(obj?.claimed);
     const open =
-      obj?.open != null ? Math.max(0, Number(obj.open) || 0) : Math.max(0, tasks - done - claimed);
+      obj?.open != null ? finiteNonNeg(obj.open) : Math.max(0, tasks - done - claimed);
     const pct =
       obj?.pct != null && Number.isFinite(Number(obj.pct))
-        ? Math.max(0, Number(obj.pct))
+        ? Math.min(100, Math.max(0, Number(obj.pct)))
         : calcPct(done, tasks);
     return {
       key,
@@ -454,11 +496,11 @@ export function p9NormalizeTiers(
       claimed,
       open,
       pct,
-      leads: Math.max(0, Number(obj?.leads) || 0),
-      cleared: Math.max(0, Number(obj?.cleared) || 0),
-      notFlawless: Math.max(0, Number(obj?.not_flawless) || 0),
-      flawless: Math.max(0, Number(obj?.flawless) || 0),
-      cancelledAfterConduct: Math.max(0, Number(obj?.cancelled_after_conduct) || 0),
+      leads: finiteNonNeg(obj?.leads),
+      cleared: finiteNonNeg(obj?.cleared),
+      notFlawless: finiteNonNeg(obj?.not_flawless),
+      flawless: finiteNonNeg(obj?.flawless),
+      cancelledAfterConduct: finiteNonNeg(obj?.cancelled_after_conduct),
     };
   };
 
@@ -482,28 +524,36 @@ export function p9NormalizeTiers(
 export function p9NormalizeYears(byYear?: VisualExamYear[] | null): P9NormalizedYear[] {
   if (!Array.isArray(byYear)) return [];
   return byYear
+    .filter((row): row is VisualExamYear => {
+      if (!row || typeof row !== 'object' || row.year == null) return false;
+      const yearStr = String(row.year).trim();
+      if (!yearStr) return false;
+      const num = Number(yearStr);
+      return Number.isFinite(num) && num > 0;
+    })
     .map((row) => {
-      const yearNum = Number(row.year) || 0;
-      const tasks = Math.max(0, Number(row.tasks) || 0);
-      const notFlawless = Math.max(0, Number(row.not_flawless) || 0);
-      const flawless = Math.max(0, Number(row.flawless) || 0);
+      const yearStr = String(row.year).trim();
+      const yearNum = Number(yearStr);
+      const tasks = Math.max(0, safeNum(row.tasks, 0));
+      const notFlawless = Math.max(0, safeNum(row.not_flawless, 0));
+      const flawless = Math.max(0, safeNum(row.flawless, 0));
       const denom = tasks > 0 ? tasks : notFlawless + flawless;
       return {
-        year: String(row.year),
+        year: yearStr,
         yearNum,
         tasks: denom,
-        done: Math.max(0, Number(row.done) || 0),
-        leads: Math.max(0, Number(row.leads) || 0),
+        done: Math.max(0, safeNum(row.done, 0)),
+        leads: Math.max(0, safeNum(row.leads, 0)),
         notFlawless,
         flawless,
         notFlawlessPct: calcPct(notFlawless, denom),
         flawlessPct: calcPct(flawless, denom),
-        cancelledAfterConduct: Math.max(0, Number(row.cancelled_after_conduct) || 0),
-        postponed: Math.max(0, Number(row.postponed) || 0),
-        rescheduled: Math.max(0, Number(row.rescheduled) || 0),
-        delayed: Math.max(0, Number(row.delayed) || 0),
-        cancelledBeforeConduct: Math.max(0, Number(row.cancelled_before_conduct) || 0),
-        partialReexamOrGlitch: Math.max(0, Number(row.partial_reexam_or_glitch) || 0),
+        cancelledAfterConduct: Math.max(0, safeNum(row.cancelled_after_conduct, 0)),
+        postponed: Math.max(0, safeNum(row.postponed, 0)),
+        rescheduled: Math.max(0, safeNum(row.rescheduled, 0)),
+        delayed: Math.max(0, safeNum(row.delayed, 0)),
+        cancelledBeforeConduct: Math.max(0, safeNum(row.cancelled_before_conduct, 0)),
+        partialReexamOrGlitch: Math.max(0, safeNum(row.partial_reexam_or_glitch, 0)),
       };
     })
     .sort((a, b) => a.yearNum - b.yearNum || a.year.localeCompare(b.year));
@@ -518,8 +568,8 @@ export function p9FilterAndSortJurisdictions(
   const q = safeStr(query).trim().toLowerCase();
   const filtered = safeArr<VisualExamJurisdiction>(jurisdictions).filter((j) => {
     if (!j || typeof j !== 'object') return false;
-    const lvl = safeStr(j.jurisdiction_level).trim().toLowerCase();
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p9MatchesTierFilter(j.jurisdiction_level, j.jurisdiction, tierFilter)) return false;
+    const lvl = inferP9Tier(j.jurisdiction_level, j.jurisdiction);
     if (!q) return true;
     const display = formatJurisdictionLabel(j.jurisdiction, j.state_or_ut, j.jurisdiction_level);
     return (
@@ -574,12 +624,14 @@ export function p9FilterAndSortJurisdictions(
   });
 }
 
-function inferP9Tier(
+export function inferP9Tier(
   jurisdictionLevel?: string | null,
   jurisdiction?: string | null,
 ): P9TierKey | '' {
   const lvl = safeStr(jurisdictionLevel).trim().toLowerCase();
-  if (lvl === 'union' || lvl === 'state' || lvl === 'ut') return lvl;
+  if (lvl === 'union' || lvl === 'central' || lvl === 'union_of_india') return 'union';
+  if (lvl === 'state' || lvl === 'states') return 'state';
+  if (lvl === 'ut' || lvl === 'uts' || lvl === 'union_territory') return 'ut';
   const jur = safeStr(jurisdiction).trim().toLowerCase();
   if (!jur) return '';
   if (
@@ -609,8 +661,7 @@ export function p9FilterAuthorities(
 
   return safeArr<VisualExamAuthority>(authorities).filter((a) => {
     if (!a || typeof a !== 'object') return false;
-    const lvl = inferP9Tier(a.jurisdiction_level, a.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p9MatchesTierFilter(a.jurisdiction_level, a.jurisdiction, tierFilter)) return false;
     if (at && at !== 'all' && safeStr(a.authority_type).trim().toLowerCase() !== at) return false;
     if (jur && jur !== 'all' && safeStr(a.jurisdiction).trim().toLowerCase() !== jur) return false;
     if (!q) return true;
@@ -649,8 +700,7 @@ export function p9FilterLeads(
       return false;
     }
 
-    const lvl = inferP9Tier(l.jurisdiction_level, l.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p9MatchesTierFilter(l.jurisdiction_level, l.jurisdiction, tierFilter)) return false;
 
     if (jur && jur !== 'all' && safeStr(l.jurisdiction).trim().toLowerCase() !== jur) return false;
 

@@ -1,135 +1,44 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
+import {
+  contrastRatio,
+  loadWebModule,
+  loadWebModules,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
 function readWeb(relPath) {
   return fs.readFileSync(path.join(webDir, relPath), 'utf8');
 }
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-wave-web-test-'));
-
-// Collect all named lucide-react imports across web/src so the esbuild stub exports every icon used.
-function collectLucideExports(dir, set = new Set()) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectLucideExports(full, set);
-    } else if (/\.(ts|tsx)$/.test(entry.name)) {
-      const src = fs.readFileSync(full, 'utf8');
-      for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"]lucide-react['"]/g)) {
-        for (const part of m[1].split(',')) {
-          const name = part.replace(/\btype\s+/, '').trim().split(/\s+as\s+/)[0].trim();
-          if (name && /^[A-Za-z_]\w*$/.test(name)) set.add(name);
-        }
-      }
-    }
-  }
-  return Array.from(set);
-}
-const LUCIDE_EXPORTS = collectLucideExports(path.join(webDir, 'src'));
-
-const uiStubPlugin = {
-  name: 'stub-ui-deps',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'ui-stub',
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, (args) => {
-      if (args.path === 'lucide-react') {
-        return {
-          contents: [
-            'const noop = () => null;',
-            'export default {};',
-            ...LUCIDE_EXPORTS.map((n) => `export const ${n} = noop;`),
-          ].join('\n'),
-          loader: 'js',
-        };
-      }
-      return {
-        contents: `
-          const noop = () => null;
-          export const jsx = (type, props) => ({ type, props });
-          export const jsxs = (type, props) => ({ type, props });
-          export const Fragment = Symbol.for('react.fragment');
-          export const createContext = (def) => ({ Provider: noop, _currentValue: def });
-          export const useContext = (ctx) => ctx?._currentValue;
-          export const useEffect = noop;
-          export const useLayoutEffect = noop;
-          export const useCallback = (fn) => fn;
-          export const useMemo = (fn) => fn();
-          export const useRef = (v) => ({ current: v });
-          export const useState = (v) => [typeof v === 'function' ? v() : v, noop];
-          export const useId = () => 'id-stub';
-          export const lazy = (fn) => fn;
-          export const Suspense = ({ children }) => children ?? null;
-          export class Component { constructor(props) { this.props = props; } }
-          export default {
-            createContext, useContext, useEffect, useLayoutEffect, useCallback,
-            useMemo, useRef, useState, useId, lazy, Suspense, Component, Fragment,
-          };
-        `,
-        loader: 'js',
-      };
-    });
-  },
-};
-
 const bundleTargets = [
-  ['utils', 'src/utils.ts', false],
-  ['tags', 'src/lib/tags.ts', false],
-  ['client', 'src/api/client.ts', false],
-  ['votes', 'src/lib/votes.ts', false],
-  ['visitors', 'src/lib/visitors.ts', false],
-  ['theme', 'src/lib/theme.ts', true],
-  ['progress', 'src/lib/progress.ts', false],
-  ['webmcp', 'src/lib/webmcp.ts', false],
-  ['router', 'src/router.tsx', true],
-  ['FindingDrawer', 'src/components/FindingDrawer.tsx', true],
-  ['ContributorProfileView', 'src/components/ContributorProfileView.tsx', true],
-  ['ReleasesPage', 'src/pages/ReleasesPage.tsx', true],
-  ['p6Helpers', 'src/components/visuals/p6Helpers.ts', false],
-  ['p7Helpers', 'src/components/visuals/p7Helpers.ts', false],
-  ['p8Helpers', 'src/components/visuals/p8Helpers.ts', false],
-  ['p9Helpers', 'src/components/visuals/p9Helpers.ts', false],
-  ['p10Helpers', 'src/components/visuals/p10Helpers.ts', false],
-  ['App', 'src/App.tsx', true],
+  ['utils', 'src/utils.ts'],
+  ['tags', 'src/lib/tags.ts'],
+  ['client', 'src/api/client.ts'],
+  ['votes', 'src/lib/votes.ts'],
+  ['visitors', 'src/lib/visitors.ts'],
+  ['theme', 'src/lib/theme.ts'],
+  ['progress', 'src/lib/progress.ts'],
+  ['webmcp', 'src/lib/webmcp.ts'],
+  ['router', 'src/router.tsx'],
+  ['FindingDrawer', 'src/components/FindingDrawer.tsx'],
+  ['ContributorProfileView', 'src/components/ContributorProfileView.tsx'],
+  ['ReleasesPage', 'src/pages/ReleasesPage.tsx'],
+  ['p6Helpers', 'src/components/visuals/p6Helpers.ts'],
+  ['p7Helpers', 'src/components/visuals/p7Helpers.ts'],
+  ['p8Helpers', 'src/components/visuals/p8Helpers.ts'],
+  ['p9Helpers', 'src/components/visuals/p9Helpers.ts'],
+  ['p10Helpers', 'src/components/visuals/p10Helpers.ts'],
+  ['App', 'src/App.tsx'],
 ];
 
-const outs = {};
-await Promise.all(
-  bundleTargets.map(([name, entry, withUiStub]) => {
-    const outfile = path.join(tmpDir, `${name}.mjs`);
-    outs[name] = outfile;
-    return esbuild.build({
-      entryPoints: [path.join(webDir, entry)],
-      bundle: true,
-      format: 'esm',
-      platform: 'neutral',
-      jsx: 'automatic',
-      define: { 'import.meta.env': '{}' },
-      outfile,
-      plugins: withUiStub ? [uiStubPlugin] : [],
-    });
-  }),
-);
-
+const loadedMods = await loadWebModules(bundleTargets.map(([, entry]) => entry));
 const mods = {};
-for (const [name] of bundleTargets) {
-  mods[name] = await import(pathToFileURL(outs[name]).href);
+for (const [name, entry] of bundleTargets) {
+  mods[name] = loadedMods[entry];
 }
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
 
 /* ============================================================================
    GROUP 1 & 2: vite.config.ts & package.json
@@ -630,7 +539,8 @@ test('G5: FindingDrawer.resolveIsStateRti distinguishes rtionline.gov.in (Centra
 
 test('G6: votes.ts uses in-memory fallback when localStorage throws and expires local tally on newer server totals or TTL', () => {
   const { getMyVote, setMyVote, rememberTally, latestTally, clearSessionTally, VOTE_TALLY_TTL_MS } = mods.votes;
-  const origStorage = globalThis.localStorage;
+  // VB-L06: capture descriptor without invoking Node 26's localStorage getter
+  const origStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const origDateNow = Date.now;
   try {
     // Simulate blocked localStorage throwing SecurityError
@@ -660,7 +570,11 @@ test('G6: votes.ts uses in-memory fallback when localStorage throws and expires 
     assert.equal(latestTally('t-2', { upvotes: 1, downvotes: 0 }, now), undefined);
   } finally {
     Date.now = origDateNow;
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage });
+    if (origStorageDesc) {
+      Object.defineProperty(globalThis, 'localStorage', origStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
   }
 });
 
@@ -786,21 +700,8 @@ test('G7: routeToMarkdownPath resolves /findings?finding=ID and aliases, prompt 
 });
 
 /* ============================================================================
-   GROUP 8: Accessibility & WCAG Contrast
+   GROUP 8: Accessibility & WCAG Contrast (uses shared WCAG 2.1 0.04045 contrastRatio)
    ============================================================================ */
-
-function hexToRelativeLuminance(hex) {
-  const clean = hex.replace('#', '');
-  const rgb = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255);
-  const lin = rgb.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
-  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-}
-
-function contrastRatio(hex1, hex2) {
-  const l1 = hexToRelativeLuminance(hex1);
-  const l2 = hexToRelativeLuminance(hex2);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
 
 test('G8: Accessibility fixes (LiveSwarmViewer, JoinModal, no nested interactive controls, FindingsCalendar, ProjectVisuals) and WCAG >= 4.5:1 .lsv-hub-count contrast', () => {
   const lsvSrc = readWeb('src/components/LiveSwarmViewer.tsx');
@@ -915,7 +816,7 @@ test('G9: analytics.ts drops pinned page_location; router.tsx resolves relative 
           headers: { 'content-type': 'application/json' },
         });
       };
-      const freshVisitors = await import(`${pathToFileURL(outs.visitors).href}?case=${status}`);
+      const freshVisitors = await loadWebModule('src/lib/visitors.ts', { fresh: true });
       const count = await freshVisitors.loadVisitorCount();
       assert.equal(count, 1234);
       assert.deepEqual(methods, ['POST', 'GET']);
@@ -1017,14 +918,15 @@ test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles posit
   const utilsSrc = readWeb('src/utils.ts');
   assert.match(utilsSrc, /setTimeout\([\s\S]{0,80}revokeObjectURL/);
 
-  // Verify timer cleanup on unmount across UI components
+  // Verify timer cleanup on unmount across UI components (EyebrowBar removed in VF-L15)
   for (const file of [
-    'src/components/EyebrowBar.tsx',
-    'src/components/Footer.tsx',
+    // The footer's copy timer lives in the shared one-line prompt it renders.
+    'src/components/OneLinePrompt.tsx',
     'src/components/JoinModal.tsx',
     'src/components/LiveAgentStrip.tsx',
     'src/components/LiveSwarmViewer.tsx',
     'src/pages/HowItWorksPage.tsx',
+    'src/pages/MissionsPage.tsx',
   ]) {
     const src = readWeb(file);
     assert.match(src, /clearTimeout/, `Expected clearTimeout cleanup in ${file}`);

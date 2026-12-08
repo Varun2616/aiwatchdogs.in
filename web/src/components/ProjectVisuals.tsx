@@ -1,5 +1,8 @@
 import { Suspense, lazy } from 'react';
+import '../styles/finding-badges.css';
+import '../styles/projects.css';
 import type { ProjectVisualSummary } from '../types';
+import { ErrorBoundary } from './ErrorBoundary';
 import type {
   CompactProgressBarProps,
   ProjectProgressWidgetProps,
@@ -45,10 +48,13 @@ function VisualizerFallback({ label = 'Loading project visualiser…' }: { label
 }
 
 export function ProjectProgressWidget(props: ProjectProgressWidgetProps) {
+  const slugKey = props.mission?.slug || 'project';
   return (
-    <Suspense fallback={<VisualizerFallback label="Loading progress overview…" />}>
-      <LazyProjectProgressWidget {...props} />
-    </Suspense>
+    <ErrorBoundary key={slugKey} resetKey={slugKey} inline label="the progress widget">
+      <Suspense fallback={<VisualizerFallback label="Loading progress overview…" />}>
+        <LazyProjectProgressWidget key={slugKey} {...props} />
+      </Suspense>
+    </ErrorBoundary>
   );
 }
 
@@ -59,14 +65,24 @@ export function ProjectResultsVisualizer({
   onSelectFinding,
   onFilterTasks,
 }: ProjectResultsVisualizerProps) {
-  const code = (visualSummary?.methodology_code || mission.methodology_code || '').toUpperCase();
+  const code = (visualSummary?.methodology_code || mission.methodology_code || '')
+    .trim()
+    .toUpperCase();
+  const slugKey = mission?.slug || code || 'project';
 
   let content;
   if (code === 'W1') {
-    content = <LazyWebsiteAuditVisualizer mission={mission} visualSummary={visualSummary} />;
+    content = (
+      <LazyWebsiteAuditVisualizer
+        key={slugKey}
+        mission={mission}
+        visualSummary={visualSummary}
+      />
+    );
   } else if (code === 'UB1') {
     content = (
       <LazyUnionBudgetVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -76,6 +92,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'OR1') {
     content = (
       <LazyOneRoadTwoBillsVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -85,6 +102,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P5') {
     content = (
       <LazyOneTeacherFiveGradesVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -94,6 +112,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P6') {
     content = (
       <LazyParliamentsToDoListVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -103,6 +122,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P7') {
     content = (
       <LazyOnlyOneBidVisualiser
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -112,6 +132,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P8') {
     content = (
       <LazySovereignLiesVisualiser
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -121,6 +142,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P9') {
     content = (
       <LazyAuditingGovernmentExamsVisualiser
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -130,6 +152,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P10') {
     content = (
       <LazyInnocentButLockedUpVisualiser
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         onSelectFinding={onSelectFinding}
@@ -139,6 +162,7 @@ export function ProjectResultsVisualizer({
   } else if (code === 'P1' || code === 'M5') {
     content = (
       <LazyBudgetAuditVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         findings={findings}
@@ -148,6 +172,7 @@ export function ProjectResultsVisualizer({
   } else {
     content = (
       <LazySourceDiscoveryVisualizer
+        key={slugKey}
         mission={mission}
         visualSummary={visualSummary}
         findings={findings}
@@ -156,5 +181,9 @@ export function ProjectResultsVisualizer({
     );
   }
 
-  return <Suspense fallback={<VisualizerFallback />}>{content}</Suspense>;
+  return (
+    <ErrorBoundary key={`${slugKey}:${code}`} resetKey={`${slugKey}:${code}`} inline label="the project visualiser">
+      <Suspense fallback={<VisualizerFallback />}>{content}</Suspense>
+    </ErrorBoundary>
+  );
 }

@@ -1,34 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModule, webDir } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
 const repoDir = path.resolve(webDir, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'enlist-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-
-await esbuild.build({
-  entryPoints: [path.join(webDir, 'src/utils.ts')],
-  bundle: true,
-  format: 'esm',
-  platform: 'neutral',
-  define: {
-    'import.meta.env.DEV': 'false',
-  },
-  outfile: utilsOut,
-});
-
-const utils = await import(pathToFileURL(utilsOut).href);
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const utils = await loadWebModule('src/utils.ts', { env: { DEV: false } });
 
 test('buildEnlistPrompt and CANONICAL_ENLIST_PROMPT use /enlist.txt one-line format', () => {
   assert.equal(

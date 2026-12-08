@@ -11,7 +11,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use aiwatchdogs_core::safety::{
-    is_public_ip, lint_lead_neutrality, scrub_pii, validate_safe_http_url_opts,
+    is_public_ip, lint_lead_neutrality, scrub_pii, truncate_preserving_redaction_tokens,
+    validate_safe_http_url_opts,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::StreamExt;
@@ -55,9 +56,23 @@ static OPENAI_REASONING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:₹\s*|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*((?:crores?|lakhs?|lacs?|thousands?|millions?|billions?|[lk])\b|(?:crs?|mn|bn)(?:\.|\b))?",
+        r"(?i)(?:₹\s*|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*((?:lakh\s+crores?|thousand\s+crores?|crores?|lakhs?|lacs?|thousands?|millions?|billions?|[lk])\b|(?:crs?|mn|bn)(?:\.|\b))?",
     )
     .expect("valid CURRENCY_CLAIM_RE")
+});
+
+static SUFFIX_INDIAN_CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b([0-9][0-9,]*(?:\.[0-9]+)?)\s+(?:(lakh\s+crores?|thousand\s+crores?|crores?|lakhs?|lacs?)\b(?:\s+(?:rupees?|inr)\b)?|(crs?)(?:\.|\b)(?:\s+(?:rupees?|inr)\b)?|(rupees?)\b)",
+    )
+    .expect("valid SUFFIX_INDIAN_CURRENCY_CLAIM_RE")
+});
+
+static FOREIGN_CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:US\$\s*|\$\s*|\bUSD\s*|\bEUR\s*|€\s*|\bGBP\s*|£\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*((?:crores?|lakhs?|lacs?|thousands?|millions?|billions?|[lk])\b|(?:crs?|mn|bn)(?:\.|\b))?",
+    )
+    .expect("valid FOREIGN_CURRENCY_CLAIM_RE")
 });
 
 static PERCENT_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -153,10 +168,24 @@ impl ProviderError {
         )
     }
 
-    /// Return `true` when the provider call may have incurred server-side billing (either an
-    /// HTTP 200 body/parse error or a request timeout where the server may still have executed).
+    /// Return `true` when the provider call may have incurred server-side billing (an HTTP 200
+    /// body/parse error, a client timeout, or an unretried server/gateway HTTP 5xx such as
+    /// 500/502/504 where the provider may have already completed generation; 429/503 are unbilled).
     pub fn was_potentially_billed(&self) -> bool {
-        self.was_billed_http_200() || matches!(self, ProviderError::Timeout(_))
+        self.was_billed_http_200()
+            || matches!(self, ProviderError::Timeout(_))
+            || matches!(
+                self,
+                ProviderError::Transient {
+                    status: Some(s),
+                    ..
+                } if (500..=599).contains(s) && *s != 503
+            )
+            || matches!(
+                self,
+                ProviderError::HttpStatus { status, .. }
+                    if (500..=599).contains(status) && *status != 503
+            )
     }
 
     /// Return a static, secret-free diagnostic code suitable for telemetry (`agent_trace`).
@@ -499,14 +528,24 @@ async fn resolve_and_validate_provider_endpoint(
             [SocketAddr::new(IpAddr::V6(v6), port)],
         )?,
         Some(Host::Domain(_)) => {
-            let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
-                .await
-                .map_err(|e| ProviderError::Transient {
-                    status: None,
-                    message: redact_error_secrets(&format!(
-                        "Could not resolve provider hostname '{host_nodot}': {e}"
-                    )),
-                })?;
+            let lookup_iter = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((host_nodot.as_str(), port)),
+            )
+            .await
+            .map_err(|_| ProviderError::Transient {
+                status: None,
+                message: format!(
+                    "Timed out resolving provider hostname '{}'",
+                    redact_error_secrets(&host_nodot)
+                ),
+            })?
+            .map_err(|e| ProviderError::Transient {
+                status: None,
+                message: redact_error_secrets(&format!(
+                    "Could not resolve provider hostname '{host_nodot}': {e}"
+                )),
+            })?;
             validate_resolved_provider_addrs(
                 &validated,
                 &host_nodot,
@@ -531,7 +570,9 @@ fn build_pinned_provider_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, ProviderError> {
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout.min(Duration::from_secs(15)))
         .timeout(timeout);
     if matches!(parsed.host(), Some(Host::Domain(_))) {
         if let Some(raw_host) = parsed.host_str() {
@@ -865,12 +906,25 @@ pub fn gemini_thinking_budget_tokens(model_name: &str, max_output_tokens: u32) -
     }
 }
 
+/// Extra completion token headroom for OpenAI reasoning models (`o1`/`o3`/`o4`/`gpt-5`)
+/// so hidden reasoning tokens do not starve the JSON output payload.
+pub fn openai_reasoning_headroom_tokens(model_name: &str, eff_max_tokens: u32) -> u32 {
+    if is_openai_reasoning_model(model_name) {
+        let eff = eff_max_tokens.max(64);
+        eff.saturating_mul(2).clamp(1024, 4096)
+    } else {
+        0
+    }
+}
+
 /// Return the effective maximum billable output tokens authorized for `provider_cfg`,
-/// including Gemini 2.5 `thinkingBudget` output tokens when applicable.
+/// including Gemini 2.5 `thinkingBudget` and OpenAI reasoning headroom when applicable.
 pub fn effective_max_output_tokens(provider_cfg: &ProviderInfo, max_output_tokens: u32) -> u32 {
     let eff = max_output_tokens.max(64);
     if provider_cfg.provider.trim().eq_ignore_ascii_case("gemini") {
         eff.saturating_add(gemini_thinking_budget_tokens(&provider_cfg.model, eff))
+    } else if provider_cfg.provider.trim().eq_ignore_ascii_case("openai") {
+        eff.saturating_add(openai_reasoning_headroom_tokens(&provider_cfg.model, eff))
     } else {
         eff
     }
@@ -1073,7 +1127,7 @@ pub struct BudgetTracker {
     pub ledger_path: Option<PathBuf>,
     pub date_utc: Option<String>,
     date_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
-    inner: Mutex<BudgetInner>,
+    inner: Arc<Mutex<BudgetInner>>,
 }
 
 impl BudgetTracker {
@@ -1130,7 +1184,7 @@ impl BudgetTracker {
             ledger_path,
             date_utc,
             date_provider,
-            inner: Mutex::new(BudgetInner {
+            inner: Arc::new(Mutex::new(BudgetInner {
                 session_reserved_usd: 0.0,
                 reservations: HashMap::new(),
                 reconciled_reservations: HashSet::new(),
@@ -1144,7 +1198,7 @@ impl BudgetTracker {
                 hard_stopped: false,
                 ledger_dirty: false,
                 stop_reason: None,
-            }),
+            })),
         })
     }
 
@@ -1158,11 +1212,12 @@ impl BudgetTracker {
         utc_today_iso()
     }
 
-    /// Clear daily spend and daily-cap `hard_stopped` latch when the UTC date rolls over,
-    /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`,
-    /// dirty spend-ledger hard stops) and bounded cross-midnight `reconciled_reservations` dedup.
+    /// Clear daily spend and daily-cap `hard_stopped` latch ONLY when the UTC date advances
+    /// monotonically forward (`current_day > active_day`), so stale pre-midnight I/O finishing
+    /// after midnight can never roll `active_day` backwards, zero new-day spend, or clear a
+    /// new-day daily cap latch (`VB2-AWD-M47`).
     fn refresh_day_rollover_locked(&self, g: &mut BudgetInner, current_day: &str) {
-        if g.active_day != current_day {
+        if current_day > g.active_day.as_str() {
             g.active_day = current_day.to_string();
             if !g.ledger_dirty {
                 g.daily_spent_usd = 0.0;
@@ -1182,24 +1237,35 @@ impl BudgetTracker {
             return false;
         }
         let current_day = self.current_day_key();
-        let mut g = self.inner.lock();
-        self.refresh_day_rollover_locked(&mut g, &current_day);
-        if g.ledger_dirty || g.session_spent_usd >= self.session_max_usd - 1e-12 {
-            return false;
-        }
-        if g.hard_stopped {
-            return is_daily_cap_stop_reason(g.stop_reason.as_deref());
-        }
-        if let Some(ref lp) = self.ledger_path {
-            match try_load_daily_spend_breakdown(lp, Some(&current_day)) {
+        let disk_probe = {
+            let mut g = self.inner.lock();
+            self.refresh_day_rollover_locked(&mut g, &current_day);
+            if g.ledger_dirty || g.session_spent_usd >= self.session_max_usd - 1e-12 {
+                return false;
+            }
+            if g.hard_stopped {
+                return is_daily_cap_stop_reason(g.stop_reason.as_deref());
+            }
+            self.ledger_path.clone()
+        };
+        if let Some(lp) = disk_probe {
+            match try_load_daily_spend_breakdown(&lp, Some(&current_day)) {
                 Ok((committed, effective)) => {
-                    g.daily_committed_usd = committed;
-                    g.daily_spent_usd = effective;
-                    return committed >= self.daily_max_usd - 1e-12;
+                    let mut g = self.inner.lock();
+                    self.refresh_day_rollover_locked(&mut g, &current_day);
+                    if g.active_day == current_day {
+                        if !g.ledger_dirty {
+                            g.daily_committed_usd = committed;
+                            g.daily_spent_usd = effective;
+                        }
+                        return committed >= self.daily_max_usd - 1e-12;
+                    }
+                    return g.daily_committed_usd >= self.daily_max_usd - 1e-12;
                 }
                 Err(_) => return false,
             }
         }
+        let g = self.inner.lock();
         g.daily_committed_usd >= self.daily_max_usd - 1e-12
     }
 
@@ -1208,56 +1274,55 @@ impl BudgetTracker {
             return false;
         }
         let current_day = self.current_day_key();
-        let mut g = self.inner.lock();
-        self.refresh_day_rollover_locked(&mut g, &current_day);
-        if g.ledger_dirty || g.hard_stopped || g.session_spent_usd >= self.session_max_usd - 1e-12 {
-            return false;
-        }
-        if let Some(ref lp) = self.ledger_path {
-            match try_load_daily_spend_breakdown(lp, Some(&current_day)) {
+        let disk_probe = {
+            let mut g = self.inner.lock();
+            self.refresh_day_rollover_locked(&mut g, &current_day);
+            if g.ledger_dirty
+                || g.hard_stopped
+                || g.session_spent_usd >= self.session_max_usd - 1e-12
+            {
+                return false;
+            }
+            self.ledger_path.clone()
+        };
+        if let Some(lp) = disk_probe {
+            match try_load_daily_spend_breakdown(&lp, Some(&current_day)) {
                 Ok((committed, effective)) => {
-                    g.daily_committed_usd = committed;
-                    g.daily_spent_usd = effective;
+                    let mut g = self.inner.lock();
+                    self.refresh_day_rollover_locked(&mut g, &current_day);
+                    if !g.ledger_dirty && g.active_day == current_day {
+                        g.daily_committed_usd = committed;
+                        g.daily_spent_usd = effective;
+                    }
                 }
                 Err(_) => return false,
             }
         }
+        let g = self.inner.lock();
         g.daily_spent_usd < self.daily_max_usd - 1e-12
     }
 
-    /// Atomically reserve estimated spend under thread + file lock BEFORE dispatching a paid call.
-    /// Returns `(allowed, block_reason, reservation_id)`.
-    pub fn reserve_before_dispatch(
+    fn pre_reserve_in_memory(
         &self,
-        provider_cfg: &ProviderInfo,
-        estimated_cost_usd: f64,
-    ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
-        if !is_paid_provider(provider_cfg) {
-            return Ok((true, None, None));
-        }
-        let raw_est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
-        let est = if raw_est > 0.0 {
-            round6(raw_est.max(1e-6))
-        } else {
-            0.0
-        };
-        let current_day = self.current_day_key();
+        est: f64,
+        current_day: &str,
+    ) -> Result<Option<String>, (bool, Option<String>, Option<String>)> {
         let mut g = self.inner.lock();
-        self.refresh_day_rollover_locked(&mut g, &current_day);
+        self.refresh_day_rollover_locked(&mut g, current_day);
 
         if !self.allow_paid_provider {
             g.calls_blocked += 1;
-            return Ok((false, Some("paid_provider_opt_in_required".into()), None));
+            return Err((false, Some("paid_provider_opt_in_required".into()), None));
         }
         if self.session_max_usd <= 0.0 || self.daily_max_usd <= 0.0 {
             g.calls_blocked += 1;
             g.hard_stopped = true;
             g.stop_reason = Some("zero_budget_enforced".into());
-            return Ok((false, Some("zero_budget_enforced".into()), None));
+            return Err((false, Some("zero_budget_enforced".into()), None));
         }
         if g.ledger_dirty || g.hard_stopped {
             g.calls_blocked += 1;
-            return Ok((
+            return Err((
                 false,
                 Some(
                     g.stop_reason
@@ -1274,39 +1339,14 @@ impl BudgetTracker {
                 g.hard_stopped = true;
                 g.stop_reason = Some("session_budget_cap_reached".into());
             }
-            return Ok((false, Some("session_budget_cap_exceeded".into()), None));
+            return Err((false, Some("session_budget_cap_exceeded".into()), None));
         }
 
-        let res_id = if let Some(ref lp) = self.ledger_path {
-            let (allowed, effective_daily, rid_opt) = reserve_daily_spend(
-                lp,
-                est,
-                self.daily_max_usd,
-                &provider_cfg.provider,
-                &provider_cfg.model,
-                Some(&current_day),
-            )
-            .map_err(|e| ProviderError::BudgetError(e.to_string()))?;
-            g.daily_spent_usd = effective_daily;
-            if !allowed {
-                g.calls_blocked += 1;
-                if let Ok((committed_daily, _)) =
-                    try_load_daily_spend_breakdown(lp, Some(&current_day))
-                {
-                    g.daily_committed_usd = committed_daily;
-                    if committed_daily >= self.daily_max_usd - 1e-12 {
-                        g.hard_stopped = true;
-                        g.stop_reason = Some("daily_budget_cap_reached".into());
-                    }
-                }
-                return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
-            }
-            rid_opt.unwrap_or_else(random_mem_res_id)
-        } else {
+        if self.ledger_path.is_none() {
             let active_day_reserved: f64 = g
                 .reservations
                 .values()
-                .filter(|(_, day)| day == &current_day)
+                .filter(|(_, day)| day == current_day)
                 .map(|(amt, _)| *amt)
                 .sum();
             if g.daily_committed_usd + active_day_reserved + est > self.daily_max_usd + 1e-12 {
@@ -1315,44 +1355,306 @@ impl BudgetTracker {
                     g.hard_stopped = true;
                     g.stop_reason = Some("daily_budget_cap_reached".into());
                 }
-                return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
+                return Err((false, Some("daily_budget_cap_exceeded".into()), None));
             }
-            random_mem_res_id()
-        };
+            let res_id = random_mem_res_id();
+            g.session_reserved_usd = round6(g.session_reserved_usd + est);
+            g.reservations
+                .insert(res_id.clone(), (est, current_day.to_string()));
+            return Ok(Some(res_id));
+        }
 
+        // Optimistically reserve session budget before releasing the mutex for disk I/O so
+        // concurrent threads cannot overshoot `session_max_usd` while `flock`/`fsync` runs.
         g.session_reserved_usd = round6(g.session_reserved_usd + est);
-        g.reservations.insert(res_id.clone(), (est, current_day));
-        Ok((true, None, Some(res_id)))
+        Ok(None)
     }
 
-    /// Release a prior reservation and record actual spend (when `succeeded == true`).
-    ///
-    /// Idempotent per `reservation_id` (including across UTC midnight rollovers): repeated
-    /// reconciliations with the same `reservation_id` return `0.0` without double-counting
-    /// session or daily spend, and in-flight calls reserved before midnight settle against
-    /// their original `reserved_day_key`.
-    pub fn reconcile_call(
+    fn complete_disk_reservation(
+        &self,
+        est: f64,
+        current_day: &str,
+        disk_res: Result<(bool, f64, Option<String>, Option<f64>), ProviderError>,
+    ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
+        let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, current_day);
+        let is_active_day = g.active_day == current_day;
+        match disk_res {
+            Ok((allowed, effective_daily, rid_opt, committed_on_deny)) => {
+                if is_active_day {
+                    g.daily_spent_usd = effective_daily;
+                }
+                if !allowed {
+                    g.session_reserved_usd = round6((g.session_reserved_usd - est).max(0.0));
+                    g.calls_blocked += 1;
+                    if is_active_day {
+                        if let Some(committed_daily) = committed_on_deny {
+                            g.daily_committed_usd = committed_daily;
+                            if committed_daily >= self.daily_max_usd - 1e-12 {
+                                g.hard_stopped = true;
+                                g.stop_reason = Some("daily_budget_cap_reached".into());
+                            }
+                        }
+                    }
+                    return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
+                }
+                let res_id = rid_opt.unwrap_or_else(random_mem_res_id);
+                g.reservations
+                    .insert(res_id.clone(), (est, current_day.to_string()));
+                Ok((true, None, Some(res_id)))
+            }
+            Err(err) => {
+                g.session_reserved_usd = round6((g.session_reserved_usd - est).max(0.0));
+                Err(err)
+            }
+        }
+    }
+
+    /// Atomically reserve estimated spend BEFORE dispatching a paid call without holding the
+    /// in-memory `parking_lot::Mutex` across disk `flock`/`fsync`.
+    /// Returns `(allowed, block_reason, reservation_id)`.
+    pub fn reserve_before_dispatch(
         &self,
         provider_cfg: &ProviderInfo,
+        estimated_cost_usd: f64,
+    ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
+        if !is_paid_provider(provider_cfg) {
+            return Ok((true, None, None));
+        }
+        let raw_est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
+        let est = if raw_est > 0.0 {
+            round6(raw_est.max(1e-6))
+        } else {
+            0.0
+        };
+        let current_day = self.current_day_key();
+        match self.pre_reserve_in_memory(est, &current_day) {
+            Ok(Some(res_id)) => return Ok((true, None, Some(res_id))),
+            Err(blocked) => return Ok(blocked),
+            Ok(None) => {}
+        }
+
+        let Some(ref lp) = self.ledger_path else {
+            let mut g = self.inner.lock();
+            let res_id = random_mem_res_id();
+            g.reservations.insert(res_id.clone(), (est, current_day));
+            return Ok((true, None, Some(res_id)));
+        };
+        let disk_res = reserve_daily_spend(
+            lp,
+            est,
+            self.daily_max_usd,
+            &provider_cfg.provider,
+            &provider_cfg.model,
+            Some(&current_day),
+        )
+        .map_err(|e| ProviderError::BudgetError(e.to_string()))
+        .map(|(allowed, effective_daily, rid_opt)| {
+            let committed = if !allowed {
+                try_load_daily_spend_breakdown(lp, Some(&current_day))
+                    .ok()
+                    .map(|(c, _)| c)
+            } else {
+                None
+            };
+            (allowed, effective_daily, rid_opt, committed)
+        });
+        self.complete_disk_reservation(est, &current_day, disk_res)
+    }
+
+    /// Async version of [`Self::reserve_before_dispatch`] that offloads spend-ledger `flock`/`fsync`
+    /// onto Tokio's blocking pool so async worker threads and lease heartbeats never stall.
+    ///
+    /// Installs an RAII rollback guard (`VB2-AWD-M46`) so cancelling the future while disk I/O is
+    /// in flight immediately rolls back `session_reserved_usd` and reconciles any completed disk
+    /// reservation to `$0.00` (preventing permanent session-budget leaks and 600s daily lockouts).
+    pub async fn reserve_before_dispatch_async(
+        &self,
+        provider_cfg: &ProviderInfo,
+        estimated_cost_usd: f64,
+    ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
+        struct PendingDiskCancel {
+            cancelled: bool,
+            written_rid: Option<String>,
+            ledger_path: PathBuf,
+            provider_name: String,
+            model_name: String,
+            day: String,
+        }
+        struct PreReserveRollbackGuard<'a> {
+            inner: &'a Mutex<BudgetInner>,
+            est: f64,
+            pending: Arc<Mutex<PendingDiskCancel>>,
+            armed: bool,
+        }
+        impl Drop for PreReserveRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                {
+                    let mut g = self.inner.lock();
+                    g.session_reserved_usd = round6((g.session_reserved_usd - self.est).max(0.0));
+                }
+                let orphaned = {
+                    let mut p = self.pending.lock();
+                    p.cancelled = true;
+                    p.written_rid.take().map(|rid| {
+                        (
+                            rid,
+                            p.ledger_path.clone(),
+                            p.provider_name.clone(),
+                            p.model_name.clone(),
+                            p.day.clone(),
+                        )
+                    })
+                };
+                if let Some((rid, lp, prov, mdl, day)) = orphaned {
+                    let cleanup = move || {
+                        let _ = reconcile_daily_spend(
+                            &lp,
+                            Some(rid.as_str()),
+                            0.0,
+                            &prov,
+                            &mdl,
+                            false,
+                            Some(&day),
+                        );
+                    };
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn_blocking(cleanup);
+                    } else {
+                        cleanup();
+                    }
+                }
+            }
+        }
+
+        if !is_paid_provider(provider_cfg) {
+            return Ok((true, None, None));
+        }
+        let raw_est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
+        let est = if raw_est > 0.0 {
+            round6(raw_est.max(1e-6))
+        } else {
+            0.0
+        };
+        let current_day = self.current_day_key();
+        match self.pre_reserve_in_memory(est, &current_day) {
+            Ok(Some(res_id)) => return Ok((true, None, Some(res_id))),
+            Err(blocked) => return Ok(blocked),
+            Ok(None) => {}
+        }
+
+        let Some(lp) = self.ledger_path.clone() else {
+            let mut g = self.inner.lock();
+            let res_id = random_mem_res_id();
+            g.reservations.insert(res_id.clone(), (est, current_day));
+            return Ok((true, None, Some(res_id)));
+        };
+        let daily_max = self.daily_max_usd;
+        let provider_name = provider_cfg.provider.clone();
+        let model_name = provider_cfg.model.clone();
+        let day_clone = current_day.clone();
+        let pending = Arc::new(Mutex::new(PendingDiskCancel {
+            cancelled: false,
+            written_rid: None,
+            ledger_path: lp.clone(),
+            provider_name: provider_name.clone(),
+            model_name: model_name.clone(),
+            day: day_clone.clone(),
+        }));
+        let mut rollback_guard = PreReserveRollbackGuard {
+            inner: &self.inner,
+            est,
+            pending: Arc::clone(&pending),
+            armed: true,
+        };
+        let pending_bg = Arc::clone(&pending);
+        let disk_res = tokio::task::spawn_blocking(move || {
+            if pending_bg.lock().cancelled {
+                return Err(ProviderError::BudgetError(
+                    "Spend ledger reservation cancelled before disk write".into(),
+                ));
+            }
+            let res = reserve_daily_spend(
+                &lp,
+                est,
+                daily_max,
+                &provider_name,
+                &model_name,
+                Some(&day_clone),
+            )
+            .map_err(|e| ProviderError::BudgetError(e.to_string()));
+            match res {
+                Ok((allowed, effective_daily, rid_opt)) => {
+                    if allowed {
+                        let was_cancelled = {
+                            let mut p = pending_bg.lock();
+                            if p.cancelled {
+                                true
+                            } else {
+                                p.written_rid = rid_opt.clone();
+                                false
+                            }
+                        };
+                        if was_cancelled {
+                            if let Some(ref rid) = rid_opt {
+                                let _ = reconcile_daily_spend(
+                                    &lp,
+                                    Some(rid.as_str()),
+                                    0.0,
+                                    &provider_name,
+                                    &model_name,
+                                    false,
+                                    Some(&day_clone),
+                                );
+                            }
+                            return Err(ProviderError::BudgetError(
+                                "Spend ledger reservation cancelled during disk write".into(),
+                            ));
+                        }
+                    }
+                    let committed = if !allowed {
+                        try_load_daily_spend_breakdown(&lp, Some(&day_clone))
+                            .ok()
+                            .map(|(c, _)| c)
+                    } else {
+                        None
+                    };
+                    Ok((allowed, effective_daily, rid_opt, committed))
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .map_err(|e| ProviderError::BudgetError(format!("Spend ledger task failed: {e}")))
+        .and_then(|r| r);
+        rollback_guard.armed = false;
+        self.complete_disk_reservation(est, &current_day, disk_res)
+    }
+
+    fn begin_reconcile_in_memory(
+        &self,
         reservation_id: Option<&str>,
         estimated_cost_usd: f64,
         actual_cost_usd: Option<f64>,
         succeeded: bool,
-    ) -> f64 {
-        if !is_paid_provider(provider_cfg) {
-            return 0.0;
-        }
-        let current_day = self.current_day_key();
+        current_day: &str,
+    ) -> Option<(Option<String>, f64, f64, String, bool)> {
         let mut g = self.inner.lock();
-        self.refresh_day_rollover_locked(&mut g, &current_day);
+        self.refresh_day_rollover_locked(&mut g, current_day);
 
-        let clean_rid = reservation_id.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(rid) = clean_rid {
+        let clean_rid = reservation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref rid) = clean_rid {
             if g.reconciled_reservations.contains(rid) {
-                return 0.0;
+                return None;
             }
-            g.reconciled_reservations.insert(rid.to_string());
-            g.reconciled_order.push_back(rid.to_string());
+            g.reconciled_reservations.insert(rid.clone());
+            g.reconciled_order.push_back(rid.clone());
             while g.reconciled_order.len() > MAX_RECONCILED_RESERVATIONS_MEMORY {
                 if let Some(oldest) = g.reconciled_order.pop_front() {
                     g.reconciled_reservations.remove(&oldest);
@@ -1361,8 +1663,9 @@ impl BudgetTracker {
         }
 
         let (reserved_amt, target_day) = clean_rid
+            .as_deref()
             .and_then(|rid| g.reservations.remove(rid))
-            .unwrap_or_else(|| (0.0, current_day.clone()));
+            .unwrap_or_else(|| (0.0, current_day.to_string()));
         g.session_reserved_usd = round6((g.session_reserved_usd - reserved_amt).max(0.0));
 
         let mut charged = 0.0;
@@ -1380,59 +1683,245 @@ impl BudgetTracker {
             g.session_spent_usd = round6(g.session_spent_usd + charged);
             g.calls_made += 1;
         }
-
         let same_day = target_day == current_day;
-        if let Some(ref lp) = self.ledger_path {
-            match reconcile_daily_spend(
-                lp,
-                clean_rid,
-                charged,
-                &provider_cfg.provider,
-                &provider_cfg.model,
-                succeeded,
-                Some(&target_day),
-            ) {
-                Ok((committed_daily, effective_daily)) => {
-                    if !g.ledger_dirty {
-                        if same_day {
-                            g.daily_committed_usd = committed_daily;
-                            g.daily_spent_usd = effective_daily;
-                        }
-                    } else if succeeded && same_day {
-                        g.daily_committed_usd = round6(g.daily_committed_usd + charged);
-                        g.daily_spent_usd =
-                            round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
-                    }
-                }
-                Err(_) => {
-                    if succeeded && same_day {
-                        g.daily_committed_usd = round6(g.daily_committed_usd + charged);
-                        g.daily_spent_usd =
-                            round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
-                    }
-                    g.ledger_dirty = true;
-                    g.hard_stopped = true;
-                    g.stop_reason = Some("spend_ledger_reconcile_failed".into());
-                }
+        if self.ledger_path.is_none() {
+            if succeeded && same_day {
+                g.daily_committed_usd = round6(g.daily_committed_usd + charged);
+                g.daily_spent_usd = g.daily_committed_usd;
             }
-        } else if succeeded && same_day {
-            g.daily_committed_usd = round6(g.daily_committed_usd + charged);
-            g.daily_spent_usd = g.daily_committed_usd;
+            Self::latch_caps_locked(&mut g, self.session_max_usd, self.daily_max_usd);
         }
+        Some((clean_rid, reserved_amt, charged, target_day, same_day))
+    }
 
-        if g.session_spent_usd >= self.session_max_usd - 1e-12 {
+    fn latch_caps_locked(g: &mut BudgetInner, session_max_usd: f64, daily_max_usd: f64) {
+        if g.session_spent_usd >= session_max_usd - 1e-12 {
             g.hard_stopped = true;
             if !g.ledger_dirty {
                 g.stop_reason = Some("session_budget_cap_reached".into());
             }
-        } else if g.daily_committed_usd >= self.daily_max_usd - 1e-12 {
+        } else if g.daily_committed_usd >= daily_max_usd - 1e-12 {
             g.hard_stopped = true;
             if !g.ledger_dirty {
                 g.stop_reason = Some("daily_budget_cap_reached".into());
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_disk_reconcile_result(
+        inner: &Mutex<BudgetInner>,
+        session_max_usd: f64,
+        daily_max_usd: f64,
+        reserved_amt: f64,
+        charged: f64,
+        succeeded: bool,
+        same_day: bool,
+        target_day: &str,
+        disk_res: Result<(f64, f64), crate::config::ConfigError>,
+    ) {
+        let mut g = inner.lock();
+        let is_active_day = same_day && g.active_day == target_day;
+        match disk_res {
+            Ok((committed_daily, effective_daily)) => {
+                if !g.ledger_dirty {
+                    if is_active_day {
+                        g.daily_committed_usd = committed_daily;
+                        g.daily_spent_usd = effective_daily;
+                    }
+                } else if succeeded && is_active_day {
+                    g.daily_committed_usd = round6(g.daily_committed_usd + charged);
+                    g.daily_spent_usd =
+                        round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
+                }
+            }
+            Err(_) => {
+                if succeeded && is_active_day {
+                    g.daily_committed_usd = round6(g.daily_committed_usd + charged);
+                    g.daily_spent_usd =
+                        round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
+                }
+                g.ledger_dirty = true;
+                g.hard_stopped = true;
+                g.stop_reason = Some("spend_ledger_reconcile_failed".into());
+            }
+        }
+        Self::latch_caps_locked(&mut g, session_max_usd, daily_max_usd);
+    }
+
+    /// Release a prior reservation and record actual spend (when `succeeded == true`) without
+    /// holding `parking_lot::Mutex` across disk I/O.
+    pub fn reconcile_call(
+        &self,
+        provider_cfg: &ProviderInfo,
+        reservation_id: Option<&str>,
+        estimated_cost_usd: f64,
+        actual_cost_usd: Option<f64>,
+        succeeded: bool,
+    ) -> f64 {
+        if !is_paid_provider(provider_cfg) {
+            return 0.0;
+        }
+        let current_day = self.current_day_key();
+        let Some((clean_rid, reserved_amt, charged, target_day, same_day)) = self
+            .begin_reconcile_in_memory(
+                reservation_id,
+                estimated_cost_usd,
+                actual_cost_usd,
+                succeeded,
+                &current_day,
+            )
+        else {
+            return 0.0;
+        };
+
+        if let Some(ref lp) = self.ledger_path {
+            let disk_res = reconcile_daily_spend(
+                lp,
+                clean_rid.as_deref(),
+                charged,
+                &provider_cfg.provider,
+                &provider_cfg.model,
+                succeeded,
+                Some(&target_day),
+            );
+            Self::apply_disk_reconcile_result(
+                &self.inner,
+                self.session_max_usd,
+                self.daily_max_usd,
+                reserved_amt,
+                charged,
+                succeeded,
+                same_day,
+                &target_day,
+                disk_res,
+            );
+        }
 
         charged
+    }
+
+    /// Async version of [`Self::reconcile_call`] that offloads spend-ledger `flock`/`fsync`
+    /// onto Tokio's blocking pool.
+    pub async fn reconcile_call_async(
+        &self,
+        provider_cfg: &ProviderInfo,
+        reservation_id: Option<&str>,
+        estimated_cost_usd: f64,
+        actual_cost_usd: Option<f64>,
+        succeeded: bool,
+    ) -> f64 {
+        if !is_paid_provider(provider_cfg) {
+            return 0.0;
+        }
+        let current_day = self.current_day_key();
+        let Some((clean_rid, reserved_amt, charged, target_day, same_day)) = self
+            .begin_reconcile_in_memory(
+                reservation_id,
+                estimated_cost_usd,
+                actual_cost_usd,
+                succeeded,
+                &current_day,
+            )
+        else {
+            return 0.0;
+        };
+
+        if let Some(lp) = self.ledger_path.clone() {
+            let provider_name = provider_cfg.provider.clone();
+            let model_name = provider_cfg.model.clone();
+            let target_day_bg = target_day.clone();
+            let disk_res = tokio::task::spawn_blocking(move || {
+                reconcile_daily_spend(
+                    &lp,
+                    clean_rid.as_deref(),
+                    charged,
+                    &provider_name,
+                    &model_name,
+                    succeeded,
+                    Some(&target_day_bg),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(crate::config::ConfigError::Io(std::io::Error::other(
+                    format!("Spend ledger reconcile task panicked: {e}"),
+                )))
+            });
+            Self::apply_disk_reconcile_result(
+                &self.inner,
+                self.session_max_usd,
+                self.daily_max_usd,
+                reserved_amt,
+                charged,
+                succeeded,
+                same_day,
+                &target_day,
+                disk_res,
+            );
+        }
+
+        charged
+    }
+
+    fn reconcile_on_drop_nonblocking(
+        &self,
+        provider_cfg: &ProviderInfo,
+        reservation_id: Option<&str>,
+        estimated_cost_usd: f64,
+        actual_cost_usd: Option<f64>,
+        succeeded: bool,
+    ) {
+        if !is_paid_provider(provider_cfg) {
+            return;
+        }
+        let current_day = self.current_day_key();
+        let Some((clean_rid, reserved_amt, charged, target_day, same_day)) = self
+            .begin_reconcile_in_memory(
+                reservation_id,
+                estimated_cost_usd,
+                actual_cost_usd,
+                succeeded,
+                &current_day,
+            )
+        else {
+            return;
+        };
+        let Some(lp) = self.ledger_path.clone() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let session_max = self.session_max_usd;
+        let daily_max = self.daily_max_usd;
+        let provider_name = provider_cfg.provider.clone();
+        let model_name = provider_cfg.model.clone();
+        let run_disk = move || {
+            let disk_res = reconcile_daily_spend(
+                &lp,
+                clean_rid.as_deref(),
+                charged,
+                &provider_name,
+                &model_name,
+                succeeded,
+                Some(&target_day),
+            );
+            Self::apply_disk_reconcile_result(
+                &inner,
+                session_max,
+                daily_max,
+                reserved_amt,
+                charged,
+                succeeded,
+                same_day,
+                &target_day,
+                disk_res,
+            );
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(run_disk);
+        } else {
+            run_disk();
+        }
     }
 
     pub fn ledger_path(&self) -> Option<&Path> {
@@ -1441,38 +1930,127 @@ impl BudgetTracker {
 
     /// Rebind the persistent daily spend ledger path (e.g. after `join` falls back to a
     /// writable temp directory or receives its registered `api_token` under `--no-save`).
+    /// Fails closed on corrupt/unreadable ledgers instead of silently ignoring errors.
     pub fn set_ledger_path(&mut self, new_path: Option<PathBuf>) {
         if self.ledger_path == new_path {
             return;
         }
         let current_day = self.current_day_key();
         self.ledger_path = new_path;
+        let disk_res = self
+            .ledger_path
+            .as_deref()
+            .map(|lp| try_load_daily_spend_breakdown(lp, Some(&current_day)));
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
-            if let Some(ref lp) = self.ledger_path {
-                if let Ok((committed, effective)) =
-                    try_load_daily_spend_breakdown(lp, Some(&current_day))
-                {
+            match disk_res {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
                     g.daily_committed_usd = g.daily_committed_usd.max(committed);
                     g.daily_spent_usd = g.daily_spent_usd.max(effective);
                 }
+                Some(Err(_)) if self.allow_paid_provider => {
+                    g.ledger_dirty = true;
+                    g.hard_stopped = true;
+                    g.stop_reason = Some("spend_ledger_corrupt".into());
+                    g.daily_committed_usd = g.daily_committed_usd.max(self.daily_max_usd);
+                    g.daily_spent_usd = g.daily_spent_usd.max(self.daily_max_usd);
+                }
+                _ => {}
             }
         }
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
         let current_day = self.current_day_key();
+        let should_probe = {
+            let mut g = self.inner.lock();
+            self.refresh_day_rollover_locked(&mut g, &current_day);
+            if !g.ledger_dirty {
+                self.ledger_path.clone()
+            } else {
+                None
+            }
+        };
+        let disk_res = should_probe
+            .as_deref()
+            .map(|lp| try_load_daily_spend_breakdown(lp, Some(&current_day)));
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
-            if let Some(ref lp) = self.ledger_path {
-                if let Ok((committed, effective)) =
-                    try_load_daily_spend_breakdown(lp, Some(&current_day))
-                {
+            match disk_res {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
                     g.daily_committed_usd = committed;
                     g.daily_spent_usd = effective;
                 }
+                Some(Err(_)) if self.allow_paid_provider => {
+                    g.ledger_dirty = true;
+                    g.hard_stopped = true;
+                    g.stop_reason = Some("spend_ledger_corrupt".into());
+                    g.daily_committed_usd = g.daily_committed_usd.max(self.daily_max_usd);
+                    g.daily_spent_usd = g.daily_spent_usd.max(self.daily_max_usd);
+                }
+                _ => {}
+            }
+        }
+        BudgetSnapshot {
+            allow_paid_provider: self.allow_paid_provider,
+            session_max_usd: round6(self.session_max_usd),
+            daily_max_usd: round6(self.daily_max_usd),
+            session_spent_usd: round6(g.session_spent_usd),
+            daily_spent_usd: round6(g.daily_spent_usd),
+            session_remaining_usd: round6((self.session_max_usd - g.session_spent_usd).max(0.0)),
+            daily_remaining_usd: round6((self.daily_max_usd - g.daily_spent_usd).max(0.0)),
+            calls_made: g.calls_made,
+            calls_blocked: g.calls_blocked,
+            hard_stopped: g.hard_stopped,
+            stop_reason: g.stop_reason.clone(),
+        }
+    }
+
+    /// Async version of [`Self::snapshot`] that offloads spend-ledger reads off Tokio workers.
+    pub async fn snapshot_async(&self) -> BudgetSnapshot {
+        let current_day = self.current_day_key();
+        let should_probe = {
+            let mut g = self.inner.lock();
+            self.refresh_day_rollover_locked(&mut g, &current_day);
+            if !g.ledger_dirty {
+                self.ledger_path.clone()
+            } else {
+                None
+            }
+        };
+        let disk_res = if let Some(lp) = should_probe {
+            let day_clone = current_day.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                try_load_daily_spend_breakdown(&lp, Some(&day_clone))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(crate::config::ConfigError::Io(std::io::Error::other(
+                    format!("Spend ledger snapshot task panicked: {e}"),
+                )))
+            });
+            Some(res)
+        } else {
+            None
+        };
+        let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
+        if !g.ledger_dirty {
+            match disk_res {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
+                    g.daily_committed_usd = committed;
+                    g.daily_spent_usd = effective;
+                }
+                Some(Err(_)) if self.allow_paid_provider => {
+                    g.ledger_dirty = true;
+                    g.hard_stopped = true;
+                    g.stop_reason = Some("spend_ledger_corrupt".into());
+                    g.daily_committed_usd = g.daily_committed_usd.max(self.daily_max_usd);
+                    g.daily_spent_usd = g.daily_spent_usd.max(self.daily_max_usd);
+                }
+                _ => {}
             }
         }
         BudgetSnapshot {
@@ -1543,6 +2121,24 @@ impl<'a> SpendReservationGuard<'a> {
             succeeded,
         )
     }
+    pub async fn reconcile_async(&mut self, actual_cost_usd: Option<f64>, succeeded: bool) -> f64 {
+        if self.reconciled {
+            return 0.0;
+        }
+        self.reconciled = true;
+        if self.reservation_id.is_none() && !is_paid_provider(&self.provider_cfg) {
+            return 0.0;
+        }
+        self.tracker
+            .reconcile_call_async(
+                &self.provider_cfg,
+                self.reservation_id.as_deref(),
+                self.estimated_cost_usd,
+                actual_cost_usd,
+                succeeded,
+            )
+            .await
+    }
 }
 
 impl Drop for SpendReservationGuard<'_> {
@@ -1558,7 +2154,7 @@ impl Drop for SpendReservationGuard<'_> {
                     None,
                     self.estimated_cost_usd,
                 );
-                let _ = self.tracker.reconcile_call(
+                self.tracker.reconcile_on_drop_nonblocking(
                     &self.provider_cfg,
                     self.reservation_id.as_deref(),
                     self.estimated_cost_usd,
@@ -1566,7 +2162,7 @@ impl Drop for SpendReservationGuard<'_> {
                     true,
                 );
             } else {
-                let _ = self.tracker.reconcile_call(
+                self.tracker.reconcile_on_drop_nonblocking(
                     &self.provider_cfg,
                     self.reservation_id.as_deref(),
                     self.estimated_cost_usd,
@@ -1643,7 +2239,14 @@ pub fn extract_json_object(raw_text: &str) -> Option<Map<String, Value>> {
 // ============================================================================
 
 pub fn currency_unit_scale(unit: &str) -> f64 {
-    match unit.trim().to_ascii_lowercase().as_str() {
+    let norm = unit
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match norm.as_str() {
+        "lakh crore" | "lakh crores" => 1e12,
+        "thousand crore" | "thousand crores" => 1e10,
         "crore" | "crores" | "cr" | "cr." | "crs" | "crs." => 1e7,
         "lakh" | "lakhs" | "lac" | "lacs" | "l" => 1e5,
         "thousand" | "thousands" | "k" => 1e3,
@@ -1653,50 +2256,213 @@ pub fn currency_unit_scale(unit: &str) -> f64 {
     }
 }
 
-fn unit_scale_for_metric_key(key: &str, default_unit_scale: Option<f64>) -> f64 {
+fn is_monetary_metric_key(kl: &str) -> bool {
+    if kl.is_empty()
+        || kl.ends_with("_pct")
+        || kl.ends_with("_percent")
+        || kl.ends_with("_ratio")
+        || kl.ends_with("_count")
+        || kl.ends_with("_days")
+        || kl.ends_with("_months")
+        || kl.ends_with("_years")
+        || kl.ends_with("_page")
+        || kl.ends_with("_year")
+        || matches!(
+            kl,
+            "page" | "year" | "rank" | "tenders" | "bidders" | "bids" | "rows" | "count" | "index"
+        )
+    {
+        return false;
+    }
+    const MONETARY_EXACT: &[&str] = &[
+        "be",
+        "re",
+        "actual",
+        "actuals",
+        "budget",
+        "revised",
+        "estimate",
+        "estimates",
+        "unspent",
+        "shortfall",
+        "cut",
+        "amount",
+        "value",
+        "cost",
+        "outlay",
+        "spend",
+        "spent",
+        "expenditure",
+        "allocation",
+        "allocated",
+        "release",
+        "released",
+        "sanction",
+        "sanctioned",
+        "grant",
+        "arrears",
+        "compensation",
+        "exposure",
+        "total",
+        "subtotal",
+        "sum",
+        "net",
+        "gross",
+        "revenue",
+        "capital",
+        "saving",
+        "savings",
+        "surplus",
+        "deficit",
+        "excess",
+        "recovery",
+        "recovered",
+        "balance",
+        "payment",
+        "payments",
+        "disbursement",
+        "award",
+        "price",
+        "fee",
+        "penalty",
+    ];
+    if MONETARY_EXACT.contains(&kl) {
+        return true;
+    }
+    const MONETARY_STEMS: &[&str] = &[
+        "inr",
+        "rupee",
+        "rupees",
+        "crore",
+        "crores",
+        "lakh",
+        "lakhs",
+        "lac",
+        "lacs",
+        "amount",
+        "value",
+        "cost",
+        "budget",
+        "expenditure",
+        "spend",
+        "spent",
+        "outlay",
+        "allocation",
+        "allocated",
+        "estimate",
+        "actual",
+        "revised",
+        "unspent",
+        "shortfall",
+        "exposure",
+        "sanction",
+        "release",
+        "grant",
+        "arrear",
+        "compensation",
+        "payment",
+        "disburs",
+        "award",
+        "price",
+        "fee",
+        "penalty",
+        "revenue",
+        "capital",
+        "receipt",
+        "surplus",
+        "deficit",
+        "saving",
+        "excess",
+        "recovery",
+        "balance",
+        "fund",
+        "corpus",
+        "bill",
+        "invoice",
+        "turnover",
+        "liability",
+        "loss",
+        "cut",
+    ];
+    kl.split('_').any(|tok| {
+        matches!(tok, "be" | "re" | "rs" | "cr" | "crs")
+            || MONETARY_STEMS.iter().any(|stem| tok.contains(stem))
+    })
+}
+
+fn unit_scale_for_metric_key(key: &str, default_unit_scale: Option<f64>) -> Option<f64> {
     let kl = key.trim().to_ascii_lowercase();
+    if kl.ends_with("_lakh_crore") || kl.ends_with("_lakh_crores") {
+        return Some(1e12);
+    }
     if kl.ends_with("_crore") || kl.ends_with("_crores") || kl.ends_with("_cr") {
-        return 1e7;
+        return Some(1e7);
     }
     if kl.ends_with("_lakh")
         || kl.ends_with("_lakhs")
         || kl.ends_with("_lac")
         || kl.ends_with("_lacs")
     {
-        return 1e5;
+        return Some(1e5);
     }
     if kl.ends_with("_thousand") || kl.ends_with("_thousands") {
-        return 1e3;
+        return Some(1e3);
     }
     if kl.ends_with("_million") || kl.ends_with("_millions") {
-        return 1e6;
+        return Some(1e6);
     }
     if kl.ends_with("_billion") || kl.ends_with("_billions") {
-        return 1e9;
+        return Some(1e9);
     }
     if kl.ends_with("_inr") || kl.ends_with("_rupees") || kl.ends_with("_rs") {
-        return 1.0;
+        return Some(1.0);
     }
-    if let Some(def) = default_unit_scale {
-        let non_monetary = kl.ends_with("_pct")
-            || kl.ends_with("_percent")
-            || kl.ends_with("_ratio")
-            || kl.ends_with("_count")
-            || kl.ends_with("_days")
-            || kl.ends_with("_months")
-            || kl.ends_with("_years")
-            || kl.ends_with("page")
-            || kl.ends_with("year");
-        if !non_monetary {
-            return def;
-        }
+    if is_monetary_metric_key(&kl) {
+        return Some(default_unit_scale.unwrap_or(1.0));
     }
-    1.0
+    None
 }
 
-fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>) {
+fn extract_rupee_claims_from_text(text: &str) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    for caps in CURRENCY_CLAIM_RE.captures_iter(text) {
+        let Some(num_m) = caps.get(1) else { continue };
+        let Ok(base_val) = num_m.as_str().replace(',', "").parse::<f64>() else {
+            continue;
+        };
+        let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let scaled = base_val * currency_unit_scale(unit);
+        if scaled.is_finite() {
+            if let Some(full) = caps.get(0) {
+                out.push((scaled, full.as_str().trim().to_string()));
+            }
+        }
+    }
+    for caps in SUFFIX_INDIAN_CURRENCY_CLAIM_RE.captures_iter(text) {
+        let Some(num_m) = caps.get(1) else { continue };
+        let Ok(base_val) = num_m.as_str().replace(',', "").parse::<f64>() else {
+            continue;
+        };
+        let unit = caps
+            .get(2)
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let scaled = base_val * currency_unit_scale(unit);
+        if scaled.is_finite() {
+            if let Some(full) = caps.get(0) {
+                out.push((scaled, full.as_str().trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>, HashSet<String>) {
     let mut rupee_values: Vec<f64> = Vec::new();
     let mut plain_values: Vec<f64> = Vec::new();
+    let mut verified_foreign_claims: HashSet<String> = HashSet::new();
 
     fn add_rupee(out: &mut Vec<f64>, val: f64) {
         if val.is_finite() {
@@ -1730,14 +2496,8 @@ fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>) {
             Value::Number(n) => {
                 if let Some(fv) = n.as_f64().filter(|f| f.is_finite()) {
                     add_plain(plain, fv);
-                    let scale = unit_scale_for_metric_key(key_hint, default_unit_scale);
-                    add_rupee(rupees, fv * scale);
-                    if default_unit_scale.is_some()
-                        && (scale - 1.0).abs() > f64::EPSILON
-                        && (key_hint.trim().to_ascii_lowercase().ends_with("_inr")
-                            || key_hint.trim().to_ascii_lowercase().ends_with("_rupees"))
-                    {
-                        add_rupee(rupees, fv);
+                    if let Some(scale) = unit_scale_for_metric_key(key_hint, default_unit_scale) {
+                        add_rupee(rupees, fv * scale);
                     }
                 }
             }
@@ -1748,6 +2508,8 @@ fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>) {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .unwrap_or_default();
                 let local_scale = match local_unit.as_str() {
+                    "lakh crore" | "lakh crores" => Some(1e12),
+                    "thousand crore" | "thousand crores" => Some(1e10),
                     "crore" | "crores" | "cr" | "cr." | "crs" | "crs." => Some(1e7),
                     "lakh" | "lakhs" | "lac" | "lacs" | "l" => Some(1e5),
                     "thousand" | "thousands" | "k" => Some(1e3),
@@ -1782,12 +2544,18 @@ fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>) {
 
     for field in ["title", "summary", "rule_triggered", "fiscal_year"] {
         let raw = lead_val.get(field).and_then(Value::as_str).unwrap_or("");
-        for caps in CURRENCY_CLAIM_RE.captures_iter(raw) {
-            if let Some(num_m) = caps.get(1) {
-                if let Ok(base_val) = num_m.as_str().replace(',', "").parse::<f64>() {
-                    let unit_tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    add_rupee(&mut rupee_values, base_val * currency_unit_scale(unit_tok));
-                }
+        for (scaled, _) in extract_rupee_claims_from_text(raw) {
+            add_rupee(&mut rupee_values, scaled);
+        }
+        for caps in FOREIGN_CURRENCY_CLAIM_RE.captures_iter(raw) {
+            if let Some(full) = caps.get(0) {
+                let norm = full
+                    .as_str()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                verified_foreign_claims.insert(norm);
             }
         }
         for caps in PERCENT_CLAIM_RE.captures_iter(raw) {
@@ -1814,7 +2582,7 @@ fn collect_verified_numbers(lead_val: &Value) -> (Vec<f64>, Vec<f64>) {
         }
     }
 
-    (rupee_values, plain_values)
+    (rupee_values, plain_values, verified_foreign_claims)
 }
 
 fn matches_any_verified(candidate: f64, verified: &[f64], rel_tol: f64) -> bool {
@@ -1828,24 +2596,34 @@ fn matches_any_verified(candidate: f64, verified: &[f64], rel_tol: f64) -> bool 
 /// Reject LLM commentary that introduces currency or percentage claims contradicting verified metrics.
 ///
 /// Converts Indian & international monetary units (`crore`, `lakh`, `thousand`, `million`, `billion`)
-/// to rupees BEFORE comparing against verified rupee figures so `₹200,000` NEVER accepts `"₹2 crore"`.
+/// to rupees BEFORE comparing against verified rupee figures so `₹200,000` NEVER accepts `"₹2 crore"`,
+/// catches suffix-only Indian unit claims (`"500 crore rupees"`, `"80 lakh"`), and flags ungrounded
+/// foreign-currency claims (`"USD 50 million"`, `"$12 million"`).
 pub fn check_editorial_numeric_consistency(
     editorial_text: &str,
     lead_val: &Value,
 ) -> (bool, Vec<String>) {
-    let (verified_rupees, verified_plain) = collect_verified_numbers(lead_val);
+    let (verified_rupees, verified_plain, verified_foreign) = collect_verified_numbers(lead_val);
     let mut mismatches = Vec::new();
 
-    for caps in CURRENCY_CLAIM_RE.captures_iter(editorial_text) {
-        let Some(num_m) = caps.get(1) else { continue };
-        let Ok(base_val) = num_m.as_str().replace(',', "").parse::<f64>() else {
-            continue;
-        };
-        let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let scaled_rupees = base_val * currency_unit_scale(unit);
-        if !matches_any_verified(scaled_rupees, &verified_rupees, 0.015) {
-            if let Some(full) = caps.get(0) {
-                mismatches.push(full.as_str().trim().to_string());
+    for (scaled_rupees, raw_claim) in extract_rupee_claims_from_text(editorial_text) {
+        if !matches_any_verified(scaled_rupees, &verified_rupees, 0.015)
+            && !mismatches.contains(&raw_claim)
+        {
+            mismatches.push(raw_claim);
+        }
+    }
+
+    for caps in FOREIGN_CURRENCY_CLAIM_RE.captures_iter(editorial_text) {
+        if let Some(full) = caps.get(0) {
+            let trimmed = full.as_str().trim().to_string();
+            let norm = trimmed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if !verified_foreign.contains(&norm) && !mismatches.contains(&trimmed) {
+                mismatches.push(trimmed);
             }
         }
     }
@@ -1859,7 +2637,10 @@ pub fn check_editorial_numeric_consistency(
             || matches_any_verified(pct_val / 100.0, &verified_plain, 0.015))
         {
             if let Some(full) = caps.get(0) {
-                mismatches.push(full.as_str().trim().to_string());
+                let claim = full.as_str().trim().to_string();
+                if !mismatches.contains(&claim) {
+                    mismatches.push(claim);
+                }
             }
         }
     }
@@ -1900,7 +2681,9 @@ pub fn build_openai_chat_request(
         ]),
     );
     if provider.eq_ignore_ascii_case("openai") && is_openai_reasoning_model(model_name) {
-        body.insert("max_completion_tokens".into(), json!(eff_max));
+        let eff_completion =
+            eff_max.saturating_add(openai_reasoning_headroom_tokens(model_name, eff_max));
+        body.insert("max_completion_tokens".into(), json!(eff_completion));
     } else {
         body.insert("temperature".into(), json!(0.1));
         body.insert("max_tokens".into(), json!(eff_max));
@@ -1995,7 +2778,18 @@ fn parse_retry_after_header(headers: &HeaderMap) -> Option<f64> {
 }
 
 fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+    // Only retry unbilled rate-limit (429) and service-unavailable (503) responses under one
+    // budget reservation; 500/502/504 gateway failures may already have incurred server-side spend.
+    matches!(status, 429 | 503)
+}
+
+fn retry_backoff_with_jitter(attempt: usize) -> f64 {
+    let exp = attempt.min(10) as i32;
+    let base = (0.25 * 2_f64.powi(exp)).min(MAX_LLM_RETRY_AFTER_SECS);
+    let mut rb = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut rb);
+    let frac = (u32::from_le_bytes(rb) as f64) / (u32::MAX as f64);
+    (base * (0.5 + 0.5 * frac)).min(MAX_LLM_RETRY_AFTER_SECS)
 }
 
 async fn read_bounded_error_snippet(
@@ -2039,11 +2833,12 @@ async fn read_bounded_error_snippet(
 }
 
 /// Stream-read an LLM provider JSON response enforcing `max_bytes` BEFORE buffering,
-/// retrying HTTP 429/5xx and non-timeout transport errors with exponential backoff + bounded `Retry-After`.
+/// retrying unbilled HTTP 429/503 and pre-send connection errors with jittered exponential backoff
+/// and bounded `Retry-After` inside a single overall call deadline.
 ///
-/// Client request timeouts (`err.is_timeout()`) are NEVER retried automatically so a single
-/// budget reservation cannot incur duplicate server-side billing; non-200 permanent responses
-/// propagate [`ProviderError::HttpStatus`] with a bounded error body snippet.
+/// Client request timeouts, post-send transport failures, and gateway HTTP 500/502/504 responses
+/// are NEVER retried automatically so a single budget reservation cannot incur duplicate
+/// server-side billing; HTTP 504 returns `Transient { status: Some(504) }` (`was_potentially_billed() == true`).
 pub async fn post_bounded_json_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -2054,12 +2849,21 @@ pub async fn post_bounded_json_with_retry(
     max_retries: usize,
 ) -> Result<(u16, Option<Value>), ProviderError> {
     let attempts = max_retries.saturating_add(1).max(1);
+    let overall_deadline = tokio::time::Instant::now() + timeout;
     for attempt in 0..attempts {
+        let remaining_now = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_now.is_zero() {
+            return Err(ProviderError::Timeout(format!(
+                "LLM provider overall call deadline ({:.2}s) expired before attempt {}",
+                timeout.as_secs_f64(),
+                attempt + 1
+            )));
+        }
         let send_res = client
             .post(url)
             .headers(headers.clone())
             .json(json_body)
-            .timeout(timeout)
+            .timeout(remaining_now)
             .send()
             .await;
 
@@ -2075,15 +2879,19 @@ pub async fn post_bounded_json_with_retry(
                 }
                 if exc.is_connect() {
                     if attempt + 1 < attempts {
-                        let delay =
-                            (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS);
-                        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-                        continue;
+                        let rem_for_sleep =
+                            overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let delay_dur = Duration::from_secs_f64(retry_backoff_with_jitter(attempt));
+                        if rem_for_sleep > delay_dur + Duration::from_millis(20) {
+                            tokio::time::sleep(delay_dur).await;
+                            continue;
+                        }
                     }
                     return Err(ProviderError::Transient {
                         status: None,
                         message: format!(
-                            "LLM provider connection failure after {attempts} attempt(s): {safe_exc}"
+                            "LLM provider connection failure after {} attempt(s): {safe_exc}",
+                            attempt + 1
                         ),
                     });
                 }
@@ -2101,16 +2909,30 @@ pub async fn post_bounded_json_with_retry(
         if is_retryable_status(status_code) {
             let retry_after = parse_retry_after_header(resp.headers());
             if attempt + 1 < attempts {
-                let delay = retry_after.unwrap_or_else(|| {
-                    (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS)
-                });
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-                continue;
+                let rem_for_sleep =
+                    overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let delay = retry_after.unwrap_or_else(|| retry_backoff_with_jitter(attempt));
+                let delay_dur = Duration::from_secs_f64(delay);
+                if rem_for_sleep > delay_dur + Duration::from_millis(20) {
+                    tokio::time::sleep(delay_dur).await;
+                    continue;
+                }
             }
             return Err(ProviderError::Transient {
                 status: Some(status_code),
                 message: format!(
-                    "LLM provider returned transient HTTP {status_code} after {attempts} attempt(s)."
+                    "LLM provider returned transient HTTP {status_code} after {} attempt(s).",
+                    attempt + 1
+                ),
+            });
+        }
+
+        if (500..=599).contains(&status_code) {
+            let err_snippet = read_bounded_error_snippet(resp, 4096, 300).await;
+            return Err(ProviderError::Transient {
+                status: Some(status_code),
+                message: format!(
+                    "LLM provider server/gateway HTTP {status_code} (not retried without a fresh budget reservation): {err_snippet}"
                 ),
             });
         }
@@ -2293,9 +3115,14 @@ pub async fn call_llm_provider_with_usage(
             HeaderValue::from_static("application/json"),
         );
         if !api_key.is_empty() {
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
-                headers.insert(HeaderName::from_static("authorization"), hv);
-            }
+            let mut hv = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|_| {
+                ProviderError::MissingApiKey(format!(
+                    "{} contains invalid HTTP header characters",
+                    key_env.unwrap_or("OPENAI_API_KEY")
+                ))
+            })?;
+            hv.set_sensitive(true);
+            headers.insert(HeaderName::from_static("authorization"), hv);
         }
         if provider == "openrouter" {
             headers.insert(
@@ -2356,9 +3183,7 @@ pub async fn call_llm_provider_with_usage(
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .and_then(extract_openai_message_content);
         return Ok((content, usage));
     }
 
@@ -2405,9 +3230,13 @@ pub async fn call_llm_provider_with_usage(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         );
-        if let Ok(hv) = HeaderValue::from_str(&api_key) {
-            headers.insert(HeaderName::from_static("x-goog-api-key"), hv);
-        }
+        let mut hv = HeaderValue::from_str(&api_key).map_err(|_| {
+            ProviderError::MissingApiKey(format!(
+                "{key_env} contains invalid HTTP header characters"
+            ))
+        })?;
+        hv.set_sensitive(true);
+        headers.insert(HeaderName::from_static("x-goog-api-key"), hv);
         let body = json!({
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -2476,9 +3305,13 @@ pub async fn call_llm_provider_with_usage(
             HeaderName::from_static("anthropic-version"),
             HeaderValue::from_static("2023-06-01"),
         );
-        if let Ok(hv) = HeaderValue::from_str(&api_key) {
-            headers.insert(HeaderName::from_static("x-api-key"), hv);
-        }
+        let mut hv = HeaderValue::from_str(&api_key).map_err(|_| {
+            ProviderError::MissingApiKey(format!(
+                "{key_env} contains invalid HTTP header characters"
+            ))
+        })?;
+        hv.set_sensitive(true);
+        headers.insert(HeaderName::from_static("x-api-key"), hv);
         let body = json!({
             "model": provider_cfg.model,
             "max_tokens": eff_max,
@@ -2642,24 +3475,49 @@ pub struct EnrichmentResult {
     pub output_tokens: u64,
 }
 
+fn extract_openai_message_content(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    Value::String(s) if !s.is_empty() => Some(s.as_str()),
+                    Value::Object(obj) => obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    _ => None,
+                })
+                .collect();
+            if texts.is_empty() {
+                None
+            } else {
+                Some(texts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn build_enrichment_prompt(lead_val: &Value) -> (String, String) {
     let truncate_scrubbed = |v: Option<&Value>, max_len: usize| -> String {
         let raw = v.and_then(Value::as_str).unwrap_or("").trim();
         if raw.is_empty() {
             return String::new();
         }
-        scrub_pii(raw).chars().take(max_len).collect()
+        truncate_preserving_redaction_tokens(&scrub_pii(raw), max_len)
     };
     let mut bounded_metrics = Map::new();
     if let Some(raw_m) = lead_val.get("anomaly_metrics").and_then(Value::as_object) {
         for (k, v) in raw_m.iter().take(24) {
-            let ks: String = scrub_pii(k.trim()).chars().take(64).collect();
+            let ks = truncate_preserving_redaction_tokens(&scrub_pii(k.trim()), 64);
             match v {
                 Value::Null | Value::Bool(_) | Value::Number(_) => {
                     bounded_metrics.insert(ks, v.clone());
                 }
                 Value::String(s) => {
-                    let clean_val: String = scrub_pii(s.trim()).chars().take(160).collect();
+                    let clean_val = truncate_preserving_redaction_tokens(&scrub_pii(s.trim()), 160);
                     bounded_metrics.insert(ks, Value::String(clean_val));
                 }
                 _ => {}
@@ -2673,7 +3531,7 @@ fn build_enrichment_prompt(lead_val: &Value) -> (String, String) {
             arr.iter()
                 .take(5)
                 .filter_map(Value::as_str)
-                .map(|s| scrub_pii(s.trim()).chars().take(240).collect())
+                .map(|s| truncate_preserving_redaction_tokens(&scrub_pii(s.trim()), 240))
                 .collect()
         })
         .unwrap_or_default();
@@ -2792,11 +3650,13 @@ pub async fn enrich_finding_summary(
     let est_cost =
         estimate_enrichment_cost_usd(cfg, &system_prompt, &user_prompt, DEFAULT_MAX_OUTPUT_TOKENS);
 
-    let (allowed, block_reason, reservation_id) =
-        match budget_tracker.reserve_before_dispatch(cfg, est_cost) {
-            Ok(res) => res,
-            Err(_) => return det_result(Some("budget_error".into()), true, est_cost, 0.0, 0, 0),
-        };
+    let (allowed, block_reason, reservation_id) = match budget_tracker
+        .reserve_before_dispatch_async(cfg, est_cost)
+        .await
+    {
+        Ok(res) => res,
+        Err(_) => return det_result(Some("budget_error".into()), true, est_cost, 0.0, 0, 0),
+    };
     if !allowed {
         let safe_block = block_reason
             .as_deref()
@@ -2835,9 +3695,9 @@ pub async fn enrich_finding_summary(
                     usage.reported_cost_usd,
                     est_cost,
                 );
-                actual_cost = res_guard.reconcile(Some(computed), true);
+                actual_cost = res_guard.reconcile_async(Some(computed), true).await;
             } else {
-                res_guard.reconcile(Some(0.0), false);
+                res_guard.reconcile_async(Some(0.0), false).await;
             }
             raw
         }
@@ -2845,9 +3705,9 @@ pub async fn enrich_finding_summary(
             if err.was_potentially_billed() && is_paid_provider(cfg) {
                 let fallback_cost =
                     calculate_actual_cost_usd(cfg, None, None, true, None, est_cost);
-                actual_cost = res_guard.reconcile(Some(fallback_cost), true);
+                actual_cost = res_guard.reconcile_async(Some(fallback_cost), true).await;
             } else {
-                res_guard.reconcile(Some(0.0), false);
+                res_guard.reconcile_async(Some(0.0), false).await;
             }
             call_err_reason = Some(err.static_fallback_code());
             None
@@ -2898,9 +3758,10 @@ pub async fn enrich_finding_summary(
     if let Some(arr) = parsed.get("benign_explanations").and_then(Value::as_array) {
         for item in arr.iter().take(4) {
             if let Some(s) = item.as_str() {
-                let t: String = s.trim().chars().take(320).collect();
+                let scrubbed = scrub_pii(s.trim());
+                let t = truncate_preserving_redaction_tokens(&scrubbed, 320);
                 if !t.is_empty() {
-                    candidate_benign.push(scrub_pii(&t));
+                    candidate_benign.push(t);
                 }
             }
         }
@@ -2922,8 +3783,8 @@ pub async fn enrich_finding_summary(
         }
     }
 
-    let trimmed_ed: String = candidate_editorial_raw.chars().take(800).collect();
-    let candidate_editorial = scrub_pii(&trimmed_ed);
+    let scrubbed_ed = scrub_pii(candidate_editorial_raw);
+    let candidate_editorial = truncate_preserving_redaction_tokens(&scrubbed_ed, 800);
     let lint_res = lint_lead_neutrality(&clean_title, &candidate_editorial, &merged_benign, None);
     if !lint_res.passed {
         return det_result(
@@ -4303,5 +5164,218 @@ mod tests {
         assert!(!user_prompt.contains("alice.secret@gmail.com"));
         assert!(!user_prompt.contains("9123456789"));
         assert!(user_prompt.contains("0.95"));
+    }
+
+    #[test]
+    fn vb_l62_l65_scrub_before_truncate_openai_array_content_and_corrupt_ledger_fail_closed() {
+        // VB-L62: PII straddling the truncation boundary in entity_name/summary is scrubbed
+        // BEFORE truncation and redaction tokens are never bisected.
+        let prefix = "A".repeat(145);
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Boundary PII Check",
+            "entity_name": format!("{prefix} secret.person@example.org tail"),
+            "summary": "Neutral summary.",
+            "monetary_exposure_inr": 100000.0
+        });
+        let (_sys, user_prompt) = build_enrichment_prompt(&lead);
+        assert!(
+            !user_prompt.contains("secret.person"),
+            "VB-L62: partial email straddling truncation boundary must never leak: {user_prompt}"
+        );
+        assert!(
+            !user_prompt.contains("[REDACTED_EM") || user_prompt.contains("[REDACTED_EMAIL]"),
+            "VB-L62: redaction token must not be bisected: {user_prompt}"
+        );
+
+        // VB-L65: OpenAI array-typed message.content extracts joined text cleanly
+        let array_content = json!([
+            {"type": "text", "text": "Part one."},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": "Part two."}
+        ]);
+        assert_eq!(
+            extract_openai_message_content(&array_content).as_deref(),
+            Some("Part one.\nPart two.")
+        );
+
+        // VB-L65: Corrupt spend ledger fails closed in BudgetTracker::new, set_ledger_path, and snapshot()
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let bad_ledger = tmp.path().join("corrupt_ledger.json");
+        std::fs::write(&bad_ledger, "{not valid json!!!").expect("write corrupt");
+        assert!(
+            BudgetTracker::new(1.0, Some(1.0), true, Some(bad_ledger.clone()), None).is_err(),
+            "VB-L65: BudgetTracker::new must fail closed on corrupt ledger"
+        );
+        let mut tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        tracker.set_ledger_path(Some(bad_ledger));
+        let snap = tracker.snapshot();
+        assert!(
+            snap.hard_stopped
+                && snap.stop_reason.as_deref() == Some("spend_ledger_corrupt")
+                && snap.daily_remaining_usd == 0.0,
+            "VB-L65: corrupt ledger must fail closed in set_ledger_path/snapshot(), got {snap:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_vb2_awd_h39_m46_m47_http_500_502_transient_billed_cancel_rollback_and_monotonic_day(
+    ) {
+        use axum::{routing::post, Router};
+        use std::future::Future;
+
+        // 1. VB2-AWD-H39: HTTP 500 & 502 return ProviderError::Transient (not HttpStatus),
+        // are not auto-retried, and report was_potentially_billed() == true (while 429/503 are false).
+        let hits_500 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_502 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h500 = Arc::clone(&hits_500);
+        let h502 = Arc::clone(&hits_502);
+        let app = Router::new()
+            .route(
+                "/err500",
+                post(move || {
+                    let h = Arc::clone(&h500);
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "upstream 500",
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/err502",
+                post(move || {
+                    let h = Arc::clone(&h502);
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (axum::http::StatusCode::BAD_GATEWAY, "upstream 502")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        for (path, expected_code, counter) in [
+            ("/err500", 500u16, &hits_500),
+            ("/err502", 502u16, &hits_502),
+        ] {
+            let err = post_bounded_json_with_retry(
+                &client,
+                &format!("http://{addr}{path}"),
+                HeaderMap::new(),
+                &json!({"ping": true}),
+                Duration::from_secs(5),
+                1024 * 1024,
+                2,
+            )
+            .await
+            .expect_err("500/502 must error");
+            assert_eq!(
+                counter.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "VB2-AWD-H39: HTTP {expected_code} must not auto-retry under one reservation"
+            );
+            assert!(
+                matches!(err, ProviderError::Transient { status: Some(s), .. } if s == expected_code),
+                "VB2-AWD-H39: HTTP {expected_code} must classify as ProviderError::Transient, got {err:?}"
+            );
+            assert!(
+                err.was_potentially_billed(),
+                "VB2-AWD-H39: HTTP {expected_code} must report was_potentially_billed() == true"
+            );
+        }
+        assert!(!ProviderError::Transient {
+            status: Some(503),
+            message: "unavailable".into()
+        }
+        .was_potentially_billed());
+        assert!(!ProviderError::Transient {
+            status: Some(429),
+            message: "rate limited".into()
+        }
+        .was_potentially_billed());
+        srv.abort();
+
+        // 2. VB2-AWD-M46: Dropping reserve_before_dispatch_async rolls back session_reserved_usd
+        // and reconciles any completed disk reservation at $0.00.
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("spend_ledger.json");
+        let paid_cfg = ProviderInfo {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            label: "OpenAI gpt-4o-mini".to_string(),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: Some("https://api.openai.com/v1".to_string()),
+            available: true,
+            is_local: false,
+            zero_cost: false,
+            detected_models: Vec::new(),
+        };
+        let tracker =
+            BudgetTracker::new(0.50, Some(0.50), true, Some(ledger.clone()), None).expect("t");
+        // Drop future after polling once (while spawn_blocking is in flight)
+        {
+            let fut = tracker.reserve_before_dispatch_async(&paid_cfg, 0.40);
+            tokio::pin!(fut);
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        // Allow detached rollback cleanup to complete on blocking pool
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            tracker.inner.lock().session_reserved_usd,
+            0.0,
+            "VB2-AWD-M46: dropped reserve_before_dispatch_async must roll back session_reserved_usd"
+        );
+        let (allowed_after, _, rid_after) = tracker
+            .reserve_before_dispatch_async(&paid_cfg, 0.40)
+            .await
+            .expect("reserve after cancel");
+        assert!(
+            allowed_after,
+            "VB2-AWD-M46: cancelled reservation must not leave orphaned disk/session lockout"
+        );
+        tracker
+            .reconcile_call_async(&paid_cfg, rid_after.as_deref(), 0.40, Some(0.0), false)
+            .await;
+
+        // 3. VB2-AWD-M47: refresh_day_rollover_locked is strictly monotonic (never rolls backwards)
+        let day_slot = Arc::new(Mutex::new("2026-12-09".to_string()));
+        let day_provider = {
+            let s = Arc::clone(&day_slot);
+            Arc::new(move || s.lock().clone()) as Arc<dyn Fn() -> String + Send + Sync>
+        };
+        let t_mono =
+            BudgetTracker::with_date_provider(5.0, Some(1.0), true, None, None, Some(day_provider))
+                .expect("t_mono");
+        {
+            let mut g = t_mono.inner.lock();
+            g.daily_spent_usd = 1.0;
+            g.daily_committed_usd = 1.0;
+            g.hard_stopped = true;
+            g.stop_reason = Some("daily_budget_cap_reached".into());
+            // Stale pre-midnight day D1 finishing after rollover to D2 must NOT reset D2!
+            t_mono.refresh_day_rollover_locked(&mut g, "2026-12-08");
+            assert_eq!(g.active_day, "2026-12-09");
+            assert_eq!(g.daily_spent_usd, 1.0);
+            assert!(g.hard_stopped);
+            assert_eq!(g.stop_reason.as_deref(), Some("daily_budget_cap_reached"));
+
+            // Forward rollover to D3 MUST still reset daily spend and clear daily cap latch
+            t_mono.refresh_day_rollover_locked(&mut g, "2026-12-10");
+            assert_eq!(g.active_day, "2026-12-10");
+            assert_eq!(g.daily_spent_usd, 0.0);
+            assert!(!g.hard_stopped);
+            assert_eq!(g.stop_reason, None);
+        }
     }
 }

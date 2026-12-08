@@ -175,20 +175,24 @@ impl DeskService {
 
     pub async fn list_sponsors(&self) -> Result<Value, HubError> {
         let read = self.db.read().await;
-        // HD-11: Use TRIM(COALESCE(reconciled_receipt_ref, '')) != '' consistently, do NOT
+        // HD-11 + VB-M34: Use TRIM(COALESCE(reconciled_receipt_ref, '')) != '' consistently,
+        // exclude cancelled/void/rejected pledges from all in-kind compute aggregates, do NOT
         // overstate unfulfilled in_kind_value_inr as fulfilled on dual cash+compute pledges
         // when only the cash receipt was reconciled, and order verified/reconciled sponsors
         // ahead of unverified public pledges before LIMIT 200.
         let agg = read
             .query_opt(
                 "SELECT \
+                 COUNT(*) AS total_sponsors, \
                  COALESCE(SUM(CASE WHEN pledge_status = 'pledged' THEN amount_inr ELSE 0.0 END), 0.0) AS total_pledged, \
                  COALESCE(SUM(CASE WHEN pledge_status = 'received' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash, \
-                 COALESCE(SUM(CASE WHEN (pledge_status = 'in_kind_fulfilled' \
+                 COALESCE(SUM(CASE WHEN COALESCE(pledge_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND (pledge_status = 'in_kind_fulfilled' \
                                          OR (COALESCE(amount_inr, 0.0) <= 0.0 AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '')) \
                                     AND (COALESCE(in_kind_value_inr, 0.0) > 0 OR pledge_status LIKE 'in_kind%') \
                               THEN CASE WHEN COALESCE(in_kind_value_inr, 0.0) > 0 THEN in_kind_value_inr ELSE amount_inr END ELSE 0.0 END), 0.0) AS in_kind_compute, \
-                 COALESCE(SUM(CASE WHEN NOT (pledge_status = 'in_kind_fulfilled' \
+                 COALESCE(SUM(CASE WHEN COALESCE(pledge_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND NOT (pledge_status = 'in_kind_fulfilled' \
                                              OR (COALESCE(amount_inr, 0.0) <= 0.0 AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '')) \
                                     AND (COALESCE(in_kind_value_inr, 0.0) > 0 OR pledge_status LIKE 'in_kind%') \
                               THEN CASE WHEN COALESCE(in_kind_value_inr, 0.0) > 0 THEN in_kind_value_inr ELSE amount_inr END ELSE 0.0 END), 0.0) AS unreviewed_in_kind \
@@ -251,6 +255,12 @@ impl DeskService {
                 .unwrap_or(0.0),
         );
 
+        let total_sponsors = agg
+            .as_ref()
+            .map(|r| r.get_i64("total_sponsors"))
+            .unwrap_or(sponsors.len() as i64);
+        let truncated = total_sponsors > sponsors.len() as i64;
+
         Ok(json!({
             "independence_pledge": INDEPENDENCE_PLEDGE,
             "total_pledged_inr": total_pledged,
@@ -260,6 +270,8 @@ impl DeskService {
             "committed_compute_inr": committed_compute,
             "unreviewed_in_kind_pledged_inr": committed_compute,
             "total_inr": received_cash,
+            "total": total_sponsors,
+            "truncated": truncated,
             "sponsors": sponsors,
             "featured": featured,
             "institutional": institutional,
@@ -277,16 +289,28 @@ impl DeskService {
         if name.is_empty() {
             return Err(HubError::unprocessable("Sponsor name is required."));
         }
-        let amount_inr = payload
-            .get("amount_inr")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_PLEDGE_INR)
-            .unwrap_or(0.0);
-        let in_kind_val = payload
-            .get("in_kind_value_inr")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_PLEDGE_INR)
-            .unwrap_or(0.0);
+        // VB-M34: Reject invalid/negative/non-finite/oversized amounts with HTTP 422 and round to
+        // exact paise via `round2` before insert so stored values match displayed totals.
+        let parse_pledge_amount = |field: &str| -> Result<f64, HubError> {
+            match payload.get(field) {
+                None | Some(Value::Null) => Ok(0.0),
+                Some(v) => {
+                    let Some(f) = v.as_f64() else {
+                        return Err(HubError::unprocessable(format!(
+                            "{field} must be a finite non-negative number."
+                        )));
+                    };
+                    if !f.is_finite() || f < 0.0 || f > MAX_PLEDGE_INR {
+                        return Err(HubError::unprocessable(format!(
+                            "{field} must be a finite number between 0 and {MAX_PLEDGE_INR}."
+                        )));
+                    }
+                    Ok(round2(f))
+                }
+            }
+        };
+        let amount_inr = parse_pledge_amount("amount_inr")?;
+        let in_kind_val = parse_pledge_amount("in_kind_value_inr")?;
         let credits_desc = scrub_pii(
             &payload
                 .get("compute_credits_desc")
@@ -348,8 +372,9 @@ impl DeskService {
         };
 
         let sid = format!("spn-{}", rand_hex(6));
-        let now = utc_now_iso();
-        let today = now[..10].to_string();
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let today = ist_today_iso(now_dt);
         let pledge_ref = format!("PLEDGE-{}", rand_hex(4).to_ascii_uppercase());
         let has_cash = amount_inr > 0.0;
         let has_compute = in_kind_val > 0.0 || !credits_desc.is_empty();
@@ -472,13 +497,12 @@ impl DeskService {
         let mut ev_map = Map::new();
         ev_map.insert("sponsor_id".into(), json!(sid));
         ev_map.insert("name".into(), json!(name));
-        if let Ok(env) = self
+        // VB-H22: Propagate in-tx persist_event errors instead of swallowing them before PG commit.
+        let env = self
             .broker
             .persist_event(&mut tx, "sponsor_added", ev_map, Some(&now), None)
-            .await
-        {
-            envelopes.push(env);
-        }
+            .await?;
+        envelopes.push(env);
         tx.commit().await?;
         for env in envelopes {
             self.broker.publish_envelope(env);
@@ -495,19 +519,37 @@ impl DeskService {
         let eff_limit = limit.clamp(1, 2000) as i64;
         let eff_offset = offset.min(1_000_000) as i64;
         let read = self.db.read().await;
-        // HD-11 + VW-07(3): Trim receipt refs consistently, exclude unsettled/cancelled outflows
-        // from settled balance, and align headline `in_kind_compute_inr` with `list_sponsors`
-        // (fulfilled-only, while exposing `committed_compute_inr` and `total_in_kind_compute_inr` separately).
+        // HD-11 + VW-07(3) + VB-M34: Trim receipt refs consistently, require `direction = 'inflow'`
+        // and exclude cancelled/void/rejected statuses on all inflow compute aggregates, exclude
+        // unsettled/cancelled outflows from settled balance, and align headline `in_kind_compute_inr`.
         let agg = read
             .query_opt(
                 "SELECT \
                  COUNT(*) AS entry_count, \
                  COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'pledged' AND entry_type != 'compute_grant' THEN amount_inr ELSE 0.0 END), 0.0) AS pledged_inr, \
                  COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'received' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') THEN amount_inr ELSE 0.0 END), 0.0) AS fulfilled_compute_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') THEN 1 ELSE 0 END), 0) AS fulfilled_compute_entries, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' THEN amount_inr ELSE 0.0 END), 0.0) AS committed_compute_inr, \
-                 COALESCE(SUM(CASE WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) AND settlement_status != 'in_kind_fulfilled' AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' THEN 1 ELSE 0 END), 0) AS committed_compute_entries, \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' \
+                                    AND COALESCE(settlement_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) \
+                                    AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') \
+                              THEN amount_inr ELSE 0.0 END), 0.0) AS fulfilled_compute_inr, \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' \
+                                    AND COALESCE(settlement_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) \
+                                    AND (settlement_status = 'in_kind_fulfilled' OR TRIM(COALESCE(reconciled_receipt_ref, '')) != '') \
+                              THEN 1 ELSE 0 END), 0) AS fulfilled_compute_entries, \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' \
+                                    AND COALESCE(settlement_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) \
+                                    AND settlement_status != 'in_kind_fulfilled' \
+                                    AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' \
+                              THEN amount_inr ELSE 0.0 END), 0.0) AS committed_compute_inr, \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' \
+                                    AND COALESCE(settlement_status, '') NOT IN ('cancelled', 'void', 'rejected') \
+                                    AND (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) \
+                                    AND settlement_status != 'in_kind_fulfilled' \
+                                    AND TRIM(COALESCE(reconciled_receipt_ref, '')) = '' \
+                              THEN 1 ELSE 0 END), 0) AS committed_compute_entries, \
                  COALESCE(SUM(CASE WHEN direction = 'outflow' AND COALESCE(settlement_status, '') NOT IN ('pledged', 'pending', 'cancelled', 'void', 'rejected') THEN amount_inr ELSE 0.0 END), 0.0) AS total_outflow_inr \
                  FROM treasury_ledger",
                 &[],
@@ -594,17 +636,49 @@ impl DeskService {
         }))
     }
 
-    /// Stream ALL `treasury_ledger` rows as CSV chunks with `sanitize_csv_cell` and NO 2,000-row cap!
+    /// Stream ALL `treasury_ledger` rows as CSV chunks with `sanitize_csv_cell`, composite tuple
+    /// keyset pagination (`idx_ledger_keyset`), bounded concurrency semaphore, and per-chunk
+    /// slow-consumer idle + total stream deadlines (VB-H23).
     pub fn stream_ledger_csv(
         &self,
         chunk_size: usize,
     ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static
     {
+        const STREAM_IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const STREAM_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(120);
+        const SEMAPHORE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
         let db = self.db.clone();
+        let sem = self.ledger_csv_semaphore.clone();
         let eff_chunk = chunk_size.clamp(1, 2000) as i64;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
 
         tokio::spawn(async move {
+            let _permit =
+                match tokio::time::timeout(SEMAPHORE_ACQUIRE_TIMEOUT, sem.acquire_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        let _ = tx.try_send(Err(std::io::Error::other(
+                        "Too many concurrent treasury ledger CSV exports; please retry shortly.",
+                    )));
+                        return;
+                    }
+                };
+            let stream_deadline = tokio::time::Instant::now() + STREAM_MAX_DURATION;
+
+            async fn send_chunk_bounded(
+                tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+                item: Result<bytes::Bytes, std::io::Error>,
+                stream_deadline: tokio::time::Instant,
+            ) -> bool {
+                let now = tokio::time::Instant::now();
+                let Some(remaining) = stream_deadline.checked_duration_since(now) else {
+                    return false;
+                };
+                let wait = remaining.min(STREAM_IDLE_SEND_TIMEOUT);
+                matches!(tokio::time::timeout(wait, tx.send(item)).await, Ok(Ok(())))
+            }
+
             let headers = [
                 "id",
                 "entry_date",
@@ -627,26 +701,30 @@ impl DeskService {
                 return;
             }
             if let Ok(buf) = wtr.into_inner() {
-                if tx.send(Ok(bytes::Bytes::from(buf))).await.is_err() {
+                if !send_chunk_bounded(&tx, Ok(bytes::Bytes::from(buf)), stream_deadline).await {
                     return;
                 }
             }
 
             let mut cursor: Option<(String, String, String)> = None;
             loop {
+                if tokio::time::Instant::now() >= stream_deadline {
+                    let _ = tx.try_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "treasury ledger CSV export exceeded maximum stream duration",
+                    )));
+                    return;
+                }
                 let rows_res = {
                     let read = db.read().await;
                     if let Some((ref ld, ref lc, ref lid)) = cursor {
+                        // VB-H23: Composite tuple keyset predicate uses `idx_ledger_keyset`
+                        // `(entry_date DESC, created_at DESC, id DESC)` cleanly in O(N) on SQLite & PG.
                         read.query_all(
                             "SELECT * FROM treasury_ledger \
-                             WHERE (entry_date < ?) \
-                                OR (entry_date = ? AND created_at < ?) \
-                                OR (entry_date = ? AND created_at = ? AND id < ?) \
+                             WHERE (entry_date, created_at, id) < (?, ?, ?) \
                              ORDER BY entry_date DESC, created_at DESC, id DESC LIMIT ?",
                             &[
-                                DbValue::from(ld.as_str()),
-                                DbValue::from(ld.as_str()),
-                                DbValue::from(lc.as_str()),
                                 DbValue::from(ld.as_str()),
                                 DbValue::from(lc.as_str()),
                                 DbValue::from(lid.as_str()),
@@ -665,11 +743,9 @@ impl DeskService {
                 let rows = match rows_res {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(format!(
-                                "treasury ledger CSV query failed: {e}"
-                            ))))
-                            .await;
+                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                            "treasury ledger CSV query failed: {e}"
+                        ))));
                         return;
                     }
                 };
@@ -693,11 +769,9 @@ impl DeskService {
                         })
                         .collect();
                     if let Err(e) = wtr.write_record(&record) {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(format!(
-                                "treasury ledger CSV serialization failed: {e}"
-                            ))))
-                            .await;
+                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                            "treasury ledger CSV serialization failed: {e}"
+                        ))));
                         return;
                     }
                     next_cursor = Some((
@@ -708,16 +782,16 @@ impl DeskService {
                 }
                 match wtr.into_inner() {
                     Ok(buf) => {
-                        if tx.send(Ok(bytes::Bytes::from(buf))).await.is_err() {
+                        if !send_chunk_bounded(&tx, Ok(bytes::Bytes::from(buf)), stream_deadline)
+                            .await
+                        {
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(format!(
-                                "treasury ledger CSV flush failed: {e}"
-                            ))))
-                            .await;
+                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                            "treasury ledger CSV flush failed: {e}"
+                        ))));
                         return;
                     }
                 }

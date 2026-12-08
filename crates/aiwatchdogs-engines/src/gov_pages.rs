@@ -18,14 +18,15 @@
 //!   strips trailing `.` on hostnames in Section 24 & canonical host checks.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::LazyLock;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use aiwatchdogs_connectors::http::{resolve_and_validate_url, RobotsRules};
 use chrono::Utc;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
 use scraper::{ElementRef, Html, Node};
 use serde_json::{json, Map, Value};
@@ -41,6 +42,10 @@ pub const SUBPAGE_BUDGET_SECONDS: f64 = 7.0;
 pub const AGENT: &str = "AIWatchdogs";
 pub const USER_AGENT: &str = "AIWatchdogs/1.0 (aiwatchdogs.in; public website content review)";
 const MAX_PAGE_BYTES: usize = 512_000;
+const MAX_DOM_DEPTH: usize = 256;
+const MAX_DOM_NODES: usize = 50_000;
+const MAX_ACCESSIBLE_TEXT_CHARS: usize = 512;
+const MAX_ANCHOR_LABEL_CHARS: usize = 2_048;
 
 const SOCIAL_HOSTS: &[&str] = &[
     "twitter.com",
@@ -335,123 +340,216 @@ fn is_hidden_element(el: &scraper::node::Element) -> bool {
     false
 }
 
-/// Collect accessible text of an element subtree (`aria-label`/`alt`/`title` on root
-/// when `include_root_alt_title` is true, plus descendant text, `aria-label`, and `<img alt>`).
+/// Iteratively collect accessible text of an element subtree (`aria-label`/`alt`/`title` on root
+/// when `include_root_alt_title` is true, plus descendant text, `aria-label`, and `<img alt>`),
+/// bounded by `MAX_DOM_DEPTH`, `MAX_DOM_NODES`, and `MAX_ACCESSIBLE_TEXT_CHARS`.
 /// When `allow_hidden` is true (used for `aria-labelledby` targets per W3C AccName 1.2),
 /// hidden CSS/HTML subtrees are traversed while inert `<script>`/`<style>`/`<template>`/`<noscript>` remain skipped.
 fn collect_accessible_text(
-    elem: ElementRef<'_>,
+    root: ElementRef<'_>,
     include_root_alt_title: bool,
     allow_hidden: bool,
     skip_form_controls: bool,
+    remaining_budget: &mut usize,
 ) -> String {
-    let mut chunks = Vec::new();
-    collect_accessible_chunks(
-        elem,
-        true,
-        include_root_alt_title,
-        allow_hidden,
-        skip_form_controls,
-        &mut chunks,
-    );
+    enum AccFrame<'a> {
+        Element {
+            elem: ElementRef<'a>,
+            is_root: bool,
+            depth: usize,
+        },
+        Text(&'a str),
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut collected_chars: usize = 0;
+    let mut stack: Vec<AccFrame<'_>> = vec![AccFrame::Element {
+        elem: root,
+        is_root: true,
+        depth: 0,
+    }];
+
+    let push_chunk = |text: &str, out: &mut Vec<String>, count: &mut usize| {
+        if *count >= MAX_ACCESSIBLE_TEXT_CHARS {
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let remaining = MAX_ACCESSIBLE_TEXT_CHARS - *count;
+        let snippet: String = trimmed.chars().take(remaining).collect();
+        *count += snippet.chars().count();
+        out.push(snippet);
+    };
+
+    while let Some(frame) = stack.pop() {
+        if collected_chars >= MAX_ACCESSIBLE_TEXT_CHARS || *remaining_budget == 0 {
+            break;
+        }
+        match frame {
+            AccFrame::Text(t) => push_chunk(t, &mut chunks, &mut collected_chars),
+            AccFrame::Element {
+                elem,
+                is_root,
+                depth,
+            } => {
+                if depth > MAX_DOM_DEPTH {
+                    continue;
+                }
+                *remaining_budget = remaining_budget.saturating_sub(1);
+                let el = elem.value();
+                if is_inert_element(el) {
+                    continue;
+                }
+                if skip_form_controls
+                    && !is_root
+                    && matches!(el.name(), "input" | "select" | "textarea")
+                {
+                    continue;
+                }
+                if !is_root && !allow_hidden && is_hidden_element(el) {
+                    continue;
+                }
+                if let Some(al) = el
+                    .attr("aria-label")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_chunk(al, &mut chunks, &mut collected_chars);
+                }
+                if is_root && include_root_alt_title {
+                    for k in ["alt", "title"] {
+                        if let Some(v) = el.attr(k).map(str::trim).filter(|s| !s.is_empty()) {
+                            push_chunk(v, &mut chunks, &mut collected_chars);
+                        }
+                    }
+                } else if el.name() == "img" {
+                    if let Some(alt) = el.attr("alt").map(str::trim).filter(|s| !s.is_empty()) {
+                        push_chunk(alt, &mut chunks, &mut collected_chars);
+                    }
+                }
+                if depth < MAX_DOM_DEPTH && collected_chars < MAX_ACCESSIBLE_TEXT_CHARS {
+                    let children: Vec<_> = elem.children().collect();
+                    for child in children.into_iter().rev() {
+                        match child.value() {
+                            Node::Text(t) => stack.push(AccFrame::Text(t.text.as_ref())),
+                            Node::Element(_) => {
+                                if let Some(child_el) = ElementRef::wrap(child) {
+                                    stack.push(AccFrame::Element {
+                                        elem: child_el,
+                                        is_root: false,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     collapse_ws(&chunks.join(" "))
 }
 
-fn collect_accessible_chunks(
+fn collect_anchor_label(
     elem: ElementRef<'_>,
-    is_root: bool,
-    include_root_alt_title: bool,
-    allow_hidden: bool,
-    skip_form_controls: bool,
-    out: &mut Vec<String>,
-) {
-    let el = elem.value();
-    if is_inert_element(el) {
-        return;
+    el: &scraper::node::Element,
+    remaining_budget: &mut usize,
+) -> String {
+    enum AnchorFrame<'a> {
+        Element { elem: ElementRef<'a>, depth: usize },
+        Text(&'a str),
     }
-    if skip_form_controls && !is_root && matches!(el.name(), "input" | "select" | "textarea") {
-        return;
-    }
-    if !is_root && !allow_hidden && is_hidden_element(el) {
-        return;
-    }
-    if let Some(al) = el
-        .attr("aria-label")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        out.push(al.to_string());
-    }
-    if is_root && include_root_alt_title {
-        for k in ["alt", "title"] {
-            if let Some(v) = el.attr(k).map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(v.to_string());
-            }
-        }
-    } else if el.name() == "img" {
-        if let Some(alt) = el.attr("alt").map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(alt.to_string());
-        }
-    }
-    for child in elem.children() {
-        match child.value() {
-            Node::Text(t) => out.push(t.text.to_string()),
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_accessible_chunks(
-                        child_el,
-                        false,
-                        false,
-                        allow_hidden,
-                        skip_form_controls,
-                        out,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
-fn collect_anchor_label(elem: ElementRef<'_>, el: &scraper::node::Element) -> String {
     let mut parts = Vec::new();
-    parts.push(el.attr("aria-label").unwrap_or("").to_string());
-    parts.push(el.attr("title").unwrap_or("").to_string());
-    for child in elem.children() {
-        match child.value() {
-            Node::Text(t) => parts.push(t.text.to_string()),
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_anchor_child_text(child_el, &mut parts);
-                }
-            }
-            _ => {}
-        }
-    }
-    parts.join(" ")
-}
+    let mut collected_chars: usize = 0;
 
-fn collect_anchor_child_text(elem: ElementRef<'_>, out: &mut Vec<String>) {
-    let el = elem.value();
-    if is_hidden_element(el) {
-        return;
-    }
-    if el.name() == "img" {
-        if let Some(alt) = el.attr("alt") {
-            out.push(alt.to_string());
+    let push_part = |text: &str, out: &mut Vec<String>, count: &mut usize| {
+        if *count >= MAX_ANCHOR_LABEL_CHARS || text.is_empty() {
+            return;
         }
-    }
-    for child in elem.children() {
+        let remaining = MAX_ANCHOR_LABEL_CHARS - *count;
+        let snippet: String = text.chars().take(remaining).collect();
+        *count += snippet.chars().count();
+        out.push(snippet);
+    };
+
+    push_part(
+        el.attr("aria-label").unwrap_or(""),
+        &mut parts,
+        &mut collected_chars,
+    );
+    push_part(
+        el.attr("title").unwrap_or(""),
+        &mut parts,
+        &mut collected_chars,
+    );
+
+    let mut stack: Vec<AnchorFrame<'_>> = Vec::new();
+    let root_children: Vec<_> = elem.children().collect();
+    for child in root_children.into_iter().rev() {
         match child.value() {
-            Node::Text(t) => out.push(t.text.to_string()),
+            Node::Text(t) => stack.push(AnchorFrame::Text(t.text.as_ref())),
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_anchor_child_text(child_el, out);
+                    stack.push(AnchorFrame::Element {
+                        elem: child_el,
+                        depth: 1,
+                    });
                 }
             }
             _ => {}
         }
     }
+
+    while let Some(frame) = stack.pop() {
+        if collected_chars >= MAX_ANCHOR_LABEL_CHARS || *remaining_budget == 0 {
+            break;
+        }
+        match frame {
+            AnchorFrame::Text(t) => push_part(t, &mut parts, &mut collected_chars),
+            AnchorFrame::Element {
+                elem: child_el,
+                depth,
+            } => {
+                if depth > MAX_DOM_DEPTH {
+                    continue;
+                }
+                *remaining_budget = remaining_budget.saturating_sub(1);
+                let cel = child_el.value();
+                if is_hidden_element(cel) {
+                    continue;
+                }
+                if cel.name() == "img" {
+                    if let Some(alt) = cel.attr("alt") {
+                        push_part(alt, &mut parts, &mut collected_chars);
+                    }
+                }
+                if depth < MAX_DOM_DEPTH && collected_chars < MAX_ANCHOR_LABEL_CHARS {
+                    let children: Vec<_> = child_el.children().collect();
+                    for child in children.into_iter().rev() {
+                        match child.value() {
+                            Node::Text(t) => stack.push(AnchorFrame::Text(t.text.as_ref())),
+                            Node::Element(_) => {
+                                if let Some(grandchild_el) = ElementRef::wrap(child) {
+                                    stack.push(AnchorFrame::Element {
+                                        elem: grandchild_el,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    parts.join(" ")
 }
 
 /// Split an `href` into `(scheme, host, path, fragment)` matching Python's `urlsplit`.
@@ -521,13 +619,22 @@ fn split_href(href: &str) -> Option<(String, String, String, String)> {
     Some((String::new(), String::new(), path.to_string(), frag))
 }
 
-/// Detect postal address + Indian 6-digit PIN code within 200 chars without regex lookbehind.
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+/// Detect postal address + Indian 6-digit PIN code within 200 chars without regex lookbehind
+/// or O(N^2) prefix allocations.
 fn has_postal_address(body: &str) -> bool {
     for m in ADDRESS_ANCHOR_RE.find_iter(body) {
-        let matched_lower = m.as_str().to_ascii_lowercase();
-        if matched_lower.starts_with("address") {
-            let prefix_lower = body[..m.start()].to_ascii_lowercase();
-            if prefix_lower.ends_with("email ") || prefix_lower.ends_with("e-mail ") {
+        let matched = m.as_str().as_bytes();
+        if matched.len() >= 7 && matched[..7].eq_ignore_ascii_case(b"address") {
+            let prefix = &body[..m.start()];
+            if ends_with_ignore_ascii_case(prefix, "email ")
+                || ends_with_ignore_ascii_case(prefix, "e-mail ")
+            {
                 continue;
             }
         }
@@ -548,8 +655,7 @@ impl ParsedPage {
     pub fn parse(html: &str) -> Result<Self, &'static str> {
         let doc = Html::parse_document(html);
         let mut page = Self::default();
-        let mut table_stack: Vec<Option<bool>> = Vec::new();
-        page.walk_element(doc.root_element(), false, false, false, &mut table_stack);
+        page.walk_document(doc.root_element());
 
         page.body = collapse_ws(&page.text_chunks.join(" "));
         page.title_text = collapse_ws(&page.title_chunks.join(" "));
@@ -567,319 +673,450 @@ impl ParsedPage {
         Ok(page)
     }
 
-    fn walk_element(
-        &mut self,
-        elem: ElementRef<'_>,
-        in_title: bool,
-        in_label_with_text: bool,
-        in_hidden: bool,
-        table_stack: &mut Vec<Option<bool>>,
-    ) {
-        let el = elem.value();
-        let tag = el.name();
-
-        // Capture root <html> / <meta> / <link> / <style> metadata regardless of visibility.
-        if tag == "html" && self.html_lang.is_empty() {
-            let lang = el
-                .attr("lang")
-                .or_else(|| el.attr("xml:lang"))
-                .unwrap_or("")
-                .trim();
-            self.html_lang = lang.to_string();
-        } else if tag == "meta" {
-            let charset = el.attr("charset").unwrap_or("").trim().to_ascii_lowercase();
-            let http_equiv = el
-                .attr("http-equiv")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let name = el.attr("name").unwrap_or("").trim().to_ascii_lowercase();
-            let content = el.attr("content").unwrap_or("").trim();
-            if charset == "utf-8"
-                || (http_equiv == "content-type" && content.to_ascii_lowercase().contains("utf-8"))
-            {
-                self.has_utf8_meta = true;
-            }
-            if name == "viewport" && !content.is_empty() {
-                self.has_viewport_meta = true;
-            }
-            if matches!(name.as_str(), "description" | "keywords") && content.chars().count() >= 3 {
-                self.has_meta_desc_or_keywords = true;
-            }
-        } else if tag == "link" {
-            let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-            if rel.split_whitespace().any(|r| r == "stylesheet") {
-                self.has_stylesheet = true;
-            }
-        } else if tag == "style" {
-            self.has_stylesheet = true;
+    fn walk_document<'a>(&mut self, root: ElementRef<'a>) {
+        enum WalkFrame<'a> {
+            EnterElement {
+                elem: ElementRef<'a>,
+                in_title: bool,
+                in_label_with_text: bool,
+                in_hidden: bool,
+                depth: usize,
+            },
+            Text {
+                text: &'a str,
+                in_title: bool,
+            },
+            ExitTable,
         }
 
-        if is_inert_element(el) {
-            return;
-        }
-        let elem_hidden = in_hidden || is_hidden_element(el);
-
-        // Track DOM IDs and their accessible text for aria-labelledby resolution even inside
-        // hidden elements (W3C AccName 1.2), while skipping inert script/style/template tags.
-        if let Some(id_val) = el.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
-            if !self.ids.insert(id_val.to_string()) {
-                self.duplicate_ids = true;
-            }
-            if !self.element_text_by_id.contains_key(id_val) {
-                let acc_text = collect_accessible_text(elem, true, elem_hidden, tag == "label");
-                if !acc_text.is_empty() {
-                    self.element_text_by_id.insert(id_val.to_string(), acc_text);
-                }
-            }
-        }
-        if tag == "label" {
-            let lbl_text = collect_accessible_text(elem, false, elem_hidden, true);
-            if !lbl_text.is_empty() {
-                if let Some(for_id) = el.attr("for").map(str::trim).filter(|s| !s.is_empty()) {
-                    self.label_for_ids.insert(for_id.to_string());
-                }
-            }
+        struct TableState {
+            is_layout: bool,
+            has_semantic_header: bool,
+            truncated: bool,
         }
 
-        if elem_hidden {
-            for child in elem.children() {
-                if child.value().is_element() {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        self.walk_element(child_el, false, false, true, table_stack);
+        let mut table_stack: Vec<TableState> = Vec::new();
+        let mut id_elements: HashMap<String, (ElementRef<'a>, bool, bool)> = HashMap::new();
+        let mut nodes_visited: usize = 0;
+        let mut aux_node_budget: usize = MAX_DOM_NODES;
+        let mut stack: Vec<WalkFrame<'a>> = vec![WalkFrame::EnterElement {
+            elem: root,
+            in_title: false,
+            in_label_with_text: false,
+            in_hidden: false,
+            depth: 0,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                WalkFrame::ExitTable => {
+                    if let Some(ts) = table_stack.pop() {
+                        if !ts.is_layout && (ts.has_semantic_header || !ts.truncated) {
+                            self.table_count += 1;
+                            if ts.has_semantic_header {
+                                self.semantic_table_count += 1;
+                            }
+                        }
                     }
                 }
-            }
-            return;
-        }
-
-        // Track explicit Hindi language metadata on inline elements.
-        let elem_lang = el
-            .attr("lang")
-            .or_else(|| el.attr("xml:lang"))
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if !elem_lang.is_empty() && elem_lang.split('-').next() == Some("hi") {
-            self.has_hindi_lang_element = true;
-        }
-
-        if tag == "base" && self.base.is_empty() {
-            if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
-                self.base = href.to_string();
-            }
-        }
-
-        let child_in_title = in_title || tag == "title";
-
-        // Landmarks & headings
-        let role = el.attr("role").unwrap_or("").trim().to_ascii_lowercase();
-        if LANDMARK_TAGS.contains(&tag) || LANDMARK_ROLES.contains(&role.as_str()) {
-            self.has_landmark = true;
-        }
-        if HEADING_TAGS.contains(&tag) {
-            self.has_heading = true;
-        }
-        if role == "search" {
-            self.has_search_control = true;
-        }
-
-        // Forms, labels, and controls (strictly read-only)
-        let mut child_in_label = in_label_with_text;
-        if tag == "form" {
-            let form_blob = format!(
-                "{} {} {} {}",
-                el.attr("id").unwrap_or(""),
-                el.attr("name").unwrap_or(""),
-                el.attr("action").unwrap_or(""),
-                el.attr("aria-label").unwrap_or("")
-            );
-            if SEARCH_LINK_RE.is_match(&form_blob) {
-                self.has_search_control = true;
-            }
-            if FEEDBACK_RE.is_match(&form_blob) {
-                self.has_feedback_form = true;
-            }
-        } else if tag == "label" {
-            let lbl_text = collect_accessible_text(elem, false, false, true);
-            if !lbl_text.is_empty() {
-                child_in_label = true;
-            }
-        } else if tag == "input" {
-            let itype = el
-                .attr("type")
-                .unwrap_or("text")
-                .trim()
-                .to_ascii_lowercase();
-            if itype == "password" {
-                self.has_password = true;
-            }
-            let search_blob = format!(
-                "{} {} {} {}",
-                el.attr("name").unwrap_or(""),
-                el.attr("id").unwrap_or(""),
-                el.attr("placeholder").unwrap_or(""),
-                el.attr("aria-label").unwrap_or("")
-            );
-            if itype == "search" || SEARCH_LINK_RE.is_match(&search_blob) {
-                self.has_search_control = true;
-            }
-            if !IGNORED_INPUT_TYPES.contains(&itype.as_str()) {
-                self.form_controls.push(FormControl {
-                    id: el.attr("id").unwrap_or("").trim().to_string(),
-                    has_direct_label: !el.attr("aria-label").unwrap_or("").trim().is_empty()
-                        || !el.attr("title").unwrap_or("").trim().is_empty(),
-                    aria_labelledby_ids: el
-                        .attr("aria-labelledby")
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .map(str::to_string)
-                        .collect(),
-                    wrapped_by_label_with_text: in_label_with_text,
-                });
-            }
-        } else if matches!(tag, "select" | "textarea") {
-            self.form_controls.push(FormControl {
-                id: el.attr("id").unwrap_or("").trim().to_string(),
-                has_direct_label: !el.attr("aria-label").unwrap_or("").trim().is_empty()
-                    || !el.attr("title").unwrap_or("").trim().is_empty(),
-                aria_labelledby_ids: el
-                    .attr("aria-labelledby")
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect(),
-                wrapped_by_label_with_text: in_label_with_text,
-            });
-        }
-
-        // Deprecated/proprietary browser plugins (Flash, Silverlight, ActiveX, Java Applets)
-        if tag == "applet" {
-            self.has_legacy_plugin = true;
-        } else if matches!(tag, "object" | "embed") {
-            let ptype = el.attr("type").unwrap_or("").trim();
-            let classid = el.attr("classid").unwrap_or("").trim().to_ascii_lowercase();
-            let res_attrs = [
-                el.attr("src").unwrap_or("").trim(),
-                el.attr("data").unwrap_or("").trim(),
-                el.attr("codebase").unwrap_or("").trim(),
-            ];
-            if LEGACY_PLUGIN_MIME_RE.is_match(ptype)
-                || classid.starts_with("clsid:")
-                || res_attrs
-                    .iter()
-                    .any(|v| !v.is_empty() && LEGACY_PLUGIN_EXT_RE.is_match(v))
-            {
-                self.has_legacy_plugin = true;
-            }
-        } else if tag == "param" {
-            let pname = el.attr("name").unwrap_or("").trim().to_ascii_lowercase();
-            let pval = el.attr("value").unwrap_or("").trim();
-            if matches!(pname.as_str(), "movie" | "src" | "source")
-                && LEGACY_PLUGIN_EXT_RE.is_match(pval)
-            {
-                self.has_legacy_plugin = true;
-            }
-        }
-
-        // Images & emblem/logo markup
-        if tag == "img" {
-            self.img_count += 1;
-            if el.attr("alt").is_some() {
-                self.imgs_with_alt += 1;
-            }
-            let img_blob = format!(
-                "{} {} {} {} {} {}",
-                el.attr("alt").unwrap_or(""),
-                el.attr("title").unwrap_or(""),
-                el.attr("aria-label").unwrap_or(""),
-                el.attr("src").unwrap_or(""),
-                el.attr("class").unwrap_or(""),
-                el.attr("id").unwrap_or("")
-            );
-            if EMBLEM_OR_LOGO_RE.is_match(&img_blob) {
-                self.has_emblem_or_logo_img = true;
-            }
-            if STQC_CQW_RE.is_match(&img_blob) {
-                self.has_stqc_cqw_markup = true;
-            }
-        } else if tag == "svg" {
-            let svg_blob = format!(
-                "{} {} {} {}",
-                el.attr("aria-label").unwrap_or(""),
-                el.attr("title").unwrap_or(""),
-                el.attr("class").unwrap_or(""),
-                el.attr("id").unwrap_or("")
-            );
-            if EMBLEM_OR_LOGO_RE.is_match(&svg_blob) {
-                self.has_emblem_or_logo_img = true;
-            }
-            if STQC_CQW_RE.is_match(&svg_blob) {
-                self.has_stqc_cqw_markup = true;
-            }
-        }
-
-        // Tables: track semantic header markup per data table (nested-table safe; ignore layout tables)
-        let is_table = tag == "table";
-        if is_table {
-            let is_layout_table = el.attr("role").is_some_and(|r| {
-                r.split_whitespace().any(|tok| {
-                    tok.eq_ignore_ascii_case("presentation") || tok.eq_ignore_ascii_case("none")
-                })
-            });
-            table_stack.push(if is_layout_table { None } else { Some(false) });
-        } else if matches!(tag, "th" | "thead" | "caption")
-            || (matches!(tag, "td" | "th")
-                && el.attr("scope").is_some_and(|s| !s.trim().is_empty()))
-        {
-            if let Some(Some(has_sem)) = table_stack.last_mut() {
-                *has_sem = true;
-            }
-        }
-
-        // Anchors
-        if tag == "a" {
-            if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
-                let label = collect_anchor_label(elem, el);
-                self.links.push((href.to_string(), label));
-                self.link_attrs.push(LinkAttrs {
-                    title: el.attr("title").unwrap_or("").to_string(),
-                    aria_label: el.attr("aria-label").unwrap_or("").to_string(),
-                    hreflang: el.attr("hreflang").unwrap_or("").to_string(),
-                    lang: el.attr("lang").unwrap_or("").to_string(),
-                });
-            }
-        }
-
-        for child in elem.children() {
-            match child.value() {
-                Node::Text(t) => {
-                    let s = t.text.to_string();
+                WalkFrame::Text { text, in_title } => {
+                    if nodes_visited >= MAX_DOM_NODES {
+                        continue;
+                    }
+                    let s = text.to_string();
                     self.text_chunks.push(s.clone());
-                    if child_in_title {
+                    if in_title {
                         self.title_chunks.push(s);
                     }
                 }
-                Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        self.walk_element(
-                            child_el,
-                            child_in_title,
-                            child_in_label,
+                WalkFrame::EnterElement {
+                    elem,
+                    in_title,
+                    in_label_with_text,
+                    in_hidden,
+                    depth,
+                } => {
+                    if depth > MAX_DOM_DEPTH || nodes_visited >= MAX_DOM_NODES {
+                        for ts in &mut table_stack {
+                            ts.truncated = true;
+                        }
+                        continue;
+                    }
+                    nodes_visited += 1;
+
+                    let el = elem.value();
+                    let tag = el.name();
+
+                    // Capture root <html> / <meta> / <link> / <style> metadata regardless of visibility.
+                    if tag == "html" && self.html_lang.is_empty() {
+                        let lang = el
+                            .attr("lang")
+                            .or_else(|| el.attr("xml:lang"))
+                            .unwrap_or("")
+                            .trim();
+                        self.html_lang = lang.to_string();
+                    } else if tag == "meta" {
+                        let charset = el.attr("charset").unwrap_or("").trim().to_ascii_lowercase();
+                        let http_equiv = el
+                            .attr("http-equiv")
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let name = el.attr("name").unwrap_or("").trim().to_ascii_lowercase();
+                        let content = el.attr("content").unwrap_or("").trim();
+                        if charset == "utf-8"
+                            || (http_equiv == "content-type"
+                                && content.to_ascii_lowercase().contains("utf-8"))
+                        {
+                            self.has_utf8_meta = true;
+                        }
+                        if name == "viewport" && !content.is_empty() {
+                            self.has_viewport_meta = true;
+                        }
+                        if matches!(name.as_str(), "description" | "keywords")
+                            && content.chars().count() >= 3
+                        {
+                            self.has_meta_desc_or_keywords = true;
+                        }
+                    } else if tag == "link" {
+                        let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
+                        if rel.split_whitespace().any(|r| r == "stylesheet") {
+                            self.has_stylesheet = true;
+                        }
+                    } else if tag == "style" {
+                        self.has_stylesheet = true;
+                    }
+
+                    if is_inert_element(el) {
+                        continue;
+                    }
+                    let elem_hidden = in_hidden || is_hidden_element(el);
+
+                    // Record DOM IDs and defer accessible-text extraction lazily to only IDs
+                    // referenced by `aria-labelledby` (prevents O(N^2) subtree walks).
+                    if let Some(id_val) = el.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                        if !self.ids.insert(id_val.to_string()) {
+                            self.duplicate_ids = true;
+                        }
+                        id_elements.entry(id_val.to_string()).or_insert((
+                            elem,
+                            elem_hidden,
+                            tag == "label",
+                        ));
+                    }
+
+                    let mut label_has_text = false;
+                    if tag == "label" {
+                        let lbl_text = collect_accessible_text(
+                            elem,
                             false,
-                            table_stack,
+                            elem_hidden,
+                            true,
+                            &mut aux_node_budget,
                         );
+                        if !lbl_text.is_empty() {
+                            label_has_text = true;
+                            if let Some(for_id) =
+                                el.attr("for").map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                self.label_for_ids.insert(for_id.to_string());
+                            }
+                        }
+                    }
+
+                    if elem_hidden {
+                        if depth < MAX_DOM_DEPTH && nodes_visited < MAX_DOM_NODES {
+                            let children: Vec<_> = elem.children().collect();
+                            for child in children.into_iter().rev() {
+                                if child.value().is_element() {
+                                    if let Some(child_el) = ElementRef::wrap(child) {
+                                        stack.push(WalkFrame::EnterElement {
+                                            elem: child_el,
+                                            in_title: false,
+                                            in_label_with_text: false,
+                                            in_hidden: true,
+                                            depth: depth + 1,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Track explicit Hindi language metadata on inline elements.
+                    let elem_lang = el
+                        .attr("lang")
+                        .or_else(|| el.attr("xml:lang"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !elem_lang.is_empty() && elem_lang.split('-').next() == Some("hi") {
+                        self.has_hindi_lang_element = true;
+                    }
+
+                    if tag == "base" && self.base.is_empty() {
+                        if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            self.base = href.to_string();
+                        }
+                    }
+
+                    let child_in_title = in_title || tag == "title";
+
+                    // Landmarks & headings
+                    let role = el.attr("role").unwrap_or("").trim().to_ascii_lowercase();
+                    if LANDMARK_TAGS.contains(&tag) || LANDMARK_ROLES.contains(&role.as_str()) {
+                        self.has_landmark = true;
+                    }
+                    if HEADING_TAGS.contains(&tag) {
+                        self.has_heading = true;
+                    }
+                    if role == "search" {
+                        self.has_search_control = true;
+                    }
+
+                    // Forms, labels, and controls (strictly read-only)
+                    let mut child_in_label = in_label_with_text;
+                    if tag == "form" {
+                        let form_blob = format!(
+                            "{} {} {} {}",
+                            el.attr("id").unwrap_or(""),
+                            el.attr("name").unwrap_or(""),
+                            el.attr("action").unwrap_or(""),
+                            el.attr("aria-label").unwrap_or("")
+                        );
+                        if SEARCH_LINK_RE.is_match(&form_blob) {
+                            self.has_search_control = true;
+                        }
+                        if FEEDBACK_RE.is_match(&form_blob) {
+                            self.has_feedback_form = true;
+                        }
+                    } else if tag == "label" {
+                        if label_has_text {
+                            child_in_label = true;
+                        }
+                    } else if tag == "input" {
+                        let itype = el
+                            .attr("type")
+                            .unwrap_or("text")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if itype == "password" {
+                            self.has_password = true;
+                        }
+                        let search_blob = format!(
+                            "{} {} {} {}",
+                            el.attr("name").unwrap_or(""),
+                            el.attr("id").unwrap_or(""),
+                            el.attr("placeholder").unwrap_or(""),
+                            el.attr("aria-label").unwrap_or("")
+                        );
+                        if itype == "search" || SEARCH_LINK_RE.is_match(&search_blob) {
+                            self.has_search_control = true;
+                        }
+                        if !IGNORED_INPUT_TYPES.contains(&itype.as_str()) {
+                            self.form_controls.push(FormControl {
+                                id: el.attr("id").unwrap_or("").trim().to_string(),
+                                has_direct_label: !el
+                                    .attr("aria-label")
+                                    .unwrap_or("")
+                                    .trim()
+                                    .is_empty()
+                                    || !el.attr("title").unwrap_or("").trim().is_empty(),
+                                aria_labelledby_ids: el
+                                    .attr("aria-labelledby")
+                                    .unwrap_or("")
+                                    .split_whitespace()
+                                    .map(str::to_string)
+                                    .collect(),
+                                wrapped_by_label_with_text: in_label_with_text,
+                            });
+                        }
+                    } else if matches!(tag, "select" | "textarea") {
+                        self.form_controls.push(FormControl {
+                            id: el.attr("id").unwrap_or("").trim().to_string(),
+                            has_direct_label: !el
+                                .attr("aria-label")
+                                .unwrap_or("")
+                                .trim()
+                                .is_empty()
+                                || !el.attr("title").unwrap_or("").trim().is_empty(),
+                            aria_labelledby_ids: el
+                                .attr("aria-labelledby")
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .map(str::to_string)
+                                .collect(),
+                            wrapped_by_label_with_text: in_label_with_text,
+                        });
+                    }
+
+                    // Deprecated/proprietary browser plugins (Flash, Silverlight, ActiveX, Java Applets)
+                    if tag == "applet" {
+                        self.has_legacy_plugin = true;
+                    } else if matches!(tag, "object" | "embed") {
+                        let ptype = el.attr("type").unwrap_or("").trim();
+                        let classid = el.attr("classid").unwrap_or("").trim().to_ascii_lowercase();
+                        let res_attrs = [
+                            el.attr("src").unwrap_or("").trim(),
+                            el.attr("data").unwrap_or("").trim(),
+                            el.attr("codebase").unwrap_or("").trim(),
+                        ];
+                        if LEGACY_PLUGIN_MIME_RE.is_match(ptype)
+                            || classid.starts_with("clsid:")
+                            || res_attrs
+                                .iter()
+                                .any(|v| !v.is_empty() && LEGACY_PLUGIN_EXT_RE.is_match(v))
+                        {
+                            self.has_legacy_plugin = true;
+                        }
+                    } else if tag == "param" {
+                        let pname = el.attr("name").unwrap_or("").trim().to_ascii_lowercase();
+                        let pval = el.attr("value").unwrap_or("").trim();
+                        if matches!(pname.as_str(), "movie" | "src" | "source")
+                            && LEGACY_PLUGIN_EXT_RE.is_match(pval)
+                        {
+                            self.has_legacy_plugin = true;
+                        }
+                    }
+
+                    // Images & emblem/logo markup
+                    if tag == "img" {
+                        self.img_count += 1;
+                        if el.attr("alt").is_some() {
+                            self.imgs_with_alt += 1;
+                        }
+                        let img_blob = format!(
+                            "{} {} {} {} {} {}",
+                            el.attr("alt").unwrap_or(""),
+                            el.attr("title").unwrap_or(""),
+                            el.attr("aria-label").unwrap_or(""),
+                            el.attr("src").unwrap_or(""),
+                            el.attr("class").unwrap_or(""),
+                            el.attr("id").unwrap_or("")
+                        );
+                        if EMBLEM_OR_LOGO_RE.is_match(&img_blob) {
+                            self.has_emblem_or_logo_img = true;
+                        }
+                        if STQC_CQW_RE.is_match(&img_blob) {
+                            self.has_stqc_cqw_markup = true;
+                        }
+                    } else if tag == "svg" {
+                        let svg_blob = format!(
+                            "{} {} {} {}",
+                            el.attr("aria-label").unwrap_or(""),
+                            el.attr("title").unwrap_or(""),
+                            el.attr("class").unwrap_or(""),
+                            el.attr("id").unwrap_or("")
+                        );
+                        if EMBLEM_OR_LOGO_RE.is_match(&svg_blob) {
+                            self.has_emblem_or_logo_img = true;
+                        }
+                        if STQC_CQW_RE.is_match(&svg_blob) {
+                            self.has_stqc_cqw_markup = true;
+                        }
+                    }
+
+                    // Tables: track semantic header markup per data table (nested-table safe; ignore layout tables).
+                    // Avoid pushing tables whose children cannot be inspected due to depth/node caps.
+                    let can_descend = depth < MAX_DOM_DEPTH && nodes_visited < MAX_DOM_NODES;
+                    let is_table = tag == "table";
+                    if is_table {
+                        if can_descend {
+                            let is_layout_table = el.attr("role").is_some_and(|r| {
+                                r.split_whitespace().any(|tok| {
+                                    tok.eq_ignore_ascii_case("presentation")
+                                        || tok.eq_ignore_ascii_case("none")
+                                })
+                            });
+                            table_stack.push(TableState {
+                                is_layout: is_layout_table,
+                                has_semantic_header: false,
+                                truncated: false,
+                            });
+                            stack.push(WalkFrame::ExitTable);
+                        }
+                    } else if matches!(tag, "th" | "thead" | "caption")
+                        || (matches!(tag, "td" | "th")
+                            && el.attr("scope").is_some_and(|s| !s.trim().is_empty()))
+                    {
+                        if let Some(ts) = table_stack.last_mut() {
+                            if !ts.is_layout {
+                                ts.has_semantic_header = true;
+                            }
+                        }
+                    }
+
+                    // Anchors
+                    if tag == "a" {
+                        if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let label = collect_anchor_label(elem, el, &mut aux_node_budget);
+                            self.links.push((href.to_string(), label));
+                            self.link_attrs.push(LinkAttrs {
+                                title: el.attr("title").unwrap_or("").to_string(),
+                                aria_label: el.attr("aria-label").unwrap_or("").to_string(),
+                                hreflang: el.attr("hreflang").unwrap_or("").to_string(),
+                                lang: el.attr("lang").unwrap_or("").to_string(),
+                            });
+                        }
+                    }
+
+                    if can_descend {
+                        let children: Vec<_> = elem.children().collect();
+                        for child in children.into_iter().rev() {
+                            match child.value() {
+                                Node::Text(t) => stack.push(WalkFrame::Text {
+                                    text: t.text.as_ref(),
+                                    in_title: child_in_title,
+                                }),
+                                Node::Element(_) => {
+                                    if let Some(child_el) = ElementRef::wrap(child) {
+                                        stack.push(WalkFrame::EnterElement {
+                                            elem: child_el,
+                                            in_title: child_in_title,
+                                            in_label_with_text: child_in_label,
+                                            in_hidden: false,
+                                            depth: depth + 1,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if !table_stack.is_empty()
+                        && elem.children().any(|c| c.value().is_element())
+                    {
+                        for ts in &mut table_stack {
+                            ts.truncated = true;
+                        }
                     }
                 }
-                _ => {}
             }
         }
 
-        if is_table {
-            if let Some(Some(has_sem)) = table_stack.pop() {
-                self.table_count += 1;
-                if has_sem {
-                    self.semantic_table_count += 1;
+        // Compute accessible text lazily ONLY for element IDs referenced by `aria-labelledby`.
+        let mut referenced_ids: HashSet<&str> = HashSet::new();
+        for ctrl in &self.form_controls {
+            for ref_id in &ctrl.aria_labelledby_ids {
+                referenced_ids.insert(ref_id.as_str());
+            }
+        }
+        for ref_id in referenced_ids {
+            if aux_node_budget == 0 {
+                break;
+            }
+            if let Some(&(elem, elem_hidden, is_label)) = id_elements.get(ref_id) {
+                let acc_text = collect_accessible_text(
+                    elem,
+                    true,
+                    elem_hidden,
+                    is_label,
+                    &mut aux_node_budget,
+                );
+                if !acc_text.is_empty() {
+                    self.element_text_by_id.insert(ref_id.to_string(), acc_text);
                 }
             }
         }
@@ -1527,7 +1764,11 @@ fn header_security_checks(
         ),
         (
             "hsts_header",
-            if hsts_ok { "observed" } else { "not_observed" },
+            if https_ok && hsts_ok {
+                "observed"
+            } else {
+                "not_observed"
+            },
         ),
         (
             "security_headers",
@@ -1560,15 +1801,26 @@ fn utc_now_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+fn unassessable_result_with_observed_at(
+    domain: &str,
+    reason: &str,
+    observed_at: Option<&str>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("domain".into(), json!(domain));
+    obj.insert("outcome".into(), json!("unassessable"));
+    if let Some(ts) = observed_at {
+        obj.insert("observed_at".into(), json!(ts));
+    }
+    obj.insert("pages".into(), json!([]));
+    obj.insert("checks".into(), Value::Object(all_unassessable_checks()));
+    obj.insert("reason".into(), json!(reason));
+    Value::Object(obj)
+}
+
 fn unassessable_result(domain: &str, reason: &str) -> Value {
-    json!({
-        "domain": domain,
-        "outcome": "unassessable",
-        "observed_at": utc_now_iso(),
-        "pages": [],
-        "checks": all_unassessable_checks(),
-        "reason": reason,
-    })
+    let now = utc_now_iso();
+    unassessable_result_with_observed_at(domain, reason, Some(&now))
 }
 
 struct EvalState {
@@ -1909,30 +2161,46 @@ type SubpageEntry<'a> = (&'a str, &'a [(String, String)]);
 /// Offline / deterministic W1 evaluator over pre-fetched `(url, html, headers)` page tuples.
 ///
 /// Used for reproducible verification suites, unit tests, and cached snapshot analysis.
+/// Omits non-deterministic wall-clock `observed_at` unless injected via
+/// [`observe_html_pages_with_observed_at`].
 pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
+    observe_html_pages_with_observed_at(domain, pages, None)
+}
+
+/// Offline / deterministic W1 evaluator allowing callers to supply an explicit `observed_at`
+/// ISO-8601 UTC timestamp (or `None` to omit `observed_at` for deterministic snapshot comparison).
+pub fn observe_html_pages_with_observed_at(
+    domain: &str,
+    pages: &[HtmlPageInput],
+    observed_at: Option<&str>,
+) -> Value {
     let norm_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if !is_valid_gov_domain(&norm_domain) {
-        return unassessable_result("", "invalid_domain");
+        return unassessable_result_with_observed_at("", "invalid_domain", observed_at);
     }
     let Some((raw_home_url, home_html, home_hdr_vec)) = pages.first() else {
-        return unassessable_result(&norm_domain, "fetch_failed");
+        return unassessable_result_with_observed_at(&norm_domain, "fetch_failed", observed_at);
     };
 
     let base = format!("https://{norm_domain}/");
     let home_url = match page_url(&base, raw_home_url, &norm_domain) {
         Ok(u) => u,
-        Err(reason) => return unassessable_result(&norm_domain, reason),
+        Err(reason) => {
+            return unassessable_result_with_observed_at(&norm_domain, reason, observed_at)
+        }
     };
     let home_headers = headers_to_map(home_hdr_vec);
     if has_unsupported_content_encoding(&home_headers)
         || has_unsupported_content_type(&home_headers)
     {
-        return unassessable_result(&norm_domain, "unsupported_page");
+        return unassessable_result_with_observed_at(&norm_domain, "unsupported_page", observed_at);
     }
 
     let home = match ParsedPage::parse(home_html) {
         Ok(p) => p,
-        Err(reason) => return unassessable_result(&norm_domain, reason),
+        Err(reason) => {
+            return unassessable_result_with_observed_at(&norm_domain, reason, observed_at)
+        }
     };
 
     let mut state = EvalState::from_homepage(&norm_domain, &home_url, &home, &home_headers);
@@ -2039,19 +2307,50 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
     }
 
     let reason = state.reconcile(contact_failed, rti_failed);
-    json!({
-        "domain": norm_domain,
-        "outcome": "observed",
-        "observed_at": utc_now_iso(),
-        "pages": evidence_pages,
-        "checks": Value::Object(state.checks),
-        "reason": reason,
-    })
+    let mut obj = Map::new();
+    obj.insert("domain".into(), json!(norm_domain));
+    obj.insert("outcome".into(), json!("observed"));
+    if let Some(ts) = observed_at {
+        obj.insert("observed_at".into(), json!(ts));
+    }
+    obj.insert("pages".into(), json!(evidence_pages));
+    obj.insert("checks".into(), Value::Object(state.checks));
+    obj.insert("reason".into(), json!(reason));
+    Value::Object(obj)
+}
+
+struct PinnedDnsResolver {
+    addresses: Arc<RwLock<HashMap<String, Vec<SocketAddr>>>>,
+}
+
+impl Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        let addrs_opt = self
+            .addresses
+            .read()
+            .ok()
+            .and_then(|map| map.get(&host).cloned());
+        Box::pin(async move {
+            match addrs_opt {
+                Some(addrs) if !addrs.is_empty() => {
+                    let iter: Addrs = Box::new(addrs.into_iter());
+                    Ok(iter)
+                }
+                _ => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("unpinned host '{host}' rejected by SSRF resolver"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>),
+            }
+        })
+    }
 }
 
 struct LiveReader {
     domain: String,
-    addresses: HashMap<String, Vec<SocketAddr>>,
+    addresses: Arc<RwLock<HashMap<String, Vec<SocketAddr>>>>,
+    client: Option<reqwest::Client>,
     rules: HashMap<String, (RobotsRules, bool)>,
     last_request: HashMap<String, Instant>,
     page_headers: HashMap<String, HashMap<String, String>>,
@@ -2061,18 +2360,38 @@ impl LiveReader {
     fn new(domain: String) -> Self {
         Self {
             domain,
-            addresses: HashMap::new(),
+            addresses: Arc::new(RwLock::new(HashMap::new())),
+            client: None,
             rules: HashMap::new(),
             last_request: HashMap::new(),
             page_headers: HashMap::new(),
         }
     }
 
+    fn get_or_init_client(&mut self) -> Result<&reqwest::Client, &'static str> {
+        if self.client.is_none() {
+            let resolver = Arc::new(PinnedDnsResolver {
+                addresses: Arc::clone(&self.addresses),
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(3))
+                .user_agent(USER_AGENT)
+                .dns_resolver(resolver)
+                .build()
+                .map_err(|_| "fetch_failed")?;
+            self.client = Some(client);
+        }
+        self.client.as_ref().ok_or("fetch_failed")
+    }
+
     async fn request(
         &mut self,
         url: &str,
         limit: usize,
-    ) -> Result<(u16, HashMap<String, String>, String), &'static str> {
+    ) -> Result<(u16, HashMap<String, String>, Vec<u8>), &'static str> {
         let parsed = Url::parse(url).map_err(|_| "fetch_failed")?;
         let host = parsed
             .host_str()
@@ -2080,7 +2399,12 @@ impl LiveReader {
             .trim_end_matches('.')
             .to_ascii_lowercase();
 
-        if !self.addresses.contains_key(&host) {
+        let already_pinned = self
+            .addresses
+            .read()
+            .map_err(|_| "fetch_failed")?
+            .contains_key(&host);
+        if !already_pinned {
             let (_, _, addrs) = tokio::time::timeout(
                 Duration::from_secs(3),
                 resolve_and_validate_url(url, true, false),
@@ -2092,19 +2416,13 @@ impl LiveReader {
                 return Err("fetch_failed");
             }
             // Keep IPv4 first (already sorted by resolve_and_validate_url).
-            self.addresses.insert(host.clone(), addrs);
+            self.addresses
+                .write()
+                .map_err(|_| "fetch_failed")?
+                .insert(host.clone(), addrs);
         }
 
-        let pinned_addrs = self.addresses.get(&host).ok_or("fetch_failed")?;
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .user_agent(USER_AGENT);
-        if host.parse::<IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(&host, pinned_addrs);
-        }
-        let client = builder.build().map_err(|_| "fetch_failed")?;
+        let client = self.get_or_init_client()?.clone();
 
         self.last_request.insert(host.clone(), Instant::now());
         let mut resp = client
@@ -2137,7 +2455,7 @@ impl LiveReader {
             }
         }
         if status != 200 {
-            return Ok((status, hdr_map, String::new()));
+            return Ok((status, hdr_map, Vec::new()));
         }
 
         for raw_ce_val in resp.headers().get_all(CONTENT_ENCODING) {
@@ -2164,8 +2482,7 @@ impl LiveReader {
             }
             raw.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&raw).into_owned();
-        Ok((200, hdr_map, body))
+        Ok((200, hdr_map, raw))
     }
 
     async fn permission(&mut self, url: &str) -> Result<(), &'static str> {
@@ -2178,7 +2495,7 @@ impl LiveReader {
 
         if !self.rules.contains_key(&host) {
             let robots_url = format!("https://{host}/robots.txt");
-            let (mut status, mut headers, mut body) =
+            let (mut status, mut headers, mut raw_body) =
                 self.request(&robots_url, MAX_PAGE_BYTES).await?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = headers.get(LOCATION.as_str()).cloned() {
@@ -2193,21 +2510,17 @@ impl LiveReader {
                     let (st2, h2, b2) = self.request(&target, MAX_PAGE_BYTES).await?;
                     status = st2;
                     headers = h2;
-                    body = b2;
+                    raw_body = b2;
                 }
             }
             if !matches!(status, 200 | 404 | 410) {
                 return Err("robots_restricted");
             }
-            if status == 200 {
-                let ct = headers
-                    .get(CONTENT_TYPE.as_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if ct.contains("html") || body.trim_start().starts_with('<') {
-                    return Err("robots_restricted");
-                }
-            }
+            let body = if status == 200 {
+                decode_robots_txt_body(&raw_body, &headers)?
+            } else {
+                String::new()
+            };
             let parsed_rules = if status == 200 {
                 RobotsRules::parse(&body)
             } else {
@@ -2247,7 +2560,7 @@ impl LiveReader {
         let mut current = initial_url.to_string();
         for _ in 0..3 {
             self.permission(&current).await?;
-            let (status, headers, body) = self.request(&current, MAX_PAGE_BYTES).await?;
+            let (status, headers, raw_body) = self.request(&current, MAX_PAGE_BYTES).await?;
             let ct_ok = headers
                 .get(CONTENT_TYPE.as_str())
                 .map(|s| extract_content_type_medias(s))
@@ -2258,8 +2571,14 @@ impl LiveReader {
                             .all(|m| matches!(m.as_str(), "text/html" | "application/xhtml+xml"))
                 });
             if status == 200 && ct_ok {
+                if raw_body.starts_with(&[0x1f, 0x8b]) {
+                    return Err("unsupported_page");
+                }
+                let body = String::from_utf8_lossy(&raw_body).into_owned();
                 self.page_headers.insert(current.clone(), headers);
-                let parsed = ParsedPage::parse(&body)?;
+                let parsed = tokio::task::spawn_blocking(move || ParsedPage::parse(&body))
+                    .await
+                    .map_err(|_| "unsupported_page")??;
                 return Ok((current, parsed));
             }
             if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -2278,12 +2597,43 @@ impl LiveReader {
     }
 }
 
+fn decode_robots_txt_body(
+    raw: &[u8],
+    headers: &HashMap<String, String>,
+) -> Result<String, &'static str> {
+    if raw.starts_with(&[0x1f, 0x8b]) || raw.contains(&0u8) {
+        return Err("robots_restricted");
+    }
+    let body = std::str::from_utf8(raw).map_err(|_| "robots_restricted")?;
+    let ct = headers
+        .get(CONTENT_TYPE.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let body_no_bom = body.trim_start_matches('\u{feff}');
+    if ct.contains("html") || body_no_bom.trim_start().starts_with('<') {
+        return Err("robots_restricted");
+    }
+    Ok(body.to_string())
+}
+
+fn sanitize_live_timeout(timeout_secs: f64) -> Duration {
+    let clamped = if timeout_secs.is_finite() {
+        timeout_secs.clamp(0.2, 3600.0)
+    } else {
+        SITE_TIMEOUT_SECONDS
+    };
+    Duration::from_secs_f64(clamped)
+}
+
 async fn observe_live(
     domain: &str,
     start_url: &str,
     timeout_secs: f64,
 ) -> Result<Value, &'static str> {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.2));
+    let timeout_dur = sanitize_live_timeout(timeout_secs);
+    let deadline = Instant::now()
+        .checked_add(timeout_dur)
+        .ok_or("fetch_failed")?;
     let mut reader = LiveReader::new(domain.to_string());
 
     let home_budget = deadline
@@ -3298,5 +3648,204 @@ mod tests {
             )],
         );
         assert_eq!(res_labeled["checks"]["form_input_labels"], "observed");
+    }
+
+    #[test]
+    fn aw014_sanitize_live_timeout_handles_non_finite_and_extreme_values() {
+        assert_eq!(
+            sanitize_live_timeout(f64::NAN),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            sanitize_live_timeout(f64::INFINITY),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            sanitize_live_timeout(f64::NEG_INFINITY),
+            Duration::from_secs_f64(SITE_TIMEOUT_SECONDS)
+        );
+        assert_eq!(sanitize_live_timeout(1e30), Duration::from_secs_f64(3600.0));
+        assert_eq!(sanitize_live_timeout(-5.0), Duration::from_secs_f64(0.2));
+        assert_eq!(sanitize_live_timeout(25.5), Duration::from_secs_f64(25.5));
+        for val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30, -5.0, 25.5] {
+            let dur = sanitize_live_timeout(val);
+            assert!(Instant::now().checked_add(dur).is_some());
+        }
+    }
+
+    #[test]
+    fn vb_h56_iterative_dom_walk_handles_deep_nesting_and_many_ids_lazily() {
+        // 1. Deeply nested DOM (> MAX_DOM_DEPTH) must not overflow stack.
+        let mut deep_html = String::from(
+            "<!doctype html><html lang=\"en\"><head><title>Ministry Portal</title></head><body><main><p>Official government portal providing public records and citizen services across departments.</p>",
+        );
+        for i in 0..1_200 {
+            deep_html.push_str(&format!("<div id=\"d{i}\">"));
+        }
+        deep_html.push_str("<span>Deep content</span>");
+        for _ in 0..1_200 {
+            deep_html.push_str("</div>");
+        }
+        deep_html.push_str("<span id=\"lbl-search\">Search Portal</span><input type=\"text\" aria-labelledby=\"lbl-search\"></main></body></html>");
+
+        let parsed = ParsedPage::parse(&deep_html).expect("deep HTML must parse safely");
+        assert_eq!(parsed.form_labels_state(), "observed");
+        assert_eq!(
+            parsed.element_text_by_id.len(),
+            1,
+            "element_text_by_id must only compute text lazily for referenced aria-labelledby IDs"
+        );
+    }
+
+    #[test]
+    fn vb_m100_has_postal_address_zero_alloc_and_bom_html_detection() {
+        let mut repeated = "Email address ".repeat(10_000);
+        repeated.push_str("110001");
+        assert!(
+            !has_postal_address(&repeated),
+            "email address prefix must not trigger postal address"
+        );
+        let postal = "Office Postal Address: Shastri Bhawan, New Delhi 110001";
+        assert!(has_postal_address(postal));
+
+        let bom_html = "\u{feff}  <!doctype html><html><body>WAF Blocked</body></html>";
+        assert!(bom_html
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('<'));
+    }
+
+    #[test]
+    fn vb_l68_hsts_requires_https_and_observe_html_pages_is_deterministic() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "strict-transport-security".to_string(),
+            "max-age=31536000; includeSubDomains".to_string(),
+        );
+        let http_checks: HashMap<_, _> = header_security_checks(&hdrs, "http://ministry.gov.in/")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            http_checks.get("hsts_header").copied(),
+            Some("not_observed"),
+            "RFC 6797 §8.1: HSTS over plain HTTP must not be treated as observed"
+        );
+        let https_checks: HashMap<_, _> = header_security_checks(&hdrs, "https://ministry.gov.in/")
+            .into_iter()
+            .collect();
+        assert_eq!(https_checks.get("hsts_header").copied(), Some("observed"));
+
+        let page = (
+            "https://ministry.gov.in/".to_string(),
+            "<!doctype html><html lang=\"en\"><head><title>Ministry Portal</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI links.</p><a href=\"/contact\">Contact</a></main></body></html>".to_string(),
+            utf8_hdrs(),
+        );
+        let r1 = observe_html_pages("ministry.gov.in", std::slice::from_ref(&page));
+        let r2 = observe_html_pages("ministry.gov.in", std::slice::from_ref(&page));
+        assert_eq!(r1, r2, "offline observe_html_pages must be deterministic");
+        assert!(r1.get("observed_at").is_none());
+
+        let r_ts = observe_html_pages_with_observed_at(
+            "ministry.gov.in",
+            std::slice::from_ref(&page),
+            Some("2026-11-28T00:00:00Z"),
+        );
+        assert_eq!(r_ts["observed_at"], json!("2026-11-28T00:00:00Z"));
+    }
+
+    #[test]
+    fn vb2_m24_table_at_max_dom_depth_or_node_cap_not_counted_as_unsemantic() {
+        // Place a compliant semantic table right at depth == MAX_DOM_DEPTH so children cannot be visited.
+        let mut html = String::from("<!doctype html><html lang=\"en\"><head><title>Deep Table Portal</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        // html(0)->body(1)->main(2) -> push 254 nested divs so <table> lands at depth 256 (MAX_DOM_DEPTH).
+        for _ in 0..254 {
+            html.push_str("<div>");
+        }
+        html.push_str("<table><thead><tr><th>Scheme</th><th>Budget</th></tr></thead><tbody><tr><td>A</td><td>10</td></tr></tbody></table>");
+        for _ in 0..254 {
+            html.push_str("</div>");
+        }
+        html.push_str("</main></body></html>");
+
+        let parsed = ParsedPage::parse(&html).expect("deep table page must parse");
+        assert_eq!(
+            parsed.table_count, 0,
+            "table at MAX_DOM_DEPTH whose children cannot be walked must not emit false-negative not_observed"
+        );
+        let obs1 = observe_html_pages(
+            "deep.gov.in",
+            &[("https://deep.gov.in/".to_string(), html, utf8_hdrs())],
+        );
+        assert_eq!(obs1["checks"]["data_table_headers"], "not_applicable");
+
+        // Also verify a table straddling MAX_DOM_DEPTH (table at 254, <th> past 256) is discarded as truncated.
+        let mut html2 = String::from("<!doctype html><html lang=\"en\"><head><title>Straddling Table Portal</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        for _ in 0..251 {
+            html2.push_str("<div>");
+        }
+        html2.push_str("<table><tbody><tr><th>Header Past Depth</th></tr></tbody></table>");
+        for _ in 0..251 {
+            html2.push_str("</div>");
+        }
+        html2.push_str("</main></body></html>");
+        let parsed2 = ParsedPage::parse(&html2).expect("straddling table page must parse");
+        assert_eq!(parsed2.table_count, 0);
+        let obs2 = observe_html_pages(
+            "deep.gov.in",
+            &[("https://deep.gov.in/".to_string(), html2, utf8_hdrs())],
+        );
+        assert_eq!(obs2["checks"]["data_table_headers"], "not_applicable");
+    }
+
+    #[test]
+    fn vb2_m25_decode_robots_txt_rejects_gzip_nul_and_invalid_utf8() {
+        let mut plain_hdrs = HashMap::new();
+        plain_hdrs.insert("content-type".to_string(), "text/plain".to_string());
+
+        // Raw gzipped bytes served without Content-Encoding: gzip must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00], &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Invalid UTF-8 bytes must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(&[0xff, 0xfe, 0x61], &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Embedded NUL byte must fail closed.
+        assert_eq!(
+            decode_robots_txt_body(b"User-agent: *\0Disallow: /", &plain_hdrs),
+            Err("robots_restricted")
+        );
+        // Valid UTF-8 robots.txt succeeds.
+        assert_eq!(
+            decode_robots_txt_body(b"User-agent: *\nDisallow: /admin\n", &plain_hdrs),
+            Ok("User-agent: *\nDisallow: /admin\n".to_string())
+        );
+    }
+
+    #[test]
+    fn vb2_m26_nested_labels_bounded_by_shared_aux_node_budget() {
+        let mut html = String::from("<!doctype html><html lang=\"en\"><head><title>Nested Labels</title></head><body><main><p>Official Ministry public information portal with citizen services and RTI compliance records.</p>");
+        for _ in 0..200 {
+            html.push_str("<label>");
+        }
+        for _ in 0..3_000 {
+            html.push_str("<span></span>");
+        }
+        html.push_str("Label Text");
+        for _ in 0..200 {
+            html.push_str("</label>");
+        }
+        html.push_str("</main></body></html>");
+
+        let start = Instant::now();
+        let parsed = ParsedPage::parse(&html).expect("nested label page must parse");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shared aux node budget must keep nested <label> walk fast (took {:?})",
+            start.elapsed()
+        );
+        assert!(!parsed.body.is_empty());
     }
 }

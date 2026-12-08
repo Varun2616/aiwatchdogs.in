@@ -287,9 +287,16 @@ function asRecord(val: unknown): Record<string, unknown> {
 }
 
 function optNum(val: unknown): number | null {
-  if (val === null || val === undefined || val === '') return null;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed === '') return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 function optStr(val: unknown): string | null {
@@ -706,6 +713,14 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const provenance = normalizeProvenance(raw, citations);
   const statusStr = String(raw.status || 'peer_review');
   const quarantined = Boolean(raw.quarantined || statusStr === 'quarantined');
+  const quarantineReason = optStr(raw.quarantine_notice ?? raw.quarantine_reason);
+  const effectiveCitations = quarantined ? [] : citations;
+  const effectiveProvenance: FindingProvenance = quarantined ? {} : provenance;
+  const effectiveVerifications = quarantined ? [] : verifications;
+  const effectiveRti = quarantined ? null : rti;
+  const effectiveSummary = quarantined
+    ? quarantineReason || 'This record is currently quarantined pending privacy or legal review.'
+    : String(raw.summary || '');
 
   const rawEditorial = optStr(raw.editorial_status);
   const editorialStatus = rawEditorial && rawEditorial !== 'none' ? rawEditorial : null;
@@ -737,23 +752,23 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     mission_title: optStr(raw.mission_title ?? missionObj.title) ?? undefined,
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
-    summary: String(raw.summary || ''),
-    headline: optStr(raw.headline) ?? undefined,
-    brief: optStr(raw.brief) ?? undefined,
-    editorial_interpretation: optStr(raw.editorial_interpretation),
+    summary: effectiveSummary,
+    headline: quarantined ? undefined : optStr(raw.headline) ?? undefined,
+    brief: quarantined ? undefined : optStr(raw.brief) ?? undefined,
+    editorial_interpretation: quarantined ? null : optStr(raw.editorial_interpretation),
     methodology_code: String(raw.methodology_code || 'P1'),
     entity_name: String(raw.entity_name || 'Public Authority'),
     jurisdiction: String(raw.jurisdiction || 'Union'),
     fiscal_year: String(raw.fiscal_year || 'Unrecorded'),
     fiscal_year_start: optStr(raw.fiscal_year_start),
     fiscal_year_end: optStr(raw.fiscal_year_end),
-    monetary_exposure_inr: optNum(raw.monetary_exposure_inr),
-    amount_label: optStr(raw.amount_label ?? raw.amount_type),
+    monetary_exposure_inr: quarantined ? null : optNum(raw.monetary_exposure_inr),
+    amount_label: quarantined ? null : optStr(raw.amount_label ?? raw.amount_type),
     severity: String(raw.severity || 'medium'),
     status: statusStr,
     editorial_status: editorialStatus,
     quarantined,
-    quarantine_reason: optStr(raw.quarantine_notice ?? raw.quarantine_reason),
+    quarantine_reason: quarantineReason,
     correction_count: optNum(raw.correction_count) ?? corrections.length,
     has_corrections: Boolean(
       normalizedEditorial === 'corrected' ||
@@ -766,12 +781,29 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     reproduction_summary: reproSummary,
     rule_triggered: String(raw.rule_triggered || ''),
     anomaly_metrics: quarantined ? {} : asRecord(raw.anomaly_metrics ?? raw.anomaly_metrics_json),
-    citations: quarantined ? [] : citations,
-    benign_explanations: asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
-    source_url: String(provenance.retrieval_url || raw.source_url || raw.canonical_url || citations[0]?.source_url || ''),
-    artifact_sha256: String(provenance.observed_sha256 || raw.artifact_sha256 || citations[0]?.sha256 || ''),
-    artifact_title: optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
-    provenance,
+    citations: effectiveCitations,
+    benign_explanations: quarantined
+      ? []
+      : asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
+    source_url: quarantined
+      ? ''
+      : String(
+          effectiveProvenance.retrieval_url ||
+            raw.source_url ||
+            raw.canonical_url ||
+            effectiveCitations[0]?.source_url ||
+            '',
+        ),
+    artifact_sha256: quarantined
+      ? ''
+      : String(
+          effectiveProvenance.observed_sha256 ||
+            raw.artifact_sha256 ||
+            effectiveCitations[0]?.sha256 ||
+            '',
+        ),
+    artifact_title: quarantined ? undefined : optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
+    provenance: effectiveProvenance,
     is_demo_sample: Boolean(raw.is_demo_sample),
     legal_lint_passed: raw.legal_lint_passed !== undefined ? Boolean(raw.legal_lint_passed) : undefined,
     submitted_coding_agent: optStr(raw.submitted_coding_agent) ?? undefined,
@@ -789,17 +821,18 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
     confirm_count: Number(
-      raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm' && !v.stale).length,
+      raw.confirm_count ??
+        effectiveVerifications.filter((v) => v.verdict === 'confirm' && !v.stale).length,
     ),
     required_quorum: Number(raw.required_quorum ?? 3),
     quorum_stale: raw.quorum_stale !== undefined ? Boolean(raw.quorum_stale) : undefined,
     upvotes: Number(raw.upvotes ?? 0),
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
-    verifications,
-    has_rti_draft: Boolean(raw.has_rti_draft || rti),
-    suggested_authority: optStr(raw.suggested_authority),
-    rti_draft: rti,
+    verifications: effectiveVerifications,
+    has_rti_draft: quarantined ? false : Boolean(raw.has_rti_draft || effectiveRti),
+    suggested_authority: quarantined ? null : optStr(raw.suggested_authority),
+    rti_draft: effectiveRti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     verified_at: raw.verified_at ? String(raw.verified_at) : null,
   };
@@ -1248,8 +1281,10 @@ export const api = {
     return Number(raw.visitors ?? 0);
   },
 
-  async getHead(): Promise<HeadData> {
-    const raw = await fetchJson<Record<string, unknown>>('/api/head');
+  async getHead(options?: { signal?: AbortSignal }): Promise<HeadData> {
+    const raw = await fetchJson<Record<string, unknown>>('/api/head', {
+      signal: options?.signal,
+    });
     const stats = asRecord(raw.stats);
     const disp = asRecord(raw.disposition);
 
@@ -1339,16 +1374,22 @@ export const api = {
     };
   },
 
-  async getMissions(): Promise<MissionItem[]> {
-    const raw = await fetchJson<unknown>('/api/missions');
+  async getMissions(options?: { signal?: AbortSignal }): Promise<MissionItem[]> {
+    const raw = await fetchJson<unknown>('/api/missions', { signal: options?.signal });
     const list = Array.isArray(raw)
       ? raw
       : asArray<Record<string, unknown>>(asRecord(raw).missions ?? asRecord(raw).items);
     return list.map((m) => normalizeMission(asRecord(m)));
   },
 
-  async getMissionDetail(slug: string): Promise<MissionItem> {
-    const raw = await fetchJson<Record<string, unknown>>(`/api/missions/${encodeURIComponent(slug)}`);
+  async getMissionDetail(
+    slug: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<MissionItem> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/missions/${encodeURIComponent(slug)}`,
+      { signal: options?.signal },
+    );
     if (raw.mission && typeof raw.mission === 'object') {
       const m = raw.mission as Record<string, unknown>;
       return normalizeMission({
@@ -1395,12 +1436,31 @@ export const api = {
     const summaryRaw = raw.summary ?? raw.matrix_summary;
     const sectionsRaw = raw.sections;
     const itemsRaw = raw.checkpoints ?? raw.matrix ?? raw.items;
+    const summaryObj =
+      summaryRaw && typeof summaryRaw === 'object' && !Array.isArray(summaryRaw)
+        ? (summaryRaw as Record<string, unknown>)
+        : null;
+    const normalizedSummary: VisualWebsiteMatrixSummary | undefined = summaryObj
+      ? {
+          total_checkpoints: Math.max(0, optNum(summaryObj.total_checkpoints) ?? 0),
+          gigw_checkpoints: Math.max(0, optNum(summaryObj.gigw_checkpoints) ?? 0),
+          rti_checkpoints: Math.max(0, optNum(summaryObj.rti_checkpoints) ?? 0),
+          statutory_other_checkpoints: Math.max(
+            0,
+            optNum(summaryObj.statutory_other_checkpoints) ?? 0,
+          ),
+          automated_http_html: Math.max(0, optNum(summaryObj.automated_http_html) ?? 0),
+          agent_inspection: Math.max(0, optNum(summaryObj.agent_inspection) ?? 0),
+          internal_governance: Math.max(0, optNum(summaryObj.internal_governance) ?? 0),
+          w1_automated_checks_count: Math.max(
+            0,
+            optNum(summaryObj.w1_automated_checks_count) ?? 0,
+          ),
+        }
+      : undefined;
     return {
       matrix_version: optStr(raw.matrix_version) ?? undefined,
-      matrix_summary:
-        summaryRaw && typeof summaryRaw === 'object' && !Array.isArray(summaryRaw)
-          ? (summaryRaw as VisualWebsiteMatrixSummary)
-          : undefined,
+      matrix_summary: normalizedSummary,
       sections: Array.isArray(sectionsRaw) ? (sectionsRaw as VisualWebsiteSection[]) : undefined,
       matrix: Array.isArray(itemsRaw) ? (itemsRaw as VisualWebsiteMatrixItem[]) : undefined,
     };
@@ -1462,7 +1522,7 @@ export const api = {
     const sp = new URLSearchParams();
     sp.set('status', params.status ?? 'all');
     const q = (params.q ?? '').trim();
-    if (q) sp.set('q', q);
+    if (Array.from(q).length >= 2) sp.set('q', q);
     sp.set('kind', params.kind ?? 'all');
     sp.set('offset', String(Math.max(0, params.offset ?? 0)));
     sp.set('limit', String(Math.min(100, Math.max(1, params.limit ?? 25))));
@@ -1489,10 +1549,18 @@ export const api = {
   },
 
   /** Findings made per day of a month (YYYY-MM), counted in India Standard Time. */
-  async getFindingsCalendar(month: string, mission?: string): Promise<FindingsCalendar> {
+  async getFindingsCalendar(
+    month: string,
+    mission?: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<FindingsCalendar> {
     const sp = new URLSearchParams({ month });
     if (mission) sp.set('mission', mission);
-    const raw = asRecord(await fetchJson<unknown>(`/api/findings/calendar?${sp.toString()}`));
+    const raw = asRecord(
+      await fetchJson<unknown>(`/api/findings/calendar?${sp.toString()}`, {
+        signal: options?.signal,
+      }),
+    );
     return {
       month: String(raw.month ?? month),
       days: asArray<{ date: string; count: number }>(raw.days),
@@ -1520,13 +1588,15 @@ export const api = {
       /** Only findings agents made on this day (YYYY-MM-DD, India Standard Time). */
       date?: string;
     } = {},
+    options?: { signal?: AbortSignal },
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
     if (params.status) sp.set('status', params.status);
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
     if (params.mission) sp.set('mission', params.mission);
-    if (params.search) sp.set('search', params.search);
+    const trimmedSearch = (params.search ?? '').trim();
+    if (Array.from(trimmedSearch).length >= 2) sp.set('search', trimmedSearch);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
@@ -1534,7 +1604,9 @@ export const api = {
     if (params.min_score != null) sp.set('min_score', String(params.min_score));
     if (params.date) sp.set('date', params.date);
     const qs = sp.toString();
-    const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
+    const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`, {
+      signal: options?.signal,
+    });
     if (Array.isArray(raw)) {
       const items = raw.map((f) => normalizeFinding(asRecord(f)));
       const offset = params.offset ?? 0;
@@ -1553,9 +1625,13 @@ export const api = {
     return { items, total, limit, offset, has_more: hasMore };
   },
 
-  async getFindingDetail(id: string | number): Promise<FindingItem> {
+  async getFindingDetail(
+    id: string | number,
+    options?: { signal?: AbortSignal },
+  ): Promise<FindingItem> {
     const raw = await fetchJson<Record<string, unknown>>(
       `/api/findings/${encodeURIComponent(String(id))}`,
+      { signal: options?.signal },
     );
     if (raw.finding && typeof raw.finding === 'object') {
       const f = raw.finding as Record<string, unknown>;
@@ -1578,7 +1654,7 @@ export const api = {
   async generateRtiDraft(
     id: string | number,
     publicAuthority?: string,
-    options?: { preview?: boolean },
+    options?: { preview?: boolean; signal?: AbortSignal },
   ): Promise<RtiDraft> {
     const trimmed = publicAuthority?.trim();
     const body: Record<string, unknown> = {};
@@ -1596,6 +1672,7 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: options?.signal,
       },
     );
     const draft = normalizeRtiDraft((raw.rti_draft ?? raw) as Record<string, unknown>);
@@ -1603,17 +1680,24 @@ export const api = {
     return draft;
   },
 
-  async getGraph(): Promise<GraphData> {
-    const raw = await fetchJson<Record<string, unknown>>('/api/graph');
+  async getGraph(options?: { signal?: AbortSignal }): Promise<GraphData> {
+    const raw = await fetchJson<Record<string, unknown>>('/api/graph', {
+      signal: options?.signal,
+    });
     return {
       nodes: asArray<GraphData['nodes'][number]>(raw.nodes),
       edges: asArray<GraphData['edges'][number]>(raw.edges),
     };
   },
 
-  async getEvents(sinceId?: number): Promise<{ events: WhisperItem[]; latest_event_id?: number }> {
+  async getEvents(
+    sinceId?: number,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ events: WhisperItem[]; latest_event_id?: number }> {
     const qs = sinceId != null && sinceId > 0 ? `?since_id=${sinceId}` : '';
-    const raw = await fetchJson<Record<string, unknown>>(`/api/events${qs}`);
+    const raw = await fetchJson<Record<string, unknown>>(`/api/events${qs}`, {
+      signal: options?.signal,
+    });
     const list = asArray<Record<string, unknown>>(raw.events ?? raw.items ?? raw.whispers);
     const events = list.map(normalizeWhisper);
     const latest =
@@ -1720,27 +1804,27 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       idle_window_seconds: optNum(raw.idle_window_seconds) ?? undefined,
-      working_now: Number(raw.working_now ?? 0),
+      working_now: optNum(raw.working_now) ?? 0,
       contributors_online: optNum(raw.contributors_online) ?? undefined,
       total_contributors: optNum(raw.total_contributors) ?? undefined,
       agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
-      active_leases_count: Number(raw.active_leases_count ?? 0),
-      total_agents: Number(raw.total_agents ?? Math.max(distinctNodeHandles, activeNodes.length)),
-      total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
-      tasks_completed_total: Number(raw.tasks_completed_total ?? p.tasks_completed ?? 0),
-      tasks_last_hour: Number(raw.tasks_last_hour ?? 0),
+      active_leases_count: optNum(raw.active_leases_count) ?? 0,
+      total_agents: optNum(raw.total_agents) ?? Math.max(distinctNodeHandles, activeNodes.length),
+      total_sessions: optNum(raw.total_sessions) ?? optNum(raw.tasks_completed_total) ?? 0,
+      tasks_completed_total: optNum(raw.tasks_completed_total) ?? optNum(p.tasks_completed) ?? 0,
+      tasks_last_hour: optNum(raw.tasks_last_hour) ?? 0,
       last_activity_at: optStr(raw.last_activity_at),
       active_nodes: activeNodes,
       recent_joins: recentJoins,
       live_whispers: liveWhispers,
       progress: {
-        tasks_total: Number(p.tasks_total ?? 0),
-        tasks_completed: Number(p.tasks_completed ?? 0),
-        tasks_in_progress: Number(p.tasks_in_progress ?? 0),
+        tasks_total: optNum(p.tasks_total) ?? 0,
+        tasks_completed: optNum(p.tasks_completed) ?? 0,
+        tasks_in_progress: optNum(p.tasks_in_progress) ?? 0,
         tasks_queued: optNum(p.tasks_queued) ?? undefined,
         peer_verify_open: optNum(p.peer_verify_open) ?? undefined,
-        findings_verified: Number(p.findings_verified ?? 0),
-        findings_in_review: Number(p.findings_in_review ?? 0),
+        findings_verified: optNum(p.findings_verified) ?? 0,
+        findings_in_review: optNum(p.findings_in_review) ?? 0,
         findings_cleared: optNum(p.findings_cleared) ?? undefined,
       },
     };
@@ -1789,8 +1873,8 @@ export const api = {
     };
   },
 
-  async getSources(): Promise<PublicSource[]> {
-    const raw = await fetchJson<unknown>('/api/sources');
+  async getSources(options?: { signal?: AbortSignal }): Promise<PublicSource[]> {
+    const raw = await fetchJson<unknown>('/api/sources', { signal: options?.signal });
     const list = Array.isArray(raw)
       ? raw
       : asArray<Record<string, unknown>>(asRecord(raw).sources ?? asRecord(raw).items);
@@ -1830,6 +1914,7 @@ export const api = {
       publisher: String(f.publisher ?? ''),
       category: String(f.category ?? ''),
       source_url: String(f.source_url ?? ''),
+      auto_project_slug: optStr(f.auto_project_slug),
       enabled: Boolean(f.enabled ?? f.configured),
       last_checked_at: optStr(f.last_checked_at),
       last_ok_at: optStr(f.last_ok_at),
@@ -2038,8 +2123,8 @@ export const api = {
     };
   },
 
-  async getJoinTxt(): Promise<string> {
-    return fetchText('/join.txt');
+  async getJoinTxt(options?: { signal?: AbortSignal }): Promise<string> {
+    return fetchText('/join.txt', { signal: options?.signal });
   },
 };
 
@@ -2298,7 +2383,7 @@ export function mergeSseWhispersIntoSnapshot(
       instance_id: w.instance_id ?? null,
       project_slug: w.mission_slug ?? null,
       finding_id: w.finding_id != null ? String(w.finding_id) : null,
-      whisper: w.message,
+      whisper: message,
       created_at: createdAt || snapshot.generated_at,
     });
   }
@@ -2345,9 +2430,9 @@ export interface ReleaseItem {
   published_at: string | null;
   first_seen_at: string;
   status: string;
-  /** Set once the release has been turned into an audit task in the Just Released project. */
+  /** Set once the release has been turned into an audit task in its target project. */
   task_id: string | null;
-  /** Current status of the audit task (queued, claimed, completed, retired, failed, or null). */
+  /** Current status of the audit task (queued, claimed, completed, retired, failed, quarantined, etc., or null). */
   task_status: string | null;
 }
 
@@ -2357,6 +2442,8 @@ export interface ReleaseFeedStatus {
   publisher: string;
   category: string;
   source_url: string;
+  /** Dedicated auto-enlisted project slug for this feed, or null when routed to `just-released`. */
+  auto_project_slug?: string | null;
   enabled: boolean;
   last_checked_at: string | null;
   last_ok_at: string | null;

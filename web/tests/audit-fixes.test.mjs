@@ -101,7 +101,7 @@ test('PublicLeaderboard resolveDefaultSelection never lands on an empty Points Â
   );
   assert.match(html, /ahaan-civic/);
   assert.match(html, /varun2616/);
-  assertRenderedA11y(html, 'PublicLeaderboard checksOnly', { allowGenericSpanAriaLabel: true });
+  assertRenderedA11y(html, 'PublicLeaderboard checksOnly');
 });
 
 test('Rendered Footer and BriefPage omit dead /mcp links, and dead files remain removed', () => {

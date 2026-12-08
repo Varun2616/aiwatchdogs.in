@@ -1,9 +1,10 @@
 //! Project catalog loader, header indexer, alias/code maps, and CrowdsourceCompute export.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aiwatchdogs_core::safety::{
     compute_sha256, is_production_env, is_strict_production_env, validate_safe_http_url,
@@ -48,10 +49,97 @@ pub fn canonical_project_code(slug: &str) -> Option<&'static str> {
 
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
 
-const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
 const LOCAL_ORIGIN_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1", "testserver"];
 /// Maximum size permitted when reading any project manifest JSON file on disk (64 MiB).
 const MAX_PROJECT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const FILES_FINGERPRINT_PREFIX: &[u8] = b"files-v3:";
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = unix_o_nofollow();
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(path)
+}
+
+fn meta_to_index_entry(path: &Path, meta: &fs::Metadata) -> CatalogIndexFileMeta {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let len = meta.len();
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((None, None), |d| {
+            (Some(d.as_secs() as i64), Some(d.subsec_nanos()))
+        });
+    CatalogIndexFileMeta {
+        name,
+        len,
+        mtime_secs,
+        mtime_nanos,
+    }
+}
 
 fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
@@ -59,30 +147,63 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_regular_manifest_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+fn read_regular_manifest_bytes_and_meta(
+    path: &Path,
+) -> Result<(Vec<u8>, CatalogIndexFileMeta), String> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| {
         format!(
             "Failed reading metadata for project manifest '{}': {e}",
             path.display()
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
         return Err(format!(
             "Refused non-regular or symlink project manifest '{}'.",
             path.display()
         ));
     }
-    if meta.len() > MAX_PROJECT_JSON_BYTES {
+    if sym_meta.len() > MAX_PROJECT_JSON_BYTES {
         return Err(format!(
             "Project manifest '{}' size ({} bytes) exceeds maximum limit of {} bytes.",
             path.display(),
-            meta.len(),
+            sym_meta.len(),
             MAX_PROJECT_JSON_BYTES
         ));
     }
-    let file = fs::File::open(path)
+    let file = open_regular_file_nofollow(path)
         .map_err(|e| format!("Failed opening project manifest '{}': {e}", path.display()))?;
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    let fd_meta = file.metadata().map_err(|e| {
+        format!(
+            "Failed inspecting opened project manifest '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!(
+            "Refused non-regular or symlink project manifest '{}'.",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != sym_meta.dev() || fd_meta.ino() != sym_meta.ino() {
+            return Err(format!(
+                "Refused project manifest '{}' replaced during open (TOCTOU mismatch).",
+                path.display()
+            ));
+        }
+    }
+    if fd_meta.len() > MAX_PROJECT_JSON_BYTES {
+        return Err(format!(
+            "Project manifest '{}' size ({} bytes) exceeds maximum limit of {} bytes.",
+            path.display(),
+            fd_meta.len(),
+            MAX_PROJECT_JSON_BYTES
+        ));
+    }
+    let entry_meta = meta_to_index_entry(path, &fd_meta);
+    let mut bytes = Vec::with_capacity((fd_meta.len() as usize).min(1024 * 1024));
     file.take(MAX_PROJECT_JSON_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed reading project manifest '{}': {e}", path.display()))?;
@@ -93,7 +214,11 @@ fn read_regular_manifest_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
             MAX_PROJECT_JSON_BYTES
         ));
     }
-    Ok(bytes)
+    Ok((bytes, entry_meta))
+}
+
+fn read_regular_manifest_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    read_regular_manifest_bytes_and_meta(path).map(|(bytes, _)| bytes)
 }
 
 /// One loaded project manifest file on disk (valid or invalid).
@@ -229,8 +354,36 @@ impl CatalogLoadResult {
     }
 }
 
+/// Prebuilt lightweight catalog index filename inside `projects/` (leading `_` is skipped by
+/// `try_project_paths`, avoiding ~68 MiB full manifest reads during fast-path Hub cold starts).
+pub const CATALOG_INDEX_FILENAME: &str = "_catalog_index.json";
+
+/// File metadata used to validate that a prebuilt `_catalog_index.json` matches the on-disk
+/// manifest directory via `stat()` without re-reading manifest bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogIndexFileMeta {
+    pub name: String,
+    pub len: u64,
+    #[serde(default)]
+    pub mtime_secs: Option<i64>,
+    #[serde(default)]
+    pub mtime_nanos: Option<u32>,
+}
+
+/// Prebuilt fingerprint + header index written at build time (`_catalog_index.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogIndex {
+    pub version: u32,
+    pub fingerprint_hex: String,
+    pub files: Vec<CatalogIndexFileMeta>,
+    pub headers: Vec<ProjectHeader>,
+}
+
 /// Lightweight project header extracted without loading full task payloads into memory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectHeader {
     pub slug: String,
     pub project_code: Option<String>,
@@ -314,28 +467,56 @@ pub fn default_projects_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("projects"))
 }
 
-/// Fallible SHA-256 fingerprint across all non-template project JSON files on disk (D-79).
-///
-/// Isolates per-file oversized/symlink/read failures into deterministic sentinels so one bad
-/// manifest file cannot abort Hub catalog sync for all remaining valid projects.
-pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
-    let paths = try_project_paths(projects_dir)?;
+fn fingerprint_manifest_paths(
+    paths: &[PathBuf],
+    collect_headers: bool,
+) -> (String, Vec<CatalogIndexFileMeta>, Vec<ProjectHeader>) {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"files-v2:");
+    buf.extend_from_slice(FILES_FINGERPRINT_PREFIX);
+    let mut files_meta = Vec::with_capacity(paths.len());
+    let mut headers: Vec<ProjectHeader> = if collect_headers {
+        Vec::with_capacity(paths.len())
+    } else {
+        Vec::new()
+    };
+
     for path in paths {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match read_regular_manifest_bytes_bounded(&path) {
-            Ok(bytes) => {
+        let name_bytes = name.as_bytes();
+        let name_len = u32::try_from(name_bytes.len()).unwrap_or(u32::MAX);
+        match read_regular_manifest_bytes_and_meta(path) {
+            Ok((bytes, meta)) => {
                 let file_hash = compute_sha256(&bytes);
-                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&name_len.to_be_bytes());
+                buf.extend_from_slice(name_bytes);
                 buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
                 buf.extend_from_slice(file_hash.as_bytes());
+                files_meta.push(meta);
+                if collect_headers {
+                    if let Some(h) = parse_header_from_bytes(path, &bytes) {
+                        headers.push(h);
+                    }
+                }
             }
             Err(err) => {
-                let meta_len = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let sym = fs::symlink_metadata(path).ok();
+                let meta_len = sym.as_ref().map(|m| m.len()).unwrap_or(0);
+                let (mtime_secs, mtime_nanos) = sym
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((None, None), |d| {
+                        (Some(d.as_secs() as i64), Some(d.subsec_nanos()))
+                    });
+                files_meta.push(CatalogIndexFileMeta {
+                    name: name.clone(),
+                    len: meta_len,
+                    mtime_secs,
+                    mtime_nanos,
+                });
                 let err_tag = if err.contains("exceeds maximum") || err.contains("exceeded maximum")
                 {
                     "oversized"
@@ -344,19 +525,30 @@ pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
                 } else {
                     "read-error"
                 };
-                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&name_len.to_be_bytes());
+                buf.extend_from_slice(name_bytes);
                 buf.extend_from_slice(b":invalid:");
                 buf.extend_from_slice(err_tag.as_bytes());
                 buf.extend_from_slice(&meta_len.to_be_bytes());
             }
         }
     }
-    Ok(compute_sha256(&buf))
+    (compute_sha256(&buf), files_meta, headers)
+}
+
+/// Fallible SHA-256 fingerprint across all non-template project JSON files on disk (D-79).
+///
+/// Isolates per-file oversized/symlink/read failures into deterministic sentinels so one bad
+/// manifest file cannot abort Hub catalog sync for all remaining valid projects.
+pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
+    let paths = try_project_paths(projects_dir)?;
+    let (fp, _, _) = fingerprint_manifest_paths(&paths, false);
+    Ok(fp)
 }
 
 /// Compute a deterministic SHA-256 fingerprint across all non-template project JSON files on disk.
 pub fn files_fingerprint(projects_dir: &Path) -> String {
-    try_files_fingerprint(projects_dir).unwrap_or_else(|_| compute_sha256(b"files-v2:"))
+    try_files_fingerprint(projects_dir).unwrap_or_else(|_| compute_sha256(FILES_FINGERPRINT_PREFIX))
 }
 
 /// Fallible catalog loader that surfaces unreadable `projects_dir` errors instead of treating an
@@ -658,7 +850,7 @@ impl<'de> Deserialize<'de> for TaskCountArray {
             type Value = TaskCountArray;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON array of tasks or null")
+                formatter.write_str("a JSON array of tasks")
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -671,119 +863,237 @@ impl<'de> Deserialize<'de> for TaskCountArray {
                 }
                 Ok(TaskCountArray(count))
             }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(TaskCountArray(0))
-            }
         }
 
-        deserializer.deserialize_any(CountVisitor)
+        deserializer.deserialize_seq(CountVisitor)
+    }
+}
+
+/// Three-state JSON field distinguishing omitted keys (`Missing`), explicit `null` (`Null`), and
+/// present non-null values (`Value(T)`), avoiding Serde's `Option<Value>` null-swallowing trap.
+#[derive(Default)]
+enum FieldState<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for FieldState<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            None => Ok(FieldState::Null),
+            Some(v) => Ok(FieldState::Value(v)),
+        }
     }
 }
 
 #[derive(Deserialize)]
 struct RawHeaderDoc {
     #[serde(default)]
-    slug: Option<Value>,
+    slug: FieldState<Value>,
     #[serde(default)]
-    project_code: Option<Value>,
+    project_code: FieldState<Value>,
     #[serde(default)]
-    methodology_code: Option<Value>,
+    methodology_code: FieldState<Value>,
     #[serde(default)]
-    title: Option<Value>,
+    title: FieldState<Value>,
     #[serde(default)]
-    pillar: Option<Value>,
+    pillar: FieldState<Value>,
     #[serde(default)]
-    status: Option<Value>,
+    status: FieldState<Value>,
     #[serde(default)]
-    priority: Option<Value>,
+    priority: FieldState<Value>,
     #[serde(default)]
-    formerly: Option<Value>,
+    formerly: FieldState<Value>,
     #[serde(default)]
-    tasks: Option<TaskCountArray>,
+    tasks: FieldState<TaskCountArray>,
+    #[serde(default)]
+    planned_tasks: FieldState<TaskCountArray>,
+}
+
+fn is_valid_project_code_for_slug(code: &str, slug: &str) -> bool {
+    if code.contains('\n') || code.contains('\r') || !PROJECT_CODE_RE.is_match(code.trim()) {
+        return false;
+    }
+    let trimmed = code.trim();
+    if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
+        .iter()
+        .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed))
+    {
+        if !slug.eq_ignore_ascii_case(owner_slug) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_project_header(h: &ProjectHeader) -> bool {
+    if !(3..=64).contains(&h.slug.chars().count())
+        || !SLUG_RE.is_match(&h.slug)
+        || RESERVED_MISSION_SLUGS.contains(&h.slug.as_str())
+    {
+        return false;
+    }
+    if !(VALID_STATUSES.contains(&h.status.as_str()) || h.status == "archived") {
+        return false;
+    }
+    if h.status == "active" && h.task_count == 0 {
+        return false;
+    }
+    if let Some(ref code) = h.project_code {
+        if !is_valid_project_code_for_slug(code, &h.slug) {
+            return false;
+        }
+    }
+    let meth = h.methodology_code.as_deref();
+    if h.task_count > 0 && !meth.is_some_and(|m| KNOWN_METHODOLOGIES.contains(&m)) {
+        return false;
+    }
+    let is_website = h.slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG && meth == Some("W1");
+    if (h.slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG || meth == Some("W1")) && !is_website {
+        return false;
+    }
+    if h.title.trim().chars().count() < 10 || h.title.chars().count() > 120 {
+        return false;
+    }
+    if !VALID_PILLARS.contains(&h.pillar.as_str()) {
+        return false;
+    }
+    if !(1..=10).contains(&h.priority) {
+        return false;
+    }
+    if h.formerly.len() > MAX_FORMER_SLUGS {
+        return false;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(h.formerly.len());
+    for old in &h.formerly {
+        if !(3..=64).contains(&old.chars().count())
+            || !SLUG_RE.is_match(old)
+            || old == &h.slug
+            || RESERVED_MISSION_SLUGS.contains(&old.as_str())
+            || !seen.insert(old.as_str())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_header_file(path: &Path) -> Option<ProjectHeader> {
     let raw_bytes = read_regular_manifest_bytes_bounded(path).ok()?;
-    let raw: RawHeaderDoc = serde_json::from_slice(&raw_bytes).ok()?;
+    parse_header_from_bytes(path, &raw_bytes)
+}
 
-    let slug = raw
-        .slug
-        .as_ref()
-        .and_then(Value::as_str)
-        .filter(|s| {
-            (3..=64).contains(&s.chars().count())
-                && SLUG_RE.is_match(s)
-                && !RESERVED_MISSION_SLUGS.contains(s)
-        })?
-        .to_string();
+fn parse_header_from_bytes(path: &Path, raw_bytes: &[u8]) -> Option<ProjectHeader> {
+    let raw: RawHeaderDoc = serde_json::from_slice(raw_bytes).ok()?;
+
+    let slug = match raw.slug {
+        FieldState::Value(Value::String(s))
+            if (3..=64).contains(&s.chars().count())
+                && SLUG_RE.is_match(&s)
+                && !RESERVED_MISSION_SLUGS.contains(&s.as_str()) =>
+        {
+            s
+        }
+        _ => return None,
+    };
 
     let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if file_stem != slug {
         return None;
     }
 
-    let status = match raw.status.as_ref() {
-        None => "active".to_string(),
-        Some(Value::String(s)) if VALID_STATUSES.contains(&s.as_str()) || s == "archived" => {
-            s.clone()
+    let status = match raw.status {
+        FieldState::Missing => "active".to_string(),
+        FieldState::Value(Value::String(s))
+            if VALID_STATUSES.contains(&s.as_str()) || s == "archived" =>
+        {
+            s
         }
-        Some(_) => return None,
+        FieldState::Null | FieldState::Value(_) => return None,
     };
 
-    let task_count = raw.tasks.map_or(0, |t| t.0);
+    let task_count = match raw.tasks {
+        FieldState::Missing => 0,
+        FieldState::Value(t) => t.0,
+        FieldState::Null => return None,
+    };
+    let planned_count = match raw.planned_tasks {
+        FieldState::Missing => 0,
+        FieldState::Value(t) => t.0,
+        FieldState::Null => return None,
+    };
+    if task_count == 0 && planned_count == 0 {
+        return None;
+    }
     if status == "active" && task_count == 0 {
         return None;
     }
 
-    let project_code = match raw.project_code.as_ref() {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::String(s))
-            if !s.contains('\n') && !s.contains('\r') && PROJECT_CODE_RE.is_match(s.trim()) =>
-        {
+    let project_code = match raw.project_code {
+        FieldState::Missing | FieldState::Null => None,
+        FieldState::Value(Value::String(s)) if s.is_empty() => None,
+        FieldState::Value(Value::String(s)) if is_valid_project_code_for_slug(&s, &slug) => {
             Some(s.trim().to_string())
         }
-        Some(_) => return None,
+        FieldState::Value(_) => return None,
     };
 
-    let methodology_code = match raw.methodology_code.as_ref() {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::String(s)) if task_count == 0 || KNOWN_METHODOLOGIES.contains(&s.as_str()) => {
-            Some(s.clone())
+    let methodology_code = match raw.methodology_code {
+        FieldState::Missing | FieldState::Null => None,
+        FieldState::Value(Value::String(s)) if s.is_empty() => None,
+        FieldState::Value(Value::String(s))
+            if task_count == 0 || KNOWN_METHODOLOGIES.contains(&s.as_str()) =>
+        {
+            Some(s)
         }
-        Some(_) => return None,
+        FieldState::Value(_) => return None,
+    };
+    if task_count > 0
+        && !methodology_code
+            .as_deref()
+            .is_some_and(|m| KNOWN_METHODOLOGIES.contains(&m))
+    {
+        return None;
+    }
+    let is_website =
+        slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG && methodology_code.as_deref() == Some("W1");
+    if (slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG || methodology_code.as_deref() == Some("W1"))
+        && !is_website
+    {
+        return None;
+    }
+
+    let title = match raw.title {
+        FieldState::Value(Value::String(s))
+            if s.trim().chars().count() >= 10 && s.chars().count() <= 120 =>
+        {
+            s.trim().to_string()
+        }
+        _ => return None,
     };
 
-    let title = raw
-        .title
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-
-    let pillar = match raw.pillar.as_ref() {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) if VALID_PILLARS.contains(&s.as_str()) => s.clone(),
-        Some(_) => return None,
+    let pillar = match raw.pillar {
+        FieldState::Value(Value::String(s)) if VALID_PILLARS.contains(&s.as_str()) => s,
+        _ => return None,
     };
 
-    let priority = match raw.priority.as_ref() {
-        None => DEFAULT_PRIORITY,
-        Some(v) => {
+    let priority = match raw.priority {
+        FieldState::Missing => DEFAULT_PRIORITY,
+        FieldState::Value(v) => {
             let p = v.as_i64().filter(|p| (1..=10).contains(p))?;
             u32::try_from(p).ok()?
         }
+        FieldState::Null => return None,
     };
 
-    let formerly = match raw.formerly.as_ref() {
-        None => Vec::new(),
-        Some(Value::Array(arr)) if arr.len() <= MAX_FORMER_SLUGS => {
+    let formerly = match raw.formerly {
+        FieldState::Missing => Vec::new(),
+        FieldState::Value(Value::Array(arr)) if arr.len() <= MAX_FORMER_SLUGS => {
             let mut out = Vec::with_capacity(arr.len());
             let mut seen = HashSet::with_capacity(arr.len());
             for item in arr {
@@ -792,7 +1102,7 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
                     || !SLUG_RE.is_match(s)
                     || s == slug
                     || RESERVED_MISSION_SLUGS.contains(&s)
-                    || !seen.insert(s)
+                    || !seen.insert(s.to_string())
                 {
                     return None;
                 }
@@ -800,7 +1110,7 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
             }
             out
         }
-        Some(_) => return None,
+        FieldState::Null | FieldState::Value(_) => return None,
     };
 
     Some(ProjectHeader {
@@ -817,31 +1127,21 @@ fn read_header_file(path: &Path) -> Option<ProjectHeader> {
 }
 
 fn sort_project_headers(headers: &mut [ProjectHeader]) {
-    headers.sort_by(|a, b| {
-        let key = |h: &ProjectHeader| -> (u8, u32, String) {
-            if let Some(ref code) = h.project_code {
-                let upper = code.trim().to_ascii_uppercase();
-                if PROJECT_CODE_RE.is_match(&upper) {
-                    if let Ok(num) = upper[1..].parse::<u32>() {
-                        return (0, num, h.slug.clone());
-                    }
+    headers.sort_by_cached_key(|h| {
+        if let Some(ref code) = h.project_code {
+            let upper = code.trim().to_ascii_uppercase();
+            if PROJECT_CODE_RE.is_match(&upper) {
+                if let Ok(num) = upper[1..].parse::<u32>() {
+                    return (0u8, num, h.slug.clone());
                 }
             }
-            (1, 999_999, h.slug.clone())
-        };
-        key(a).cmp(&key(b))
+        }
+        (1u8, 999_999u32, h.slug.clone())
     });
 }
 
-/// Return lightweight headers for all non-archived projects (`status != "archived"`) in
-/// `projects_dir`, preserving `paused` and `needs_data` project codes and `formerly` aliases
-/// consistently with full catalog sync (`VE-08`).
-pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
-    let mut headers: Vec<ProjectHeader> = project_paths(projects_dir)
-        .iter()
-        .filter_map(|p| read_header_file(p))
-        .filter(|h| h.status != "archived")
-        .collect();
+fn finalize_project_headers(mut headers: Vec<ProjectHeader>) -> Vec<ProjectHeader> {
+    headers.retain(|h| h.status != "archived");
 
     // Cross-file conflict hygiene: strip duplicate project_codes and conflicting/hijacking
     // `formerly` aliases so fast-path hydration cannot be poisoned by colliding manifests.
@@ -873,6 +1173,159 @@ pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
 
     sort_project_headers(&mut headers);
     headers
+}
+
+fn collect_manifest_file_meta(paths: &[PathBuf]) -> Vec<CatalogIndexFileMeta> {
+    paths
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let meta = fs::symlink_metadata(path).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let (mtime_secs, mtime_nanos) = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((None, None), |d| {
+                    (Some(d.as_secs() as i64), Some(d.subsec_nanos()))
+                });
+            CatalogIndexFileMeta {
+                name,
+                len,
+                mtime_secs,
+                mtime_nanos,
+            }
+        })
+        .collect()
+}
+
+fn try_load_fresh_catalog_index(
+    projects_dir: &Path,
+    paths: &[PathBuf],
+) -> Option<(String, Vec<ProjectHeader>)> {
+    let idx_path = projects_dir.join(CATALOG_INDEX_FILENAME);
+    if !is_regular_non_symlink_file(&idx_path) {
+        return None;
+    }
+    let bytes = read_regular_manifest_bytes_bounded(&idx_path).ok()?;
+    let idx: CatalogIndex = serde_json::from_slice(&bytes).ok()?;
+    if idx.version != 1 || !SHA256_RE.is_match(&idx.fingerprint_hex) {
+        return None;
+    }
+    let live_meta = collect_manifest_file_meta(paths);
+    if idx.files.len() != live_meta.len() {
+        return None;
+    }
+    for (recorded, live) in idx.files.iter().zip(live_meta.iter()) {
+        if recorded.name != live.name || recorded.len != live.len {
+            return None;
+        }
+        match (
+            recorded.mtime_secs,
+            live.mtime_secs,
+            recorded.mtime_nanos,
+            live.mtime_nanos,
+        ) {
+            (Some(rs), Some(ls), Some(rn), Some(ln)) if rs == ls && rn == ln => {}
+            _ => return None,
+        }
+    }
+    if !idx.headers.iter().all(is_valid_project_header) {
+        return None;
+    }
+    Some((idx.fingerprint_hex, finalize_project_headers(idx.headers)))
+}
+
+/// Compute BOTH the exact manifest SHA-256 fingerprint (`try_files_fingerprint`) and lightweight
+/// non-archived project headers (`list_project_headers`) in a single disk pass, or in ~0.2 ms with
+/// zero manifest reads when a fresh `_catalog_index.json` is present.
+pub fn try_fingerprint_and_headers(
+    projects_dir: &Path,
+) -> Result<(String, Vec<ProjectHeader>), String> {
+    let paths = try_project_paths(projects_dir)?;
+    if let Some(cached) = try_load_fresh_catalog_index(projects_dir, &paths) {
+        return Ok(cached);
+    }
+
+    let (fp, _, headers) = fingerprint_manifest_paths(&paths, true);
+    Ok((fp, finalize_project_headers(headers)))
+}
+
+/// Generate and write `_catalog_index.json` inside `projects_dir` so container cold starts can
+/// validate the catalog fingerprint and hydrate project headers via `stat()` + a ~15 KB JSON read.
+pub fn write_catalog_index(projects_dir: &Path) -> Result<CatalogIndex, String> {
+    let paths = try_project_paths(projects_dir)?;
+    let (fingerprint_hex, files, headers) = fingerprint_manifest_paths(&paths, true);
+    let index = CatalogIndex {
+        version: 1,
+        fingerprint_hex,
+        files,
+        headers: finalize_project_headers(headers),
+    };
+    let serialized = serde_json::to_vec_pretty(&index)
+        .map_err(|e| format!("Failed to serialize catalog index: {e}"))?;
+    let idx_path = projects_dir.join(CATALOG_INDEX_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&idx_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refused to overwrite non-regular or symlink catalog index '{}'.",
+                idx_path.display()
+            ));
+        }
+    }
+    let tmp_seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = projects_dir.join(format!(
+        ".{CATALOG_INDEX_FILENAME}.tmp.{}.{tmp_seq}",
+        std::process::id()
+    ));
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o644);
+        let flag = unix_o_nofollow();
+        if flag != 0 {
+            open_opts.custom_flags(flag);
+        }
+    }
+    let mut file = open_opts.open(&tmp_path).map_err(|e| {
+        format!(
+            "Failed to create temp catalog index {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write temp catalog index {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, &idx_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically install {}: {e}",
+            idx_path.display()
+        ));
+    }
+    Ok(index)
+}
+
+/// Return lightweight headers for all non-archived projects (`status != "archived"`) in
+/// `projects_dir`, preserving `paused` and `needs_data` project codes and `formerly` aliases
+/// consistently with full catalog sync (`VE-08`).
+pub fn list_project_headers(projects_dir: &Path) -> Vec<ProjectHeader> {
+    let headers: Vec<ProjectHeader> = project_paths(projects_dir)
+        .iter()
+        .filter_map(|p| read_header_file(p))
+        .collect();
+    finalize_project_headers(headers)
 }
 
 /// Return lightweight headers for all active projects in `projects_dir`, sorted by sequential
@@ -1011,7 +1464,7 @@ fn is_safe_csc_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
     let host = host.trim_end_matches('.');
-    LOOPBACK_HOSTS.contains(&host)
+    LOCAL_ORIGIN_HOSTS.contains(&host)
 }
 
 fn is_catalog_prod_env() -> bool {
@@ -1069,13 +1522,13 @@ fn sanitize_csc_object(
         return;
     }
 
-    let check_url = |raw: &str| -> bool {
+    let resolve_safe_url = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return true;
+            return Some(String::new());
         }
         resolve_csc_candidate_url(trimmed, origin)
-            .is_some_and(|resolved| is_safe_csc_input_url(&resolved, allow_local))
+            .filter(|resolved| is_safe_csc_input_url(resolved, allow_local))
     };
 
     let keys: Vec<String> = payload.keys().cloned().collect();
@@ -1083,18 +1536,49 @@ fn sanitize_csc_object(
         let is_single = SINGLE_URL_KEYS.contains(&k.as_str()) || k.ends_with("_url");
         let is_list = LIST_URL_KEYS.contains(&k.as_str()) || k.ends_with("_urls");
         if is_single {
-            let unsafe_url = payload
-                .get(&k)
-                .and_then(Value::as_str)
-                .is_some_and(|u| !check_url(u));
-            if unsafe_url {
-                payload.remove(&k);
-                continue;
+            match payload.get(&k) {
+                Some(Value::Null) => continue,
+                Some(Value::String(s)) => {
+                    let raw_str = s.clone();
+                    match resolve_safe_url(&raw_str) {
+                        Some(resolved) => {
+                            if !resolved.is_empty() && resolved != raw_str {
+                                payload.insert(k.clone(), Value::String(resolved));
+                            }
+                            continue;
+                        }
+                        None => {
+                            payload.remove(&k);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    // W3-AWD-H09: strip type-mismatched single URL keys (e.g. array/object/number).
+                    payload.remove(&k);
+                    continue;
+                }
             }
         } else if is_list {
-            if let Some(Value::Array(arr)) = payload.get_mut(&k) {
-                arr.retain(|v| v.as_str().is_some_and(&check_url));
-                continue;
+            match payload.get_mut(&k) {
+                Some(Value::Null) => continue,
+                Some(Value::Array(arr)) => {
+                    let mut cleaned = Vec::with_capacity(arr.len());
+                    for item in arr.iter() {
+                        if let Some(raw_str) = item.as_str() {
+                            if let Some(resolved) = resolve_safe_url(raw_str) {
+                                cleaned.push(Value::String(resolved));
+                            }
+                        }
+                    }
+                    *arr = cleaned;
+                    continue;
+                }
+                _ => {
+                    // W3-AWD-H09: strip type-mismatched list URL keys (e.g. bare string/object/number).
+                    payload.remove(&k);
+                    continue;
+                }
             }
         }
         if let Some(child) = payload.get_mut(&k) {
@@ -1238,12 +1722,20 @@ pub fn export_csc_manifest_with_limit(
         return Err("hub_url must not be empty.".to_string());
     }
     let allow_local_hub = !is_catalog_prod_env();
-    let hub_origin_host = Url::parse(hub_clean)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
-        })
+    let parsed_hub = Url::parse(hub_clean)
+        .map_err(|_| format!("hub_url must be a valid public https:// URL (got '{hub_clean}')."))?;
+    if parsed_hub.query().is_some()
+        || parsed_hub.fragment().is_some()
+        || !parsed_hub.username().is_empty()
+        || parsed_hub.password().is_some()
+    {
+        return Err(format!(
+            "hub_url must not contain query parameters, fragments, or userinfo (got '{hub_clean}')."
+        ));
+    }
+    let hub_origin_host = parsed_hub
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
         .unwrap_or_default();
     let allow_local_inputs =
         allow_local_hub && LOCAL_ORIGIN_HOSTS.contains(&hub_origin_host.trim_end_matches('.'));
@@ -1531,6 +2023,28 @@ pub fn export_csc_manifest_with_limit(
         units,
         base_dir: String::new(),
     };
+
+    if allow_local_inputs {
+        // `crowdsourcecompute::manifest::validate_manifest` validates `inputs[*].url` via
+        // `is_safe_fetch_url`, which does not admit dev aliases like `testserver` or trailing-dot
+        // `localhost.`. In non-production dev exports (`!is_catalog_prod_env()`), normalize only
+        // same-origin `hub_clean`-prefixed input URLs on a validation copy so every other manifest
+        // and SSRF invariant still runs intact while preserving local dev URLs on the returned manifest.
+        let hub_prefix = format!("{hub_clean}/");
+        let mut validation_copy = manifest.clone();
+        for unit in &mut validation_copy.units {
+            for inp in &mut unit.inputs {
+                if let Some(ref url) = inp.url {
+                    if let Some(rest) = url.strip_prefix(&hub_prefix) {
+                        inp.url = Some(format!("https://dev-hub.aiwatchdogs.in/{rest}"));
+                    }
+                }
+            }
+        }
+        let mut validated = validate_manifest(validation_copy, None).map_err(|e| e.to_string())?;
+        validated.units = manifest.units;
+        return Ok(validated);
+    }
 
     validate_manifest(manifest, None).map_err(|e| e.to_string())
 }

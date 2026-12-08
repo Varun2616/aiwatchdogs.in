@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -35,7 +35,8 @@ use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
-    scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
+    scrub_pii_in_value_with_tags, truncate_preserving_redaction_tokens,
+    validate_safe_http_url_opts,
 };
 use aiwatchdogs_engines::build_canonical_fingerprint_context;
 use aiwatchdogs_engines::gov_pages::observe_site;
@@ -82,6 +83,8 @@ pub const INTERRUPT_RELEASE_TIMEOUT_SECONDS: f64 = 5.0;
 pub const SOURCE_FAILURE_BACKOFF_SECONDS: f64 = 1.0;
 pub const LEASE_KEEPALIVE_INTERVAL_SECONDS: f64 = 180.0;
 pub const MAX_WHISPER_CHARS: usize = 480;
+/// Conservative serialized JSON body cap strictly below Hub's 576 KiB `/api/desk/submit` ceiling (`VB-M90`).
+pub const MAX_HUB_SUBMIT_BODY_BYTES: usize = 560 * 1024;
 pub const MAX_INLINE_RECORDS: usize = 5_000;
 /// Cap total archival fallback combinations (`fallback_urls × secondary_fallback_urls`) per task
 /// so untrusted/large fallback lists cannot trigger a Cartesian fetch storm (`CP-09`).
@@ -95,6 +98,32 @@ static SAFE_FINDING_ID_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_HANDLE_RE: OnceLock<Regex> = OnceLock::new();
 static SHA256_HEX_RE: OnceLock<Regex> = OnceLock::new();
 static LEASE_SLUG_RE: OnceLock<Regex> = OnceLock::new();
+static ANSI_ESCAPE_RE: OnceLock<Regex> = OnceLock::new();
+
+fn ansi_escape_re() -> &'static Regex {
+    ANSI_ESCAPE_RE.get_or_init(|| {
+        Regex::new(r"\x1B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])")
+            .expect("valid ansi regex")
+    })
+}
+
+/// Strip ANSI escape sequences and control characters, scrub DPDP PII, and clamp length safely
+/// before printing or emitting untrusted Hub error bodies (`VB-L59`).
+pub fn sanitize_error_body_for_display(raw: &str, max_chars: usize) -> String {
+    if raw.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let no_ansi = ansi_escape_re().replace_all(raw, "");
+    let cleaned: String = no_ansi
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let scrubbed = scrub_pii(&cleaned);
+    truncate_preserving_redaction_tokens(&scrubbed, max_chars)
+}
 
 fn safe_finding_id_re() -> &'static Regex {
     SAFE_FINDING_ID_RE
@@ -185,14 +214,27 @@ pub const ALLOWED_TASK_CONTEXT_KEYS: &[&str] = &[
     "window_days",
 ];
 
-const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
+pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "allow_local_files",
+    "allowed_local_dir",
+    "allow_private_urls",
+    "require_https",
     "use_cache",
+    "cache_dir",
     "secondary_path",
     "secondary_records",
     "observed_sha256",
+    "secondary_observed_sha256",
+    "observed_secondary_sha256",
     "digest_verified",
     "secondary_digest_verified",
+    "max_download_bytes",
+    "max_decompressed_bytes",
+    "max_compression_ratio",
+    "max_zip_members",
+    "max_parse_rows",
+    "max_pdf_pages",
+    "max_pdf_chars",
 ];
 
 /// Methodology-scoped context blocks (mirrors `aiwatchdogs-projects/src/schema.rs`, `CP-11`).
@@ -581,12 +623,19 @@ pub fn sanitize_whisper(raw: Option<&str>, fallback: &str, max_len: usize) -> St
             scrubbed = "Completed deterministic public-record audit step.".to_string();
         }
     }
+    if max_len == 0 {
+        return String::new();
+    }
     if scrubbed.chars().count() > max_len {
-        let limit = max_len.saturating_sub(3).max(16);
-        let mut trimmed: String = scrubbed.chars().take(limit).collect();
+        if max_len <= 3 {
+            return scrubbed.chars().take(max_len).collect();
+        }
+        let limit = max_len - 3;
+        let mut trimmed = truncate_preserving_redaction_tokens(&scrubbed, limit);
         trimmed = trimmed.trim_end().to_string();
         if let Some(pos) = trimmed.rfind(' ') {
-            if pos > limit.saturating_sub(60) {
+            let prefix_chars = trimmed[..pos].chars().count();
+            if prefix_chars > limit.saturating_sub(60) {
                 trimmed = trimmed[..pos]
                     .trim_end_matches([' ', ',', ';', ':', '-'])
                     .to_string();
@@ -737,6 +786,18 @@ pub fn is_expired_iso(expires_at: Option<&str>) -> bool {
     true
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
+fn pid_is_alive_via_kill_probe(pid: u32, expires_at: Option<&str>) -> bool {
+    if is_expired_iso(expires_at) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("kill");
+    cmd.args(["-0", &pid.to_string()]);
+    crate::identity::run_command_with_timeout(cmd, Duration::from_secs(2), false)
+        .is_some_and(|(status, _, _)| status.success())
+}
+
 /// Pure-Rust `#![forbid(unsafe_code)]` local process liveness check guarding against
 /// zombies (`/proc/<pid>/stat` state `Z`/`X`/`x`), PID reuse (`starttime` mismatch),
 /// missing `start_time` / expiry on Linux and non-Linux hosts, and cross-UID PID reuse.
@@ -788,19 +849,8 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        use std::process::Stdio;
         let _ = expected_start_time;
-        if is_expired_iso(expires_at) {
-            return false;
-        }
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        pid_is_alive_via_kill_probe(pid, expires_at)
     }
 
     #[cfg(not(unix))]
@@ -1180,6 +1230,24 @@ pub fn extract_observed_secondary_sha256(dataset: &LoadedDataset) -> String {
     String::new()
 }
 
+/// Validate an `YYYY-MM-DD` (or ISO-8601 date-prefixed) string as a real calendar date
+/// that is NOT in the future relative to UTC today (`VB-H45`).
+fn parse_valid_non_future_as_of_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
+        return None;
+    }
+    if trimmed.len() > 10 && !matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ' | b'Z' | b'z') {
+        return None;
+    }
+    let date_part = &trimmed[..10];
+    let parsed = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+    if parsed > Utc::now().date_naive() {
+        return None;
+    }
+    Some(date_part.to_string())
+}
+
 pub fn extract_as_of_date(
     payload: &Map<String, Value>,
     finding: Option<&Map<String, Value>>,
@@ -1194,7 +1262,12 @@ pub fn extract_as_of_date(
         .and_then(|f| f.get("anomaly_metrics"))
         .and_then(Value::as_object);
 
+    // VB-H45: Server-pinned task payload dates strictly take precedence over untrusted finding fields,
+    // and any invalid or future date beyond UTC today is rejected.
     let candidates = [
+        payload.get("as_of_date").and_then(Value::as_str),
+        ctx.and_then(|c| c.get("as_of_date"))
+            .and_then(Value::as_str),
         f_obj
             .and_then(|f| f.get("as_of_date"))
             .and_then(Value::as_str),
@@ -1204,14 +1277,10 @@ pub fn extract_as_of_date(
         f_metrics
             .and_then(|m| m.get("as_of_date"))
             .and_then(Value::as_str),
-        payload.get("as_of_date").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("as_of_date"))
-            .and_then(Value::as_str),
     ];
     for cand in candidates.into_iter().flatten() {
-        let trimmed = cand.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.chars().take(10).collect());
+        if let Some(valid) = parse_valid_non_future_as_of_date(cand) {
+            return Some(valid);
         }
     }
     if default_today_utc {
@@ -1378,11 +1447,20 @@ pub fn build_task_context_for_methodology(
     }
 
     if let Some(date) = as_of_date {
-        if !date.trim().is_empty() {
-            ctx.insert(
-                "as_of_date".to_string(),
-                Value::String(date.trim().to_string()),
-            );
+        if let Some(valid) = parse_valid_non_future_as_of_date(date) {
+            ctx.insert("as_of_date".to_string(), Value::String(valid));
+        } else {
+            ctx.remove("as_of_date");
+        }
+    } else if let Some(existing_date) = ctx
+        .get("as_of_date")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if let Some(valid) = parse_valid_non_future_as_of_date(&existing_date) {
+            ctx.insert("as_of_date".to_string(), Value::String(valid));
+        } else {
+            ctx.remove("as_of_date");
         }
     }
 
@@ -2412,9 +2490,22 @@ impl HubClient {
     ) -> Result<Self, HubError> {
         let validated =
             validate_hub_url_opts(hub_url, allow_insecure_http).map_err(HubError::Config)?;
-        let default_timeout = Duration::from_secs_f64(timeout_secs.clamp(1.0, 300.0));
+        let trimmed_token = api_token.trim().to_string();
+        if !trimmed_token.is_empty() && HeaderValue::from_str(&trimmed_token).is_err() {
+            return Err(HubError::Config(
+                "API token contains invalid HTTP header characters.".to_string(),
+            ));
+        }
+        let eff_timeout_secs = if timeout_secs.is_finite() {
+            timeout_secs.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let default_timeout = Duration::from_secs_f64(eff_timeout_secs);
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(default_timeout.min(Duration::from_secs(15)))
             .timeout(default_timeout)
             .user_agent(CLI_USER_AGENT)
             .build()
@@ -2423,7 +2514,7 @@ impl HubClient {
         Ok(Self {
             client,
             base_url: validated,
-            api_token: Arc::new(Mutex::new(api_token.trim().to_string())),
+            api_token: Arc::new(Mutex::new(trimmed_token)),
             default_timeout,
         })
     }
@@ -2440,24 +2531,47 @@ impl HubClient {
         self.api_token.lock().clone()
     }
 
-    fn url(&self, path: &str) -> String {
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            format!("{}{}", self.base_url.trim_end_matches('/'), path)
+    fn url(&self, path: &str) -> Result<String, HubError> {
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains('\r')
+            || path.contains('\n')
+        {
+            return Err(HubError::Config(
+                "HubClient requires a relative path starting with '/' (not '//').".to_string(),
+            ));
         }
+        let full = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let base_parsed = Url::parse(&self.base_url)
+            .map_err(|e| HubError::Config(format!("Invalid Hub base URL: {e}")))?;
+        let full_parsed = Url::parse(&full)
+            .map_err(|e| HubError::Config(format!("Invalid Hub request URL: {e}")))?;
+        if full_parsed.origin() != base_parsed.origin() {
+            return Err(HubError::Config(
+                "HubClient request URL origin does not match configured Hub base URL.".to_string(),
+            ));
+        }
+        Ok(full)
     }
 
-    fn build_headers(&self, include_auth: bool, extra: &[(&str, &str)]) -> HeaderMap {
+    fn build_headers(
+        &self,
+        include_auth: bool,
+        extra: &[(&str, &str)],
+    ) -> Result<HeaderMap, HubError> {
         let mut map = HeaderMap::new();
         map.insert(ACCEPT, HeaderValue::from_static("application/json"));
         map.insert(USER_AGENT, HeaderValue::from_static(CLI_USER_AGENT));
         if include_auth {
             let tok = self.api_token.lock().clone();
             if !tok.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&tok) {
-                    map.insert(HeaderName::from_static("x-agent-token"), hv);
-                }
+                let mut hv = HeaderValue::from_str(&tok).map_err(|_| {
+                    HubError::Config(
+                        "API token contains invalid HTTP header characters.".to_string(),
+                    )
+                })?;
+                hv.set_sensitive(true);
+                map.insert(HeaderName::from_static("x-agent-token"), hv);
             }
         }
         for (k, v) in extra {
@@ -2468,14 +2582,19 @@ impl HubClient {
                 map.insert(hn, hv);
             }
         }
-        map
+        Ok(map)
     }
 
     pub async fn sleep_or_stop(
         delay_secs: f64,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(), HubError> {
-        let dur = Duration::from_secs_f64(delay_secs.max(0.01));
+        let eff_delay = if delay_secs.is_finite() {
+            delay_secs.clamp(0.01, 3600.0)
+        } else {
+            1.0
+        };
+        let dur = Duration::from_secs_f64(eff_delay);
         if let Some(rx) = cancel_rx {
             if *rx.borrow() {
                 return Err(HubError::Stopped);
@@ -2506,7 +2625,7 @@ impl HubClient {
     ) -> Result<HubResponse, HubError> {
         let mut waited: usize = 0;
         let mut retried: usize = 0;
-        let target_url = self.url(path);
+        let target_url = self.url(path)?;
         let timeout = opts.timeout_override.unwrap_or(self.default_timeout);
 
         loop {
@@ -2514,10 +2633,11 @@ impl HubClient {
                 return Err(HubError::Stopped);
             }
 
+            let headers = self.build_headers(include_auth, extra_headers)?;
             let mut req = self
                 .client
                 .request(method.clone(), &target_url)
-                .headers(self.build_headers(include_auth, extra_headers))
+                .headers(headers)
                 .timeout(timeout);
             if let Some(body) = json_body {
                 req = req.header(CONTENT_TYPE, "application/json").json(body);
@@ -2686,10 +2806,11 @@ impl HubClient {
             return Ok(());
         }
         let detail = format_validation_detail(&resp.body);
-        let raw_body: String = resp.text_lossy().chars().take(400).collect();
+        let raw_body = sanitize_error_body_for_display(&resp.text_lossy(), 400);
+        let req_url = self.url(path).unwrap_or_else(|_| self.base_url.clone());
         Err(HubError::HttpStatus {
             status: resp.status,
-            url: self.url(path),
+            url: req_url,
             detail: if detail.is_empty() {
                 format!("HTTP {}", resp.status)
             } else {
@@ -2794,6 +2915,9 @@ pub struct AgentRunnerOptions {
     pub request_timeout: f64,
     pub config_path: Option<PathBuf>,
     pub allow_local_files: bool,
+    pub allowed_local_dir: Option<PathBuf>,
+    pub allow_private_urls: bool,
+    pub allow_insecure_source_http: bool,
     pub allow_insecure_http: bool,
     pub budget_tracker: Option<Arc<BudgetTracker>>,
     pub keepalive_interval: f64,
@@ -2816,6 +2940,9 @@ impl Default for AgentRunnerOptions {
             request_timeout: 30.0,
             config_path: None,
             allow_local_files: false,
+            allowed_local_dir: None,
+            allow_private_urls: false,
+            allow_insecure_source_http: false,
             allow_insecure_http: false,
             budget_tracker: None,
             keepalive_interval: LEASE_KEEPALIVE_INTERVAL_SECONDS,
@@ -2839,6 +2966,9 @@ pub struct AgentRunner {
     pub config_path: Option<PathBuf>,
     pub instance_id: String,
     pub allow_local_files: bool,
+    pub allowed_local_dir: Option<PathBuf>,
+    pub allow_private_urls: bool,
+    pub allow_insecure_source_http: bool,
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
     pub yield_to_ai: bool,
@@ -2864,12 +2994,22 @@ pub struct AgentRunner {
     last_total_open: Option<usize>,
     last_det_ready: Option<usize>,
     last_error_provider_config: bool,
+    last_register_saved: bool,
+    disconnected_on_cancel: AtomicBool,
     custom_dataset_loader: Option<CustomDatasetLoader>,
     protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
 
 impl AgentRunner {
     pub fn new(config: AgentConfig, opts: AgentRunnerOptions) -> Result<Self, HubError> {
+        // VB-H48: Local dataset file access requires an explicit sandbox root directory.
+        if opts.allow_local_files && opts.allowed_local_dir.is_none() {
+            return Err(HubError::Config(
+                "allow_local_files requires an explicit allowed_local_dir sandbox root."
+                    .to_string(),
+            ));
+        }
+
         let hub = HubClient::new(
             &config.normalized_hub_url(),
             &config.api_token,
@@ -2902,7 +3042,7 @@ impl AgentRunner {
             None => Arc::new(
                 BudgetTracker::new(
                     config.max_usd,
-                    Some(config.effective_daily_max_usd()),
+                    config.daily_max_usd,
                     config.allow_paid_provider,
                     ledger_path,
                     None,
@@ -2921,13 +3061,28 @@ impl AgentRunner {
             config_path: opts.config_path,
             instance_id,
             allow_local_files: opts.allow_local_files,
+            allowed_local_dir: opts.allowed_local_dir,
+            allow_private_urls: opts.allow_private_urls,
+            allow_insecure_source_http: opts.allow_insecure_source_http,
             enable_document_reading: opts.enable_document_reading,
             enable_swarm_tasks: opts.enable_swarm_tasks,
             yield_to_ai: opts.yield_to_ai,
             allow_legacy_ruleset: opts.allow_legacy_ruleset,
-            poll_interval: opts.poll_interval.max(0.1),
-            request_timeout: opts.request_timeout.clamp(1.0, 300.0),
-            keepalive_interval: opts.keepalive_interval,
+            poll_interval: if opts.poll_interval.is_finite() {
+                opts.poll_interval.clamp(0.1, 3600.0)
+            } else {
+                2.0
+            },
+            request_timeout: if opts.request_timeout.is_finite() {
+                opts.request_timeout.clamp(1.0, 300.0)
+            } else {
+                30.0
+            },
+            keepalive_interval: if opts.keepalive_interval.is_finite() {
+                opts.keepalive_interval.min(3600.0)
+            } else {
+                LEASE_KEEPALIVE_INTERVAL_SECONDS
+            },
             on_event: opts.on_event,
             unreleased_leases: Arc::new(Mutex::new(Vec::new())),
             last_summary: None,
@@ -2945,9 +3100,15 @@ impl AgentRunner {
             last_total_open: None,
             last_det_ready: None,
             last_error_provider_config: false,
+            last_register_saved: false,
+            disconnected_on_cancel: AtomicBool::new(false),
             custom_dataset_loader: opts.custom_dataset_loader,
             protocol_capture: opts.protocol_capture,
         })
+    }
+
+    pub fn last_register_saved(&self) -> bool {
+        self.last_register_saved
     }
 
     fn emit(&self, event: &str, data: &Value) {
@@ -3051,9 +3212,10 @@ impl AgentRunner {
         if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
             return None;
         }
-        let mut file = open_file_read_nofollow(path).ok()?;
+        let file = open_file_read_nofollow(path).ok()?;
         let meta = file.metadata().ok()?;
-        if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        const MAX_LEASE_NOTE_BYTES: u64 = 64 * 1024;
+        if !meta.file_type().is_file() || meta.len() > MAX_LEASE_NOTE_BYTES {
             return None;
         }
         #[cfg(unix)]
@@ -3064,8 +3226,14 @@ impl AgentRunner {
                 return None;
             }
         }
-        let mut content = String::new();
-        file.read_to_string(&mut content).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_LEASE_NOTE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if (buf.len() as u64) > MAX_LEASE_NOTE_BYTES {
+            return None;
+        }
+        let content = String::from_utf8(buf).ok()?;
         serde_json::from_str::<Value>(&content)
             .ok()?
             .as_object()
@@ -3132,6 +3300,7 @@ impl AgentRunner {
         }
     }
 
+    #[allow(dead_code)]
     fn note_lease(&self, lease_id: &str, lease_expires_at: Option<&str>) {
         let legacy_path = self.legacy_lease_note_path();
         let per_lease_path = self.per_lease_note_path(lease_id);
@@ -3144,6 +3313,30 @@ impl AgentRunner {
             lease_id,
             lease_expires_at,
         );
+    }
+
+    /// Async wrapper offloading lease-note disk writes/fsync off Tokio worker threads (`VB-M84`).
+    async fn note_lease_async(&self, lease_id: &str, lease_expires_at: Option<&str>) {
+        let legacy_path = self.legacy_lease_note_path();
+        let per_lease_path = self.per_lease_note_path(lease_id);
+        if legacy_path.is_none() && per_lease_path.is_none() {
+            return;
+        }
+        let hub_origin = self.config.normalized_hub_origin();
+        let handle = self.config.handle.clone();
+        let lid = lease_id.to_string();
+        let exp = lease_expires_at.map(ToString::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::write_lease_note_files(
+                legacy_path.as_deref(),
+                per_lease_path.as_deref(),
+                &hub_origin,
+                &handle,
+                &lid,
+                exp.as_deref(),
+            );
+        })
+        .await;
     }
 
     fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>) {
@@ -3173,18 +3366,25 @@ impl AgentRunner {
         let _ = fs::remove_file(path);
     }
 
-    fn clear_lease_note(&self, lease_id: Option<&str>) {
-        if let Some(leases_dir) = self.leases_dir() {
+    fn clear_lease_note_sync(
+        leases_dir: Option<PathBuf>,
+        direct_per_lease: Option<PathBuf>,
+        legacy_path: Option<PathBuf>,
+        handle: String,
+        hub_origin: String,
+        lease_id: Option<String>,
+    ) {
+        if let Some(leases_dir) = leases_dir {
             let dir_ok = fs::symlink_metadata(&leases_dir)
                 .map(|m| !m.file_type().is_symlink() && m.is_dir())
                 .unwrap_or(false);
             if dir_ok {
-                if let Some(lid) = lease_id {
-                    if let Some(direct) = self.per_lease_note_path(lid) {
-                        Self::unlink_note_if_safe(&direct, Some(lid));
-                    }
+                if let (Some(lid), Some(direct)) =
+                    (lease_id.as_deref(), direct_per_lease.as_deref())
+                {
+                    Self::unlink_note_if_safe(direct, Some(lid));
                 }
-                let prefix = format!("{}.", Self::safe_lease_slug(&self.config.handle, 40));
+                let prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
                 if let Ok(entries) = fs::read_dir(&leases_dir) {
                     let mut paths: Vec<PathBuf> =
                         entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
@@ -3195,7 +3395,7 @@ impl AgentRunner {
                             continue;
                         }
                         let note = Self::read_lease_note(&entry);
-                        if let Some(lid) = lease_id {
+                        if let Some(lid) = lease_id.as_deref() {
                             if note
                                 .as_ref()
                                 .and_then(|n| n.get("lease_id"))
@@ -3209,10 +3409,9 @@ impl AgentRunner {
                             || note
                                 .as_ref()
                                 .map(|n| {
-                                    n.get("hub").and_then(Value::as_str).unwrap_or("")
-                                        == self.config.normalized_hub_origin()
+                                    n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
                                         && n.get("handle").and_then(Value::as_str).unwrap_or("")
-                                            == self.config.handle
+                                            == handle
                                 })
                                 .unwrap_or(false)
                         {
@@ -3222,9 +3421,45 @@ impl AgentRunner {
                 }
             }
         }
-        if let Some(legacy) = self.legacy_lease_note_path() {
-            Self::unlink_note_if_safe(&legacy, lease_id);
+        if let Some(legacy) = legacy_path {
+            Self::unlink_note_if_safe(&legacy, lease_id.as_deref());
         }
+    }
+
+    #[allow(dead_code)]
+    fn clear_lease_note(&self, lease_id: Option<&str>) {
+        Self::clear_lease_note_sync(
+            self.leases_dir(),
+            lease_id.and_then(|lid| self.per_lease_note_path(lid)),
+            self.legacy_lease_note_path(),
+            self.config.handle.clone(),
+            self.config.normalized_hub_origin(),
+            lease_id.map(ToString::to_string),
+        );
+    }
+
+    /// Async wrapper offloading lease-note scans/unlinks off Tokio worker threads (`VB-M84`).
+    async fn clear_lease_note_async(&self, lease_id: Option<&str>) {
+        let leases_dir = self.leases_dir();
+        let direct_per_lease = lease_id.and_then(|lid| self.per_lease_note_path(lid));
+        let legacy_path = self.legacy_lease_note_path();
+        if leases_dir.is_none() && direct_per_lease.is_none() && legacy_path.is_none() {
+            return;
+        }
+        let handle = self.config.handle.clone();
+        let hub_origin = self.config.normalized_hub_origin();
+        let lid = lease_id.map(ToString::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::clear_lease_note_sync(
+                leases_dir,
+                direct_per_lease,
+                legacy_path,
+                handle,
+                hub_origin,
+                lid,
+            );
+        })
+        .await;
     }
 
     /// Release any orphaned leases a previous dead run of this handle left behind.
@@ -3235,115 +3470,138 @@ impl AgentRunner {
         {
             return false;
         }
-        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-        if let Some(leases_dir) = self.leases_dir() {
-            let dir_ok = fs::symlink_metadata(&leases_dir)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false);
-            if dir_ok {
-                if let Ok(entries) = fs::read_dir(&leases_dir) {
-                    let mut paths: Vec<PathBuf> =
-                        entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
-                    paths.sort();
-                    for entry in paths {
-                        let is_reg = fs::symlink_metadata(&entry)
-                            .map(|m| !m.file_type().is_symlink() && m.is_file())
-                            .unwrap_or(false);
-                        if is_reg
-                            && entry
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .map(|s| s.ends_with(".lease"))
-                                .unwrap_or(false)
-                        {
-                            candidates.push((entry, false));
+        let leases_dir = self.leases_dir();
+        let legacy_path = self.legacy_lease_note_path();
+        let handle = self.config.handle.clone();
+        let hub_origin = self.config.normalized_hub_origin();
+
+        // VB-M84: Offload lease directory scan, file reads, PID liveness checks, and stale note
+        // unlinking to `spawn_blocking` so Tokio worker threads never block on disk/subprocess I/O.
+        let scan_res = tokio::task::spawn_blocking(move || {
+            let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+            if let Some(ref ldir) = leases_dir {
+                let dir_ok = fs::symlink_metadata(ldir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false);
+                if dir_ok {
+                    if let Ok(entries) = fs::read_dir(ldir) {
+                        let mut paths: Vec<PathBuf> =
+                            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                        paths.sort();
+                        for entry in paths {
+                            let is_reg = fs::symlink_metadata(&entry)
+                                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                                .unwrap_or(false);
+                            if is_reg
+                                && entry
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| s.ends_with(".lease"))
+                                    .unwrap_or(false)
+                            {
+                                candidates.push((entry, false));
+                            }
                         }
                     }
                 }
             }
-        }
-        if let Some(legacy) = self.legacy_lease_note_path() {
-            let is_reg = fs::symlink_metadata(&legacy)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
-                .unwrap_or(false);
-            if is_reg {
-                candidates.push((legacy, true));
-            }
-        }
-        if candidates.is_empty() {
-            return false;
-        }
-
-        let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&self.config.handle, 40));
-        let mut recovered_any = false;
-        let mut seen_lease_ids: HashSet<String> = HashSet::new();
-
-        for (path, is_legacy) in candidates {
-            let note = Self::read_lease_note(&path);
-            if let Some(ref n) = note {
-                if n.get("manual").and_then(Value::as_bool) == Some(true) {
-                    let exp = n.get("expires_at").and_then(Value::as_str);
-                    if is_expired_iso(exp) {
-                        Self::unlink_note_if_safe(&path, None);
-                    }
-                    continue;
+            if let Some(ref legacy) = legacy_path {
+                let is_reg = fs::symlink_metadata(legacy)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if is_reg {
+                    candidates.push((legacy.clone(), true));
                 }
-                if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
-                    if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
-                        let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
-                            == self.config.normalized_hub_origin()
-                            && n.get("handle").and_then(Value::as_str).unwrap_or("")
-                                == self.config.handle;
-                        if is_legacy || same_handle {
-                            self.emit(
-                                "lease_note_active_sibling",
-                                &json!({
-                                    "pid": owner_pid,
-                                    "lease_id": n.get("lease_id").cloned().unwrap_or(Value::Null),
-                                }),
-                            );
+            }
+
+            let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
+            let mut active_siblings: Vec<Value> = Vec::new();
+            let mut to_recover: Vec<(PathBuf, String)> = Vec::new();
+
+            for (path, is_legacy) in candidates {
+                let note = Self::read_lease_note(&path);
+                if let Some(ref n) = note {
+                    if n.get("manual").and_then(Value::as_bool) == Some(true) {
+                        let exp = n.get("expires_at").and_then(Value::as_str);
+                        if is_expired_iso(exp) {
+                            Self::unlink_note_if_safe(&path, None);
                         }
                         continue;
                     }
-                }
-            }
-
-            let lease_id = note
-                .as_ref()
-                .and_then(|n| n.get("lease_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let same_identity = note
-                .as_ref()
-                .map(|n| {
-                    n.get("hub").and_then(Value::as_str).unwrap_or("")
-                        == self.config.normalized_hub_origin()
-                        && n.get("handle").and_then(Value::as_str).unwrap_or("")
-                            == self.config.handle
-                })
-                .unwrap_or(false);
-
-            if !is_legacy {
-                if note.is_some() && !same_identity {
-                    continue;
-                }
-                if lease_id.is_empty() || lease_id.len() > 128 {
-                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if note.is_some() || fname.starts_with(&safe_handle_prefix) {
-                        Self::unlink_note_if_safe(&path, None);
+                    if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
+                        if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
+                            let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
+                                == hub_origin
+                                && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle;
+                            if is_legacy || same_handle {
+                                active_siblings.push(json!({
+                                    "pid": owner_pid,
+                                    "lease_id": n.get("lease_id").cloned().unwrap_or(Value::Null),
+                                }));
+                            }
+                            continue;
+                        }
                     }
+                }
+
+                let lease_id = note
+                    .as_ref()
+                    .and_then(|n| n.get("lease_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let same_identity = note
+                    .as_ref()
+                    .map(|n| {
+                        n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
+                            && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle
+                    })
+                    .unwrap_or(false);
+
+                if !is_legacy {
+                    if note.is_some() && !same_identity {
+                        continue;
+                    }
+                    if lease_id.is_empty() || lease_id.len() > 128 {
+                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if note.is_some() || fname.starts_with(&safe_handle_prefix) {
+                            Self::unlink_note_if_safe(&path, None);
+                        }
+                        continue;
+                    }
+                } else if lease_id.is_empty() || lease_id.len() > 128 || !same_identity {
+                    Self::unlink_note_if_safe(&path, None);
                     continue;
                 }
-            } else if lease_id.is_empty() || lease_id.len() > 128 || !same_identity {
-                Self::unlink_note_if_safe(&path, None);
-                continue;
-            }
 
+                to_recover.push((path, lease_id));
+            }
+            (active_siblings, to_recover)
+        })
+        .await;
+
+        let Ok((active_siblings, to_recover)) = scan_res else {
+            return false;
+        };
+        for ev in active_siblings {
+            self.emit("lease_note_active_sibling", &ev);
+        }
+        if to_recover.is_empty() {
+            return false;
+        }
+
+        let mut recovered_any = false;
+        let mut seen_lease_ids: HashSet<String> = HashSet::new();
+
+        for (path, lease_id) in to_recover {
             if seen_lease_ids.contains(&lease_id) {
                 if !self.unreleased_leases.lock().iter().any(|x| x == &lease_id) {
-                    Self::unlink_note_if_safe(&path, Some(&lease_id));
+                    let lid_c = lease_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        Self::unlink_note_if_safe(&path, Some(&lid_c));
+                    })
+                    .await;
                 }
                 continue;
             }
@@ -3363,7 +3621,11 @@ impl AgentRunner {
                 self.emit("lease_recover_failed", &json!({"lease_id": lease_id}));
                 continue;
             };
-            Self::unlink_note_if_safe(&path, Some(&lease_id));
+            let lid_c = lease_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                Self::unlink_note_if_safe(&path, Some(&lid_c));
+            })
+            .await;
             if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
                 self.emit("lease_recovered", &json!({"lease_id": lease_id}));
             }
@@ -3474,6 +3736,12 @@ impl AgentRunner {
             .trim()
             .to_string();
         if !token.is_empty() {
+            if HeaderValue::from_str(&token).is_err() {
+                return Err(HubError::InvalidResponse(
+                    "Hub returned an api_token containing invalid HTTP header characters."
+                        .to_string(),
+                ));
+            }
             self.config.api_token = token.clone();
             self.hub.set_api_token(&token);
         }
@@ -3512,10 +3780,12 @@ impl AgentRunner {
             self.config.profile_url()
         };
 
+        self.last_register_saved = false;
         if save {
             // Preserve shared credential file's existing attribution when reconnecting a concurrent
             // mixed-model agent on the same host with the same already-saved token (whether
-            // `config_path` is explicit via `AIWATCHDOGS_CONFIG_PATH` or auto-discovered).
+            // `config_path` is explicit via `AIWATCHDOGS_CONFIG_PATH` or auto-discovered), while
+            // merging any updated non-attribution flags (VB-L57).
             let existing_same_token = if has_token {
                 let candidate = if let Some(ref pinned) = self.config_path {
                     load_config(pinned)
@@ -3536,7 +3806,7 @@ impl AgentRunner {
                         && saved_cfg.api_token.trim() == self.config.api_token.trim();
                     let has_saved_attr = !saved_cfg.coding_agent.trim().is_empty();
                     if same_tok && has_saved_attr {
-                        saved_path_opt
+                        saved_path_opt.map(|p| (saved_cfg, p))
                     } else {
                         None
                     }
@@ -3545,16 +3815,55 @@ impl AgentRunner {
                 None
             };
 
-            if let Some(existing_path) = existing_same_token {
-                self.config_path = Some(existing_path.clone());
+            if let Some((mut merged_cfg, existing_path)) = existing_same_token {
+                let non_attr_changed = merged_cfg.provider != self.config.provider
+                    || merged_cfg.model != self.config.model
+                    || merged_cfg.mode != self.config.mode
+                    || merged_cfg.region != self.config.region
+                    || merged_cfg.max_tasks != self.config.max_tasks
+                    || merged_cfg.max_usd.to_bits() != self.config.max_usd.to_bits()
+                    || merged_cfg.daily_max_usd.map(f64::to_bits)
+                        != self.config.daily_max_usd.map(f64::to_bits)
+                    || merged_cfg.allow_paid_provider != self.config.allow_paid_provider;
+                let final_path = if non_attr_changed {
+                    merged_cfg.provider = self.config.provider.clone();
+                    merged_cfg.model = self.config.model.clone();
+                    merged_cfg.mode = self.config.mode.clone();
+                    merged_cfg.region = self.config.region.clone();
+                    merged_cfg.max_tasks = self.config.max_tasks;
+                    merged_cfg.max_usd = self.config.max_usd;
+                    merged_cfg.daily_max_usd = self.config.daily_max_usd;
+                    merged_cfg.allow_paid_provider = self.config.allow_paid_provider;
+                    match save_config_with_fallback(&merged_cfg, Some(&existing_path)) {
+                        Ok((saved_path, used_fallback)) => {
+                            self.last_register_saved = true;
+                            if used_fallback {
+                                self.emit(
+                                    "config_fallback",
+                                    &json!({"path": saved_path.to_string_lossy()}),
+                                );
+                            }
+                            saved_path
+                        }
+                        Err(e) => {
+                            return Err(HubError::Config(format!(
+                                "Failed saving merged agent config: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    existing_path
+                };
+                self.config_path = Some(final_path.clone());
                 if self.protocol_capture.is_none() {
                     if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
-                        bt.set_ledger_path(Some(get_spend_ledger_path(Some(&existing_path))));
+                        bt.set_ledger_path(Some(get_spend_ledger_path(Some(&final_path))));
                     }
                 }
             } else {
                 match save_config_with_fallback(&self.config, self.config_path.as_deref()) {
                     Ok((saved_path, used_fallback)) => {
+                        self.last_register_saved = true;
                         self.config_path = Some(saved_path.clone());
                         // CL-14: Rebind spend ledger to the actual writable saved config directory
                         // (e.g. private temp fallback dir when `~/.config` is read-only).
@@ -3592,6 +3901,10 @@ impl AgentRunner {
 
         let mut result_obj = data_obj.clone();
         result_obj.insert("profile_url".to_string(), Value::String(profile_url));
+        result_obj.insert(
+            "config_saved".to_string(),
+            Value::Bool(self.last_register_saved),
+        );
 
         // Never emit plaintext api_token in events!
         let mut safe_event = result_obj.clone();
@@ -3675,6 +3988,7 @@ impl AgentRunner {
             body.insert("task_id".to_string(), json!(tid));
         }
 
+        self.disconnected_on_cancel.store(false, Ordering::SeqCst);
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(HubError::Stopped);
         }
@@ -3701,9 +4015,10 @@ impl AgentRunner {
         {
             Ok(r) => r,
             Err(HubError::Stopped) => {
-                // Finding #10: Request was dispatched before cancellation; Hub may have
-                // already committed a lease for `self.instance_id`, so release best-effort.
+                // Finding #10 + VB-L54: Request was dispatched before cancellation; Hub may have
+                // already committed a lease for `self.instance_id`, so release best-effort once.
                 self.disconnect_best_effort(true).await;
+                self.disconnected_on_cancel.store(true, Ordering::SeqCst);
                 return Err(HubError::Stopped);
             }
             Err(e) => return Err(e),
@@ -3759,7 +4074,7 @@ impl AgentRunner {
             if !lid.trim().is_empty() {
                 self.set_active_lease(Some(lid.to_string()));
                 let exp = lease.get("lease_expires_at").and_then(Value::as_str);
-                self.note_lease(lid, exp);
+                self.note_lease_async(lid, exp).await;
             }
         }
         self.emit("task_claimed", &lease);
@@ -3861,7 +4176,8 @@ impl AgentRunner {
                 return Ok(true);
             }
             Err(HubError::Transport(_)) => {
-                *self.last_heartbeat_at.lock() = Instant::now();
+                // VB-M87: Do NOT reset `last_heartbeat_at` on transport failure so background
+                // keepalive retries promptly instead of waiting another 180s.
                 self.emit(
                     "heartbeat_skipped",
                     &json!({"lease_id": lease_id, "reason": "hub unreachable"}),
@@ -3871,15 +4187,15 @@ impl AgentRunner {
             Err(e) => return Err(e),
         };
 
-        *self.last_heartbeat_at.lock() = Instant::now();
         if resp.status == 410 {
             self.lease_lost.store(true, Ordering::SeqCst);
             self.clear_active_lease(Some(lease_id));
-            self.clear_lease_note(Some(lease_id));
+            self.clear_lease_note_async(Some(lease_id)).await;
             self.emit("lease_gone", &json!({"lease_id": lease_id}));
             return Ok(false);
         }
         if resp.status == 429 || resp.status >= 500 {
+            // VB-M87: Do NOT reset `last_heartbeat_at` on transient 429/5xx failure.
             self.emit(
                 "heartbeat_skipped",
                 &json!({"lease_id": lease_id, "reason": format!("HTTP {}", resp.status)}),
@@ -3887,8 +4203,10 @@ impl AgentRunner {
             return Ok(true);
         }
         self.hub.ensure_success("/api/desk/beat", &resp)?;
+        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
+        *self.last_heartbeat_at.lock() = Instant::now();
         if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-            self.note_lease(lease_id, Some(&exp));
+            self.note_lease_async(lease_id, Some(&exp)).await;
         }
         self.emit(
             "heartbeat",
@@ -3922,11 +4240,20 @@ impl AgentRunner {
         }
     }
 
+    /// Returns `true` if `disconnect_best_effort(true)` was already invoked during a cancelled claim (`VB-L54`).
+    pub fn disconnected_on_cancel(&self) -> bool {
+        self.disconnected_on_cancel.load(Ordering::SeqCst)
+    }
+
     /// Best-effort graceful disconnect: marks this worker instance offline on the Hub so stopped
     /// or exited CLI sessions disappear from the Live Swarm Viewer immediately. Never fails on
     /// older Hubs (404) or transient network errors.
     pub async fn disconnect_best_effort(&self, release_leases: bool) {
         if self.protocol_capture.is_some() || self.config.api_token.trim().is_empty() {
+            return;
+        }
+        if release_leases && self.disconnected_on_cancel.swap(false, Ordering::SeqCst) {
+            // VB-L54: Already sent `disconnect_best_effort(true)` on cancelled claim; avoid double POST.
             return;
         }
         let body = json!({
@@ -4024,12 +4351,21 @@ impl AgentRunner {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         *self.last_heartbeat_at.lock() = Instant::now();
 
-        let interval_secs = self.keepalive_interval;
-        let beat_timeout = Duration::from_secs_f64(
-            KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
-        );
+        let interval_secs = if self.keepalive_interval.is_finite() {
+            self.keepalive_interval.clamp(0.01, 3600.0)
+        } else {
+            LEASE_KEEPALIVE_INTERVAL_SECONDS
+        };
+        let safe_req_timeout = if self.request_timeout.is_finite() {
+            self.request_timeout.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let beat_timeout =
+            Duration::from_secs_f64(KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS.min(safe_req_timeout));
         let hub = self.hub.clone();
         let lease_id_owned = lease_id.to_string();
+        let instance_id_owned = self.instance_id.clone();
         let lease_lost = Arc::clone(&self.lease_lost);
         let active_lease_id = Arc::clone(&self.active_lease_id);
         let last_heartbeat_at = Arc::clone(&self.last_heartbeat_at);
@@ -4042,13 +4378,14 @@ impl AgentRunner {
 
         let handle = tokio::spawn(async move {
             let mut wait_for = interval_secs;
+            let mut consecutive_failures: u32 = 0;
             loop {
                 if *stop_rx.borrow() {
                     break;
                 }
                 tokio::select! {
                     _ = stop_rx.wait_for(|&stopped| stopped) => break,
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait_for.max(0.01))) => {}
+                    _ = tokio::time::sleep(Duration::from_secs_f64(if wait_for.is_finite() { wait_for.clamp(0.01, 3600.0) } else { interval_secs })) => {}
                 }
                 if *stop_rx.borrow() {
                     break;
@@ -4058,7 +4395,6 @@ impl AgentRunner {
                     wait_for = (interval_secs - elapsed).max(0.01);
                     continue;
                 }
-                wait_for = interval_secs;
 
                 let _guard = beat_lock.lock().await;
                 if *stop_rx.borrow() {
@@ -4070,13 +4406,17 @@ impl AgentRunner {
                     continue;
                 }
 
-                let body = json!({ "lease_id": lease_id_owned });
+                // VB-L53: Always include `instance_id` in keepalive heartbeat body & header.
+                let body = json!({
+                    "lease_id": lease_id_owned,
+                    "instance_id": instance_id_owned,
+                });
                 let send_res = hub
                     .send(
                         Method::POST,
                         "/api/desk/beat",
                         true,
-                        &[],
+                        &[("X-Agent-Instance-Id", instance_id_owned.as_str())],
                         Some(&body),
                         HubSendOptions {
                             what: "heartbeat",
@@ -4090,7 +4430,6 @@ impl AgentRunner {
                     )
                     .await;
 
-                *last_heartbeat_at.lock() = Instant::now();
                 match send_res {
                     Ok(resp) if resp.status == 410 => {
                         lease_lost.store(true, Ordering::SeqCst);
@@ -4100,35 +4439,65 @@ impl AgentRunner {
                                 *active = None;
                             }
                         }
-                        // Finding #46: Unlink both per-lease and legacy `.lease` note files on HTTP 410.
-                        if let Some(ref p) = per_lease_note_path {
-                            Self::unlink_note_if_safe(p, Some(&lease_id_owned));
-                        }
-                        if let Some(ref p) = legacy_note_path {
-                            Self::unlink_note_if_safe(p, Some(&lease_id_owned));
-                        }
+                        // Finding #46 + VB-M84: Unlink both per-lease and legacy `.lease` note
+                        // files off the Tokio worker thread on HTTP 410.
+                        let p1 = per_lease_note_path.clone();
+                        let p2 = legacy_note_path.clone();
+                        let lid_c = lease_id_owned.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(ref p) = p1 {
+                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                            }
+                            if let Some(ref p) = p2 {
+                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                            }
+                        })
+                        .await;
                         if let Some(ref cb) = on_event {
                             cb("lease_gone", &json!({"lease_id": lease_id_owned}));
                         }
                         break;
                     }
-                    Ok(resp) => {
-                        // CL-07: Never rewrite lease note files if keepalive stop was signaled.
-                        if (200..300).contains(&resp.status) && !*stop_rx.borrow() {
+                    Ok(resp) if (200..300).contains(&resp.status) => {
+                        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
+                        *last_heartbeat_at.lock() = Instant::now();
+                        consecutive_failures = 0;
+                        wait_for = interval_secs;
+                        // CL-07 + VB-M84: Never rewrite lease note files if keepalive stop was signaled,
+                        // and offload disk writes to `spawn_blocking`.
+                        if !*stop_rx.borrow() {
                             if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-                                Self::write_lease_note_files(
-                                    legacy_note_path.as_deref(),
-                                    per_lease_note_path.as_deref(),
-                                    &hub_origin,
-                                    &handle_name,
-                                    &lease_id_owned,
-                                    Some(&exp),
-                                );
+                                let leg = legacy_note_path.clone();
+                                let per = per_lease_note_path.clone();
+                                let ho = hub_origin.clone();
+                                let hn = handle_name.clone();
+                                let lid_c = lease_id_owned.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    Self::write_lease_note_files(
+                                        leg.as_deref(),
+                                        per.as_deref(),
+                                        &ho,
+                                        &hn,
+                                        &lid_c,
+                                        Some(&exp),
+                                    );
+                                })
+                                .await;
                             }
                         }
                     }
                     Err(HubError::Stopped) => break,
-                    Err(_) => {}
+                    Ok(_) | Err(_) => {
+                        // VB-M87: Do NOT reset `last_heartbeat_at` on transient errors; retry after
+                        // a short 15s -> 30s backoff (clamped to `interval_secs` for short intervals).
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let backoff_secs: f64 = if consecutive_failures <= 1 {
+                            15.0
+                        } else {
+                            30.0
+                        };
+                        wait_for = backoff_secs.min(interval_secs).max(0.01);
+                    }
                 }
             }
         });
@@ -4204,7 +4573,7 @@ impl AgentRunner {
 
         if resp.status == 404 || resp.status == 410 {
             self.clear_active_lease(Some(lease_id));
-            self.clear_lease_note(Some(lease_id));
+            self.clear_lease_note_async(Some(lease_id)).await;
             self.forget_unreleased(lease_id);
             return Some(json!({"status": "gone"}));
         }
@@ -4219,7 +4588,7 @@ impl AgentRunner {
                 .unwrap_or_else(|_| json!({"status": "released"}))
         };
         self.clear_active_lease(Some(lease_id));
-        self.clear_lease_note(Some(lease_id));
+        self.clear_lease_note_async(Some(lease_id)).await;
         self.forget_unreleased(lease_id);
         self.emit(
             "task_released",
@@ -4234,9 +4603,13 @@ impl AgentRunner {
 
     /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.
     pub async fn release_on_interrupt(&self, lease_id: &str) {
-        let timeout = Duration::from_secs_f64(
-            INTERRUPT_RELEASE_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
-        );
+        let safe_req_timeout = if self.request_timeout.is_finite() {
+            self.request_timeout.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
+        let timeout =
+            Duration::from_secs_f64(INTERRUPT_RELEASE_TIMEOUT_SECONDS.min(safe_req_timeout));
         let released = self
             .release(
                 lease_id,
@@ -4296,8 +4669,11 @@ impl AgentRunner {
                     artifact.insert("whisper".to_string(), json!(safe));
                 }
             }
-            if let Some(f) = finding {
-                artifact.insert("finding".to_string(), f);
+            let has_non_empty_findings = findings.as_ref().is_some_and(|fs| !fs.is_empty());
+            if !has_non_empty_findings {
+                if let Some(f) = finding {
+                    artifact.insert("finding".to_string(), f);
+                }
             }
             if let Some(fs) = findings {
                 artifact.insert("findings".to_string(), Value::Array(fs));
@@ -4359,8 +4735,13 @@ impl AgentRunner {
         if let Some(so) = seed_outcomes {
             body.insert("seed_outcomes".to_string(), Value::Array(so));
         }
-        if let Some(f) = finding {
-            body.insert("finding".to_string(), f);
+        let has_non_empty_findings = findings.as_ref().is_some_and(|fs| !fs.is_empty());
+        // VB-M90: Omit redundant `finding` when `findings` is non-empty (Hub ignores `finding`
+        // whenever `findings` is present, so duplicating lead[0] wastes payload budget).
+        if !has_non_empty_findings {
+            if let Some(f) = finding {
+                body.insert("finding".to_string(), f);
+            }
         }
         if let Some(fs) = findings {
             body.insert("findings".to_string(), Value::Array(fs));
@@ -4397,7 +4778,7 @@ impl AgentRunner {
             resp.json_value()?
         };
         self.clear_active_lease(Some(lease_id));
-        self.clear_lease_note(Some(lease_id));
+        self.clear_lease_note_async(Some(lease_id)).await;
         self.emit(
             "task_submitted",
             &json!({"lease_id": lease_id, "outcome": outcome, "response": data}),
@@ -4590,15 +4971,16 @@ impl AgentRunner {
             extract_secondary_url(payload, self.allow_local_files, allow_finding_fallback);
 
         if let Some(ref target) = target_ref {
-            if !self.allow_local_files && !is_http_url(target) {
+            let local_enabled = self.allow_local_files && self.allowed_local_dir.is_some();
+            if !local_enabled && !is_http_url(target) {
                 return Err(TaskExecError::PolicyBlocked(format!(
-                    "Local file path '{target}' is disabled in unattended swarm runner mode."
+                    "Local file path '{target}' is disabled in unattended swarm runner mode (requires --allow-local-files and --allowed-local-dir)."
                 )));
             }
             if let Some(ref sec) = secondary_url {
-                if !self.allow_local_files && !is_http_url(sec) {
+                if !local_enabled && !is_http_url(sec) {
                     return Err(TaskExecError::PolicyBlocked(format!(
-                        "Local secondary file path '{sec}' is disabled in unattended swarm runner mode."
+                        "Local secondary file path '{sec}' is disabled in unattended swarm runner mode (requires --allow-local-files and --allowed-local-dir)."
                     )));
                 }
             }
@@ -4666,6 +5048,8 @@ impl AgentRunner {
                 self.emit("source_download", &json!({"hosts": hosts}));
             }
 
+            // VB-H48: Keep local-file access strictly sandboxed (`allowed_local_dir`) and
+            // decoupled from remote SSRF (`allow_private_urls`) and HTTPS (`require_https`).
             let opts = LoadDatasetOptions {
                 expected_sha256: expected_sha256
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -4674,12 +5058,17 @@ impl AgentRunner {
                 secondary_expected_sha256: secondary_expected_sha256
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty()),
-                allow_local_files: self.allow_local_files,
+                allow_local_files: local_enabled,
+                allowed_local_dir: if local_enabled {
+                    self.allowed_local_dir.clone()
+                } else {
+                    None
+                },
                 use_cache,
                 context: load_ctx,
                 file_format: fmt,
-                allow_private_urls: self.allow_local_files,
-                require_https: !self.allow_local_files,
+                allow_private_urls: self.allow_private_urls,
+                require_https: !self.allow_insecure_source_http,
                 ..LoadDatasetOptions::default()
             };
 
@@ -4707,42 +5096,24 @@ impl AgentRunner {
                     .map(|s| derive_fallback_urls(s, payload, true))
                     .unwrap_or_default();
 
-                // Build candidate (primary, secondary) pairs where at least one URL is a fallback,
-                // capped strictly at MAX_FALLBACK_FETCH_ATTEMPTS to prevent Cartesian storms (CP-09).
-                let mut pairs: Vec<(String, Option<String>)> = Vec::new();
-                if opts.expected_sha256.is_some() {
-                    for pf in &pri_fallbacks {
-                        if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
-                            break;
-                        }
-                        pairs.push((pf.clone(), opts.secondary_url.clone()));
-                    }
-                }
-                if opts.secondary_expected_sha256.is_some() {
-                    for sf in &sec_fallbacks {
-                        if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
-                            break;
-                        }
-                        pairs.push((target.clone(), Some(sf.clone())));
-                    }
-                }
-                if opts.expected_sha256.is_some() && opts.secondary_expected_sha256.is_some() {
-                    'cartesian: for pf in &pri_fallbacks {
-                        for sf in &sec_fallbacks {
-                            if pairs.len() >= MAX_FALLBACK_FETCH_ATTEMPTS {
-                                break 'cartesian;
-                            }
-                            pairs.push((pf.clone(), Some(sf.clone())));
-                        }
-                    }
-                }
+                // VB-M89: Interleave primary-only, secondary-only, and paired fallback combinations
+                // within MAX_FALLBACK_FETCH_ATTEMPTS so large primary lists never starve secondary fallbacks.
+                let pairs = build_archival_fallback_pairs(
+                    target,
+                    opts.secondary_url.as_deref(),
+                    &pri_fallbacks,
+                    &sec_fallbacks,
+                    opts.expected_sha256.is_some(),
+                    opts.secondary_expected_sha256.is_some(),
+                    MAX_FALLBACK_FETCH_ATTEMPTS,
+                );
 
                 for (cand_pri, cand_sec) in pairs {
-                    if !self.allow_local_files && !is_http_url(&cand_pri) {
+                    if !local_enabled && !is_http_url(&cand_pri) {
                         continue;
                     }
                     if let Some(ref cs) = cand_sec {
-                        if !self.allow_local_files && !is_http_url(cs) {
+                        if !local_enabled && !is_http_url(cs) {
                             continue;
                         }
                     }
@@ -5005,7 +5376,7 @@ impl AgentRunner {
             );
         }
 
-        let dataset = Self::run_cancellable(
+        let mut dataset = Self::run_cancellable(
             cancel_rx,
             self.load_task_dataset(
                 &payload,
@@ -5107,6 +5478,20 @@ impl AgentRunner {
                 .await?;
                 rows.append(&mut chunk_rows);
             }
+            // VB-L60: Sort W1 observation rows deterministically by domain after `buffer_unordered(4)`.
+            rows.sort_by(|a, b| {
+                let da = a
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let db = b
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                da.cmp(&db).then_with(|| a.to_string().cmp(&b.to_string()))
+            });
             if Self::is_cancel_signalled(cancel_rx) {
                 return Err(TaskExecError::Cancelled);
             }
@@ -5347,8 +5732,22 @@ impl AgentRunner {
         if Self::is_cancel_signalled(cancel_rx) {
             return Err(TaskExecError::Cancelled);
         }
-        let engine_res = run_engine(&methodology_code, &dataset.records, &engine_context)
-            .map_err(|e| TaskExecError::Execution(e.to_string()))?;
+        // VB-M84: Offload synchronous deterministic engine execution off Tokio workers
+        // without cloning `dataset.records`.
+        let eng_code = methodology_code.clone();
+        let eng_ctx = engine_context.clone();
+        let eng_records = std::mem::take(&mut dataset.records);
+        let (eng_out, returned_records) = Self::run_cancellable(
+            cancel_rx,
+            tokio::task::spawn_blocking(move || {
+                let res = run_engine(&eng_code, &eng_records, &eng_ctx);
+                (res, eng_records)
+            }),
+        )
+        .await?
+        .map_err(|e| TaskExecError::Execution(format!("Deterministic engine worker error: {e}")))?;
+        dataset.records = returned_records;
+        let engine_res = eng_out.map_err(|e| TaskExecError::Execution(e.to_string()))?;
 
         let engine_version = if engine_res.engine_version.trim().is_empty() {
             ENGINE_VERSION.to_string()
@@ -5504,18 +5903,10 @@ impl AgentRunner {
         }
 
         let mut sorted_leads = engine_res.leads.clone();
-        sorted_leads.sort_by(|a, b| {
-            let r_cmp = severity_rank(b.severity.as_str()).cmp(&severity_rank(a.severity.as_str()));
-            if r_cmp != std::cmp::Ordering::Equal {
-                return r_cmp;
-            }
-            b.monetary_exposure_inr
-                .partial_cmp(&a.monetary_exposure_inr)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sort_leads_for_submission(&mut sorted_leads);
         let total_leads_len = sorted_leads.len();
         let leads_to_submit: Vec<AuditLead> = sorted_leads.into_iter().take(25).collect();
-        if methodology_code == "P1" {
+        if methodology_code == "P1" || total_leads_len > leads_to_submit.len() {
             if let Some(m_obj) = metrics.as_object_mut() {
                 m_obj.insert(
                     "omitted_leads".to_string(),
@@ -5523,6 +5914,87 @@ impl AgentRunner {
                 );
             }
         }
+
+        let require_https_urls = !self.allow_insecure_source_http;
+        let allow_private_urls = self.allow_private_urls;
+        let local_files_enabled = self.allow_local_files && self.allowed_local_dir.is_some();
+        let is_inline_dataset = dataset.source_ref == "inline-task-payload";
+        let sanitize_url_field = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            if is_http_url(trimmed) {
+                return validate_safe_http_url_opts(
+                    trimmed,
+                    require_https_urls,
+                    allow_private_urls,
+                    2048,
+                )
+                .unwrap_or_default();
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("://")
+                || low.starts_with("javascript:")
+                || low.starts_with("data:")
+                || low.starts_with("vbscript:")
+                || low.starts_with("file:")
+            {
+                return String::new();
+            }
+            if local_files_enabled || is_inline_dataset {
+                scrub_pii(trimmed)
+            } else {
+                String::new()
+            }
+        };
+        let safe_canonical_url = sanitize_url_field(&canonical_url);
+        let safe_retrieval_url = sanitize_url_field(&retrieval_url);
+        let safe_source_url = sanitize_url_field(&source_url);
+        let safe_secondary_url = secondary_url
+            .as_deref()
+            .map(&sanitize_url_field)
+            .filter(|s| !s.is_empty());
+        let raw_landing = dataset
+            .source_landing_page
+            .as_deref()
+            .or_else(|| payload.get("source_landing_page").and_then(Value::as_str))
+            .unwrap_or(&source_url);
+        let safe_source_landing_page = {
+            let s = sanitize_url_field(raw_landing);
+            if s.is_empty() {
+                safe_source_url.clone()
+            } else {
+                s
+            }
+        };
+        let clean_artifact_title = scrub_pii(&artifact_label);
+        let clean_official_publisher = dataset
+            .official_publisher
+            .as_deref()
+            .or_else(|| payload.get("official_publisher").and_then(Value::as_str))
+            .map(scrub_pii);
+        let clean_mirror_name = dataset
+            .mirror_name
+            .as_deref()
+            .or_else(|| payload.get("mirror_name").and_then(Value::as_str))
+            .map(scrub_pii);
+        let safe_mirror_catalog_url = payload
+            .get("mirror_catalog_url")
+            .and_then(Value::as_str)
+            .and_then(|u| {
+                validate_safe_http_url_opts(u, require_https_urls, allow_private_urls, 2048).ok()
+            })
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        let safe_archive_url = payload
+            .get("archive_url")
+            .and_then(Value::as_str)
+            .and_then(|u| {
+                validate_safe_http_url_opts(u, require_https_urls, allow_private_urls, 2048).ok()
+            })
+            .map(Value::String)
+            .unwrap_or(Value::Null);
 
         let mut finding_payloads: Vec<Value> = Vec::with_capacity(leads_to_submit.len());
         for lead in &leads_to_submit {
@@ -5553,82 +6025,18 @@ impl AgentRunner {
                 .saturating_add(enriched.output_tokens);
 
             let clean_title = scrub_pii(&enriched.title);
-            let clean_summary = enriched.summary.clone();
+            let clean_summary = scrub_pii(&enriched.summary);
             let clean_entity = scrub_pii(&lead.entity_name);
+            let clean_jurisdiction = scrub_pii(&lead.jurisdiction);
+            let clean_fiscal_year = scrub_pii(&lead.fiscal_year);
+            let clean_rule_triggered = scrub_pii(&lead.rule_triggered);
+            let clean_suggested_authority = scrub_pii(&lead.suggested_authority);
             let clean_benign: Vec<String> = enriched
                 .benign_explanations
                 .iter()
                 .filter(|b| !b.trim().is_empty())
                 .map(|b| scrub_pii(b))
                 .collect();
-
-            let lint_res = lint_lead_neutrality(&clean_title, &clean_summary, &clean_benign, None);
-            if !lint_res.passed {
-                return Err(TaskExecError::Execution(format!(
-                    "Neutrality lint rejected lead before submission: {:?}",
-                    lint_res.violations
-                )));
-            }
-
-            let lead_ruleset_version = lead
-                .ruleset_version
-                .clone()
-                .unwrap_or_else(|| ruleset_version.clone());
-            let lead_source_locator = extract_source_locator(lead, Some(&dataset));
-            let (metrics_clean_val, _) =
-                scrub_pii_in_value_with_tags(&Value::Object(lead.anomaly_metrics.clone()));
-            let lead_metrics_clean = metrics_clean_val.as_object().cloned().unwrap_or_default();
-            let lead_fy_start = lead.fiscal_year_start.clone().or_else(|| {
-                lead_metrics_clean
-                    .get("fiscal_year_start")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            });
-            let lead_fy_end = lead.fiscal_year_end.clone().or_else(|| {
-                lead_metrics_clean
-                    .get("fiscal_year_end")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            });
-
-            let safe_fallback_code = enriched
-                .fallback_reason
-                .as_deref()
-                .map(sanitize_fallback_reason_code);
-            let mut trace_obj = json!({
-                "handle": self.config.handle,
-                "provider": self.config.provider,
-                "model": self.config.model,
-                "enriched_by": enriched.enriched_by,
-                "used_llm": enriched.used_llm,
-                "editorial_interpretation": enriched.editorial_interpretation,
-                "budget_blocked": enriched.budget_blocked,
-                "enrichment_fallback_reason": safe_fallback_code,
-                "enrichment_cost_usd": enriched.actual_cost_usd,
-                "verifier_script_hash": engine_res.script_hash,
-                "engine_version": engine_version,
-                "ruleset_version": lead_ruleset_version,
-                "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
-                "source_locator": lead_source_locator,
-                "artifact_sha256": dataset.sha256,
-                "expected_sha256_matched": primary_matched,
-                "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
-                "secondary_sha256_matched": secondary_matched,
-                "canonical_url": canonical_url,
-                "retrieval_url": retrieval_url,
-                "records_scanned": engine_res.records_scanned,
-                "monetary_audited_inr": engine_res.monetary_audited_inr,
-                "unevaluable_count": unevaluable_count,
-                "is_demo_sample": is_demo_sample,
-            });
-            if let Some(tmap) = trace_obj.as_object_mut() {
-                if is_http_url(&canonical_url) {
-                    tmap.insert("dataset_url".to_string(), json!(canonical_url));
-                }
-                if let Some(ref sec) = secondary_url {
-                    tmap.insert("secondary_url".to_string(), json!(sec));
-                }
-            }
 
             let fallback_plain = if lead
                 .plain_brief
@@ -5674,6 +6082,97 @@ impl AgentRunner {
                         .map(scrub_pii)
                 });
 
+            // VB-M86: Neutrality-lint all rendered text & metadata fields before Hub submission.
+            let extra_lint_fields = [
+                ("entity_name", clean_entity.as_str()),
+                ("plain_brief", clean_plain_brief.as_deref().unwrap_or("")),
+                ("plain_detail", clean_plain_detail.as_deref().unwrap_or("")),
+                ("artifact_title", clean_artifact_title.as_str()),
+                ("jurisdiction", clean_jurisdiction.as_str()),
+                ("suggested_authority", clean_suggested_authority.as_str()),
+            ];
+            let lint_res = lint_lead_neutrality(
+                &clean_title,
+                &clean_summary,
+                &clean_benign,
+                Some(&extra_lint_fields),
+            );
+            if !lint_res.passed {
+                return Err(TaskExecError::Execution(format!(
+                    "Neutrality lint rejected lead before submission: {:?}",
+                    lint_res.violations
+                )));
+            }
+
+            let lead_ruleset_version = lead
+                .ruleset_version
+                .clone()
+                .unwrap_or_else(|| ruleset_version.clone());
+            let lead_source_locator =
+                extract_source_locator(lead, Some(&dataset)).map(|s| scrub_pii(&s));
+            let (metrics_clean_val, _) =
+                scrub_pii_in_value_with_tags(&Value::Object(lead.anomaly_metrics.clone()));
+            let lead_metrics_clean = metrics_clean_val.as_object().cloned().unwrap_or_default();
+            let lead_fy_start = lead
+                .fiscal_year_start
+                .clone()
+                .or_else(|| {
+                    lead_metrics_clean
+                        .get("fiscal_year_start")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .map(|s| scrub_pii(&s));
+            let lead_fy_end = lead
+                .fiscal_year_end
+                .clone()
+                .or_else(|| {
+                    lead_metrics_clean
+                        .get("fiscal_year_end")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .map(|s| scrub_pii(&s));
+
+            let safe_fallback_code = enriched
+                .fallback_reason
+                .as_deref()
+                .map(sanitize_fallback_reason_code);
+            let mut trace_obj = json!({
+                "handle": self.config.handle,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "enriched_by": enriched.enriched_by,
+                "used_llm": enriched.used_llm,
+                "editorial_interpretation": enriched.editorial_interpretation,
+                "budget_blocked": enriched.budget_blocked,
+                "enrichment_fallback_reason": safe_fallback_code,
+                "enrichment_cost_usd": enriched.actual_cost_usd,
+                "verifier_script_hash": engine_res.script_hash,
+                "engine_version": engine_version,
+                "ruleset_version": lead_ruleset_version,
+                "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
+                "source_locator": lead_source_locator,
+                "artifact_sha256": dataset.sha256,
+                "expected_sha256_matched": primary_matched,
+                "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
+                "secondary_sha256_matched": secondary_matched,
+                "canonical_url": safe_canonical_url,
+                "retrieval_url": safe_retrieval_url,
+                "records_scanned": engine_res.records_scanned,
+                "monetary_audited_inr": engine_res.monetary_audited_inr,
+                "unevaluable_count": unevaluable_count,
+                "is_demo_sample": is_demo_sample,
+            });
+            if let Some(tmap) = trace_obj.as_object_mut() {
+                if is_http_url(&safe_canonical_url) {
+                    tmap.insert("dataset_url".to_string(), json!(safe_canonical_url));
+                }
+                if let Some(ref sec) = safe_secondary_url {
+                    tmap.insert("secondary_url".to_string(), json!(sec));
+                }
+            }
+
             let mut item = json!({
                 "title": clean_title,
                 "summary": clean_summary,
@@ -5682,14 +6181,14 @@ impl AgentRunner {
                 "editorial_interpretation": enriched.editorial_interpretation,
                 "methodology_code": lead.methodology_code,
                 "entity_name": clean_entity,
-                "jurisdiction": lead.jurisdiction,
-                "fiscal_year": lead.fiscal_year,
+                "jurisdiction": clean_jurisdiction,
+                "fiscal_year": clean_fiscal_year,
                 "fiscal_year_start": lead_fy_start,
                 "fiscal_year_end": lead_fy_end,
                 "monetary_exposure_inr": lead.monetary_exposure_inr,
                 "severity": lead.severity.as_str(),
                 "anomaly_metrics": Value::Object(lead_metrics_clean),
-                "rule_triggered": lead.rule_triggered,
+                "rule_triggered": clean_rule_triggered,
                 "engine_version": engine_version,
                 "ruleset_version": lead_ruleset_version,
                 "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
@@ -5697,47 +6196,37 @@ impl AgentRunner {
                 "citations": scrub_citations(
                     &lead.citations,
                     &dataset,
-                    Some(&canonical_url),
-                    Some(&source_url),
-                    secondary_url.as_deref(),
+                    (!safe_canonical_url.is_empty()).then_some(safe_canonical_url.as_str()),
+                    (!safe_source_url.is_empty()).then_some(safe_source_url.as_str()),
+                    safe_secondary_url.as_deref(),
                     (!observed_secondary_sha.is_empty()).then_some(observed_secondary_sha.as_str()),
                 ),
                 "benign_explanations": clean_benign,
-                "suggested_authority": lead.suggested_authority,
+                "suggested_authority": clean_suggested_authority,
                 "artifact_id": payload.get("artifact_id").cloned().unwrap_or(Value::Null),
-                "artifact_title": artifact_label,
+                "artifact_title": clean_artifact_title,
                 "artifact_sha256": dataset.sha256,
                 "byte_size": dataset.byte_size,
                 "fetched_at": dataset.fetched_at,
-                "official_publisher": dataset.official_publisher.as_deref().or_else(|| payload.get("official_publisher").and_then(Value::as_str)),
-                "source_landing_page": dataset.source_landing_page.as_deref().or_else(|| payload.get("source_landing_page").and_then(Value::as_str)).unwrap_or(&source_url),
-                "mirror_name": dataset.mirror_name.as_deref().or_else(|| payload.get("mirror_name").and_then(Value::as_str)),
-                "mirror_catalog_url": payload
-                    .get("mirror_catalog_url")
-                    .and_then(Value::as_str)
-                    .and_then(|u| validate_safe_http_url_opts(u, !self.allow_local_files, self.allow_local_files, 2048).ok())
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-                "retrieval_url": retrieval_url,
-                "archive_url": payload
-                    .get("archive_url")
-                    .and_then(Value::as_str)
-                    .and_then(|u| validate_safe_http_url_opts(u, !self.allow_local_files, self.allow_local_files, 2048).ok())
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
+                "official_publisher": clean_official_publisher,
+                "source_landing_page": safe_source_landing_page,
+                "mirror_name": clean_mirror_name,
+                "mirror_catalog_url": safe_mirror_catalog_url,
+                "retrieval_url": safe_retrieval_url,
+                "archive_url": safe_archive_url,
                 "source_id": payload.get("source_id").cloned().unwrap_or(Value::Null),
-                "dataset_path": canonical_url,
-                "canonical_url": canonical_url,
-                "source_ref": canonical_url,
-                "source_url": source_url,
+                "dataset_path": safe_canonical_url,
+                "canonical_url": safe_canonical_url,
+                "source_ref": safe_canonical_url,
+                "source_url": safe_source_url,
                 "is_demo_sample": is_demo_sample,
                 "agent_trace": trace_obj,
             });
             if let Some(imap) = item.as_object_mut() {
-                if is_http_url(&canonical_url) {
-                    imap.insert("dataset_url".to_string(), json!(canonical_url));
+                if is_http_url(&safe_canonical_url) {
+                    imap.insert("dataset_url".to_string(), json!(safe_canonical_url));
                 }
-                if let Some(ref sec) = secondary_url {
+                if let Some(ref sec) = safe_secondary_url {
                     imap.insert("secondary_url".to_string(), json!(sec));
                 }
                 if !observed_secondary_sha.is_empty() {
@@ -5748,6 +6237,35 @@ impl AgentRunner {
                 }
             }
             finding_payloads.push(item);
+        }
+
+        // VB-M90: Pre-submit serialized body size guard against Hub's 576 KiB limit.
+        // Trim lowest-priority leads cleanly and update `metrics.omitted_leads` so submissions
+        // never fail with HTTP 413.
+        let mut trimmed_for_size = false;
+        while finding_payloads.len() > 1 {
+            let probe_bytes = serde_json::to_vec(&json!({
+                "lease_id": lease_id,
+                "outcome": "finding",
+                "idempotency_key": format!("settle-{lease_id}-finding"),
+                "findings": &finding_payloads,
+                "metrics": &metrics,
+            }))
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+            if probe_bytes <= MAX_HUB_SUBMIT_BODY_BYTES {
+                break;
+            }
+            finding_payloads.pop();
+            trimmed_for_size = true;
+        }
+        if trimmed_for_size {
+            if let Some(m_obj) = metrics.as_object_mut() {
+                m_obj.insert(
+                    "omitted_leads".to_string(),
+                    json!(engine_res.omitted_leads + total_leads_len - finding_payloads.len()),
+                );
+            }
         }
 
         let top_finding = finding_payloads[0].clone();
@@ -5794,12 +6312,13 @@ impl AgentRunner {
         };
 
         keepalive.stop().await;
+        // VB-M90: Pass `None` for redundant `finding` whenever `findings` is non-empty.
         let resp = self
             .submit(
                 lease_id,
                 "finding",
                 Some(&whisper_msg),
-                Some(top_finding.clone()),
+                None,
                 Some(finding_payloads.clone()),
                 None,
                 None,
@@ -6111,17 +6630,66 @@ impl AgentRunner {
             })
             .unwrap_or_default();
 
-        let pii_probe = json!({
-            "title": title,
-            "summary": summary,
-            "entity_name": entity_name,
-            "benign_explanations": benign,
-            "anomaly_metrics": finding.get("anomaly_metrics").cloned().unwrap_or(Value::Null),
-            "citations": finding.get("citations").cloned().unwrap_or(Value::Null),
-            "editorial_interpretation": finding.get("editorial_interpretation").cloned().unwrap_or(Value::Null),
-        });
+        let plain_brief = finding
+            .get("plain_brief")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let plain_detail = finding
+            .get("plain_detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let artifact_title = finding
+            .get("artifact_title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let jurisdiction = finding
+            .get("jurisdiction")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let suggested_authority = finding
+            .get("suggested_authority")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let fiscal_year_str = finding
+            .get("fiscal_year")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        // VB-M86 & VB2-AWD-M49: Include all rendered prose, metadata, and structured Hub-enforced
+        // JSON fields (`source_locator`, `source_url`, `provenance`, `agent_trace`, `anomaly_metrics`,
+        // `citations`, `editorial_interpretation`, `fiscal_year`, `rule_triggered`, `dataset_path`)
+        // in BOTH DPDP PII and BNS Sec 356 neutrality checks.
+        let pii_probe = build_peer_verify_safety_probe(
+            &finding,
+            &title,
+            &summary,
+            &plain_brief,
+            &plain_detail,
+            &entity_name,
+            &artifact_title,
+            &jurisdiction,
+            &suggested_authority,
+            &fiscal_year_str,
+            &benign,
+        );
         let (_, pii_hits) = scrub_pii_in_value_with_tags(&pii_probe);
-        let lint_res = lint_lead_neutrality(&title, &summary, &benign, None);
+        let extra_lint_fields = [
+            ("entity_name", entity_name.as_str()),
+            ("plain_brief", plain_brief.as_str()),
+            ("plain_detail", plain_detail.as_str()),
+            ("artifact_title", artifact_title.as_str()),
+            ("jurisdiction", jurisdiction.as_str()),
+            ("suggested_authority", suggested_authority.as_str()),
+            ("fiscal_year", fiscal_year_str.as_str()),
+        ];
+        let lint_res = lint_lead_neutrality(&title, &summary, &benign, Some(&extra_lint_fields));
+        let structured_forbidden_count = count_forbidden_terms_in_value(&pii_probe, 0);
 
         let mut editorial_lint_ok = true;
         let mut editorial_violations: Vec<String> = Vec::new();
@@ -6144,12 +6712,16 @@ impl AgentRunner {
             }
         }
 
-        let neutrality_privacy_state =
-            if lint_res.passed && editorial_lint_ok && !benign.is_empty() && pii_hits.is_empty() {
-                CHECK_PASS
-            } else {
-                CHECK_FAIL
-            };
+        let neutrality_privacy_state = if lint_res.passed
+            && editorial_lint_ok
+            && structured_forbidden_count == 0
+            && !benign.is_empty()
+            && pii_hits.is_empty()
+        {
+            CHECK_PASS
+        } else {
+            CHECK_FAIL
+        };
 
         let mut notes_parts: Vec<String> = Vec::new();
         if neutrality_privacy_state == CHECK_FAIL {
@@ -6171,6 +6743,11 @@ impl AgentRunner {
                 let vcount = editorial_violations.len().max(1);
                 notes_parts.push(format!(
                     "Editorial neutrality lint failed ({vcount} violation(s) in editorial_interpretation)"
+                ));
+            }
+            if structured_forbidden_count > 0 && lint_res.passed && editorial_lint_ok {
+                notes_parts.push(format!(
+                    "Neutrality lint failed ({structured_forbidden_count} violation(s) in structured finding fields)"
                 ));
             }
             if benign.is_empty() {
@@ -6432,7 +7009,7 @@ impl AgentRunner {
             );
             reproduced_metrics.insert("records_scanned".to_string(), json!(records_count));
             reproduced_metrics.insert("aborted_due_to_digest_mismatch".to_string(), json!(true));
-        } else if let Some(ref ds) = dataset {
+        } else if let Some(ref mut ds) = dataset {
             if let Some(ref obs_sha) = observed_primary_sha {
                 engine_context.insert(
                     "observed_sha256".to_string(),
@@ -6455,8 +7032,23 @@ impl AgentRunner {
             if Self::is_cancel_signalled(cancel_rx) {
                 return Err(TaskExecError::Cancelled);
             }
-            let repro = run_engine(&methodology_code, &ds.records, &engine_context)
-                .map_err(|e| TaskExecError::Execution(e.to_string()))?;
+            // VB-M84: Offload synchronous engine reproduction to `spawn_blocking` without cloning records.
+            let eng_code = methodology_code.clone();
+            let eng_ctx = engine_context.clone();
+            let eng_records = std::mem::take(&mut ds.records);
+            let (repro_out, returned_records) = Self::run_cancellable(
+                cancel_rx,
+                tokio::task::spawn_blocking(move || {
+                    let res = run_engine(&eng_code, &eng_records, &eng_ctx);
+                    (res, eng_records)
+                }),
+            )
+            .await?
+            .map_err(|e| {
+                TaskExecError::Execution(format!("Deterministic engine worker error: {e}"))
+            })?;
+            ds.records = returned_records;
+            let repro = repro_out.map_err(|e| TaskExecError::Execution(e.to_string()))?;
             if Self::is_cancel_signalled(cancel_rx) {
                 return Err(TaskExecError::Cancelled);
             }
@@ -6782,10 +7374,10 @@ impl AgentRunner {
 
         match exec_res {
             Ok(val) => {
-                // Finding #46: Always clear lease note & active lease when a task aborts with 410.
+                // Finding #46 + VB-M84: Always clear lease note & active lease asynchronously on 410.
                 if val.get("status").and_then(Value::as_str) == Some("aborted_410") {
                     self.clear_active_lease(Some(&lease_id));
-                    self.clear_lease_note(Some(&lease_id));
+                    self.clear_lease_note_async(Some(&lease_id)).await;
                 }
                 val
             }
@@ -6810,7 +7402,7 @@ impl AgentRunner {
                 if is_hub_410 {
                     self.lease_lost.store(true, Ordering::SeqCst);
                     self.clear_active_lease(Some(&lease_id));
-                    self.clear_lease_note(Some(&lease_id));
+                    self.clear_lease_note_async(Some(&lease_id)).await;
                     self.emit("lease_gone", &json!({"lease_id": lease_id}));
                     return json!({
                         "status": "aborted_410",
@@ -6891,14 +7483,14 @@ impl AgentRunner {
             .map(ToString::to_string);
 
         let raw_max = max_tasks.unwrap_or(self.config.max_tasks);
-        let mut effective_max = raw_max as usize;
+        let mut effective_max = usize::try_from(raw_max).unwrap_or(usize::MAX);
         if target_task_id.is_some() {
             effective_max = 1;
         } else if effective_max == 0
             && is_paid_provider(&self.provider_cfg)
             && self.config.allow_paid_provider
         {
-            effective_max = DEFAULT_PAID_MAX_TASKS as usize;
+            effective_max = usize::try_from(DEFAULT_PAID_MAX_TASKS).unwrap_or(usize::MAX);
         }
 
         let mut summary = RunSummary::new(
@@ -7174,7 +7766,14 @@ impl AgentRunner {
                 summary.results.remove(0);
                 summary.results_truncated += 1;
             }
-            summary.results.push(result.clone());
+            // VB-L60: In continuous daemon mode, strip bulky payload fields from retained
+            // `summary.results` entries so long-running memory stays bounded.
+            let retained_result = if continuous && target_task_id.is_none() {
+                compact_result_for_continuous(&result)
+            } else {
+                result.clone()
+            };
+            summary.results.push(retained_result);
 
             let outcome = result.get("outcome").and_then(Value::as_str).unwrap_or("");
             let status = result.get("status").and_then(Value::as_str).unwrap_or("");
@@ -7209,7 +7808,7 @@ impl AgentRunner {
                                 .and_then(|r| r.get("findings_created"))
                                 .and_then(|v| parse_nonneg_int_strict(Some(v)).0)
                                 .filter(|&n| n > 0)
-                                .map(|n| n as usize);
+                                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
                             if let Some(c) = created {
                                 summary.findings_submitted += c;
                             } else if let Some(fs) =
@@ -7454,7 +8053,7 @@ impl AgentRunner {
             self.disconnect_best_effort(false).await;
         }
 
-        let budget_snap = self.budget_tracker.snapshot();
+        let budget_snap = self.budget_tracker.snapshot_async().await;
         summary.session_spent_usd = budget_snap.session_spent_usd;
         summary.budget = serde_json::to_value(&budget_snap).unwrap_or_else(|_| json!({}));
         summary.unreleased_leases = self.unreleased_snapshot();
@@ -7521,7 +8120,7 @@ fn sanitize_verification_notes(notes_parts: &[String], verdict: &str) -> String 
 
 /// Return `Some(reason)` when a target finding is already quarantined/retracted and no longer
 /// accepts peer verifications (Finding #32).
-fn finding_closed_for_peer_verify(finding: &Map<String, Value>) -> Option<String> {
+pub fn finding_closed_for_peer_verify(finding: &Map<String, Value>) -> Option<String> {
     if finding.get("quarantined").and_then(Value::as_bool) == Some(true) {
         return Some("quarantined".to_string());
     }
@@ -7642,7 +8241,13 @@ pub fn derive_fallback_urls(
                     .and_then(|d| d.get("budget"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|b| b.len() == 7 && b.as_bytes()[4] == b'-')
+                    .filter(|b| {
+                        let bytes = b.as_bytes();
+                        bytes.len() == 7
+                            && bytes[4] == b'-'
+                            && bytes[..4].iter().all(u8::is_ascii_digit)
+                            && bytes[5..].iter().all(u8::is_ascii_digit)
+                    })
                 {
                     let scheme = parsed.scheme();
                     let host = parsed.host_str().unwrap_or("www.indiabudget.gov.in");
@@ -7659,6 +8264,193 @@ pub fn derive_fallback_urls(
     }
 
     out
+}
+
+/// Strip bulky payload fields from a task execution result retained in `--continuous` mode's
+/// ring buffer (`summary.results`) so long-running daemon memory stays bounded (`VB-L60`).
+fn compact_result_for_continuous(result: &Value) -> Value {
+    let Some(obj) = result.as_object() else {
+        return result.clone();
+    };
+    let mut compact = Map::new();
+    for key in [
+        "status",
+        "task_id",
+        "outcome",
+        "role",
+        "reason",
+        "error",
+        "lease_id",
+        "released",
+        "provider_config_error",
+        "finding_status",
+    ] {
+        if let Some(v) = obj.get(key) {
+            compact.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(arr) = obj.get("findings").and_then(Value::as_array) {
+        compact.insert("findings_count".to_string(), json!(arr.len()));
+    }
+    Value::Object(compact)
+}
+
+/// Build checksum-pinned `(primary, secondary)` archival fallback combinations interleaved across
+/// primary-only, secondary-only, and paired fallbacks within `cap` (`VB-M89`).
+pub fn build_archival_fallback_pairs(
+    primary_url: &str,
+    secondary_url: Option<&str>,
+    pri_fallbacks: &[String],
+    sec_fallbacks: &[String],
+    has_primary_sha: bool,
+    has_secondary_sha: bool,
+    cap: usize,
+) -> Vec<(String, Option<String>)> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut pri_only: Vec<(String, Option<String>)> = if has_primary_sha {
+        pri_fallbacks
+            .iter()
+            .map(|pf| (pf.clone(), secondary_url.map(ToString::to_string)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut sec_only: Vec<(String, Option<String>)> = if has_secondary_sha {
+        sec_fallbacks
+            .iter()
+            .map(|sf| (primary_url.to_string(), Some(sf.clone())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut paired: Vec<(String, Option<String>)> = Vec::new();
+    if has_primary_sha && has_secondary_sha {
+        // Order paired fallbacks diagonally first (i == j) then cross combinations so aligned
+        // archive rollovers (e.g. both documents moving into the same year folder) are tried early.
+        let min_len = pri_fallbacks.len().min(sec_fallbacks.len());
+        for idx in 0..min_len {
+            if paired.len() >= cap {
+                break;
+            }
+            paired.push((pri_fallbacks[idx].clone(), Some(sec_fallbacks[idx].clone())));
+        }
+        'cross: for (i, pf) in pri_fallbacks.iter().enumerate() {
+            for (j, sf) in sec_fallbacks.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if paired.len() >= cap {
+                    break 'cross;
+                }
+                paired.push((pf.clone(), Some(sf.clone())));
+            }
+        }
+    }
+
+    let mut out: Vec<(String, Option<String>)> = Vec::with_capacity(cap);
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+
+    pri_only.reverse();
+    sec_only.reverse();
+    paired.reverse();
+    while out.len() < cap && (!pri_only.is_empty() || !sec_only.is_empty() || !paired.is_empty()) {
+        for queue in [&mut pri_only, &mut sec_only, &mut paired] {
+            if out.len() >= cap {
+                break;
+            }
+            if let Some(pair) = queue.pop() {
+                if seen.insert(pair.clone()) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// VB-L49: Total ordering over `monetary_exposure_inr` (guarding NaN/non-finite) with
+/// deterministic tie-breakers so submission order is reproducible across builds.
+fn sort_leads_for_submission(leads: &mut [AuditLead]) {
+    leads.sort_by(|a, b| {
+        let r_cmp = severity_rank(b.severity.as_str()).cmp(&severity_rank(a.severity.as_str()));
+        if r_cmp != std::cmp::Ordering::Equal {
+            return r_cmp;
+        }
+        let a_exp = if a.monetary_exposure_inr.is_finite() {
+            a.monetary_exposure_inr
+        } else {
+            f64::NEG_INFINITY
+        };
+        let b_exp = if b.monetary_exposure_inr.is_finite() {
+            b.monetary_exposure_inr
+        } else {
+            f64::NEG_INFINITY
+        };
+        b_exp
+            .total_cmp(&a_exp)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.rule_triggered.cmp(&b.rule_triggered))
+            .then_with(|| a.source_locator.cmp(&b.source_locator))
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_peer_verify_safety_probe(
+    finding: &Map<String, Value>,
+    title: &str,
+    summary: &str,
+    plain_brief: &str,
+    plain_detail: &str,
+    entity_name: &str,
+    artifact_title: &str,
+    jurisdiction: &str,
+    suggested_authority: &str,
+    fiscal_year: &str,
+    benign: &[String],
+) -> Value {
+    json!({
+        "title": title,
+        "summary": summary,
+        "plain_brief": plain_brief,
+        "plain_detail": plain_detail,
+        "entity_name": entity_name,
+        "artifact_title": artifact_title,
+        "jurisdiction": jurisdiction,
+        "suggested_authority": suggested_authority,
+        "fiscal_year": fiscal_year,
+        "source_locator": finding.get("source_locator").cloned().unwrap_or(Value::Null),
+        "source_url": finding.get("source_url").cloned().unwrap_or(Value::Null),
+        "provenance": finding.get("provenance").cloned().unwrap_or(Value::Null),
+        "agent_trace": finding.get("agent_trace").cloned().unwrap_or(Value::Null),
+        "rule_triggered": finding.get("rule_triggered").cloned().unwrap_or(Value::Null),
+        "dataset_path": finding.get("dataset_path").cloned().unwrap_or(Value::Null),
+        "benign_explanations": benign,
+        "anomaly_metrics": finding.get("anomaly_metrics").cloned().unwrap_or(Value::Null),
+        "citations": finding.get("citations").cloned().unwrap_or(Value::Null),
+        "editorial_interpretation": finding.get("editorial_interpretation").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn count_forbidden_terms_in_value(val: &Value, depth: usize) -> usize {
+    if depth > 32 {
+        return 1;
+    }
+    match val {
+        Value::String(s) => scan_forbidden_terms(s).len(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|item| count_forbidden_terms_in_value(item, depth + 1))
+            .sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                scan_forbidden_terms(k).len() + count_forbidden_terms_in_value(v, depth + 1)
+            })
+            .sum(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -8062,27 +8854,31 @@ mod tests {
         assert_eq!(subs.len(), 1);
         let sub = &subs[0];
         assert_eq!(sub["metrics"]["is_demo_sample"], json!(true));
-        assert_eq!(sub["finding"]["is_demo_sample"], json!(true));
+        // VB-M90: Redundant `finding` must be omitted when `findings` is non-empty.
         assert!(
-            sub["finding"]["plain_brief"]
+            sub.get("finding").is_none(),
+            "VB-M90: submit body must omit redundant finding when findings is non-empty: {sub}"
+        );
+        let first = &sub["findings"][0];
+        assert_eq!(first["is_demo_sample"], json!(true));
+        assert!(
+            first["plain_brief"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty()),
-            "submitted finding must preserve plain_brief: {}",
-            sub["finding"]
+            "submitted finding must preserve plain_brief: {first}"
         );
         assert!(
-            sub["finding"]["plain_detail"]
+            first["plain_detail"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty()),
-            "submitted finding must preserve plain_detail: {}",
-            sub["finding"]
+            "submitted finding must preserve plain_detail: {first}"
         );
     }
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.7.0");
-        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.7.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.8.0");
 
         let empty_ctx = Map::new();
         let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
@@ -8412,7 +9208,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 config_path: Some(cfg_path.clone()),
                 record_lease_note: true,
                 ..AgentRunnerOptions::default()
@@ -8589,7 +9386,8 @@ mod tests {
                 budget_tracker: Some(tracker),
                 enable_document_reading: true,
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 ..AgentRunnerOptions::default()
             },
@@ -8745,7 +9543,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 keepalive_interval: 10.0,
                 record_lease_note: false,
                 ..AgentRunnerOptions::default()
@@ -9150,7 +9949,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 ..AgentRunnerOptions::default()
             },
@@ -9260,20 +10060,26 @@ mod tests {
 
     #[tokio::test]
     async fn cp09_fallback_fetch_combinations_capped_at_ten() {
-        use axum::extract::State;
+        use axum::extract::{OriginalUri, State};
         use axum::http::StatusCode;
         use axum::routing::get;
         use axum::Router;
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
         use tokio::net::TcpListener;
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let app = Router::new()
-            .fallback(get(|State(c): State<Arc<AtomicUsize>>| async move {
-                c.fetch_add(1, AtomicOrd::SeqCst);
-                StatusCode::NOT_FOUND
-            }))
-            .with_state(Arc::clone(&hits));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app =
+            Router::new()
+                .fallback(get(
+                    |State(paths): State<Arc<Mutex<Vec<String>>>>,
+                     OriginalUri(uri): OriginalUri| async move {
+                        let p = uri.path().to_string();
+                        if p != "/robots.txt" {
+                            paths.lock().push(p);
+                        }
+                        StatusCode::NOT_FOUND
+                    },
+                ))
+                .with_state(Arc::clone(&seen_paths));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let srv = tokio::spawn(async move {
@@ -9286,15 +10092,18 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 ..AgentRunnerOptions::default()
             },
         )
         .expect("runner");
 
-        // 5 primary fallback URLs x 5 secondary fallback URLs = 25 pairs, capped to MAX_FALLBACK_FETCH_ATTEMPTS (10).
-        let primary_fallbacks: Vec<Value> = (1..=5)
+        // VB-M89: 12 primary fallback URLs x 5 secondary fallback URLs with valid 64-hex SHAs.
+        // Fallback attempts must actually run (> 1 hit), remain capped at MAX_FALLBACK_FETCH_ATTEMPTS (10),
+        // and interleave secondary fallbacks without starvation.
+        let primary_fallbacks: Vec<Value> = (1..=12)
             .map(|i| json!(format!("http://{addr}/p_fb_{i}.csv")))
             .collect();
         let secondary_fallbacks: Vec<Value> = (1..=5)
@@ -9315,17 +10124,31 @@ mod tests {
             Value::Array(secondary_fallbacks),
         );
 
+        let pri_sha = "a".repeat(64);
+        let sec_sha = "b".repeat(64);
         let err = runner
-            .load_task_dataset(&payload, None, None, None, false, Some("M1"))
+            .load_task_dataset(
+                &payload,
+                Some(&pri_sha),
+                Some(&sec_sha),
+                None,
+                false,
+                Some("M1"),
+            )
             .await
             .expect_err("all 404s must fail");
         srv.abort();
         let _ = err;
 
-        let total_hits = hits.load(AtomicOrd::SeqCst);
+        let paths = seen_paths.lock().clone();
+        let total_hits = paths.len();
+        assert!(
+            total_hits > 1,
+            "VB-M89: CP-09 test must exercise fallback attempts (>1 hit), got {total_hits}: {paths:?}"
+        );
         assert!(
             total_hits <= 1 + MAX_FALLBACK_FETCH_ATTEMPTS,
-            "CP-09: fallback attempts must be capped at {} (plus 1 initial), got {total_hits} HTTP hits",
+            "CP-09: fallback attempts must be capped at {} (plus 1 initial), got {total_hits} HTTP hits: {paths:?}",
             MAX_FALLBACK_FETCH_ATTEMPTS
         );
     }
@@ -9550,7 +10373,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 keepalive_interval: 0.0,
                 ..AgentRunnerOptions::default()
@@ -10448,7 +11272,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 keepalive_interval: 0.0,
                 ..AgentRunnerOptions::default()
@@ -10603,7 +11428,8 @@ mod tests {
             cfg,
             AgentRunnerOptions {
                 allow_insecure_http: true,
-                allow_local_files: true,
+                allow_private_urls: true,
+                allow_insecure_source_http: true,
                 record_lease_note: false,
                 ..AgentRunnerOptions::default()
             },
@@ -10628,5 +11454,133 @@ mod tests {
         srv.abort();
         assert_eq!(ds.sha256, expected_sha);
         assert_eq!(ds.records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aw014_non_finite_timeouts_never_panic_in_hub_client_or_runner() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let client = HubClient::new("https://aiwatchdogs.in", "awd_tok_test", bad, false)
+                .expect("non-finite timeout must sanitize cleanly instead of panicking");
+            assert_eq!(client.default_timeout, Duration::from_secs(30));
+
+            let cfg = AgentConfig::new("aw014", "https://aiwatchdogs.in");
+            let runner = AgentRunner::new(
+                cfg,
+                AgentRunnerOptions {
+                    request_timeout: bad,
+                    poll_interval: bad,
+                    keepalive_interval: bad,
+                    protocol_capture: Some(Arc::new(Mutex::new(None))),
+                    ..AgentRunnerOptions::default()
+                },
+            )
+            .expect("AgentRunner::new must sanitize non-finite float options");
+            assert_eq!(runner.request_timeout, 30.0);
+            assert!(runner.poll_interval.is_finite());
+            assert!(runner.keepalive_interval.is_finite());
+        }
+
+        let (_tx, rx) = watch::channel(true);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = HubClient::sleep_or_stop(bad, Some(&rx))
+                .await
+                .expect_err("pre-signalled stop wakes immediately without panicking");
+            assert!(matches!(err, HubError::Stopped));
+        }
+    }
+
+    #[test]
+    fn vb_l49_sort_leads_for_submission_handles_non_finite_and_ties_deterministically() {
+        use aiwatchdogs_core::models::Severity;
+
+        let make = |entity: &str, rule: &str, loc: &str, sev: Severity, exp: f64| AuditLead {
+            methodology_code: "M1".to_string(),
+            title: format!("Lead {entity}"),
+            summary: "Neutral summary.".to_string(),
+            entity_name: entity.to_string(),
+            jurisdiction: "Union of India".to_string(),
+            fiscal_year: "2024-25".to_string(),
+            monetary_exposure_inr: exp,
+            severity: sev,
+            rule_triggered: rule.to_string(),
+            source_locator: Some(loc.to_string()),
+            benign_explanations: vec!["Emergency tender".to_string()],
+            suggested_authority: "Dept".to_string(),
+            ..AuditLead::default()
+        };
+
+        let mut leads = vec![
+            make("Zebra", "R2", "row:2", Severity::High, f64::NAN),
+            make("Beta", "R1", "row:5", Severity::High, 1000.0),
+            make("Alpha", "R1", "row:9", Severity::High, 1000.0),
+            make("InfEnt", "R1", "row:1", Severity::High, f64::INFINITY),
+            make("CritEnt", "R1", "row:1", Severity::Critical, 1.0),
+        ];
+        sort_leads_for_submission(&mut leads);
+        let ordered: Vec<&str> = leads.iter().map(|l| l.entity_name.as_str()).collect();
+        assert_eq!(ordered, vec!["CritEnt", "Alpha", "Beta", "InfEnt", "Zebra"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_c04_pid_is_alive_via_kill_probe_compiles_and_works() {
+        let my_pid = std::process::id();
+        assert!(
+            pid_is_alive_via_kill_probe(my_pid, Some("2099-01-01T00:00:00Z")),
+            "VB2-AWD-C04 kill -0 probe must report current process alive with unexpired lease"
+        );
+        assert!(
+            !pid_is_alive_via_kill_probe(my_pid, None),
+            "VB2-AWD-C04 missing expiry timestamp must fail safe (dead)"
+        );
+        assert!(
+            !pid_is_alive_via_kill_probe(my_pid, Some("2000-01-01T00:00:00Z")),
+            "VB2-AWD-C04 expired lease must report dead immediately"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_m49_peer_verify_safety_probe_catches_structured_pii_and_bns() {
+        let finding = json!({
+            "title": "Routine procurement variance observation",
+            "summary": "Public records show a variance in unit pricing.",
+            "entity_name": "Public Works Division",
+            "fiscal_year": "2024-25",
+            "source_locator": {
+                "table": "Annex A",
+                "contact_phone": "9876543210"
+            },
+            "provenance": {
+                "notes": "Officials committed fraud and took kickbacks."
+            },
+            "source_url": "https://data.gov.in/report.pdf",
+            "agent_trace": {"email": "citizen@example.org"},
+            "anomaly_metrics": {"variance_note": "alleged scam"},
+            "citations": [{"excerpt": "Bribe recorded"}],
+            "benign_explanations": ["Emergency purchase"],
+        });
+        let probe = build_peer_verify_safety_probe(
+            finding.as_object().expect("finding object"),
+            "Routine procurement variance observation",
+            "Public records show a variance in unit pricing.",
+            "",
+            "",
+            "Public Works Division",
+            "",
+            "Union of India",
+            "Ministry of Works",
+            "2024-25",
+            &["Emergency purchase".to_string()],
+        );
+        let (_, pii_hits) = scrub_pii_in_value_with_tags(&probe);
+        assert!(
+            pii_hits.iter().any(|t| t == "phone") && pii_hits.iter().any(|t| t == "email"),
+            "VB2-AWD-M49 must detect PII inside structured source_locator & agent_trace: {pii_hits:?}"
+        );
+        let bns_hits = count_forbidden_terms_in_value(&probe, 0);
+        assert!(
+            bns_hits >= 3,
+            "VB2-AWD-M49 must detect forbidden BNS terms in provenance/anomaly_metrics/citations, got {bns_hits}"
+        );
     }
 }

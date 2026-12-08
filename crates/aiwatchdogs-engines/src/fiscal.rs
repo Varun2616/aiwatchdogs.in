@@ -10,15 +10,46 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    truncate_scrubbed_then_neutralize, validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const INR_CRORE: f64 = 10_000_000.0;
 const INR_LAKH: f64 = 100_000.0;
+const MAX_NEUTRALIZE_VALUE_DEPTH: usize = 24;
+
+fn safe_citation_url(val: Option<&Value>, default_portal: &str) -> String {
+    let raw = val_to_clean_str(val);
+    if !raw.is_empty() {
+        if let Some(valid) = validate_safe_citation_url(&raw) {
+            return valid;
+        }
+    }
+    default_portal.to_string()
+}
+
+fn add_audited_finite(total: &mut f64, delta: f64) {
+    if delta.is_finite() && delta > 0.0 && (*total + delta).is_finite() {
+        *total += delta;
+    }
+}
+
+fn positive_finite_ctx(ctx: &Context, key: &str, default: f64, max_bound: Option<f64>) -> f64 {
+    to_float_opt(ctx.get(key))
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| match max_bound {
+            Some(hi) => v.min(hi),
+            None => v,
+        })
+        .unwrap_or(default)
+}
 
 // Legacy explicit "Para X.Y" header format
 static LEGACY_PARA_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -229,7 +260,7 @@ const OBDS_DOMAIN_STOPWORDS: &[&str] = &[
     "administration",
 ];
 
-const STATES_AND_UTS: &[&str] = &[
+const STATES: &[&str] = &[
     "Andhra Pradesh",
     "Arunachal Pradesh",
     "Assam",
@@ -258,9 +289,42 @@ const STATES_AND_UTS: &[&str] = &[
     "Uttar Pradesh",
     "Uttarakhand",
     "West Bengal",
-    "Delhi",
-    "Jammu and Kashmir",
-    "Puducherry",
+];
+
+const UNION_TERRITORIES: &[(&str, &[&str])] = &[
+    (
+        "Andaman and Nicobar Islands",
+        &[
+            "andaman and nicobar islands",
+            "andaman & nicobar islands",
+            "andaman and nicobar",
+        ],
+    ),
+    ("Chandigarh", &["chandigarh"]),
+    (
+        "Dadra and Nagar Haveli and Daman and Diu",
+        &[
+            "dadra and nagar haveli and daman and diu",
+            "dadra & nagar haveli and daman & diu",
+            "dadra and nagar haveli",
+            "daman and diu",
+        ],
+    ),
+    (
+        "Delhi",
+        &[
+            "national capital territory of delhi",
+            "nct of delhi",
+            "delhi",
+        ],
+    ),
+    (
+        "Jammu and Kashmir",
+        &["jammu and kashmir", "jammu & kashmir"],
+    ),
+    ("Ladakh", &["ladakh"]),
+    ("Lakshadweep", &["lakshadweep"]),
+    ("Puducherry", &["puducherry", "pondicherry"]),
 ];
 
 fn month_prefix_to_num(prefix: &str) -> u32 {
@@ -318,11 +382,37 @@ fn neutralize_text(text: &str) -> String {
     sanitize_external_neutrality_text(text)
 }
 
+fn neutralize_value_bounded(val: &Value, depth: usize) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) => Value::String(neutralize_text(s)),
+        Value::Array(arr) => {
+            if depth >= MAX_NEUTRALIZE_VALUE_DEPTH {
+                return Value::Null;
+            }
+            Value::Array(
+                arr.iter()
+                    .map(|item| neutralize_value_bounded(item, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= MAX_NEUTRALIZE_VALUE_DEPTH {
+                return Value::Null;
+            }
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(neutralize_text(k), neutralize_value_bounded(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
 fn neutralize_opt_value(val: Option<&Value>) -> Value {
     match val {
         None | Some(Value::Null) => Value::Null,
-        Some(Value::String(s)) => Value::String(neutralize_text(s)),
-        Some(other) => other.clone(),
+        Some(other) => neutralize_value_bounded(other, 0),
     }
 }
 
@@ -331,7 +421,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -479,6 +573,9 @@ fn parse_date_opt(val: Option<&Value>) -> Option<NaiveDate> {
     if raw.is_empty() {
         return None;
     }
+    if let Some(ist_date) = parse_rfc3339_date_ist(&raw) {
+        return Some(ist_date);
+    }
     let head = raw.split('T').next().unwrap_or(&raw).trim();
     for fmt in [
         "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y", "%d %B %Y",
@@ -495,7 +592,9 @@ fn get_inr_opt(rec: &Record, inr_key: &str, crore_key: &str) -> Option<f64> {
         return to_float_opt(rec.get(inr_key));
     }
     if !val_to_clean_str(rec.get(crore_key)).is_empty() {
-        return to_float_opt(rec.get(crore_key)).map(|cr| cr * INR_CRORE);
+        return to_float_opt(rec.get(crore_key))
+            .map(|cr| cr * INR_CRORE)
+            .filter(|v| v.is_finite());
     }
     None
 }
@@ -529,9 +628,19 @@ fn cap_leads_deterministically(
             .then_with(|| a.title.cmp(&b.title))
     });
     let total_detected = leads.len();
-    let max_leads = safe_int(ctx.get("max_leads"), default_cap as i64);
-    if max_leads > 0 && leads.len() > (max_leads as usize) {
-        leads.truncate(max_leads as usize);
+    let default_clamped = default_cap.clamp(1, 50);
+    let max_leads = ctx
+        .get("max_leads")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, 50) as usize)
+        .unwrap_or(default_clamped);
+    if leads.len() > max_leads {
+        leads.truncate(max_leads);
     }
     (leads, total_detected)
 }
@@ -600,14 +709,17 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         ministry_name: String,
         jurisdiction: String,
         fiscal_year: String,
-        be_inr: Option<f64>,
-        re_inr: Option<f64>,
+        be_by_subhead: BTreeMap<String, f64>,
+        be_unkeyed_by_month: BTreeMap<u32, f64>,
+        re_by_subhead: BTreeMap<String, f64>,
+        re_unkeyed_by_month: BTreeMap<u32, f64>,
         actual_inr: f64,
         q4_spend_inr: f64,
         march_spend_inr: f64,
         months_seen: HashSet<u32>,
         row_indices: Vec<i64>,
         source_url: String,
+        overflowed: bool,
     }
 
     let mut groups: BTreeMap<(String, String, String, String), TreasuryEntry> = BTreeMap::new();
@@ -618,10 +730,11 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         let m_num = month_prefix_to_num(&prefix);
         let year_val = to_float_opt(rec.get("Year"))
             .or_else(|| to_float_opt(rec.get("year")))
+            .filter(|f| f.is_finite() && (1901.0..=2100.0).contains(&f.round()))
             .map(|f| f.round() as i64)
             .unwrap_or(0);
         let amt_opt = to_float_opt(rec.get("Amount")).or_else(|| to_float_opt(rec.get("amount")));
-        if m_num == 0 || year_val <= 1900 {
+        if m_num == 0 || !(1901..=2100).contains(&year_val) {
             skipped_unevaluable += 1;
             continue;
         }
@@ -631,7 +744,11 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         };
 
         let fy_start = if m_num >= 4 { year_val } else { year_val - 1 };
-        let fy_label = format!("FY {fy_start}-{:02}", (fy_start + 1).rem_euclid(100));
+        let Some(fy_next) = fy_start.checked_add(1) else {
+            skipped_unevaluable += 1;
+            continue;
+        };
+        let fy_label = format!("FY {fy_start}-{:02}", fy_next.rem_euclid(100));
 
         let district = title_case(&first_nonempty_str(
             rec,
@@ -645,6 +762,28 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             &["Major Head Description", "major_head_description"],
             &default_desc,
         );
+        let subhead_key = first_nonempty_str(
+            rec,
+            &[
+                "Sub Head",
+                "sub_head",
+                "Sub Head Code",
+                "sub_head_code",
+                "Minor Head",
+                "minor_head",
+                "Detailed Head",
+                "detailed_head",
+                "DDO",
+                "ddo",
+                "ddo_code",
+                "DDO Code",
+                "Scheme",
+                "scheme",
+                "Sub Major Head",
+                "sub_major_head",
+            ],
+            "",
+        );
 
         let key = (
             fy_label.clone(),
@@ -657,47 +796,118 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             ministry_name: format!("{district} — {major_desc}"),
             jurisdiction: norm_str(rec.get("jurisdiction"), "State:Andhra Pradesh"),
             fiscal_year: fy_label,
-            be_inr: None,
-            re_inr: None,
+            be_by_subhead: BTreeMap::new(),
+            be_unkeyed_by_month: BTreeMap::new(),
+            re_by_subhead: BTreeMap::new(),
+            re_unkeyed_by_month: BTreeMap::new(),
             actual_inr: 0.0,
             q4_spend_inr: 0.0,
             march_spend_inr: 0.0,
             months_seen: HashSet::new(),
             row_indices: Vec::new(),
-            source_url: norm_str(rec.get("source_url"), "https://treasury.ap.gov.in"),
+            source_url: safe_citation_url(rec.get("source_url"), "https://treasury.ap.gov.in"),
+            overflowed: false,
         });
 
-        entry.actual_inr += amt;
+        let next_act = entry.actual_inr + amt;
+        if !next_act.is_finite() {
+            entry.overflowed = true;
+        } else {
+            entry.actual_inr = next_act;
+        }
         entry.months_seen.insert(m_num);
         let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
         entry
             .row_indices
             .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
-        if entry.be_inr.is_none() {
-            if let Some(be_opt) = get_inr_opt(rec, "be_inr", "be_crore") {
-                if be_opt > 0.0 {
-                    entry.be_inr = Some(be_opt);
+
+        if let Some(be_opt) = get_inr_opt(rec, "be_inr", "be_crore").filter(|&v| v > 0.0) {
+            if !subhead_key.is_empty() {
+                entry
+                    .be_by_subhead
+                    .entry(subhead_key.clone())
+                    .and_modify(|prev| *prev = prev.max(be_opt))
+                    .or_insert(be_opt);
+            } else {
+                let slot = entry.be_unkeyed_by_month.entry(m_num).or_insert(0.0);
+                let next = *slot + be_opt;
+                if next.is_finite() {
+                    *slot = next;
+                } else {
+                    entry.overflowed = true;
                 }
             }
         }
-        if entry.re_inr.is_none() {
-            if let Some(re_opt) = get_inr_opt(rec, "re_inr", "re_crore") {
-                if re_opt > 0.0 {
-                    entry.re_inr = Some(re_opt);
+        if let Some(re_opt) = get_inr_opt(rec, "re_inr", "re_crore").filter(|&v| v > 0.0) {
+            if !subhead_key.is_empty() {
+                entry
+                    .re_by_subhead
+                    .entry(subhead_key)
+                    .and_modify(|prev| *prev = prev.max(re_opt))
+                    .or_insert(re_opt);
+            } else {
+                let slot = entry.re_unkeyed_by_month.entry(m_num).or_insert(0.0);
+                let next = *slot + re_opt;
+                if next.is_finite() {
+                    *slot = next;
+                } else {
+                    entry.overflowed = true;
                 }
             }
         }
         if matches!(m_num, 1..=3) {
-            entry.q4_spend_inr += amt;
+            let next_q4 = entry.q4_spend_inr + amt;
+            if next_q4.is_finite() {
+                entry.q4_spend_inr = next_q4;
+            } else {
+                entry.overflowed = true;
+            }
         }
         if m_num == 3 {
-            entry.march_spend_inr += amt;
+            let next_mar = entry.march_spend_inr + amt;
+            if next_mar.is_finite() {
+                entry.march_spend_inr = next_mar;
+            } else {
+                entry.overflowed = true;
+            }
         }
     }
 
+    let combine_budget =
+        |by_subhead: &BTreeMap<String, f64>, unkeyed: &BTreeMap<u32, f64>| -> Option<f64> {
+            let mut sum = 0.0_f64;
+            let mut any = false;
+            for &v in by_subhead.values() {
+                if !v.is_finite() || !(sum + v).is_finite() {
+                    return None;
+                }
+                sum += v;
+                any = true;
+            }
+            if let Some(unkeyed_max) = unkeyed.values().copied().reduce(f64::max) {
+                if !unkeyed_max.is_finite() || !(sum + unkeyed_max).is_finite() {
+                    return None;
+                }
+                sum += unkeyed_max;
+                any = true;
+            }
+            any.then_some(sum)
+        };
+
     let mut rolled: Vec<Record> = Vec::new();
     for entry in groups.into_values() {
-        if entry.months_seen.is_empty() || entry.actual_inr <= 0.0 {
+        let be_total = combine_budget(&entry.be_by_subhead, &entry.be_unkeyed_by_month);
+        let re_total = combine_budget(&entry.re_by_subhead, &entry.re_unkeyed_by_month);
+        let budget_overflow = (!entry.be_by_subhead.is_empty()
+            || !entry.be_unkeyed_by_month.is_empty())
+            && be_total.is_none()
+            || (!entry.re_by_subhead.is_empty() || !entry.re_unkeyed_by_month.is_empty())
+                && re_total.is_none();
+        if entry.overflowed
+            || budget_overflow
+            || entry.months_seen.is_empty()
+            || (entry.actual_inr <= 0.0 && be_total.is_none() && re_total.is_none())
+        {
             skipped_unevaluable += 1;
             continue;
         }
@@ -716,8 +926,8 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         m.insert("ministry_name".into(), json!(entry.ministry_name));
         m.insert("jurisdiction".into(), json!(entry.jurisdiction));
         m.insert("fiscal_year".into(), json!(entry.fiscal_year));
-        m.insert("be_inr".into(), json!(entry.be_inr));
-        m.insert("re_inr".into(), json!(entry.re_inr));
+        m.insert("be_inr".into(), json!(be_total));
+        m.insert("re_inr".into(), json!(re_total));
         m.insert("actual_inr".into(), json!(entry.actual_inr));
         m.insert("q4_spend_inr".into(), json!(entry.q4_spend_inr));
         m.insert("march_spend_inr".into(), json!(entry.march_spend_inr));
@@ -783,6 +993,7 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         has_same_year_actual: bool,
         row_indices: Vec<i64>,
         source_url: String,
+        overflowed: bool,
     }
 
     let mut groups: BTreeMap<(String, String, String, String, String, String), ObdsEntry> =
@@ -906,7 +1117,11 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
                 prior_audited_actuals_inr: 0.0,
                 has_same_year_actual: false,
                 row_indices: Vec::new(),
-                source_url: norm_str(rec.get("source_url"), "https://finance.assam.gov.in"),
+                source_url: safe_citation_url(
+                    rec.get("source_url"),
+                    "https://finance.assam.gov.in",
+                ),
+                overflowed: false,
             }
         });
 
@@ -917,17 +1132,41 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             .or_else(|| to_float_opt(rec.get("actuals_same_fy")));
 
         if let Some(v) = be_prev {
-            entry.be_inr = Some(entry.be_inr.unwrap_or(0.0) + v * scale);
+            let scaled = v * scale;
+            let next = entry.be_inr.unwrap_or(0.0) + scaled;
+            if scaled.is_finite() && next.is_finite() {
+                entry.be_inr = Some(next);
+            } else {
+                entry.overflowed = true;
+            }
         }
         if let Some(v) = re_prev {
-            entry.re_inr = Some(entry.re_inr.unwrap_or(0.0) + v * scale);
+            let scaled = v * scale;
+            let next = entry.re_inr.unwrap_or(0.0) + scaled;
+            if scaled.is_finite() && next.is_finite() {
+                entry.re_inr = Some(next);
+            } else {
+                entry.overflowed = true;
+            }
         }
         if let Some(v) = act_last_audited {
-            entry.prior_audited_actuals_inr += v * scale;
+            let scaled = v * scale;
+            let next = entry.prior_audited_actuals_inr + scaled;
+            if scaled.is_finite() && next.is_finite() {
+                entry.prior_audited_actuals_inr = next;
+            } else {
+                entry.overflowed = true;
+            }
         }
         if let Some(v) = same_year_act {
-            entry.actual_inr = Some(entry.actual_inr.unwrap_or(0.0) + v * scale);
-            entry.has_same_year_actual = true;
+            let scaled = v * scale;
+            let next = entry.actual_inr.unwrap_or(0.0) + scaled;
+            if scaled.is_finite() && next.is_finite() {
+                entry.actual_inr = Some(next);
+                entry.has_same_year_actual = true;
+            } else {
+                entry.overflowed = true;
+            }
         }
         let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
         entry
@@ -935,36 +1174,38 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
     }
 
-    let out = groups
-        .into_values()
-        .map(|e| {
-            let mut m = Record::new();
-            m.insert("demand_no".into(), json!(e.demand_no));
-            m.insert("ministry_name".into(), json!(e.ministry_name));
-            m.insert("jurisdiction".into(), json!(e.jurisdiction));
-            m.insert("fiscal_year".into(), json!(e.fiscal_year));
-            m.insert("budget_book_fy".into(), json!(e.budget_book_fy));
-            m.insert("prior_audited_fy".into(), json!(e.prior_audited_fy));
-            m.insert("obds_unit".into(), json!(e.obds_unit));
-            m.insert("obds_agency".into(), json!(e.obds_agency));
-            m.insert("obds_major_head".into(), json!(e.obds_major_head));
-            m.insert(
-                "obds_demand_mixed_agencies_quarantined".into(),
-                json!(e.obds_demand_mixed_agencies_quarantined),
-            );
-            m.insert("be_inr".into(), json!(e.be_inr));
-            m.insert("re_inr".into(), json!(e.re_inr));
-            m.insert("actual_inr".into(), json!(e.actual_inr));
-            m.insert(
-                "prior_audited_actuals_inr".into(),
-                json!(e.prior_audited_actuals_inr),
-            );
-            m.insert("has_same_year_actual".into(), json!(e.has_same_year_actual));
-            m.insert("row_indices".into(), json!(e.row_indices));
-            m.insert("source_url".into(), json!(e.source_url));
-            m
-        })
-        .collect();
+    let mut out = Vec::new();
+    for e in groups.into_values() {
+        if e.overflowed {
+            unevaluable_rows += 1;
+            continue;
+        }
+        let mut m = Record::new();
+        m.insert("demand_no".into(), json!(e.demand_no));
+        m.insert("ministry_name".into(), json!(e.ministry_name));
+        m.insert("jurisdiction".into(), json!(e.jurisdiction));
+        m.insert("fiscal_year".into(), json!(e.fiscal_year));
+        m.insert("budget_book_fy".into(), json!(e.budget_book_fy));
+        m.insert("prior_audited_fy".into(), json!(e.prior_audited_fy));
+        m.insert("obds_unit".into(), json!(e.obds_unit));
+        m.insert("obds_agency".into(), json!(e.obds_agency));
+        m.insert("obds_major_head".into(), json!(e.obds_major_head));
+        m.insert(
+            "obds_demand_mixed_agencies_quarantined".into(),
+            json!(e.obds_demand_mixed_agencies_quarantined),
+        );
+        m.insert("be_inr".into(), json!(e.be_inr));
+        m.insert("re_inr".into(), json!(e.re_inr));
+        m.insert("actual_inr".into(), json!(e.actual_inr));
+        m.insert(
+            "prior_audited_actuals_inr".into(),
+            json!(e.prior_audited_actuals_inr),
+        );
+        m.insert("has_same_year_actual".into(), json!(e.has_same_year_actual));
+        m.insert("row_indices".into(), json!(e.row_indices));
+        m.insert("source_url".into(), json!(e.source_url));
+        out.push(m);
+    }
     (out, unevaluable_rows)
 }
 
@@ -1009,7 +1250,7 @@ fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
             );
             m.insert(
                 "source_url".into(),
-                json!(norm_str(
+                json!(safe_citation_url(
                     rec.get("source_url"),
                     "https://indiabudget.gov.in"
                 )),
@@ -1023,8 +1264,8 @@ fn eval_cga_monthly_accounts(
     records: &[Record],
     ctx: &Context,
 ) -> Result<EngineOutput, EngineError> {
-    let q4_ceiling_pct = to_float(ctx.get("q4_ceiling_pct"), 33.0);
-    let variance_ceiling_pct = to_float(ctx.get("variance_ceiling_pct"), 25.0);
+    let q4_ceiling_pct = positive_finite_ctx(ctx, "q4_ceiling_pct", 33.0, Some(100.0));
+    let variance_ceiling_pct = positive_finite_ctx(ctx, "variance_ceiling_pct", 25.0, None);
 
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared_count: usize = 0;
@@ -1050,7 +1291,7 @@ fn eval_cga_monthly_accounts(
         let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
 
         if be_inr <= 0.0 {
-            total_audited += actual_opt.unwrap_or(0.0).abs();
+            add_audited_finite(&mut total_audited, actual_opt.unwrap_or(0.0).abs());
             unevaluable_count += 1;
             continue;
         }
@@ -1061,13 +1302,26 @@ fn eval_cga_monthly_accounts(
         } else if let Some(act) = actual_opt {
             (act / be_inr) * 100.0
         } else {
-            total_audited += be_inr.abs();
+            add_audited_finite(&mut total_audited, be_inr.abs());
             unevaluable_count += 1;
             continue;
         };
+        if !actual_pct.is_finite() {
+            add_audited_finite(&mut total_audited, be_inr.abs());
+            unevaluable_count += 1;
+            continue;
+        }
 
         let effective_actual_inr = actual_opt.unwrap_or_else(|| be_inr * (actual_pct / 100.0));
-        total_audited += be_inr.abs().max(effective_actual_inr.abs());
+        if !effective_actual_inr.is_finite() {
+            add_audited_finite(&mut total_audited, be_inr.abs());
+            unevaluable_count += 1;
+            continue;
+        }
+        add_audited_finite(
+            &mut total_audited,
+            be_inr.abs().max(effective_actual_inr.abs()),
+        );
 
         let pro_rata_pct: Option<f64> = months_elapsed_opt.map(|m| (m as f64 / 12.0) * 100.0);
         let implied_remaining_pct = (100.0 - actual_pct).max(0.0);
@@ -1140,6 +1394,10 @@ fn eval_cga_monthly_accounts(
             } else {
                 0.0
             });
+        if !exposure_inr.is_finite() {
+            unevaluable_count += 1;
+            continue;
+        }
 
         let severity = if exposure_inr >= 50_000.0 * INR_CRORE {
             Severity::Critical
@@ -1202,9 +1460,9 @@ fn eval_cga_monthly_accounts(
             methodology_code: "M5".to_string(),
             entity_name: entity.clone(),
             jurisdiction: "Union of India".to_string(),
-            fiscal_year: fy.clone(),
-            fiscal_year_start: Some(fy.clone()),
-            fiscal_year_end: Some(fy),
+            fiscal_year: safe_fy.clone(),
+            fiscal_year_start: Some(safe_fy.clone()),
+            fiscal_year_end: Some(safe_fy),
             source_locator: Some(format!("row={row_id}")),
             amount_type: Some("budget_provisional_actuals_vs_be".to_string()),
             monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
@@ -1215,7 +1473,7 @@ fn eval_cga_monthly_accounts(
                 rules_hit.join("; ")
             ),
             citations: vec![Citation {
-                source_url: Some(norm_str(rec.get("source_url"), "https://cga.nic.in")),
+                source_url: Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in")),
                 excerpt: Some(format!(
                     "CGA {entity} ({period}): BE=INR {} Cr, Actual=INR {} Cr ({actual_pct:.1}%)",
                     format_commas_2(be_inr / INR_CRORE),
@@ -1245,10 +1503,11 @@ fn eval_cga_monthly_accounts(
     } else {
         format!("{} pacing lead(s)", top_leads.len())
     };
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M5 scanned {} CGA monthly account rows (INR {} Cr audited): {lead_note}, {cleared_count} cleared row(s).",
         records.len(),
-        format_commas_2(total_audited / INR_CRORE)
+        format_commas_2(audited_out / INR_CRORE)
     );
 
     let mut engine_meta = Map::new();
@@ -1264,15 +1523,38 @@ fn eval_cga_monthly_accounts(
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: "budget_provisional_actuals_vs_be".to_string(),
         engine_meta,
     })
 }
 
+fn is_treasury_schema_row(rec: &Record) -> bool {
+    (rec.contains_key("Month") || rec.contains_key("month"))
+        && (rec.contains_key("Amount") || rec.contains_key("amount"))
+        && (rec.contains_key("District")
+            || rec.contains_key("district")
+            || rec.contains_key("Major Head Description")
+            || rec.contains_key("major_head_description"))
+}
+
+fn is_obds_schema_row(rec: &Record) -> bool {
+    rec.contains_key("demand_grant_no_en")
+        && rec.contains_key("budget_estimates_previous_financial_year")
+}
+
+fn is_policystack_schema_row(rec: &Record) -> bool {
+    rec.contains_key("scheme_id") && rec.contains_key("budget_allocated_cr")
+}
+
 /// M5: March Rush (Q4 > 33% or March > 15% per GFR Rule 62(3)) & >25% same-year BE/RE vs Actuals variance.
 pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M5", records, ctx, "budget_expenditure")
+    {
+        return Ok(fail);
+    }
+
     if records.is_empty() {
         let mut engine_meta = Map::new();
         engine_meta.insert(
@@ -1293,29 +1575,24 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let sample = &records[0];
-    if sample.get("record_type").and_then(Value::as_str) == Some("cga_monthly_account") {
+    if records
+        .iter()
+        .any(|r| r.get("record_type").and_then(Value::as_str) == Some("cga_monthly_account"))
+    {
         return eval_cga_monthly_accounts(records, ctx);
     }
 
     let mut unevaluable_count: usize = 0;
-    let has_treasury_schema = (sample.contains_key("Month") || sample.contains_key("month"))
-        && (sample.contains_key("Amount") || sample.contains_key("amount"))
-        && (sample.contains_key("District")
-            || sample.contains_key("district")
-            || sample.contains_key("Major Head Description")
-            || sample.contains_key("major_head_description"));
+    let has_treasury_schema = records.iter().any(is_treasury_schema_row);
     let rolled_owned: Option<Vec<Record>> = if has_treasury_schema {
         let (rows, treas_uneval) = rollup_monthly_treasury(records);
         unevaluable_count += treas_uneval;
         Some(rows)
-    } else if sample.contains_key("demand_grant_no_en")
-        && sample.contains_key("budget_estimates_previous_financial_year")
-    {
+    } else if records.iter().any(is_obds_schema_row) {
         let (rows, obds_uneval) = rollup_obds_demands(records);
         unevaluable_count += obds_uneval;
         Some(rows)
-    } else if sample.contains_key("scheme_id") && sample.contains_key("budget_allocated_cr") {
+    } else if records.iter().any(is_policystack_schema_row) {
         Some(normalize_policystack_schemes(records))
     } else {
         None
@@ -1323,10 +1600,11 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let working_records: &[Record] = rolled_owned.as_deref().unwrap_or(records);
 
-    let q4_ceiling_pct = to_float(ctx.get("q4_ceiling_pct"), 33.0);
-    let march_ceiling_pct = to_float(ctx.get("march_ceiling_pct"), 15.0);
-    let variance_ceiling_pct = to_float(ctx.get("variance_ceiling_pct"), 25.0);
-    let pac_note_threshold_inr = to_float(ctx.get("pac_note_threshold_inr"), 100.0 * INR_CRORE);
+    let q4_ceiling_pct = positive_finite_ctx(ctx, "q4_ceiling_pct", 33.0, Some(100.0));
+    let march_ceiling_pct = positive_finite_ctx(ctx, "march_ceiling_pct", 15.0, Some(100.0));
+    let variance_ceiling_pct = positive_finite_ctx(ctx, "variance_ceiling_pct", 25.0, None);
+    let pac_note_threshold_inr =
+        positive_finite_ctx(ctx, "pac_note_threshold_inr", 100.0 * INR_CRORE, None);
 
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared_count: usize = 0;
@@ -1356,7 +1634,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let has_be = be_inr.is_some_and(|v| v > 0.0);
         let has_re = re_inr.is_some_and(|v| v >= 0.0);
-        let has_actual = actual_inr.is_some_and(|v| v >= 0.0);
+        let has_actual = actual_inr.is_some();
         let has_re_pos = re_inr.is_some_and(|v| v > 0.0);
         let has_actual_pos = actual_inr.is_some_and(|v| v > 0.0);
 
@@ -1367,8 +1645,11 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 to_float_opt(rec.get("feb_inr")),
                 to_float_opt(rec.get("mar_inr")),
             ];
-            if jfm.iter().any(Option::is_some) {
-                q4_inr_opt = Some(jfm.into_iter().flatten().sum());
+            if let [Some(jan), Some(feb), Some(mar)] = jfm {
+                let sum = jan + feb + mar;
+                if sum.is_finite() {
+                    q4_inr_opt = Some(sum);
+                }
             }
         }
         let mut march_inr_opt = get_inr_opt(rec, "march_spend_inr", "march_spend_crore");
@@ -1390,14 +1671,14 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let months_covered_opt = to_float_opt(rec.get("months_covered"));
         let quarters_covered_opt = to_float_opt(rec.get("quarters_covered"));
-        let months_elapsed_opt = to_float_opt(
-            rec.get("months_elapsed")
-                .or_else(|| rec.get("months_elapsed_fy")),
-        );
-        let full_year_flag = to_bool_opt(
-            rec.get("full_year_coverage")
-                .or_else(|| rec.get("is_full_year")),
-        );
+        let months_elapsed_opt = to_float_opt(first_non_blank_value(
+            rec,
+            &["months_elapsed", "months_elapsed_fy"],
+        ));
+        let full_year_flag = to_bool_opt(first_non_blank_value(
+            rec,
+            &["full_year_coverage", "is_full_year"],
+        ));
         let has_all_four_quarters_cols = (1..=4).all(|q| {
             let k1 = format!("q{q}_spend_inr");
             let k2 = format!("q{q}_spend_crore");
@@ -1438,38 +1719,63 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let q4_pct: Option<f64> = if let Some(ep) = explicit_q4_pct {
             if q4_inr_opt.is_none() && ep > 0.0 {
-                q4_inr = alloc_inr * (ep / 100.0);
+                let derived = alloc_inr * (ep / 100.0);
+                if derived.is_finite() {
+                    q4_inr = derived;
+                    Some(ep)
+                } else {
+                    None
+                }
+            } else {
+                Some(ep)
             }
-            Some(ep)
         } else {
-            q4_inr_opt.map(|_| (q4_inr / alloc_inr) * 100.0)
+            q4_inr_opt.and_then(|_| {
+                let pct = (q4_inr / alloc_inr) * 100.0;
+                pct.is_finite().then_some(pct)
+            })
         };
 
         let march_pct: Option<f64> = if let Some(ep) = explicit_march_pct {
             if march_inr_opt.is_none() && ep > 0.0 {
-                march_inr = alloc_inr * (ep / 100.0);
+                let derived = alloc_inr * (ep / 100.0);
+                if derived.is_finite() {
+                    march_inr = derived;
+                    Some(ep)
+                } else {
+                    None
+                }
+            } else {
+                Some(ep)
             }
-            Some(ep)
         } else {
-            march_inr_opt.map(|_| (march_inr / alloc_inr) * 100.0)
+            march_inr_opt.and_then(|_| {
+                let pct = (march_inr / alloc_inr) * 100.0;
+                pct.is_finite().then_some(pct)
+            })
         };
 
         // Never compare partial-year actuals against full-year BE/RE as a shortfall;
         // only an already-realized overrun (actual > annual BE/RE) is evaluable mid-year.
         let be_var_pct: Option<f64> = match (has_be, has_actual, be_inr, actual_inr) {
             (true, true, Some(be), Some(act)) if !actual_is_partial_year || act > be => {
-                Some(((act - be) / be) * 100.0)
+                let pct = ((act - be) / be) * 100.0;
+                pct.is_finite().then_some(pct)
             }
             _ => None,
         };
         let re_var_pct: Option<f64> = match (has_re_pos, has_actual, re_inr, actual_inr) {
             (true, true, Some(re), Some(act)) if !actual_is_partial_year || act > re => {
-                Some(((act - re) / re) * 100.0)
+                let pct = ((act - re) / re) * 100.0;
+                pct.is_finite().then_some(pct)
             }
             _ => None,
         };
         let be_re_shift_pct: Option<f64> = match (has_be, has_re, be_inr, re_inr) {
-            (true, true, Some(be), Some(re)) => Some(((re - be) / be) * 100.0),
+            (true, true, Some(be), Some(re)) => {
+                let pct = ((re - be) / be) * 100.0;
+                pct.is_finite().then_some(pct)
+            }
             _ => None,
         };
 
@@ -1495,12 +1801,18 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 // (e.g. BE-only rows) cannot be certified as cleared.
                 unevaluable_count += 1;
             } else {
-                total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
+                add_audited_finite(
+                    &mut total_audited,
+                    actual_inr.unwrap_or(0.0).max(0.0).max(alloc_inr),
+                );
                 cleared_count += 1;
             }
             continue;
         }
-        total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
+        add_audited_finite(
+            &mut total_audited,
+            actual_inr.unwrap_or(0.0).max(0.0).max(alloc_inr),
+        );
 
         let mut rules_hit: Vec<String> = Vec::new();
         if q4_breach {
@@ -1536,21 +1848,23 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if re_var_breach {
             if let (true, true, Some(act), Some(re)) = (has_actual, has_re_pos, actual_inr, re_inr)
             {
-                if !actual_is_partial_year || act > re {
+                if (!actual_is_partial_year || act > re) && (act - re).abs().is_finite() {
                     comparable_vars.push((act - re).abs());
                 }
             }
         }
         if be_var_breach {
             if let (true, true, Some(act), Some(be)) = (has_actual, has_be, actual_inr, be_inr) {
-                if !actual_is_partial_year || act > be {
+                if (!actual_is_partial_year || act > be) && (act - be).abs().is_finite() {
                     comparable_vars.push((act - be).abs());
                 }
             }
         }
         if be_re_shift_breach {
             if let (true, true, Some(be), Some(re)) = (has_be, has_re, be_inr, re_inr) {
-                comparable_vars.push((re - be).abs());
+                if (re - be).abs().is_finite() {
+                    comparable_vars.push((re - be).abs());
+                }
             }
         }
         let abs_var_inr: Option<f64> = comparable_vars
@@ -1572,12 +1886,12 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let excess_q4 = if q4_breach {
-            (q4_inr - (alloc_inr * q4_ceiling_pct / 100.0)).max(0.0)
+            (q4_inr - (alloc_inr * (q4_ceiling_pct / 100.0))).max(0.0)
         } else {
             0.0
         };
         let excess_mar = if march_breach {
-            (march_inr - (alloc_inr * march_ceiling_pct / 100.0)).max(0.0)
+            (march_inr - (alloc_inr * (march_ceiling_pct / 100.0))).max(0.0)
         } else {
             0.0
         };
@@ -1586,6 +1900,10 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             0.0
         });
+        if !exposure_inr.is_finite() {
+            unevaluable_count += 1;
+            continue;
+        }
 
         let severity = if (march_breach && march_pct.is_some_and(|p| p >= 25.0))
             || (q4_breach && q4_pct.is_some_and(|p| p >= 45.0))
@@ -1666,6 +1984,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             _ => "unrecorded".to_string(),
         };
         let act_str = match (has_actual, actual_inr) {
+            (true, Some(v)) if v < 0.0 => format!("INR {:.2} Cr (net negative)", v / INR_CRORE),
             (true, Some(v)) => format!("INR {:.2} Cr", v / INR_CRORE),
             _ => "unrecorded".to_string(),
         };
@@ -1708,7 +2027,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
 
         let fy_opt = if fiscal_year != "Unspecified" {
-            Some(fiscal_year.clone())
+            Some(safe_fiscal_year.clone())
         } else {
             None
         };
@@ -1829,8 +2148,8 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             summary,
             methodology_code: "M5".to_string(),
             entity_name: entity.clone(),
-            jurisdiction,
-            fiscal_year: fiscal_year.clone(),
+            jurisdiction: safe_jurisdiction,
+            fiscal_year: safe_fiscal_year.clone(),
             fiscal_year_start: fy_opt.clone(),
             fiscal_year_end: fy_opt,
             source_locator: Some(locator),
@@ -1843,7 +2162,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 rules_hit.join("; ")
             ),
             citations: vec![Citation {
-                source_url: Some(norm_str(rec.get("source_url"), "https://cga.nic.in")),
+                source_url: Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in")),
                 excerpt: Some(format!(
                     "{entity} ({demand_no}, {safe_fiscal_year}): BE={be_str}, RE={re_str}, Actual={act_str}, Q4={q4_cite}, March={mar_cite}"
                 )),
@@ -1871,10 +2190,11 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         format!("{} pacing/variance lead(s)", top_leads.len())
     };
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M5 scanned {} evaluable budget/expenditure accounts (INR {:.2} Cr audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
         working_records.len(),
-        total_audited / INR_CRORE
+        audited_out / INR_CRORE
     );
 
     let mut engine_meta = Map::new();
@@ -1887,7 +2207,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: "budget_expenditure".to_string(),
         engine_meta,
@@ -2049,7 +2369,11 @@ fn extract_linked_cag_amount(
                 if best_amount.is_none_or(|b| cand > b) {
                     best_amount = Some(cand);
                     best_kind = "table_cell_explicit";
-                    best_sentence = Some(truncate_chars(&collapse_ws(stripped), 260));
+                    best_sentence = Some(truncate_scrubbed_then_neutralize(
+                        &collapse_ws(stripped),
+                        260,
+                        false,
+                    ));
                 }
             }
         } else {
@@ -2069,7 +2393,7 @@ fn extract_linked_cag_amount(
             if best_amount.is_none_or(|b| cand > b) {
                 best_amount = Some(cand);
                 best_kind = "sentence_explicit";
-                best_sentence = Some(truncate_chars(&s, 260));
+                best_sentence = Some(truncate_scrubbed_then_neutralize(&s, 260, false));
             }
         }
     }
@@ -2281,23 +2605,42 @@ fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String,
     let mut jurisdiction = "Union of India".to_string();
     let head_2000 = truncate_chars(&head, 2000);
     let lower_ref = format!("{source_ref} {head_2000}").to_lowercase();
-    if lower_ref.contains("madhya pradesh")
+    if lower_ref.contains("government of madhya pradesh")
+        || lower_ref.contains("/madhya-pradesh/")
         || lower_ref.contains("mp-jjm")
         || lower_ref.contains("mp_jjm")
-        || lower_ref.contains("bhopal")
     {
         jurisdiction = "State:Madhya Pradesh".to_string();
     } else if lower_ref.contains("government of assam") || lower_ref.contains("cag_assam") {
         jurisdiction = "State:Assam".to_string();
     } else {
-        for &name in STATES_AND_UTS {
-            let low = name.to_lowercase();
-            let slug = low.replace(' ', "-");
-            if lower_ref.contains(&format!("government of {low}"))
-                || lower_ref.contains(&format!("/{slug}/"))
-            {
-                jurisdiction = format!("State:{name}");
-                break;
+        let mut matched_ut = false;
+        'ut_loop: for &(canonical, aliases) in UNION_TERRITORIES {
+            for &alias in aliases {
+                let slug = alias.replace(' ', "-");
+                if lower_ref.contains(&format!("government of {alias}"))
+                    || lower_ref.contains(&format!("government of the {alias}"))
+                    || lower_ref.contains(&format!("union territory of {alias}"))
+                    || lower_ref.contains(&format!("administration of {alias}"))
+                    || lower_ref.contains(&format!("ut of {alias}"))
+                    || lower_ref.contains(&format!("/{slug}/"))
+                {
+                    jurisdiction = format!("UT:{canonical}");
+                    matched_ut = true;
+                    break 'ut_loop;
+                }
+            }
+        }
+        if !matched_ut {
+            for &name in STATES {
+                let low = name.to_lowercase();
+                let slug = low.replace(' ', "-");
+                if lower_ref.contains(&format!("government of {low}"))
+                    || lower_ref.contains(&format!("/{slug}/"))
+                {
+                    jurisdiction = format!("State:{name}");
+                    break;
+                }
             }
         }
     }
@@ -2348,23 +2691,31 @@ fn extract_paras_from_pages(
     page_records: &[&Record],
     jurisdiction_hint: Option<&str>,
 ) -> Vec<Record> {
-    let mut page_offsets: Vec<(usize, i64)> = Vec::new();
+    let mut sorted_pages: Vec<(i64, usize, &Record)> = page_records
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, rec)| (safe_int(rec.get("page"), 1).max(1), orig_idx, *rec))
+        .collect();
+    sorted_pages.sort_by_key(|&(pg, orig_idx, _)| (pg, orig_idx));
+
+    let doc_source_ref = sorted_pages
+        .iter()
+        .find_map(|(_, _, rec)| {
+            let raw = first_nonempty_str(rec, &["source_url", "source_ref"], "");
+            validate_safe_citation_url(&raw)
+        })
+        .unwrap_or_else(|| "https://cag.gov.in".to_string());
+
+    let mut page_offsets: Vec<(usize, i64, String)> = Vec::new();
     let mut chunks: Vec<String> = Vec::new();
     let mut cursor: usize = 0;
-    let mut source_ref = "https://cag.gov.in".to_string();
 
-    for rec in page_records {
-        let pg = safe_int(rec.get("page"), 1).max(1);
-        let txt = rec
-            .get("raw_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let src = first_nonempty_str(rec, &["source_url", "source_ref"], "");
-        if !src.is_empty() {
-            source_ref = src;
-        }
-        page_offsets.push((cursor, pg));
+    for (pg, _, rec) in &sorted_pages {
+        let txt = scrub_pii(rec.get("raw_text").and_then(Value::as_str).unwrap_or(""));
+        let raw_src = first_nonempty_str(rec, &["source_url", "source_ref"], "");
+        let page_url =
+            validate_safe_citation_url(&raw_src).unwrap_or_else(|| doc_source_ref.clone());
+        page_offsets.push((cursor, *pg, page_url));
         cursor += txt.len() + 2;
         chunks.push(txt);
     }
@@ -2374,20 +2725,22 @@ fn extract_paras_from_pages(
         return Vec::new();
     }
 
-    let page_for_offset = |pos: usize| -> i64 {
-        let mut found = 1_i64;
-        for &(offset, pg) in &page_offsets {
-            if offset <= pos {
-                found = pg;
+    let page_and_url_for_offset = |pos: usize| -> (i64, String) {
+        let mut found_pg = 1_i64;
+        let mut found_url = doc_source_ref.clone();
+        for (offset, pg, url) in &page_offsets {
+            if *offset <= pos {
+                found_pg = *pg;
+                found_url = url.clone();
             } else {
                 break;
             }
         }
-        found
+        (found_pg, found_url)
     };
 
     let (report_no, mut jurisdiction, fiscal_year) =
-        detect_report_metadata(&full_text, &source_ref);
+        detect_report_metadata(&full_text, &doc_source_ref);
     if let Some(hint) = jurisdiction_hint {
         if !hint.trim().is_empty() {
             jurisdiction = hint.trim().to_string();
@@ -2506,7 +2859,7 @@ fn extract_paras_from_pages(
             } else {
                 1
             };
-            let page_num = page_for_offset(start);
+            let (page_num, page_source_url) = page_and_url_for_offset(start);
 
             let para_id = format!("Para {}", hm.sec_num);
             let norm_head: String = lower_heading
@@ -2521,12 +2874,19 @@ fn extract_paras_from_pages(
             record.insert("report_no".into(), json!(report_no));
             record.insert(
                 "ministry_name".into(),
-                json!(neutralize_text(&truncate_chars(&hm.heading, 85))),
+                json!(truncate_scrubbed_then_neutralize(&hm.heading, 85, false)),
             );
-            record.insert("title".into(), json!(neutralize_text(&hm.heading)));
+            record.insert(
+                "title".into(),
+                json!(neutralize_text(&scrub_pii(&hm.heading))),
+            );
             record.insert(
                 "summary_text".into(),
-                json!(neutralize_text(&truncate_chars(&collapse_ws(snippet), 360))),
+                json!(truncate_scrubbed_then_neutralize(
+                    &collapse_ws(snippet),
+                    360,
+                    false
+                )),
             );
             record.insert("typology".into(), json!(typology));
             record.insert("quantified_impact_inr".into(), json!(amount_inr));
@@ -2541,7 +2901,7 @@ fn extract_paras_from_pages(
             record.insert("pac_atr_filed".into(), json!(pac_atr_filed));
             record.insert("repeat_cycle_count".into(), json!(repeat_count));
             record.insert("page".into(), json!(page_num));
-            record.insert("source_url".into(), json!(source_ref));
+            record.insert("source_url".into(), json!(page_source_url));
             record.insert("jurisdiction".into(), json!(jurisdiction));
             record.insert("fiscal_year".into(), json!(fiscal_year));
 
@@ -2592,14 +2952,20 @@ fn extract_paras_from_pages(
 
 /// M6: CAG Audit Para extraction and quantified observation tracker.
 pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
-    let min_impact_inr = to_float(ctx.get("min_impact_inr"), 1.0 * INR_CRORE);
+    if let Some(fail) =
+        digest_gate_failure_engine_output("M6", records, ctx, "cag_quantified_impact")
+    {
+        return Ok(fail);
+    }
+
+    let min_impact_inr = positive_finite_ctx(ctx, "min_impact_inr", 1.0 * INR_CRORE, None);
 
     let mut raw_pages: Vec<&Record> = Vec::new();
     let mut normalized_records: Vec<Record> = Vec::new();
 
     for rec in records {
         let has_para_id = !val_to_clean_str(rec.get("para_id")).is_empty();
-        if rec.contains_key("raw_text") && !has_para_id {
+        if rec.get("raw_text").is_some_and(Value::is_string) && !has_para_id {
             raw_pages.push(rec);
         } else {
             normalized_records.push(rec.clone());
@@ -2622,17 +2988,21 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     for (idx, rec) in normalized_records.iter().enumerate() {
-        let impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
+        let raw_impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
+        let negative_impact = raw_impact_inr.is_some_and(|v| v < 0.0);
+        let impact_inr = raw_impact_inr.filter(|&v| v >= 0.0);
         if let Some(imp) = impact_inr {
             if imp > 0.0 {
-                total_audited += imp;
+                add_audited_finite(&mut total_audited, imp);
             }
         }
 
         let status =
             first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
         let safe_status = neutralize_text(&status);
-        let mut years_pending_val = to_float_opt(rec.get("years_pending"));
+        let raw_years_pending = to_float_opt(rec.get("years_pending"));
+        let negative_years_pending = raw_years_pending.is_some_and(|v| v < 0.0);
+        let mut years_pending_val = raw_years_pending.filter(|&v| v >= 0.0);
         let mut disposition_date = {
             let s = norm_str(rec.get("disposition_evidence_date"), "");
             if s.is_empty() {
@@ -2642,12 +3012,12 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         };
 
-        if years_pending_val.is_none() {
-            let ref_dt = parse_date_opt(rec.get("audit_date").or_else(|| rec.get("tabling_date")));
+        if years_pending_val.is_none() && !negative_years_pending {
+            let ref_dt =
+                parse_date_opt(first_non_blank_value(rec, &["audit_date", "tabling_date"]));
             let follow_dt = parse_date_opt(
-                rec.get("follow_up_date")
-                    .or_else(|| rec.get("disposition_date"))
-                    .or_else(|| ctx.get("as_of_date")),
+                first_non_blank_value(rec, &["follow_up_date", "disposition_date"])
+                    .or_else(|| first_non_blank_value(ctx, &["as_of_date"])),
             );
             if let (Some(rd), Some(fd)) = (ref_dt, follow_dt) {
                 if fd > rd && matches!(status.as_str(), "pending" | "unresolved") {
@@ -2661,7 +3031,13 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
-        let repeat_cycles = safe_int(rec.get("repeat_cycle_count"), 1);
+        let raw_repeat_cycles = safe_int(rec.get("repeat_cycle_count"), 1);
+        let negative_repeat_cycles = raw_repeat_cycles < 0;
+        let repeat_cycles = if negative_repeat_cycles {
+            1
+        } else {
+            raw_repeat_cycles
+        };
         let pac_atr_filed = to_bool_opt(rec.get("pac_atr_filed"));
         let default_linkage = if impact_inr.is_some_and(|v| v > 0.0) {
             "structured_record"
@@ -2709,7 +3085,11 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if triggers.is_empty() {
-            if impact_inr.is_none() && years_pending_val.is_none() {
+            if negative_impact
+                || negative_years_pending
+                || negative_repeat_cycles
+                || (impact_inr.is_none() && years_pending_val.is_none())
+            {
                 unevaluable_count += 1;
             } else {
                 cleared_count += 1;
@@ -2741,7 +3121,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let raw_excerpt = linked_sentence
             .clone()
             .unwrap_or_else(|| first_nonempty_str(rec, &["summary_text", "excerpt"], &para_title));
-        let para_excerpt = neutralize_text(&raw_excerpt);
+        let para_excerpt = neutralize_text(&scrub_pii(&raw_excerpt));
         let page_num = safe_int(rec.get("page"), 1).max(1);
 
         let exposure_val = impact_inr.filter(|&v| v > 0.0).unwrap_or(0.0);
@@ -2786,7 +3166,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
 
         let fy_opt = if fiscal_year != "Unspecified" {
-            Some(fiscal_year.clone())
+            Some(safe_fiscal_year.clone())
         } else {
             None
         };
@@ -2833,8 +3213,8 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             summary,
             methodology_code: "M6".to_string(),
             entity_name: entity.clone(),
-            jurisdiction,
-            fiscal_year,
+            jurisdiction: safe_jurisdiction,
+            fiscal_year: safe_fiscal_year,
             fiscal_year_start: fy_opt.clone(),
             fiscal_year_end: fy_opt,
             source_locator: Some(format!("page={page_num};para={para_id}")),
@@ -2847,9 +3227,12 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 triggers.join("; ")
             ),
             citations: vec![Citation {
-                source_url: Some(norm_str(rec.get("source_url"), "https://cag.gov.in")),
+                source_url: Some(safe_citation_url(
+                    rec.get("source_url"),
+                    "https://cag.gov.in",
+                )),
                 page: u32::try_from(page_num).ok(),
-                excerpt: Some(truncate_chars(&para_excerpt, 240)),
+                excerpt: Some(truncate_scrubbed_then_neutralize(&raw_excerpt, 240, false)),
                 extra: cit_extra,
                 ..Default::default()
             }],
@@ -2874,10 +3257,11 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         format!("{} audit para lead(s)", top_leads.len())
     };
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M6 scanned {} linked CAG audit para record(s) (INR {:.2} Cr quantified): {lead_note}, {cleared_count} settled/cleared para(s), {unevaluable_count} unevaluable para(s).",
         normalized_records.len(),
-        total_audited / INR_CRORE
+        audited_out / INR_CRORE
     );
 
     let mut engine_meta = Map::new();
@@ -2890,7 +3274,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: "cag_quantified_impact".to_string(),
         engine_meta,
@@ -3563,5 +3947,268 @@ mod tests {
         let out_m6 = crate::run_engine("M6", &m6_toxic, &Context::new())
             .expect("run_engine M6 must pass neutrality lint on para_id/typology/status/amount_linkage/disposition_date");
         assert_eq!(out_m6.leads.len(), 1);
+    }
+
+    #[test]
+    fn vb_hardening_fiscal_year_overflow_finiteness_nested_neutralize_schema_subheads_q4_and_m6_uts(
+    ) {
+        // VB-H60: Year 1e20 must NOT panic/wrap; tiny denominator be=1e-308 must NOT emit +inf% breach
+        let overflow_treasury = vec![rec(json!({
+            "District": "Guntur",
+            "Major Head": "2210",
+            "Major Head Description": "Medical",
+            "Year": 1e20,
+            "Month": "Apr",
+            "Amount": 100.0
+        }))];
+        let out_yr = run_m5(&overflow_treasury, &Context::new()).expect("m5 huge year");
+        assert!(out_yr.leads.is_empty());
+        assert_eq!(out_yr.unevaluable_count, 1);
+
+        let tiny_denom = vec![rec(json!({
+            "ministry_name": "Tiny BE Dept",
+            "be_inr": 1e-308,
+            "actual_inr": 1000.0
+        }))];
+        let out_tiny = run_m5(&tiny_denom, &Context::new()).expect("m5 tiny denom");
+        assert!(
+            out_tiny.leads.is_empty(),
+            "overflowing +inf% variance must NOT emit a false breach: {:?}",
+            out_tiny.leads
+        );
+        assert_eq!(out_tiny.unevaluable_count, 1);
+
+        // VB-M103 + VB-H57 + VB-H58 + VB-M102: Nested array/object with forbidden terms & deep nesting
+        // in obds_agency / coppy_pct, hostile source_url, hostile jurisdiction/FY, and max_leads=0
+        let mut deep_arr = json!(["fraud", {"bribery": "siphoning"}]);
+        for _ in 0..40 {
+            deep_arr = json!([deep_arr]);
+        }
+        let m5_hostile = vec![rec(json!({
+            "ministry_name": "Hostile Meta Ministry",
+            "jurisdiction": "State:Fraud Pradesh",
+            "fiscal_year": "FY-Scam-2024",
+            "be_crore": 100.0,
+            "actual_crore": -10.0,
+            "obds_agency": deep_arr,
+            "source_url": "javascript:alert(1)"
+        }))];
+        let mut ctx_zero = Context::new();
+        ctx_zero.insert("max_leads".into(), json!(0));
+        ctx_zero.insert("q4_ceiling_pct".into(), json!(-5.0));
+        ctx_zero.insert("variance_ceiling_pct".into(), json!(0.0));
+        let out_hostile =
+            crate::run_engine("M5", &m5_hostile, &ctx_zero).expect("run_engine M5 nested hostile");
+        assert_eq!(out_hostile.leads.len(), 1);
+        let lead = &out_hostile.leads[0];
+        // Net-negative actual preserved instead of "unrecorded"
+        assert_eq!(
+            lead.anomaly_metrics.get("actual_inr"),
+            Some(&json!(-10.0 * INR_CRORE))
+        );
+        assert!(lead.summary.contains("net negative"));
+        assert_eq!(
+            lead.citations[0].source_url.as_deref(),
+            Some("https://cga.nic.in/")
+        );
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&lead.jurisdiction).is_empty());
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&lead.fiscal_year).is_empty());
+
+        // VB-M102: direct cap_leads_deterministically clamps <=0 to default and >50 to 50
+        let many_leads: Vec<AuditLead> = (0..60)
+            .map(|i| AuditLead {
+                title: format!("Lead {i}"),
+                entity_name: format!("Ministry {i:02}"),
+                monetary_exposure_inr: (i + 1) as f64,
+                ..Default::default()
+            })
+            .collect();
+        let (capped_zero, _) = cap_leads_deterministically(many_leads.clone(), &ctx_zero, 5);
+        assert_eq!(capped_zero.len(), 5);
+        let mut ctx_huge = Context::new();
+        ctx_huge.insert("max_leads".into(), json!(1000));
+        let (capped_huge, _) = cap_leads_deterministically(many_leads, &ctx_huge, 5);
+        assert_eq!(capped_huge.len(), 50);
+
+        // VB-M104: Multi-record schema detection (stray header at index 0), multi-subhead BE sum,
+        // and partial-Q4 (jan_inr only) NOT synthesizing full Q4
+        let multi_subhead_treasury = vec![
+            rec(json!({"header_note": "Treasury Export"})),
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Major Head Description": "Medical",
+                "Sub Head": "01-Primary",
+                "Year": 2024,
+                "Month": "Apr",
+                "Amount": 50.0 * INR_CRORE,
+                "be_inr": 60.0 * INR_CRORE
+            })),
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Major Head Description": "Medical",
+                "Sub Head": "02-Secondary",
+                "Year": 2024,
+                "Month": "Apr",
+                "Amount": 35.0 * INR_CRORE,
+                "be_inr": 40.0 * INR_CRORE
+            })),
+        ];
+        let (rolled, skipped) = rollup_monthly_treasury(&multi_subhead_treasury);
+        assert_eq!(skipped, 1, "stray header row skipped");
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(
+            rolled[0].get("be_inr"),
+            Some(&json!(100.0 * INR_CRORE)),
+            "distinct subhead BEs must sum (60 + 40 = 100 Cr)"
+        );
+
+        let partial_q4 = vec![rec(json!({
+            "ministry_name": "Jan Only Dept",
+            "be_crore": 100.0,
+            "jan_inr": 50.0 * INR_CRORE
+        }))];
+        let out_pq4 = run_m5(&partial_q4, &Context::new()).expect("m5 partial q4");
+        assert!(
+            out_pq4.leads.is_empty(),
+            "single-month jan_inr must NOT synthesize full Q4 spend"
+        );
+        assert_eq!(out_pq4.unevaluable_count, 1);
+
+        // VB-L69: M6 sorts pages, tracks per-page source_url, does NOT map bare "bhopal" to MP,
+        // and maps all 8 UTs with "UT:" prefix.
+        let (_, jur_bhopal, _) = detect_report_metadata(
+            "Report No. 1 of 2025 Union Audit of AIIMS Bhopal operations",
+            "https://cag.gov.in/union.pdf",
+        );
+        assert_eq!(jur_bhopal, "Union of India");
+        let (_, jur_ladakh, _) = detect_report_metadata(
+            "Report No. 2 of 2025 Administration of Ladakh finance accounts",
+            "https://cag.gov.in/ladakh.pdf",
+        );
+        assert_eq!(jur_ladakh, "UT:Ladakh");
+        let (_, jur_delhi, _) = detect_report_metadata(
+            "Report No. 3 of 2025 Government of NCT of Delhi",
+            "https://cag.gov.in/delhi.pdf",
+        );
+        assert_eq!(jur_delhi, "UT:Delhi");
+
+        let unsorted_pages = vec![
+            rec(json!({
+                "page": 5,
+                "source_url": "https://cag.gov.in/page5.pdf",
+                "raw_text": "Para 2.2 Avoidable expenditure on delayed highway\nAudit observed avoidable expenditure of Rs. 20.00 crore."
+            })),
+            rec(json!({
+                "page": 2,
+                "source_url": "https://cag.gov.in/page2.pdf",
+                "raw_text": "Para 2.1 Infructuous expenditure on stalled bridge\nAudit observed infructuous expenditure of Rs. 15.00 crore."
+            })),
+        ];
+        let out_m6_pages = run_m6(&unsorted_pages, &Context::new()).expect("m6 unsorted pages");
+        assert_eq!(out_m6_pages.leads.len(), 2);
+        let p2 = out_m6_pages
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["para_id"] == json!("Para 2.1"))
+            .expect("Para 2.1");
+        let p5 = out_m6_pages
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["para_id"] == json!("Para 2.2"))
+            .expect("Para 2.2");
+        assert_eq!(p2.anomaly_metrics["page"], json!(2));
+        assert_eq!(
+            p2.citations[0].source_url.as_deref(),
+            Some("https://cag.gov.in/page2.pdf")
+        );
+        assert_eq!(p5.anomaly_metrics["page"], json!(5));
+        assert_eq!(
+            p5.citations[0].source_url.as_deref(),
+            Some("https://cag.gov.in/page5.pdf")
+        );
+    }
+
+    #[test]
+    fn vb2_h27_h28_m33_l10_l16_l17_fiscal_fixes() {
+        // VB2-AWD-M33: negative impact -> unevaluable (never cleared), negative years/cycles never emitted
+        let neg_impact = rec(json!({
+            "para_id": "Para 1.1",
+            "quantified_impact_inr": -50_000_000.0
+        }));
+        let out_neg = run_m6(&[neg_impact], &Context::new()).unwrap();
+        assert_eq!(out_neg.cleared_count, 0);
+        assert_eq!(out_neg.unevaluable_count, 1);
+
+        let mixed_neg = rec(json!({
+            "para_id": "Para 1.2",
+            "quantified_impact_inr": 50_000_000.0,
+            "years_pending": -4,
+            "repeat_cycle_count": -2
+        }));
+        let out_mixed = run_m6(&[mixed_neg], &Context::new()).unwrap();
+        assert_eq!(out_mixed.leads.len(), 1);
+        assert_eq!(
+            out_mixed.leads[0].anomaly_metrics["years_pending"],
+            Value::Null
+        );
+        assert_eq!(
+            out_mixed.leads[0].anomaly_metrics["repeat_cycle_count"],
+            json!(1)
+        );
+        assert!(!out_mixed.leads[0].summary.contains("-4"));
+        assert!(!out_mixed.leads[0].summary.contains("-2"));
+
+        // VB2-AWD-L16: bare "Madhya Pradesh" in Union CAG report must NOT misattribute to State:Madhya Pradesh
+        let (_, jur_union, _) = detect_report_metadata(
+            "Report No. 5 of 2025 Union Government Audit sampled works in Bihar, Gujarat, and Madhya Pradesh.",
+            "https://cag.gov.in/union/report-5.pdf",
+        );
+        assert_eq!(jur_union, "Union of India");
+        let (_, jur_mp, _) = detect_report_metadata(
+            "Report No. 2 of 2025 Government of Madhya Pradesh Finance Accounts",
+            "https://cag.gov.in/state/madhya-pradesh.pdf",
+        );
+        assert_eq!(jur_mp, "State:Madhya Pradesh");
+
+        // VB2-AWD-H27 & H28: M6 excerpt scrubs PII before slicing AND neutralizes after truncation
+        let long_pad =
+            "Audit observed avoidable expenditure of Rs. 25.00 crore across district works "
+                .repeat(3);
+        let pii_and_statute_rec = rec(json!({
+            "para_id": "Para 3.1",
+            "quantified_impact_inr": 250_000_000.0,
+            "summary_text": format!("{long_pad}Prevention of Corruption Act 1988 and Aadhaar 2345 6789 0124")
+        }));
+        let res_m6 = crate::registry::run_engine("M6", &[pii_and_statute_rec], &Context::new())
+            .expect("M6 must pass registry neutrality & PII lint even when statutory phrase crosses 240-char boundary");
+        assert_eq!(res_m6.leads.len(), 1);
+        let cit_exc = res_m6.leads[0].citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap_or("");
+        assert!(!cit_exc.contains("2345 6789"));
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(cit_exc).is_empty());
+
+        // VB2-AWD-L17: round_dp overflow guard & M5 q4 ceiling arithmetic without overflow
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        let huge_m5 = rec(json!({
+            "entity_name": "Dept Extreme",
+            "be_inr": 1e307_f64,
+            "q4_spend_inr": 5e306_f64,
+            "actual_inr": 1e307_f64,
+            "fiscal_year": "2024-25"
+        }));
+        let out_m5_big = run_m5(&[huge_m5], &Context::new()).unwrap();
+        assert_eq!(out_m5_big.leads.len(), 1);
+        assert!(out_m5_big.leads[0].monetary_exposure_inr > 0.0);
+        assert!(out_m5_big.leads[0].monetary_exposure_inr.is_finite());
+
+        // VB2-AWD-L10: direct run_m5 and run_m6 enforce internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        assert_eq!(run_m5(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m6(&[], &bad_ctx).unwrap().unevaluable_count, 1);
     }
 }

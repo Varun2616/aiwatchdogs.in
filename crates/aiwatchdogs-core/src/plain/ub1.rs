@@ -740,7 +740,11 @@ fn amount_crore(crore: Option<f64>, exact: bool) -> String {
         return fmt_inr_f64(n * 1e7);
     }
     let digits = if is_whole(n) && !exact { 0 } else { 2 };
-    format!("₹{} crore", fmt_num_f64(n, digits))
+    let num_s = fmt_num_f64(n, digits);
+    if num_s.is_empty() {
+        return String::new();
+    }
+    format!("₹{num_s} crore")
 }
 
 fn figures(budget: Option<f64>, other: Option<f64>, gap: Option<f64>) -> (String, String, String) {

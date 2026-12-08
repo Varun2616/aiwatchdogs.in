@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import email.utils
 import json
 import math
 import os
@@ -26,12 +27,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 MARKER = "UB1-2026.11-v2 (Issue #47)"
 ALLOWED_ACTIONS = {"revise_figures", "below_threshold", "unevaluable"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 SHORTFALL_PCT_TITLE_RE = re.compile(r"was\s+\d+(?:\.\d+)?%\s+below\s+the\s+budget\s+estimate")
+DEFAULT_429_RETRY_AFTER_SECONDS = 60.0
+DEFAULT_MAX_429_WAIT_SECONDS = 610.0
+DEFAULT_MAX_429_RETRIES = 3
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -65,9 +70,9 @@ def validate_hub_url(hub_url: str, allow_insecure_http: bool = False) -> str:
 
 
 def load_manifest_evidence(manifest_path: Path) -> dict[str, list[str]]:
-    evidence: dict[str, list[str]] = {}
     if not manifest_path.exists():
-        return evidence
+        raise FileNotFoundError(f"Required companion file missing: {manifest_path}")
+    evidence: dict[str, list[str]] = {}
     with manifest_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -91,9 +96,9 @@ def load_manifest_evidence(manifest_path: Path) -> dict[str, list[str]]:
 
 
 def load_manifest_v2_metrics(manifest_path: Path) -> dict[str, dict[str, object]]:
-    metrics: dict[str, dict[str, object]] = {}
     if not manifest_path.exists():
-        return metrics
+        raise FileNotFoundError(f"Required companion file missing: {manifest_path}")
+    metrics: dict[str, dict[str, object]] = {}
     with manifest_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -137,9 +142,9 @@ def _parse_finite_float(raw: str, field_name: str, finding_id: str) -> float:
 
 
 def load_published_titles(published_path: Path) -> dict[str, str]:
-    titles: dict[str, str] = {}
     if not published_path.exists():
-        return titles
+        raise FileNotFoundError(f"Required companion file missing: {published_path}")
+    titles: dict[str, str] = {}
     with published_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -339,7 +344,8 @@ def finding_matches_payload(data: dict[str, object], expected_payload: dict[str,
         return False
 
     # Verify all expected evidence URLs (including secondary evidence URLs from F121) are recorded
-    # on a matching Issue #47 correction so pre-F121 single-URL records are not skipped as converged.
+    # on the LATEST matching Issue #47 correction (matching Hub's ORDER BY created_at DESC, id DESC
+    # LIMIT 1 idempotency semantics) so pre-F121 or reverted records are not skipped as converged.
     exp_raw_list = expected_payload.get("evidence_urls")
     exp_urls = _normalize_evidence_urls(
         [
@@ -349,19 +355,15 @@ def finding_matches_payload(data: dict[str, object], expected_payload: dict[str,
         exp_raw_list if isinstance(exp_raw_list, list) else None,
     )
     if exp_urls:
-        url_converged = False
-        for cor in matching_cors:
-            cor_raw_list = cor.get("evidence_urls")
-            cor_urls = set(
-                _normalize_evidence_urls(
-                    [cor.get("source_evidence_url"), cor.get("secondary_evidence_url")],
-                    cor_raw_list if isinstance(cor_raw_list, list) else None,
-                )
+        latest_cor = matching_cors[0]
+        cor_raw_list = latest_cor.get("evidence_urls")
+        cor_urls = set(
+            _normalize_evidence_urls(
+                [latest_cor.get("source_evidence_url"), latest_cor.get("secondary_evidence_url")],
+                cor_raw_list if isinstance(cor_raw_list, list) else None,
             )
-            if all(u in cor_urls for u in exp_urls):
-                url_converged = True
-                break
-        if not url_converged:
+        )
+        if not all(u in cor_urls for u in exp_urls):
             return False
 
     # For retractions, verify any attached RTI draft has converged to editorial_hold.
@@ -401,10 +403,14 @@ def finding_matches_payload(data: dict[str, object], expected_payload: dict[str,
                 return False
 
     exp_exposure = expected_payload.get("updated_monetary_exposure_inr")
-    if isinstance(exp_exposure, (int, float)):
+    if isinstance(exp_exposure, (int, float)) and not isinstance(exp_exposure, bool):
         cur_exposure = data.get("monetary_exposure_inr")
-        if not isinstance(cur_exposure, (int, float)) or not math.isclose(
-            float(cur_exposure), float(exp_exposure), rel_tol=1e-6, abs_tol=1.0
+        if (
+            isinstance(cur_exposure, bool)
+            or not isinstance(cur_exposure, (int, float))
+            or not math.isclose(
+                float(cur_exposure), float(exp_exposure), rel_tol=1e-6, abs_tol=1.0
+            )
         ):
             return False
         rti = data.get("rti_draft")
@@ -414,49 +420,136 @@ def finding_matches_payload(data: dict[str, object], expected_payload: dict[str,
     return True
 
 
+def parse_retry_after(
+    headers: object,
+    default_wait: float = DEFAULT_429_RETRY_AFTER_SECONDS,
+    *,
+    now: float | None = None,
+) -> float:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds."""
+    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
+    if not raw or not isinstance(raw, str):
+        return max(0.0, float(default_wait))
+    raw = raw.strip()
+    if not raw:
+        return max(0.0, float(default_wait))
+    try:
+        secs = float(raw)
+        if math.isfinite(secs):
+            return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now_ts = time.time() if now is None else now
+        return max(0.0, dt.timestamp() - now_ts)
+    except (TypeError, ValueError, OverflowError):
+        return max(0.0, float(default_wait))
+
+
+def _open_json_with_429_retry(
+    request_factory,
+    *,
+    timeout: float,
+    label: str,
+    max_429_retries: int = DEFAULT_MAX_429_RETRIES,
+    max_429_wait: float = DEFAULT_MAX_429_WAIT_SECONDS,
+) -> dict[str, object]:
+    attempt = 0
+    while True:
+        req = request_factory()
+        try:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429:
+                raise
+            wait_secs = parse_retry_after(exc.headers)
+            if attempt >= max_429_retries or wait_secs > max_429_wait:
+                raise
+            attempt += 1
+            exc.close()
+            print(
+                f"[RATE-LIMIT] {label}: HTTP 429 received; waiting {wait_secs:.1f}s "
+                f"before retry {attempt}/{max_429_retries}",
+                file=sys.stderr,
+            )
+            time.sleep(wait_secs)
+
+
 def already_corrected(
     hub_url: str,
     finding_id: str,
     expected_payload: dict[str, object] | None = None,
+    *,
+    max_429_retries: int = DEFAULT_MAX_429_RETRIES,
+    max_429_wait: float = DEFAULT_MAX_429_WAIT_SECONDS,
 ) -> bool:
-    bust = time.time_ns()
     encoded_id = urllib.parse.quote(finding_id, safe="")
-    url = f"{hub_url}/api/findings/{encoded_id}?_={bust}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
-            "Cache-Control": "no-cache",
-        },
-    )
+
+    def _make_req() -> urllib.request.Request:
+        bust = time.time_ns()
+        url = f"{hub_url}/api/findings/{encoded_id}?_={bust}"
+        return urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
+                "Cache-Control": "no-cache",
+            },
+        )
+
     try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _open_json_with_429_retry(
+            _make_req,
+            timeout=20,
+            label=f"GET {finding_id}",
+            max_429_retries=max_429_retries,
+            max_429_wait=max_429_wait,
+        )
     except urllib.error.HTTPError as exc:
         # Quarantined/withheld findings may return 403/404 on the public endpoint; let the
         # authenticated admin POST endpoint enforce server-side idempotency instead.
         if exc.code in (403, 404):
+            exc.close()
             return False
         raise
     return finding_matches_payload(data, expected_payload)
 
 
-def post_correction(hub_url: str, secret: str, finding_id: str, payload: dict[str, object]) -> dict[str, object]:
+def post_correction(
+    hub_url: str,
+    secret: str,
+    finding_id: str,
+    payload: dict[str, object],
+    *,
+    max_429_retries: int = DEFAULT_MAX_429_RETRIES,
+    max_429_wait: float = DEFAULT_MAX_429_WAIT_SECONDS,
+) -> dict[str, object]:
     encoded_id = urllib.parse.quote(finding_id, safe="")
     url = f"{hub_url}/api/admin/findings/{encoded_id}/correction"
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {secret}",
-            "Content-Type": "application/json",
-            "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
-        },
+
+    def _make_req() -> urllib.request.Request:
+        return urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Content-Type": "application/json",
+                "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
+            },
+        )
+
+    return _open_json_with_429_retry(
+        _make_req,
+        timeout=30,
+        label=f"POST {finding_id}",
+        max_429_retries=max_429_retries,
+        max_429_wait=max_429_wait,
     )
-    with _NO_REDIRECT_OPENER.open(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -470,7 +563,35 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicit destructive guardrail confirmation required alongside --apply and AIWATCHDOGS_ALLOW_DESTRUCTIVE=1",
     )
+    parser.add_argument(
+        "--delay-seconds",
+        type=float,
+        default=0.0,
+        help="Optional pacing delay in seconds between live POST mutations (Hub admin_auth cap is 20 req / 600s)",
+    )
+    parser.add_argument(
+        "--max-429-wait",
+        type=float,
+        default=DEFAULT_MAX_429_WAIT_SECONDS,
+        help="Maximum Retry-After wait in seconds to honor on HTTP 429 before aborting (default: 610s)",
+    )
+    parser.add_argument(
+        "--max-429-retries",
+        type=int,
+        default=DEFAULT_MAX_429_RETRIES,
+        help="Maximum bounded retries per request on HTTP 429 (default: 3)",
+    )
     args = parser.parse_args(argv)
+
+    if not math.isfinite(args.delay_seconds) or args.delay_seconds < 0.0:
+        print("ERROR: --delay-seconds must be a finite number >= 0.", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.max_429_wait) or args.max_429_wait < 0.0:
+        print("ERROR: --max-429-wait must be a finite number >= 0.", file=sys.stderr)
+        return 2
+    if args.max_429_retries < 0:
+        print("ERROR: --max-429-retries must be an integer >= 0.", file=sys.stderr)
+        return 2
 
     try:
         hub_url = validate_hub_url(args.hub_url)
@@ -480,9 +601,17 @@ def main(argv: list[str] | None = None) -> int:
 
     here = Path(__file__).resolve().parent
     csv_path = here / "financial_changes.csv"
-    evidence_map = load_manifest_evidence(here / "manifest.jsonl")
-    v2_metrics_map = load_manifest_v2_metrics(here / "manifest.jsonl")
-    title_map = load_published_titles(here / "published.jsonl")
+    manifest_path = here / "manifest.jsonl"
+    published_path = here / "published.jsonl"
+    try:
+        if not csv_path.exists():
+            raise FileNotFoundError(f"Required input CSV missing: {csv_path}")
+        evidence_map = load_manifest_evidence(manifest_path)
+        v2_metrics_map = load_manifest_v2_metrics(manifest_path)
+        title_map = load_published_titles(published_path)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -506,8 +635,8 @@ def main(argv: list[str] | None = None) -> int:
         print("No matching rows in financial_changes.csv.", file=sys.stderr)
         return 1
 
-    # Pre-validate ALL rows and build ALL payloads before sending any network request so an
-    # invalid row can never leave a batch half-applied.
+    # Pre-validate ALL rows and companion metadata before sending any network request so missing
+    # companion rows or invalid values can never post degraded corrections or leave half-applied runs.
     prepared: list[tuple[str, str, dict[str, object]]] = []
     counts = {"revise_figures": 0, "below_threshold": 0, "unevaluable": 0}
     for idx, row in enumerate(rows, start=1):
@@ -519,13 +648,37 @@ def main(argv: list[str] | None = None) -> int:
         if action not in ALLOWED_ACTIONS:
             print(f"ERROR: row {idx} ({fid}) has unsupported action '{action}'.", file=sys.stderr)
             return 2
+        row_evidence = evidence_map.get(fid)
+        if not row_evidence:
+            print(
+                f"ERROR: row {idx} ({fid}) missing evidence URLs in {manifest_path.name}.",
+                file=sys.stderr,
+            )
+            return 2
+        row_v2_metrics = v2_metrics_map.get(fid)
+        row_orig_title = title_map.get(fid)
+        if action == "revise_figures":
+            if not row_v2_metrics:
+                print(
+                    f"ERROR: row {idx} ({fid}) missing v2.metrics in {manifest_path.name} "
+                    "(refusing to post revise_figures without rows_added/revised_cut).",
+                    file=sys.stderr,
+                )
+                return 2
+            if not row_orig_title:
+                print(
+                    f"ERROR: row {idx} ({fid}) missing original title in {published_path.name} "
+                    "(refusing to overwrite scheme title with generic fallback).",
+                    file=sys.stderr,
+                )
+                return 2
         try:
             payload = build_payload(
                 row,
-                evidence_map.get(fid),
+                row_evidence,
                 args.reviewed_by,
-                title_map.get(fid),
-                v2_metrics=v2_metrics_map.get(fid),
+                row_orig_title,
+                v2_metrics=row_v2_metrics,
             )
         except ValueError as exc:
             print(f"ERROR: row {idx} ({fid}) failed pre-validation: {exc}", file=sys.stderr)
@@ -554,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
 
     applied = 0
     skipped = 0
+    mutations_posted = 0
 
     for fid, action, payload in prepared:
         if not args.apply:
@@ -561,11 +715,27 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         try:
-            if already_corrected(hub_url, fid, payload):
+            if already_corrected(
+                hub_url,
+                fid,
+                payload,
+                max_429_retries=args.max_429_retries,
+                max_429_wait=args.max_429_wait,
+            ):
                 print(f"[SKIP] {fid}: already converged with {MARKER} correction")
                 skipped += 1
                 continue
-            res = post_correction(hub_url, secret, fid, payload)
+            if args.delay_seconds > 0.0 and mutations_posted > 0:
+                time.sleep(args.delay_seconds)
+            res = post_correction(
+                hub_url,
+                secret,
+                fid,
+                payload,
+                max_429_retries=args.max_429_retries,
+                max_429_wait=args.max_429_wait,
+            )
+            mutations_posted += 1
             if res.get("already_applied"):
                 print(f"[SKIP] {fid}: hub confirmed correction already applied (correction_id={res.get('correction_id')})")
                 skipped += 1
@@ -574,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
                 applied += 1
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
+            exc.close()
             print(
                 f"[ERROR] {fid}: HTTP {exc.code}: {err_body} (partial progress: applied={applied}, skipped={skipped})",
                 file=sys.stderr,
