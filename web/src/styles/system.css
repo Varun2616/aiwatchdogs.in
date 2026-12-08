@@ -1,0 +1,869 @@
+/* AI Watchdogs India — Open Register system.
+   Base elements and the shared parts every page is built from: type, rules, section
+   heads, buttons, stamps, sheets, ledgers, forms. Loaded after the legacy sheets so
+   these definitions are the ones in force. Tokens live in tokens.css. */
+
+/* -------------------------------------------------------------------------
+   Base
+   ------------------------------------------------------------------------- */
+html {
+  font-size: 100%;
+  font-synthesis-weight: none;
+  scroll-behavior: smooth;
+  scroll-padding-top: 96px;
+  background-color: var(--paper);
+}
+
+code,
+pre,
+kbd,
+samp,
+.font-code,
+.font-data {
+  font-synthesis-weight: auto;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--t-body);
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--ink);
+  background-color: var(--paper);
+  font-variant-numeric: lining-nums;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--flag-saffron);
+  color: #15171C;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  line-height: 1.08;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+  margin: 0;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--rule);
+  margin: 0;
+}
+
+code, pre, kbd, samp {
+  font-family: var(--font-code);
+  font-size: 0.92em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* -------------------------------------------------------------------------
+   Layout
+   ------------------------------------------------------------------------- */
+.wrap {
+  width: 100%;
+  padding-left: calc(var(--gutter) + var(--safe-left));
+  padding-right: calc(var(--gutter) + var(--safe-right));
+}
+
+.container {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
+}
+
+/* -------------------------------------------------------------------------
+   Type helpers
+   ------------------------------------------------------------------------- */
+.t-hero {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: var(--t-hero);
+  line-height: 0.98;
+  letter-spacing: -0.022em;
+}
+
+.t-h1 {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: var(--t-h1);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.t-h2 {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: var(--t-h2);
+  line-height: 1.06;
+  letter-spacing: -0.014em;
+}
+
+.t-h3 {
+  font-family: var(--font-sans);
+  font-weight: 650;
+  font-size: var(--t-h3);
+  line-height: 1.2;
+  letter-spacing: -0.005em;
+}
+
+.t-lead {
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+  max-width: var(--measure);
+}
+
+.t-small {
+  font-size: var(--t-small);
+}
+
+/* The register's label voice: a small typed annotation. Plain sentence case, never
+   tracked capitals; only status stamps are set in capitals. */
+.t-label,
+.kicker,
+.section-kicker {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+
+.section-kicker {
+  margin-bottom: 8px;
+}
+
+.t-meta {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  line-height: 1.45;
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+
+.t-num {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-variant-numeric: lining-nums tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.t-saffron {
+  color: var(--saffron-ink);
+}
+
+.t-green {
+  color: var(--flag-green-deep);
+}
+
+.tabular {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+/* Links inside running text. */
+.inline-link,
+.prose a {
+  color: var(--navy-ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  transition: color 0.12s ease, text-decoration-color 0.12s ease;
+}
+
+.inline-link:hover,
+.prose a:hover {
+  color: var(--saffron-ink);
+}
+
+/* A link that reads as a next step: label + arrow that moves on hover. */
+.go-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: var(--t-small);
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 1.5px solid var(--line);
+  padding-bottom: 2px;
+  transition: color 0.12s ease, border-color 0.12s ease, gap 0.12s ease;
+}
+
+.go-link svg {
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+
+.go-link:hover {
+  color: var(--saffron-ink);
+  border-color: var(--saffron-ink);
+}
+
+.go-link:hover svg {
+  transform: translateX(3px);
+}
+
+/* -------------------------------------------------------------------------
+   Section head: a heavy rule, an index, a title, and where to go next.
+   ------------------------------------------------------------------------- */
+.reg-section {
+  padding-top: var(--section);
+}
+
+.reg-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  column-gap: 32px;
+  row-gap: 12px;
+  border-top: 2px solid var(--line);
+  padding-top: 16px;
+  margin-bottom: clamp(22px, 3vw, 40px);
+}
+
+.reg-head-index {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+
+.reg-head-index b {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.reg-head-title {
+  font-size: var(--t-h2);
+  line-height: 1.04;
+}
+
+.reg-head-note {
+  grid-column: 1;
+  max-width: var(--measure);
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  margin: 0;
+}
+
+.reg-head-aside {
+  grid-column: 2;
+  grid-row: 2 / span 2;
+  align-self: end;
+  justify-self: end;
+  padding-bottom: 6px;
+}
+
+@media (max-width: 760px) {
+  .reg-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reg-head-aside {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+    padding-bottom: 0;
+  }
+}
+
+/* Page head for inner pages: same rule language, one size up. */
+.page-head {
+  padding: clamp(36px, 5vw, 72px) 0 clamp(24px, 3vw, 40px);
+}
+
+.page-head-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.page-head-title {
+  font-size: var(--t-h1);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.page-head-lead {
+  margin: 18px 0 0;
+  max-width: var(--measure);
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* -------------------------------------------------------------------------
+   Buttons
+   ------------------------------------------------------------------------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 46px;
+  padding: 11px 20px;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: 0.002em;
+  line-height: 1.15;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease,
+    box-shadow 0.12s ease, transform 0.12s ease;
+}
+
+.btn svg {
+  flex-shrink: 0;
+}
+
+.btn:active {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+
+.btn-sm {
+  min-height: 38px;
+  padding: 7px 14px;
+  font-size: 0.9375rem;
+}
+
+.btn-xs {
+  min-height: 32px;
+  padding: 5px 11px;
+  font-size: 0.875rem;
+  gap: 6px;
+}
+
+/* Primary: solid ink. Lifts onto a hard shadow, the way a stamp leaves the pad. */
+.btn-primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.btn-primary:hover {
+  background: var(--flag-saffron);
+  border-color: var(--ink);
+  color: #15171C;
+  transform: translate(-2px, -2px);
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.btn-primary:active {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+
+/* Accent: saffron, for the one action a page most wants. */
+.btn-accent {
+  background: var(--flag-saffron);
+  border-color: var(--ink);
+  color: #15171C;
+}
+
+.btn-accent:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.btn-accent:active {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+
+.btn-secondary {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.btn-secondary:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: var(--rule-strong);
+  color: var(--ink-2);
+}
+
+.btn-ghost:hover {
+  background: var(--sunk);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.btn-emerald {
+  background: var(--flag-green-deep);
+  border-color: var(--flag-green-deep);
+  color: var(--paper);
+}
+
+.btn-emerald:hover {
+  background: var(--flag-green-card);
+  border-color: var(--flag-green-card);
+}
+
+.btn-rti {
+  background: var(--saffron-wash);
+  border-color: var(--saffron-ink);
+  color: var(--saffron-ink);
+}
+
+.btn-rti:hover {
+  background: var(--flag-saffron);
+  border-color: var(--ink);
+  color: #15171C;
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* Icon button: a square control frame. */
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.icon-btn:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+/* -------------------------------------------------------------------------
+   Stamps: what state a record is in. Mono capitals in a ruled box.
+   ------------------------------------------------------------------------- */
+.badge,
+.chip {
+  --tone-fg: var(--ink-2);
+  --tone-bg: transparent;
+  --tone-bd: var(--rule-strong);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px 3px;
+  border: 1px solid var(--tone-bd);
+  border-radius: var(--r-tag);
+  background: var(--tone-bg);
+  color: var(--tone-fg);
+  font-family: var(--font-code);
+  font-size: var(--t-label);
+  font-style: normal;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.badge-verified,
+.chip-verified {
+  --tone-fg: var(--flag-green-deep);
+  --tone-bg: var(--green-wash);
+  --tone-bd: var(--flag-green-deep);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-review,
+.chip-review,
+.badge-split,
+.chip-split {
+  --tone-fg: var(--saffron-ink);
+  --tone-bg: var(--saffron-wash);
+  --tone-bd: var(--saffron-ink);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px dashed var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+/* The project's epistemic grammar: a lead still in peer review is dashed AND italic.
+   Italic means "not yet verified" and is used for nothing else. */
+.badge-review,
+.chip-review {
+  font-style: italic;
+}
+
+.badge-cleared,
+.chip-cleared,
+.badge-waiting,
+.chip-waiting {
+  --tone-fg: var(--ink-2);
+  --tone-bg: var(--sunk);
+  --tone-bd: var(--rule-strong);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-disputed,
+.chip-disputed {
+  --tone-fg: var(--red);
+  --tone-bg: var(--red-bg);
+  --tone-bd: var(--red);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-missing,
+.chip-missing {
+  --tone-fg: var(--red);
+  --tone-bg: transparent;
+  --tone-bd: var(--red);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px dashed var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-rti,
+.chip-rti,
+.badge-progress,
+.chip-progress {
+  --tone-fg: var(--navy-ink);
+  --tone-bg: var(--navy-wash);
+  --tone-bd: var(--navy-ink);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-rti-draft,
+.chip-rti-draft {
+  --tone-fg: var(--saffron-ink);
+  --tone-bg: var(--saffron-wash);
+  --tone-bd: var(--saffron-ink);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-neutral,
+.chip-neutral {
+  --tone-fg: var(--ink-3);
+  --tone-bg: transparent;
+  --tone-bd: var(--rule-strong);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+.badge-open,
+.chip-open,
+.badge-planned,
+.chip-planned {
+  --tone-fg: var(--ink-2);
+  --tone-bg: transparent;
+  --tone-bd: var(--ink-5);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px dashed var(--tone-bd);
+  font-style: normal;
+  font-weight: 500;
+}
+
+/* What kind of work a record is: quieter than a state stamp. */
+.badge-work,
+.chip-work {
+  --tone-fg: var(--ink-2);
+  --tone-bg: var(--sheet);
+  --tone-bd: var(--rule-strong);
+  color: var(--tone-fg);
+  background: var(--tone-bg);
+  border: 1px solid var(--tone-bd);
+  border-radius: var(--r-tag);
+  padding: 4px 7px 3px;
+  font-size: var(--t-label);
+  font-style: normal;
+  font-weight: 500;
+}
+
+/* Codes: project numbers, method codes, hashes. */
+.tag-mono {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px 2px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: var(--sheet);
+  color: var(--ink-2);
+  font-family: var(--font-code);
+  font-size: var(--t-label);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.tag-method {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.tag-provider {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px 2px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: var(--sheet);
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tag-provider.cpu {
+  background: var(--sunk);
+  color: var(--ink-2);
+  border-color: var(--rule-strong);
+}
+
+/* -------------------------------------------------------------------------
+   Sheets and ledgers
+   ------------------------------------------------------------------------- */
+.sheet {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-tag);
+}
+
+.sheet--framed {
+  border: 1.5px solid var(--line);
+}
+
+/* A ledger: rows between two heavy rules, hairlines between rows. */
+.ledger {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1.5px solid var(--line);
+  border-bottom: 1.5px solid var(--line);
+}
+
+.ledger > li + li,
+.ledger > .ledger-row + .ledger-row {
+  border-top: 1px solid var(--rule);
+}
+
+/* Figures: a big number over a small label. */
+.figure {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.figure-value {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: clamp(1.9rem, 1.2rem + 2.2vw, 3.1rem);
+  line-height: 1;
+  letter-spacing: -0.022em;
+  font-variant-numeric: lining-nums tabular-nums;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.figure-label {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+  line-height: 1.35;
+  color: var(--ink-3);
+}
+
+/* Loading and empty states. */
+.state-banner {
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  letter-spacing: 0.02em;
+  padding: 18px 20px;
+}
+
+/* A still placeholder for a figure that has not arrived yet (no shimmer). */
+.skeleton {
+  display: inline-block;
+  min-width: 3ch;
+  color: transparent;
+  background: var(--sunk);
+  border-radius: var(--r-tag);
+}
+
+/* -------------------------------------------------------------------------
+   Forms
+   ------------------------------------------------------------------------- */
+input[type="text"],
+input[type="search"],
+input[type="email"],
+input[type="url"],
+input[type="number"],
+input[type="date"],
+select,
+textarea {
+  border-radius: var(--r-tag);
+}
+
+/* The one-line prompt: the project's front door for contributors. */
+.oneline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  background: #15171C;
+  color: #EFECE4;
+  overflow: hidden;
+}
+
+.oneline-text {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  font-family: var(--font-code);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.oneline-text::before {
+  content: '>';
+  color: var(--flag-saffron);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.oneline-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 18px;
+  border: 0;
+  border-left: 1.5px solid #15171C;
+  background: var(--flag-saffron);
+  color: #15171C;
+  font-family: var(--font-sans);
+  font-size: 0.9375rem;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.oneline-copy:hover {
+  background: #FFB25C;
+}
+
+.oneline-copy[data-copied="true"] {
+  background: var(--flag-green-deep);
+  color: #FFFFFF;
+}
+
+:root[data-theme="dark"] .oneline-copy[data-copied="true"] {
+  background: var(--flag-green);
+  color: #08090C;
+}
+
+:root[data-theme="dark"] .oneline {
+  background: #050608;
+  border-color: var(--rule-strong);
+}
+
+@media (max-width: 560px) {
+  .oneline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .oneline-copy {
+    justify-content: center;
+    min-height: 46px;
+    border-left: 0;
+    border-top: 1.5px solid #15171C;
+  }
+}

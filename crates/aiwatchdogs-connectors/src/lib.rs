@@ -23,6 +23,7 @@ pub fn source_fingerprint() -> &'static str {
             ("decompress.rs", include_str!("decompress.rs")),
             ("formats.rs", include_str!("formats.rs")),
             ("http.rs", include_str!("http.rs")),
+            ("lib.rs", include_str!("lib.rs")),
             ("loader.rs", include_str!("loader.rs")),
             ("ocds.rs", include_str!("ocds.rs")),
             ("portal_index.rs", include_str!("portal_index.rs")),
@@ -144,5 +145,28 @@ mod tests {
         assert_eq!(fp1, fp2);
         assert_eq!(fp1.len(), 64);
         assert!(fp1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn source_fingerprint_includes_lib_rs_vb_i18() {
+        let mut without_lib = Vec::new();
+        for (path, src) in [
+            ("decompress.rs", include_str!("decompress.rs")),
+            ("formats.rs", include_str!("formats.rs")),
+            ("http.rs", include_str!("http.rs")),
+            ("loader.rs", include_str!("loader.rs")),
+            ("ocds.rs", include_str!("ocds.rs")),
+            ("portal_index.rs", include_str!("portal_index.rs")),
+        ] {
+            without_lib.extend_from_slice(path.as_bytes());
+            without_lib.push(0);
+            without_lib.extend_from_slice(src.as_bytes());
+            without_lib.push(0);
+        }
+        assert_ne!(
+            source_fingerprint(),
+            compute_sha256(&without_lib),
+            "source_fingerprint must include lib.rs"
+        );
     }
 }

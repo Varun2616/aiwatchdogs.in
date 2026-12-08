@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
+import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
@@ -48,6 +49,7 @@ import {
   formatExamDisruption,
   formatExamDisruptionReason,
   formatInr,
+  formatInrCr,
   formatJurisdictionLabel,
   formatOnlyOneBidBidsSummary,
   formatOverrunDays,
@@ -195,6 +197,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   activeFindingIdRef.current = findingId;
   const mountedRef = useRef(true);
   const copyTimerRef = useRef<number | null>(null);
+  const rtiSeqRef = useRef(0);
+  const rtiAbortRef = useRef<AbortController | null>(null);
   const toast = useToast();
 
   useDialogFocus(findingId != null, panelRef, onClose);
@@ -203,6 +207,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      rtiAbortRef.current?.abort();
+      rtiAbortRef.current = null;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -213,6 +219,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   useEffect(() => {
     if (findingId == null) return;
     let cancelled = false;
+    const controller = new AbortController();
+    rtiSeqRef.current += 1;
+    rtiAbortRef.current?.abort();
+    rtiAbortRef.current = null;
     setLoading(true);
     setError(null);
     setFinding(null);
@@ -225,9 +235,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       copyTimerRef.current = null;
     }
     api
-      .getFindingDetail(findingId)
+      .getFindingDetail(findingId, { signal: controller.signal })
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setFinding(data);
         // Count a read for "Most read", once per finding per browser session.
         // Track in-flight POST separately and only persist the session marker after POST succeeds.
@@ -266,14 +276,17 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
         setRtiAuthorityEdited(false);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load dossier');
+        if (!cancelled && !controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Failed to load dossier');
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && !controller.signal.aborted) setLoading(false);
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [findingId]);
 
@@ -307,6 +320,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       return;
     }
     const targetFindingId = String(finding.id);
+    const reqSeq = ++rtiSeqRef.current;
+    rtiAbortRef.current?.abort();
+    const controller = new AbortController();
+    rtiAbortRef.current = controller;
     const shouldSendOverride =
       rtiAuthorityEdited && trimmedAuthority.length > 0 && trimmedAuthority !== defaultRtiAuthority.trim();
     setRtiLoading(true);
@@ -314,9 +331,16 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       const draft = await api.generateRtiDraft(
         finding.id,
         shouldSendOverride ? trimmedAuthority : undefined,
-        shouldSendOverride ? { preview: true } : undefined,
+        shouldSendOverride
+          ? { preview: true, signal: controller.signal }
+          : { signal: controller.signal },
       );
-      if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        reqSeq !== rtiSeqRef.current ||
+        String(activeFindingIdRef.current) !== targetFindingId
+      ) {
         return;
       }
       setRtiDraft(draft);
@@ -333,12 +357,22 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       );
       if (!draft.is_preview) onRtiCreated?.();
     } catch (err) {
-      if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        reqSeq !== rtiSeqRef.current ||
+        String(activeFindingIdRef.current) !== targetFindingId
+      ) {
         return;
       }
       toast(err instanceof Error ? err.message : 'Could not generate RTI draft');
     } finally {
-      if (mountedRef.current && String(activeFindingIdRef.current) === targetFindingId) {
+      if (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        reqSeq === rtiSeqRef.current &&
+        String(activeFindingIdRef.current) === targetFindingId
+      ) {
         setRtiLoading(false);
       }
     }
@@ -682,6 +716,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   {workTag.label}
                 </span>
               )}
+              {finding?.is_demo_sample && (
+                <span
+                  className="badge badge-demo-sample"
+                  title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+                >
+                  Demo / sample
+                </span>
+              )}
               {(() => {
                 const editorialTag = getEditorialStatusTag(finding?.editorial_status);
                 if (!editorialTag || editorialTag.id === sm?.id) return null;
@@ -737,6 +779,20 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
           {finding && (
             <>
+              {/* Demo / Sample Data Disclosure (LEGAL_AND_ETHICS.md Sec 6) */}
+              {finding.is_demo_sample && (
+                <div className="dossier-demo-notice" role="status">
+                  <div className="dossier-notice-head">
+                    <AlertTriangle size={15} aria-hidden="true" />
+                    <span>Demo / sample record · [SAMPLE DEMO DATA]</span>
+                  </div>
+                  <p style={{ margin: '6px 0 0', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink)' }}>
+                    This dossier is a sample demonstration record served for illustration or testing
+                    and is not a live public-portal audit finding.
+                  </p>
+                </div>
+              )}
+
               {/* Quarantine Notice Shell (Privacy / Legal Compliance Hold) */}
               {isQuarantined && (
                 <div className="dossier-quarantine" role="alert">
@@ -1179,7 +1235,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             )}
                           </dl>
                           {p7Record.relatedTenderIds.length > 0 && (
-                            <div className="drawer-p7-chips" aria-label="Corroborating tender IDs">
+                            <div className="drawer-p7-chips" role="group" aria-label="Corroborating tender IDs">
                               {p7Record.relatedTenderIds.slice(0, 10).map((rid) => (
                                 <span key={rid} className="tag-mono font-mono">
                                   {rid}
@@ -1280,11 +1336,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p8Jurisdiction && (
                               <span
                                 className={`p8-tier-chip p8-tier-chip--${
-                                  (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
-                                    ? 'state'
-                                    : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
-                                      ? 'ut'
-                                      : 'union'
+                                  (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'multi_state'
+                                    ? 'multi-state'
+                                    : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
+                                      ? 'state'
+                                      : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
+                                        ? 'ut'
+                                        : 'union'
                                 }`}
                               >
                                 {p8Jurisdiction}
@@ -1418,7 +1476,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </div>
                           )}
                           {p8Record.promiseTokensMatched.length > 0 && (
-                            <div className="drawer-p8-tokens" aria-label="Verified launch evidence tokens">
+                            <div className="drawer-p8-tokens" role="group" aria-label="Verified launch evidence tokens">
                               {p8Record.promiseTokensMatched.slice(0, 6).map((tok) => (
                                 <span key={tok} className="tag-mono font-mono">
                                   ✓ {tok}
@@ -1485,7 +1543,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </div>
                           )}
                           {p8Record.walkbackTokensMatched.length > 0 && (
-                            <div className="drawer-p8-tokens" aria-label="Verified revision evidence tokens">
+                            <div className="drawer-p8-tokens" role="group" aria-label="Verified revision evidence tokens">
                               {p8Record.walkbackTokensMatched.slice(0, 6).map((tok) => (
                                 <span key={tok} className="tag-mono font-mono">
                                   ✓ {tok}
@@ -1564,11 +1622,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p9Jurisdiction && (
                               <span
                                 className={`p8-tier-chip p8-tier-chip--${
-                                  (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
-                                    ? 'state'
-                                    : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
-                                      ? 'ut'
-                                      : 'union'
+                                  (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'multi_state'
+                                    ? 'multi-state'
+                                    : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
+                                      ? 'state'
+                                      : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
+                                        ? 'ut'
+                                        : 'union'
                                 }`}
                               >
                                 {p9Jurisdiction}
@@ -1733,6 +1793,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           {p9Record.scheduleTokensMatched.length > 0 && (
                             <div
                               className="drawer-p8-tokens"
+                              role="group"
                               aria-label="Verified schedule evidence tokens"
                             >
                               {p9Record.scheduleTokensMatched.slice(0, 6).map((tok) => (
@@ -1803,6 +1864,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           {p9Record.outcomeTokensMatched.length > 0 && (
                             <div
                               className="drawer-p8-tokens"
+                              role="group"
                               aria-label="Verified conduct outcome evidence tokens"
                             >
                               {p9Record.outcomeTokensMatched.slice(0, 6).map((tok) => (
@@ -2142,7 +2204,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </div>
                           )}
                           {p10Record.custodyOrderTokensMatched.length > 0 && (
-                            <div className="drawer-p8-tokens" aria-label="Verified custody order evidence tokens">
+                            <div className="drawer-p8-tokens" role="group" aria-label="Verified custody order evidence tokens">
                               {p10Record.custodyOrderTokensMatched.slice(0, 6).map((tok) => (
                                 <span key={tok} className="tag-mono font-mono">
                                   ✓ {tok}
@@ -2208,7 +2270,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </div>
                           )}
                           {p10Record.contemptOrOutcomeTokensMatched.length > 0 && (
-                            <div className="drawer-p8-tokens" aria-label="Verified contempt and release tokens">
+                            <div className="drawer-p8-tokens" role="group" aria-label="Verified contempt and release tokens">
                               {p10Record.contemptOrOutcomeTokensMatched.slice(0, 6).map((tok) => (
                                 <span key={tok} className="tag-mono font-mono">
                                   ✓ {tok}
@@ -2303,13 +2365,17 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                   {v === null || v === undefined
                                     ? 'Unrecorded'
                                     : typeof v === 'number'
-                                      ? k.includes('inr')
-                                        ? formatInr(v)
-                                        : k.endsWith('_pct')
-                                          ? `${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}%`
-                                          : k === 'year' || k.endsWith('_year')
-                                            ? String(v)
-                                            : v.toLocaleString('en-IN', { maximumFractionDigits: 3 })
+                                      ? !Number.isFinite(v)
+                                        ? 'Unrecorded'
+                                        : /(?:_inr_cr|_inr_crore|_crore|_cr)$/i.test(k)
+                                          ? formatInrCr(v)
+                                          : k.includes('inr')
+                                            ? formatInr(v)
+                                            : k.endsWith('_pct')
+                                              ? `${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}%`
+                                              : k === 'year' || k.endsWith('_year')
+                                                ? String(v)
+                                                : v.toLocaleString('en-IN', { maximumFractionDigits: 3 })
                                       : typeof v === 'boolean'
                                         ? v
                                           ? 'Yes'

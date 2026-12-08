@@ -10,28 +10,31 @@ third-party open-source software and font assets listed below.
 
 | Ecosystem | Locked Packages | Primary Licenses | Source of Truth |
 |---|---:|---|---|
-| **Rust (`Cargo.lock`)** | 364 external crates (+ 6 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
+| **Rust (`Cargo.lock`)** | 364 external crates (+ 7 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
 | **Web / npm (`web/package-lock.json`)** | 78 packages (3 direct runtime, 6 direct dev) | MIT, MPL-2.0, Apache-2.0, ISC, BSD-3-Clause | [`web/package-lock.json`](./web/package-lock.json) |
-| **Bundled Web Fonts (`web/public/fonts/`)** | 3 `.woff2` font files | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL.txt`](./web/public/fonts/OFL.txt) |
+| **Bundled Web Fonts (`web/public/fonts/`)** | 6 `.woff2` font files (3 families) | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL-*.txt`](./web/public/fonts/) |
 
 ---
 
 ## 1. Bundled Fonts (SIL Open Font License 1.1)
 
-The web dashboard bundles Geist font files in `web/public/fonts/` (and distributes them in `web/dist/fonts/` along with `OFL.txt`):
+The web dashboard bundles three open typefaces in `web/public/fonts/` (and distributes them in `web/dist/fonts/` along with each family's licence file). All three are subset to the Latin range; the `*-Rupee` files carry only the Indian rupee sign (U+20B9).
 
-- `web/public/fonts/GeistMono-Variable.woff2`
-- `web/public/fonts/GeistSans-Variable.woff2`
-- `web/public/fonts/GeistSerifVF.woff2`
+| Typeface | Used for | Files | Copyright | Licence file |
+|---|---|---|---|---|
+| **Eczar** | Headlines and figures | `Eczar-Latin.woff2`, `Eczar-Rupee.woff2` | Copyright 2014 The Eczar Project Authors (https://github.com/rosettatype/eczar) | [`OFL-Eczar.txt`](./web/public/fonts/OFL-Eczar.txt) |
+| **Anek Latin** | Running text and interface | `AnekLatin-Latin.woff2`, `AnekLatin-Rupee.woff2` | Copyright 2021 The Anek Project Authors (https://github.com/EkType/Anek) | [`OFL-AnekLatin.txt`](./web/public/fonts/OFL-AnekLatin.txt) |
+| **IBM Plex Mono** | Data, labels and code | `IBMPlexMono-Regular.woff2`, `IBMPlexMono-Medium.woff2` | Copyright 2017 IBM Corp. All rights reserved. | [`OFL-IBMPlexMono.txt`](./web/public/fonts/OFL-IBMPlexMono.txt) |
 
-Copyright (c) 2023 Vercel, in collaboration with basement.studio — licensed under **SIL Open Font License, Version 1.1**.
-Full license text is shipped verbatim in [`web/public/fonts/OFL.txt`](./web/public/fonts/OFL.txt):
+Each family is licensed under the **SIL Open Font License, Version 1.1**. The full licence text, with that family's own copyright notice, is shipped verbatim in the three files above. The licence body is identical for all three:
 
 <details>
 <summary>SIL Open Font License Version 1.1 (full text)</summary>
 
 ```text
-Copyright (c) 2023 Vercel, in collaboration with basement.studio
+Copyright 2014 The Eczar Project Authors (https://github.com/rosettatype/eczar)
+Copyright 2021 The Anek Project Authors (https://github.com/EkType/Anek)
+Copyright 2017 IBM Corp. All rights reserved.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
@@ -242,7 +245,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
-| `crowdsourcecompute` | `2.0.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
+| `crowdsourcecompute` | `2.9.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
@@ -371,7 +374,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `phf_generator` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/pkg-config-rs |
 | `polyval` | `0.6.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
@@ -417,7 +420,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `serde_path_to_error` | `0.1.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/path-to-error |
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
 | `servo_arc` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |
@@ -647,5 +650,5 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 ## Regenerating This File
 
 This inventory is derived directly from `cargo metadata --locked --format-version 1`,
-`web/package-lock.json`, and `web/public/fonts/OFL.txt`. Regenerate it whenever `Cargo.lock`,
+`web/package-lock.json`, and the `web/public/fonts/OFL-*.txt` licence files. Regenerate it whenever `Cargo.lock`,
 `web/package-lock.json`, or bundled font assets change.

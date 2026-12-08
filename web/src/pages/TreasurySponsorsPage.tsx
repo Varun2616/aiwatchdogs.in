@@ -130,6 +130,14 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
 
   const ledgerSeqRef = useRef(0);
   const sponsorsSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadTreasuryPage = useCallback(async (pageIdx: number, signal?: AbortSignal) => {
     const seq = ++ledgerSeqRef.current;
@@ -202,6 +210,12 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
       setSubmitError('Specify a cash pledge, an in-kind compute value, or a compute credits description.');
       return;
     }
+    const trimmedUrl = websiteUrl.trim();
+    const safeUrl = trimmedUrl ? safeExternalUrl(trimmedUrl) : undefined;
+    if (trimmedUrl && !safeUrl) {
+      setSubmitError('Website URL must be a valid http:// or https:// address.');
+      return;
+    }
 
     setSubmitting(true);
     setSubmitError(null);
@@ -213,9 +227,10 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
         amount_inr: parsedCash > 0 ? Math.round(parsedCash) : undefined,
         in_kind_value_inr: parsedInKind > 0 ? Math.round(parsedInKind) : undefined,
         compute_credits_desc: computeDesc.trim() || undefined,
-        url: websiteUrl.trim() || undefined,
+        url: safeUrl ?? undefined,
         message: note.trim() || undefined,
       });
+      if (!mountedRef.current) return;
       setSubmitSuccess(
         'Pledge recorded as pending verification. It will appear as fulfilled only after receipts or compute credits are reconciled in the open ledger.',
       );
@@ -229,9 +244,10 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
       setLedgerPage(0);
       setRetryTick((n) => n + 1);
     } catch (err) {
+      if (!mountedRef.current) return;
       setSubmitError(err instanceof Error ? err.message : 'Unable to submit sponsor pledge');
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -287,27 +303,33 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const sponsorList = sponsors?.sponsors ?? [];
 
   return (
-    <div className="container" style={{ paddingTop: 28, paddingBottom: 56, maxWidth: 1040 }}>
-      <header style={{ marginBottom: 20 }}>
-        <div className="kicker font-mono" style={{ marginBottom: 6 }}>
-          OPEN FUNDING · TRANSPARENCY
-        </div>
-        <h1 className="font-serif" style={{ margin: '0 0 8px', fontSize: 32, lineHeight: 1.2 }}>
-          {heading}
-        </h1>
-        <p style={{ margin: '0 0 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink-2)', maxWidth: 760 }}>
-          {subtitle}
-        </p>
+    <div className="container treasury-page">
+      <header className="page-head">
+        <div className="kicker page-head-kicker">Open funding · Transparency</div>
+        <h1 className="page-head-title">{heading}</h1>
+        <p className="page-head-lead">{subtitle}</p>
 
-        <nav className="filter-bar" aria-label="Funding sections" style={{ marginBottom: 14 }}>
-          <Link to="/back" className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}>
+        <nav className="filter-bar treasury-tabs" aria-label="Funding sections">
+          <Link
+            to="/back"
+            className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}
+            aria-current={mode === 'back' ? 'page' : undefined}
+          >
             Back the Swarm
           </Link>
-          <Link to="/sponsors" className={`btn btn-xs ${mode === 'sponsors' ? 'btn-primary' : 'btn-ghost'}`}>
-            Sponsors ({sponsors ? sponsorList.length : sponsorsError ? '—' : sponsorList.length})
+          <Link
+            to="/sponsors"
+            className={`btn btn-xs ${mode === 'sponsors' ? 'btn-primary' : 'btn-ghost'}`}
+            aria-current={mode === 'sponsors' ? 'page' : undefined}
+          >
+            Sponsors ({sponsors ? sponsorList.length.toLocaleString('en-IN') : '—'})
           </Link>
-          <Link to="/ledger" className={`btn btn-xs ${mode === 'ledger' ? 'btn-primary' : 'btn-ghost'}`}>
-            Open Ledger ({treasury ? ledgerTotal.toLocaleString('en-IN') : treasuryError ? '—' : ledgerTotal.toLocaleString('en-IN')})
+          <Link
+            to="/ledger"
+            className={`btn btn-xs ${mode === 'ledger' ? 'btn-primary' : 'btn-ghost'}`}
+            aria-current={mode === 'ledger' ? 'page' : undefined}
+          >
+            Open Ledger ({treasury ? ledgerTotal.toLocaleString('en-IN') : '—'})
           </Link>
           <a href="/api/treasury?format=json" className="btn btn-xs btn-ghost">
             <Download size={12} aria-hidden="true" />
@@ -322,7 +344,6 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
         <div
           className="card card-pad-sm"
           style={{
-            borderLeft: '3px solid var(--ep-verified-fg)',
             display: 'flex',
             alignItems: 'flex-start',
             gap: 10,
@@ -478,7 +499,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
                 ? `${ledgerTotal.toLocaleString('en-IN')} entr${ledgerTotal === 1 ? 'y' : 'ies'}`
                 : treasuryError
                   ? 'Unavailable'
-                  : `${ledgerTotal.toLocaleString('en-IN')} entr${ledgerTotal === 1 ? 'y' : 'ies'}`}
+                  : 'Loading…'}
             </span>
           </div>
 
@@ -535,6 +556,15 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
                       </td>
                       <td>
                         <span className="tag-mono">{entry.settlement_status}</span>
+                        {entry.is_demo_entry && (
+                          <span
+                            className="badge badge-demo-sample"
+                            style={{ marginLeft: 6 }}
+                            title="Sample demonstration ledger entry ([SAMPLE DEMO DATA]) — not a live treasury transaction"
+                          >
+                            Demo / sample
+                          </span>
+                        )}
                       </td>
                       <td className="num font-mono tabular" style={{ whiteSpace: 'nowrap' }}>
                         {formatInrExact(entry.signed_amount_inr)}

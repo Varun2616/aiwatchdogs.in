@@ -1,55 +1,8 @@
 /* =========================================================================
-   AI Watchdogs · India — Live Swarm Viewer, Live Agent Strip, Hero Live Feed
-   & GitHub Avatar Stylesheet (scoped strictly under .lsv-* classes)
-   Harmonizes with tokens.css (Geist Serif + Geist Mono + Tiranga palette)
+   AI Watchdogs · India — Live Swarm Viewer & Live Swarm Page Stylesheet
+   (scoped strictly under .lsv-* classes; GitHubAvatar & LiveAgentStrip
+   live in avatar-strip.css so the homepage entry bundle stays lean)
    ========================================================================= */
-
-/* -------------------------------------------------------------------------
-   Shared Pulsing Dots
-   ------------------------------------------------------------------------- */
-.lsv-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
-  position: relative;
-}
-
-.lsv-dot--live {
-  background: var(--x-22a559);
-  box-shadow: 0 0 0 3px var(--x-22a559-a18);
-  animation: lsvBreathe 2.3s ease-in-out infinite;
-}
-
-.lsv-dot--amber {
-  background: var(--flag-saffron, var(--flag-saffron));
-  box-shadow: 0 0 0 3px var(--x-ff9933-a22);
-  animation: lsvBreatheAmber 2s ease-in-out infinite;
-}
-
-.lsv-dot--offline {
-  background: var(--x-b8b2a7);
-  box-shadow: none;
-}
-
-@keyframes lsvBreathe {
-  0%, 100% {
-    box-shadow: 0 0 0 2px var(--x-22a559-a22);
-  }
-  55% {
-    box-shadow: 0 0 0 6px var(--x-22a559-a0);
-  }
-}
-
-@keyframes lsvBreatheAmber {
-  0%, 100% {
-    box-shadow: 0 0 0 2px var(--x-ff9933-a25);
-  }
-  55% {
-    box-shadow: 0 0 0 6px var(--x-ff9933-a0);
-  }
-}
 
 @keyframes lsvHubPulse {
   0% {
@@ -69,723 +22,6 @@
   65% {
     box-shadow: 0 0 0 6px rgba(var(--lsv-role-rgb, 200, 90, 50), 0);
   }
-}
-
-/* -------------------------------------------------------------------------
-   1. GitHubAvatar (.lsv-avatar)
-   ------------------------------------------------------------------------- */
-.lsv-avatar {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  border-radius: 50%;
-}
-
-.lsv-avatar--active {
-  box-shadow: 0 0 0 2px var(--paper), 0 0 0 3.5px var(--x-22a559);
-}
-
-.lsv-avatar-clip {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  overflow: hidden;
-  border: 1px solid var(--x-1b1a17-a08);
-  background: var(--x-f4f2ec);
-  display: block;
-}
-
-.lsv-avatar-identicon {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
-.lsv-avatar-img {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.18s ease;
-}
-
-.lsv-avatar-img.is-loaded {
-  opacity: 1;
-}
-
-.lsv-avatar-dot {
-  position: absolute;
-  right: -1px;
-  bottom: -1px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 1.5px solid var(--paper);
-  background: var(--x-22a559);
-}
-
-.lsv-avatar-dot--verifying {
-  background: var(--green);
-}
-
-.lsv-avatar-dot--recent {
-  background: var(--flag-saffron, var(--flag-saffron));
-}
-
-.lsv-avatar-dot--idle {
-  background: var(--x-b8b2a7);
-}
-
-/* -------------------------------------------------------------------------
-   2. LiveAgentStrip (.lsv-strip) — Hero Top Pill + Recent Joins Ticker
-   ------------------------------------------------------------------------- */
-.lsv-strip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-width: 0;
-}
-
-.lsv-strip-pill-wrap {
-  position: relative;
-  flex-shrink: 0;
-  z-index: 30;
-  max-width: 100%;
-  min-width: 0;
-}
-
-.lsv-strip-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  padding: 4px 12px 4px 14px;
-  background: var(--paper);
-  border: 1px solid var(--x-e4e1da);
-  border-radius: var(--r-999, 999px);
-  box-shadow: 0 1px 2px var(--x-1b1a17-a04-sh), 0 4px 14px var(--x-1b1a17-a06-sh);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  line-height: 1.2;
-}
-
-.lsv-strip-live-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.lsv-strip-live-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--ink);
-  white-space: nowrap;
-  text-decoration: none;
-  transition: color 0.15s ease;
-}
-
-.lsv-strip-live-link:hover {
-  color: var(--flag-green-deep);
-}
-
-.lsv-strip-live-text strong {
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.lsv-strip-info-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--x-7d776d);
-  transition: color 0.15s ease, background-color 0.15s ease;
-}
-
-.lsv-strip-info-btn:hover,
-.lsv-strip-info-btn:focus-visible {
-  color: var(--ink);
-  background: var(--x-f2efea);
-  outline: none;
-}
-
-.lsv-strip-sep {
-  width: 1px;
-  height: 20px;
-  background: var(--rule);
-  flex-shrink: 0;
-}
-
-.lsv-strip-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  padding: 4px 4px 4px 2px;
-  border: none;
-  background: transparent;
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  border-radius: var(--r-999, 999px);
-  transition: color 0.15s ease;
-}
-
-.lsv-strip-copy-btn:hover {
-  color: var(--flag-green-deep);
-}
-
-.lsv-strip-copy-btn:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
-}
-
-.lsv-strip-copy-btn.is-copied {
-  color: var(--flag-green-deep);
-}
-
-.lsv-strip-copy-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--x-6b665c);
-  transition: color 0.15s ease;
-}
-
-.lsv-strip-copy-btn:hover .lsv-strip-copy-icon {
-  color: var(--ink);
-}
-
-/* Floating Popover under Strip Pill */
-.lsv-strip-popover {
-  position: absolute;
-  left: 0;
-  top: calc(100% + 10px);
-  width: min(410px, calc(100vw - 32px));
-  background: var(--paper);
-  border: 1px solid var(--x-d5d0c6);
-  border-radius: var(--r-14, 14px);
-  box-shadow: var(--shadow-pop, 0 8px 28px var(--x-1b1a17-a12-sh));
-  padding: 15px 16px;
-  z-index: 50;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  color: var(--ink);
-}
-
-.lsv-strip-popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.lsv-strip-popover-title {
-  font-size: 11.5px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--x-6e685d);
-}
-
-.lsv-strip-popover-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--r-6, 6px);
-  background: transparent;
-  color: var(--ink-3);
-  cursor: pointer;
-  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
-}
-
-.lsv-strip-popover-close:hover,
-.lsv-strip-popover-close:focus-visible {
-  color: var(--ink);
-  background: var(--sunk);
-  border-color: var(--rule);
-}
-
-.lsv-strip-popover-close:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
-}
-
-.lsv-strip-popover-viewer-link {
-  font-size: 12.5px;
-}
-
-.lsv-strip-popover-body {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--ink-2);
-}
-
-.lsv-strip-popover-code {
-  font-family: var(--font-code);
-  font-size: 11.5px;
-  line-height: 1.5;
-  padding: 9px 11px;
-  background: var(--x-fafafa);
-  border: 1px solid var(--rule);
-  border-radius: var(--r-8, 8px);
-  color: var(--ink);
-  word-break: break-word;
-  overflow-wrap: anywhere;
-  max-width: 100%;
-}
-
-.lsv-strip-popover-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.lsv-strip-popover-links {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.lsv-text-btn {
-  background: none;
-  border: none;
-  padding: 0;
-  font-size: 12.5px;
-  color: var(--ink-3);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.lsv-text-btn:hover {
-  color: var(--ink);
-}
-
-/* Scrollable @handle Joined Pills */
-.lsv-strip-joins {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 2px 44px 2px 2px;
-  cursor: grab;
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
-}
-
-.lsv-strip-joins::-webkit-scrollbar {
-  display: none;
-}
-
-.lsv-strip-joins:active {
-  cursor: grabbing;
-}
-
-.lsv-join-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 12px 4px 5px;
-  min-height: 34px;
-  background: var(--paper);
-  border: 1px solid var(--rule);
-  border-radius: var(--r-999, 999px);
-  font-size: 12.5px;
-  line-height: 1.2;
-  color: var(--ink);
-  white-space: nowrap;
-  flex-shrink: 0;
-  text-decoration: none;
-  transition: border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
-}
-
-.lsv-join-chip:hover {
-  border-color: var(--ink);
-  box-shadow: 0 2px 8px var(--x-1b1a17-a06-sh);
-  transform: translateY(-1px);
-}
-
-.lsv-join-chip.is-working {
-  border-color: var(--x-b9dfb4);
-}
-
-.lsv-join-chip--invite {
-  border-style: dashed;
-  border-color: var(--ink-6);
-  background: var(--x-ffffff-a8);
-  padding-left: 11px;
-}
-
-.lsv-join-handle {
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.lsv-join-time {
-  font-family: var(--font-code);
-  font-size: 11.5px;
-  color: var(--x-7d776d);
-}
-
-/* -------------------------------------------------------------------------
-   3. HeroLiveFeed (.lsv-feed) — Hero Right Rail Whispers + Progress Bar
-   ------------------------------------------------------------------------- */
-.lsv-feed {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  width: 100%;
-  min-width: 0;
-  color: var(--ink);
-}
-
-.lsv-feed-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.lsv-feed-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.lsv-feed-kicker {
-  font-family: var(--font-code);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.13em;
-  text-transform: uppercase;
-  color: var(--x-6e685d);
-}
-
-.lsv-feed-active-badge {
-  font-family: var(--font-code);
-  font-size: 11px;
-  color: var(--flag-green-deep);
-  background: var(--x-eaf6e8);
-  border: 1px solid var(--x-c2e3be);
-  border-radius: var(--r-999, 999px);
-  padding: 2px 8px;
-}
-
-.lsv-feed-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.lsv-feed-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.lsv-feed-card--featured {
-  background: var(--paper);
-  border: 1px solid var(--x-e5e1d9);
-  border-radius: var(--r-12, 12px);
-  padding: 15px 16px 40px;
-  box-shadow: 0 1px 3px var(--x-1b1a17-a04-sh);
-}
-
-.lsv-feed-card--featured:hover {
-  border-color: var(--x-cfc9be);
-  box-shadow: 0 4px 14px var(--x-1b1a17-a06-sh);
-}
-
-.lsv-feed-card--stream {
-  padding: 12px 14px 16px;
-  border-radius: var(--r-10, 10px);
-  border: 1px solid transparent;
-}
-
-.lsv-feed-card--stream:hover {
-  background: var(--x-ffffff-a72);
-  border-color: var(--x-eae6de);
-}
-
-.lsv-feed-meta {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  font-family: var(--font-code);
-  font-size: 11.5px;
-  line-height: 1.3;
-  color: var(--x-7d776d);
-}
-
-.lsv-feed-route {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.lsv-feed-handle {
-  color: var(--ink-3);
-  font-weight: 500;
-  text-decoration: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-
-.lsv-feed-handle:hover {
-  color: var(--ink);
-  text-decoration: underline;
-}
-
-.lsv-feed-arrow {
-  color: var(--x-aca69b);
-  flex-shrink: 0;
-}
-
-.lsv-feed-target {
-  color: var(--x-7d776d);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.lsv-feed-time {
-  flex-shrink: 0;
-  white-space: nowrap;
-  color: var(--x-8a8479);
-}
-
-.lsv-feed-time.is-fresh {
-  color: var(--green);
-  font-weight: 500;
-}
-
-.lsv-feed-body {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 14.5px;
-  line-height: 1.5;
-  color: var(--ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-/* Floating dark "Open in the hub →" pill */
-.lsv-feed-hub-pill {
-  position: absolute;
-  right: 12px;
-  bottom: 10px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  border-radius: var(--r-999, 999px);
-  background: var(--ink);
-  color: var(--paper);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1.2;
-  text-decoration: none;
-  box-shadow: 0 2px 10px var(--x-1b1a17-a18-sh);
-  transition: opacity 0.16s ease, transform 0.16s ease, background-color 0.15s ease;
-}
-
-.lsv-feed-card--featured .lsv-feed-hub-pill {
-  opacity: 0.96;
-}
-
-.lsv-feed-card--stream .lsv-feed-hub-pill {
-  opacity: 0;
-  transform: translateY(3px);
-  pointer-events: none;
-}
-
-.lsv-feed-card--stream:hover .lsv-feed-hub-pill,
-.lsv-feed-card--stream:focus-within .lsv-feed-hub-pill {
-  opacity: 1;
-  transform: translateY(0);
-  pointer-events: auto;
-}
-
-.lsv-feed-hub-pill:hover {
-  background: var(--flag-green-deep);
-  color: var(--paper);
-}
-
-.lsv-feed-footer-link {
-  padding-top: 12px;
-  border-top: 1px solid var(--rule);
-}
-
-.lsv-feed-viewer-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--font-sans);
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--ink);
-  text-decoration: underline;
-  text-decoration-thickness: 1.5px;
-  text-underline-offset: 4px;
-  transition: color 0.15s ease;
-}
-
-.lsv-feed-viewer-link:hover {
-  color: var(--flag-green-deep);
-}
-
-/* Auditing Progress Bar */
-.lsv-progress {
-  position: relative;
-  margin-top: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.lsv-progress-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.lsv-progress-title {
-  font-family: var(--font-sans);
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.lsv-progress-info-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--x-8a8479);
-  transition: color 0.15s ease, background-color 0.15s ease;
-}
-
-.lsv-progress-info-btn:hover,
-.lsv-progress-info-btn:focus-visible {
-  color: var(--ink);
-  background: var(--x-f2efea);
-  outline: none;
-}
-
-.lsv-progress-tooltip {
-  font-size: 12px;
-  line-height: 1.45;
-  padding: 9px 11px;
-  background: var(--paper);
-  border: 1px solid var(--x-ddd8ce);
-  border-radius: var(--r-8, 8px);
-  color: var(--x-4a463e);
-  box-shadow: 0 3px 12px var(--x-1b1a17-a08-sh);
-}
-
-.lsv-progress-bar-wrap {
-  position: relative;
-  padding: 5px 0;
-}
-
-.lsv-progress-track {
-  position: relative;
-  width: 100%;
-  height: 12px;
-  border-radius: 4px;
-  background: var(--x-e7e3da);
-  display: flex;
-  overflow: visible;
-}
-
-.lsv-progress-fill {
-  height: 100%;
-  background: var(--ink);
-  border-radius: 4px 0 0 4px;
-  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.lsv-progress-active {
-  height: 100%;
-  background: var(--flag-saffron);
-  opacity: 0.72;
-  transition: width 0.45s ease;
-}
-
-.lsv-progress-marker {
-  position: absolute;
-  top: -5px;
-  width: 2.5px;
-  height: 22px;
-  border-radius: 2px;
-  background: var(--mid);
-  transform: translateX(-50%);
-  transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.lsv-progress-labels {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  color: var(--x-7d776d);
-}
-
-.lsv-progress-labels strong {
-  color: var(--ink);
-  font-weight: 600;
 }
 
 /* -------------------------------------------------------------------------
@@ -817,7 +53,7 @@
 .lsv-title {
   margin: 0;
   font-family: var(--font-serif);
-  font-weight: 400;
+  font-weight: var(--display-weight);
   font-size: clamp(28px, 3vw, 40px);
   line-height: 1.06;
   letter-spacing: -0.015em;
@@ -829,7 +65,7 @@
   align-items: center;
   gap: 7px;
   font-family: var(--font-code);
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ink-4, var(--x-6e685d));
 }
 
@@ -845,7 +81,7 @@
 
 .lsv-summary-stat {
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3, var(--ink-3));
 }
 
@@ -960,7 +196,7 @@
 
 .lsv-hub-word {
   font-family: var(--font-code);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.16em;
   line-height: 1.1;
@@ -969,7 +205,7 @@
 
 .lsv-hub-count {
   font-family: var(--font-code);
-  font-size: 8.5px;
+  font-size: 10px;
   color: var(--x-7ee081);
   letter-spacing: 0.04em;
 }
@@ -989,7 +225,7 @@
   border: 1px solid var(--x-e3dfd7);
   box-shadow: 0 2px 10px var(--x-1b1a17-a06-sh);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.3;
   color: var(--ink-3);
   white-space: nowrap;
@@ -1001,7 +237,7 @@
 .lsv-root .lsv-stage.is-two-ring .lsv-hub-pill {
   top: calc(100% + 8px);
   padding: 3px 10px;
-  font-size: 10.5px;
+  font-size: 12px;
   max-width: 208px;
 }
 
@@ -1020,7 +256,7 @@
 }
 
 .lsv-hub-pill--emerald .lsv-hub-pill-verb {
-  color: var(--green);
+  color: var(--flag-green-deep);
 }
 
 .lsv-hub-pill--saffron .lsv-hub-pill-verb {
@@ -1038,7 +274,7 @@
 
 .lsv-hub-pill-sep,
 .lsv-hub-pill-time {
-  color: var(--x-8a8479);
+  color: var(--ink-3);
 }
 
 /* Orbiting Agent Cards (Desktop) */
@@ -1077,20 +313,20 @@
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-handle {
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-sub {
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-activity {
-  font-size: 11.5px;
+  font-size: 13px;
   margin-top: 1px;
 }
 
 .lsv-root .lsv-stage.is-density-compact .lsv-card-stats {
-  font-size: 10px;
+  font-size: 11.5px;
   margin-top: 1px;
 }
 
@@ -1110,16 +346,16 @@
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-handle {
-  font-size: 11.25px;
+  font-size: 13px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-sub {
-  font-size: 10.5px;
+  font-size: 12px;
   gap: 4px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-activity {
-  font-size: 11px;
+  font-size: 12.5px;
   gap: 5px;
   margin-top: 0;
 }
@@ -1130,7 +366,7 @@
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-card-stats {
-  font-size: 9.75px;
+  font-size: 11.5px;
   margin-top: 0;
 }
 
@@ -1227,7 +463,7 @@
 
 .lsv-card-handle {
   font-family: var(--font-code);
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -1236,31 +472,15 @@
   min-width: 0;
 }
 
-.lsv-instance-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  padding: 0 5px;
-  min-height: 17px;
-  border-radius: var(--r-999, 999px);
-  background: var(--sunk);
-  border: 1px solid var(--rule-strong);
-  font-family: var(--font-code);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--ink-2);
-}
-
+/* Base .lsv-instance-badge pill styles live in avatar-strip.css so /a/:handle renders identically. */
 .lsv-root .lsv-stage.is-density-compact .lsv-instance-badge {
-  font-size: 9.5px;
+  font-size: 11px;
   min-height: 15px;
   padding: 0 4px;
 }
 
 .lsv-root .lsv-stage.is-density-dense .lsv-instance-badge {
-  font-size: 9px;
+  font-size: 10.5px;
   min-height: 14px;
   padding: 0 3.5px;
 }
@@ -1270,7 +490,7 @@
   align-items: center;
   gap: 5px;
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.3;
   color: var(--x-6b655b);
   min-width: 0;
@@ -1295,7 +515,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   line-height: 1.3;
   color: var(--ink);
   min-width: 0;
@@ -1320,15 +540,15 @@
   justify-content: space-between;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11px;
-  color: var(--x-8a8479);
+  font-size: 12.5px;
+  color: var(--ink-3);
   margin-top: 2px;
 }
 
 .lsv-card-microbar {
   width: 44px;
   height: 4px;
-  border-radius: 999px;
+  border-radius: var(--r-999);
   background: var(--x-ece8e0);
   overflow: hidden;
   flex-shrink: 0;
@@ -1337,7 +557,7 @@
 .lsv-card-microbar-fill {
   display: block;
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--r-999);
   transition: width 0.35s ease;
 }
 
@@ -1356,7 +576,7 @@
   backdrop-filter: blur(4px);
   border: 1px solid var(--x-1b1a17-a08);
   font-family: var(--font-code);
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--x-6b655b);
 }
 
@@ -1387,7 +607,7 @@
   border: 1px dashed var(--x-b9b2a5);
   border-radius: var(--r-999, 999px);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--x-2c2924);
   box-shadow: 0 2px 10px var(--x-1b1a17-a06-sh);
@@ -1403,9 +623,9 @@
 }
 
 .lsv-more-dots {
-  color: var(--x-8a8479);
+  color: var(--ink-3);
   letter-spacing: 0.06em;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 /* Always-visible strip for 17+ live agents directly below the radial stage */
@@ -1434,7 +654,7 @@
   align-items: center;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -1443,7 +663,7 @@
 
 .lsv-live-overflow-note {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--x-6b655b);
 }
 
@@ -1524,7 +744,7 @@
 
 .lsv-inspector-handle {
   font-family: var(--font-code);
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 600;
   color: var(--ink);
   overflow-wrap: anywhere;
@@ -1538,7 +758,7 @@
   background: var(--sunk);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--ink-2);
 }
@@ -1550,7 +770,7 @@
   padding: 2px 9px;
   border-radius: var(--r-999, 999px);
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .lsv-status-badge.is-live {
@@ -1568,7 +788,7 @@
 .lsv-inspector-whisper {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 15.5px;
   line-height: 1.48;
   color: var(--x-2a2620);
   overflow-wrap: anywhere;
@@ -1581,8 +801,8 @@
   gap: 12px;
   flex-wrap: wrap;
   font-family: var(--font-code);
-  font-size: 11.5px;
-  color: var(--x-7d776d);
+  font-size: 13px;
+  color: var(--ink-3);
 }
 
 .lsv-inspector-actions {
@@ -1601,7 +821,7 @@
   background: var(--ink);
   color: var(--paper);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 500;
   text-decoration: none;
   transition: background-color 0.15s ease;
@@ -1659,7 +879,7 @@
 .lsv-roster-title-row h3 {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: 18px;
+  font-size: 19px;
   font-weight: 500;
 }
 
@@ -1677,7 +897,7 @@
   padding: 5px 11px;
   border-radius: var(--r-6, 6px);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3);
   transition: background-color 0.14s ease, color 0.14s ease;
 }
@@ -1729,8 +949,8 @@
 
 .lsv-roster-seen {
   font-family: var(--font-code);
-  font-size: 10.5px;
-  color: var(--x-8a8479);
+  font-size: 12px;
+  color: var(--ink-3);
   flex-shrink: 0;
 }
 
@@ -1741,8 +961,8 @@
   justify-content: center;
   gap: 8px;
   padding: 20px;
-  font-size: 13.5px;
-  color: var(--x-7d776d);
+  font-size: 15px;
+  color: var(--ink-3);
 }
 
 /* Mobile Card Grid (hidden on desktop, active <= 860px) */
@@ -1761,8 +981,8 @@
    4b. LiveSwarmPage (.lsv-page) — Page Header, Whispers, Compute & Tables
    ------------------------------------------------------------------------- */
 .container.lsv-page {
-  padding-top: 32px;
-  padding-bottom: 56px;
+  padding-top: clamp(30px, 4.2vw, 60px);
+  padding-bottom: 0;
 }
 
 .lsv-page-header-text {
@@ -1789,12 +1009,12 @@
 }
 
 .lsv-page-sse-copy {
-  font-size: 12px;
+  font-size: 13.5px;
   min-width: 0;
 }
 
 .lsv-page-sse-sub {
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3);
 }
 
@@ -1866,12 +1086,12 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 4px;
-  font-size: 12.5px;
+  font-size: 14px;
   min-width: 0;
 }
 
 .lsv-compute-stat {
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3);
   white-space: nowrap;
 }
@@ -1884,7 +1104,7 @@
   color: var(--ink);
   text-decoration: underline;
   text-underline-offset: 2px;
-  font-size: 12.5px;
+  font-size: 14px;
   overflow-wrap: anywhere;
 }
 
@@ -1941,7 +1161,7 @@
 
 .lsv-fleet-card-handle {
   font-family: var(--font-code);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--ink, var(--ink));
   overflow-wrap: anywhere;
@@ -1949,7 +1169,7 @@
 
 .lsv-fleet-card-time {
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3, var(--ink-3));
   white-space: nowrap;
   flex-shrink: 0;
@@ -1965,7 +1185,7 @@
 
 .lsv-fleet-card-region {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ink-4, var(--ink-4));
 }
 
@@ -1977,7 +1197,7 @@
   padding-top: 8px;
   border-top: 1px solid var(--rule-soft, var(--rule-soft));
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--ink-3, var(--ink-3));
 }
 
@@ -1991,7 +1211,7 @@
   align-items: center;
   gap: 8px;
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-3, var(--ink-3));
   white-space: nowrap;
 }
@@ -2005,7 +1225,7 @@
   border: none;
   text-align: left;
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.38;
   color: var(--ink, var(--ink));
   text-decoration: underline;
@@ -2016,7 +1236,7 @@
 
 .lsv-verdict-finding-text {
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.38;
   color: var(--ink, var(--ink));
   overflow-wrap: anywhere;
@@ -2038,7 +1258,7 @@
   align-items: center;
   min-height: 44px;
   font-family: var(--font-code);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--public, var(--ink-2));
   text-decoration: none;
@@ -2051,7 +1271,7 @@
   border: 1px dashed var(--rule-strong, var(--rule-strong));
   border-radius: var(--r-8, 8px);
   text-align: center;
-  font-size: 13.5px;
+  font-size: 15px;
   color: var(--ink-3, var(--ink-3));
   overflow-wrap: anywhere;
 }
@@ -2080,16 +1300,16 @@
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-handle {
-    font-size: 10.75px;
+    font-size: 12.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-sub,
   .lsv-root .lsv-stage.is-two-ring .lsv-card-activity {
-    font-size: 10px;
+    font-size: 11.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-card-stats {
-    font-size: 9px;
+    font-size: 10.5px;
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-hub {
@@ -2108,45 +1328,13 @@
   }
 
   .lsv-root .lsv-stage.is-two-ring .lsv-hub-pill {
-    font-size: 9.5px;
+    font-size: 11px;
     max-width: 176px;
     padding: 2.5px 8px;
   }
 }
 
 @media (max-width: 860px) {
-  .lsv-strip {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .lsv-strip-pill-wrap {
-    width: 100%;
-  }
-
-  .lsv-strip-pill {
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    border-radius: var(--r-16, 16px);
-    padding: 8px 12px;
-    gap: 8px;
-  }
-
-  .lsv-strip-sep {
-    display: none;
-  }
-
-  .lsv-strip-joins {
-    flex: 0 0 auto;
-    width: 100%;
-    min-height: 44px;
-    overflow-y: hidden;
-  }
-
   .lsv-stage {
     min-height: auto;
     max-width: 100%;
@@ -2198,7 +1386,7 @@
     justify-content: center;
     text-align: center;
     padding: 6px 14px;
-    font-size: 11px;
+    font-size: 12.5px;
   }
 
   .lsv-hub-pill.is-clickable {
@@ -2296,156 +1484,6 @@
 }
 
 @media (max-width: 760px) {
-  /* Stacked 2-tier hero live strip pill for crisp phone alignment & >=44px targets */
-  .lsv-strip-pill {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0;
-    padding: 0;
-    border-radius: var(--r-14, 14px);
-    overflow: hidden;
-  }
-
-  .lsv-strip-live-group {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    min-width: 0;
-    padding: 2px 6px 2px 14px;
-    gap: 6px;
-  }
-
-  .lsv-strip-live-link {
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 44px;
-    white-space: normal;
-    line-height: 1.3;
-    font-size: 13.5px;
-  }
-
-  .lsv-strip-info-btn {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-    flex-shrink: 0;
-  }
-
-  .lsv-strip-copy-btn {
-    width: 100%;
-    min-width: 0;
-    min-height: 44px;
-    padding: 9px 14px;
-    border-top: 1px solid var(--x-ece9e2);
-    border-radius: 0;
-    background: var(--x-fafafa);
-    justify-content: flex-start;
-    white-space: normal;
-    text-align: left;
-    gap: 8px;
-  }
-
-  .lsv-strip-copy-label {
-    flex: 1 1 auto;
-    min-width: 0;
-    font-size: 13px;
-    line-height: 1.3;
-  }
-
-  .lsv-strip-copy-icon {
-    flex-shrink: 0;
-  }
-
-  .lsv-strip-popover {
-    left: 0;
-    right: 0;
-    width: 100%;
-    max-width: 100%;
-    padding: 14px;
-  }
-
-  .lsv-strip-popover-actions .btn {
-    min-height: 44px;
-    padding: 8px 14px;
-  }
-
-  .lsv-strip-popover-links {
-    flex-wrap: wrap;
-    gap: 10px 14px;
-  }
-
-  .lsv-strip-popover-links a,
-  .lsv-strip-popover .lsv-text-btn {
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .lsv-strip-joins {
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior-x: contain;
-    padding: 2px 32px 2px 0;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  }
-
-  .lsv-strip-joins.is-empty {
-    padding-right: 0;
-    -webkit-mask-image: none;
-    mask-image: none;
-    overflow-x: visible;
-  }
-
-  .lsv-strip-joins.is-empty .lsv-join-chip--invite {
-    width: 100%;
-    white-space: normal;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-
-  .lsv-join-chip {
-    min-height: 44px;
-    padding: 6px 12px 6px 8px;
-    font-size: 13px;
-  }
-
-  /* HeroLiveFeed phone refinements */
-  .lsv-feed-card--featured {
-    padding: 14px;
-    gap: 8px;
-  }
-
-  .lsv-feed-card--featured .lsv-feed-hub-pill {
-    position: static;
-    align-self: flex-start;
-    min-height: 44px;
-    padding: 8px 14px;
-    font-size: 12.5px;
-    margin-top: 4px;
-  }
-
-  .lsv-feed-card--stream {
-    padding: 12px;
-  }
-
-  .lsv-feed-card--stream .lsv-feed-hub-pill {
-    display: none;
-  }
-
-  .lsv-feed-viewer-link {
-    min-height: 44px;
-    padding: 6px 0;
-  }
-
-  .lsv-progress-info-btn {
-    width: 44px;
-    height: 44px;
-    margin: -10px -10px -10px 0;
-  }
-
   /* LiveSwarmViewer header, inspector & roster */
   .lsv-header {
     flex-direction: column;
@@ -2497,7 +1535,7 @@
     justify-content: center;
     min-height: 44px;
     padding: 10px 14px;
-    font-size: 13.5px;
+    font-size: 15px;
   }
 
   .lsv-inspector-close {
@@ -2531,7 +1569,7 @@
     justify-content: center;
     min-height: 44px;
     padding: 6px 10px;
-    font-size: 13px;
+    font-size: 14.5px;
   }
 
   .lsv-roster-grid {
@@ -2541,7 +1579,7 @@
   /* LiveSwarmPage mobile layout */
   .container.lsv-page {
     padding-top: 20px;
-    padding-bottom: 44px;
+    padding-bottom: 0;
   }
 
   .lsv-page .lsv-page-title {
@@ -2623,28 +1661,18 @@
   .lsv-mobile-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .lsv-strip-copy-label {
-    font-size: 12.5px;
-  }
 }
 
 /* -------------------------------------------------------------------------
    6. Accessibility: Reduced Motion
    ------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
-  .lsv-dot--live,
-  .lsv-dot--amber,
   .lsv-hub-rings.is-pulsing::after,
   .lsv-role-dot.is-pulsing {
     animation: none !important;
   }
 
-  .lsv-card,
-  .lsv-join-chip,
-  .lsv-feed-hub-pill,
-  .lsv-progress-fill,
-  .lsv-progress-marker {
+  .lsv-card {
     transition: none !important;
   }
 }

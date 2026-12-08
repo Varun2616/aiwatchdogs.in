@@ -10823,7 +10823,8 @@
             "secondary_role": "implementation_report_pdf",
             "portal_url": "https://sansad.in/rs/house-business/government-assurances",
             "is_anchor_case": false,
-            "oassu_no": "266/16"
+            "oassu_no": "266/16",
+            "secondary_audit_note": "Upstream Digital Sansad DMS mis-attachment verified: irUrl UUID 63a9e415-5441-45ee-bc58-5ea663031521 serves the byte-identical 4-page scanned PDF (SHA-256 ae38182bdf2f4b831eb606942f013d0d30571e610d5680087d34924991e6333f) belonging to Ministry of Rural Development RS-267/177 (USQ 3973, SPMRM Raigad), rather than Youth Affairs and Sports RS-266/16 (USQ 2080, MY Bharat Portal)."
           },
           "secondary_url": "https://sansad.in/getFile/dms/fetch/63a9e415-5441-45ee-bc58-5ea663031521?source=dsp2rs",
           "secondary_expected_sha256": "ae38182bdf2f4b831eb606942f013d0d30571e610d5680087d34924991e6333f"

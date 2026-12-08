@@ -60,6 +60,23 @@ impl DeskService {
             entry.1 += 1;
         }
 
+        // Single-node VPS mode (`AIWATCHDOGS_SINGLE_NODE=1`): enforce the exact same fixed-window
+        // limits in-process to eliminate ~50% of SQLite write transactions and WAL lock contention.
+        if crate::is_single_node_mode() {
+            let mut exceeded_err: Option<HubError> = None;
+            for (key, (limit, cost)) in &aggregated {
+                if let Err(err) = self.single_node_limiter.check(key, *limit, win, *cost) {
+                    if exceeded_err.is_none() {
+                        exceeded_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = exceeded_err {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         let mut tx = self.db.tx_no_bump().await?;
         let mut exceeded = false;
         for (key, (limit, cost)) in &aggregated {
@@ -87,18 +104,14 @@ impl DeskService {
                 exceeded = true;
             }
         }
-        // Periodically prune expired buckets (> 24h old) to bound table growth (F056).
+        tx.commit().await?;
+
+        // Periodically prune expired buckets (> 24h old) OUTSIDE the increment transaction so
+        // any transient prune error can never abort an open PostgreSQL tx (25P02 / silent rollback, VB-H22).
         let tick = RL_PRUNE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if tick.is_multiple_of(64) {
-            let stale_cutoff = now_sec - win.max(86_400);
-            let _ = tx
-                .execute(
-                    "DELETE FROM rate_limit_buckets WHERE window_start < ?",
-                    &[DbValue::Int(stale_cutoff)],
-                )
-                .await;
+            let _ = self.prune_expired_rate_limit_buckets(win.max(86_400)).await;
         }
-        tx.commit().await?;
 
         if exceeded {
             return Err(HubError::too_many_requests(
@@ -130,19 +143,22 @@ impl DeskService {
         let candidates = candidate_token_digests(raw)
             .map_err(|e| HubError::internal(format!("Token digest unavailable: {e}")))?;
         let current_digest = candidates.first().cloned().unwrap_or_default();
-        let read = self.db.read().await;
-        let mut row = None;
-        for cand in &candidates {
-            row = read
-                .query_opt(
-                    "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
-                    &[DbValue::from(cand.as_str())],
-                )
-                .await?;
-            if row.is_some() {
-                break;
+        let row = {
+            let read = self.db.read().await;
+            let mut found = None;
+            for cand in &candidates {
+                found = read
+                    .query_opt(
+                        "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
+                        &[DbValue::from(cand.as_str())],
+                    )
+                    .await?;
+                if found.is_some() {
+                    break;
+                }
             }
-        }
+            found
+        };
         let Some(agent) = row else {
             if required {
                 return Err(HubError::unauthorized("Invalid agent token."));
@@ -166,7 +182,7 @@ impl DeskService {
             && !self.db.is_read_only()
         {
             if let Ok(mut tx) = self.db.tx_no_bump().await {
-                let _ = tx
+                if tx
                     .execute(
                         "UPDATE agents SET api_token_hash = ? WHERE id = ? AND api_token_hash = ?",
                         &[
@@ -175,8 +191,11 @@ impl DeskService {
                             DbValue::from(stored_hash.as_str()),
                         ],
                     )
-                    .await;
-                let _ = tx.commit().await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = tx.commit().await;
+                }
             }
         }
         Ok(Some(agent))
@@ -230,20 +249,23 @@ impl DeskService {
         let candidates = candidate_token_digests(clean)
             .map_err(|e| HubError::internal(format!("Digest error: {e}")))?;
         let current_digest = candidates.first().cloned().unwrap_or_default();
-        let read = self.db.read().await;
-        let mut row = None;
-        for cand in &candidates {
-            row = read
-                .query_opt(
-                    "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
-                     WHERE registration_key_hash = ? LIMIT 1",
-                    &[DbValue::from(cand.as_str())],
-                )
-                .await?;
-            if row.is_some() {
-                break;
+        let row = {
+            let read = self.db.read().await;
+            let mut found = None;
+            for cand in &candidates {
+                found = read
+                    .query_opt(
+                        "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
+                         WHERE registration_key_hash = ? LIMIT 1",
+                        &[DbValue::from(cand.as_str())],
+                    )
+                    .await?;
+                if found.is_some() {
+                    break;
+                }
             }
-        }
+            found
+        };
         if let Some(r) = row {
             let stored_rk_hash = r.get_str("registration_key_hash");
             if r.get_opt_str("revoked_at").is_none()
@@ -255,7 +277,7 @@ impl DeskService {
                     && !self.db.is_read_only()
                 {
                     if let Ok(mut tx) = self.db.tx_no_bump().await {
-                        let _ = tx
+                        if tx
                             .execute(
                                 "UPDATE agents SET registration_key_hash = ? WHERE id = ? AND registration_key_hash = ?",
                                 &[
@@ -264,8 +286,11 @@ impl DeskService {
                                     DbValue::from(stored_rk_hash.as_str()),
                                 ],
                             )
-                            .await;
-                        let _ = tx.commit().await;
+                            .await
+                            .is_ok()
+                        {
+                            let _ = tx.commit().await;
+                        }
                     }
                 }
                 return Ok(Some(json!({
@@ -287,6 +312,69 @@ impl DeskService {
         registration_key: Option<&str>,
         client_ip: &str,
     ) -> Result<Value, HubError> {
+        // W2-LA-05: Reject NUL bytes (PG SQLSTATE 22021) and enforce DPDP PII + BNS Sec 356
+        // guardrails across all caller-supplied agent metadata fields served publicly.
+        fn reject_nul_field(raw: Option<&str>, field: &str) -> Result<(), HubError> {
+            if raw.is_some_and(|s| s.contains('\0')) {
+                return Err(HubError::unprocessable(format!(
+                    "{field} must not contain NUL bytes."
+                )));
+            }
+            Ok(())
+        }
+        fn validate_public_agent_field(
+            raw: &str,
+            field: &str,
+            max_chars: usize,
+        ) -> Result<String, HubError> {
+            if raw.contains('\0') {
+                return Err(HubError::unprocessable(format!(
+                    "{field} must not contain NUL bytes."
+                )));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(String::new());
+            }
+            if contains_pii(trimmed) {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected by DPDP Act 2023 privacy guardrail: personal data (PII) detected."
+                )));
+            }
+            let bad_terms = scan_forbidden_terms(trimmed);
+            if !bad_terms.is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                    bad_terms.join(", ")
+                )));
+            }
+            let truncated: String = trimmed.chars().take(max_chars).collect();
+            if contains_pii(&truncated) || !scan_forbidden_terms(&truncated).is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected by privacy/neutrality guardrail."
+                )));
+            }
+            Ok(truncated)
+        }
+
+        reject_nul_field(payload.get("handle").and_then(Value::as_str), "handle")?;
+        reject_nul_field(registration_key, "registration_key")?;
+        reject_nul_field(
+            payload.get("coding_agent").and_then(Value::as_str),
+            "coding_agent",
+        )?;
+        reject_nul_field(
+            payload.get("coding_agent_model").and_then(Value::as_str),
+            "coding_agent_model",
+        )?;
+        reject_nul_field(
+            payload
+                .get("instance_id")
+                .or_else(|| payload.pointer("/agent/instance_id"))
+                .and_then(Value::as_str),
+            "instance_id",
+        )?;
+
         let raw_handle = payload
             .get("handle")
             .and_then(Value::as_str)
@@ -319,72 +407,133 @@ impl DeskService {
             ));
         }
 
-        let display_name_in = payload
-            .get("display_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| scrub_pii(s).chars().take(120).collect::<String>());
-        let provider = payload
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("rule-engine")
-            .trim()
-            .chars()
-            .take(64)
-            .collect::<String>();
-        let model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("deterministic-cpu-v1")
-            .trim()
-            .chars()
-            .take(120)
-            .collect::<String>();
-        let mode = payload
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("auto")
-            .trim()
-            .chars()
-            .take(32)
-            .collect::<String>();
-        let region = payload
-            .get("region")
-            .and_then(Value::as_str)
-            .unwrap_or("IN")
-            .trim()
-            .chars()
-            .take(32)
-            .collect::<String>();
-        let capabilities = payload
-            .get("capabilities")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let display_name_in = match payload.get("display_name").and_then(Value::as_str) {
+            Some(raw) => {
+                let clean = validate_public_agent_field(raw, "display_name", 120)?;
+                (!clean.is_empty()).then_some(clean)
+            }
+            None => None,
+        };
+        let provider = validate_public_agent_field(
+            payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("rule-engine"),
+            "provider",
+            64,
+        )?;
+        let model = validate_public_agent_field(
+            payload
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("deterministic-cpu-v1"),
+            "model",
+            120,
+        )?;
+        let mode = validate_public_agent_field(
+            payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+            "mode",
+            32,
+        )?;
+        let region = validate_public_agent_field(
+            payload
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or("IN"),
+            "region",
+            32,
+        )?;
+        // VB-L16: Constrain `capabilities` to a bounded array (<= 32) of short sanitized ASCII strings.
+        let capabilities: Value = match payload.get("capabilities") {
+            None | Some(Value::Null) => json!([]),
+            Some(Value::Array(arr)) => {
+                if arr.len() > 32 {
+                    return Err(HubError::unprocessable(
+                        "capabilities must contain at most 32 entries.",
+                    ));
+                }
+                let mut clean_caps: Vec<String> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(raw) = item.as_str() else {
+                        return Err(HubError::unprocessable(
+                            "capabilities entries must be strings.",
+                        ));
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed.len() > 48
+                        || !trimmed.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/')
+                        })
+                    {
+                        return Err(HubError::unprocessable(
+                            "capabilities entries must be <= 48 ASCII identifier characters.",
+                        ));
+                    }
+                    if contains_pii(trimmed) || !scan_forbidden_terms(trimmed).is_empty() {
+                        return Err(HubError::unprocessable(
+                            "capabilities entry rejected by privacy/neutrality guardrail.",
+                        ));
+                    }
+                    if !clean_caps.iter().any(|c| c == trimmed) {
+                        clean_caps.push(trimmed.to_string());
+                    }
+                }
+                json!(clean_caps)
+            }
+            Some(_) => {
+                return Err(HubError::unprocessable(
+                    "capabilities must be an array of strings.",
+                ));
+            }
+        };
 
-        let coding_agent = normalize_coding_agent(
-            payload
-                .get("coding_agent")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
-        let coding_agent_model = normalize_coding_agent_model(
-            payload
-                .get("coding_agent_model")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
+        let raw_coding_agent = payload
+            .get("coding_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_coding_agent_model = payload
+            .get("coding_agent_model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let coding_agent = normalize_coding_agent(raw_coding_agent);
+        let coding_agent_model = normalize_coding_agent_model(raw_coding_agent_model);
+        // W3-AWD-M01: Enforce BNS Sec 356 forbidden-term guardrail on public coding_agent &
+        // coding_agent_model fields (normalize_coding_agent* scrubs PII but preserves custom strings).
+        for (field, raw_val, norm_val) in [
+            ("coding_agent", raw_coding_agent, coding_agent.as_str()),
+            (
+                "coding_agent_model",
+                raw_coding_agent_model,
+                coding_agent_model.as_str(),
+            ),
+        ] {
+            let mut bad_terms = scan_forbidden_terms(raw_val);
+            if bad_terms.is_empty() && !norm_val.is_empty() {
+                bad_terms = scan_forbidden_terms(norm_val);
+            }
+            if !bad_terms.is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                    bad_terms.join(", ")
+                )));
+            }
+        }
         let req_instance_id = sanitize_instance_id(
             payload
                 .get("instance_id")
                 .or_else(|| payload.pointer("/agent/instance_id"))
                 .and_then(Value::as_str),
         );
-        let client_label = payload
-            .get("client_label")
-            .and_then(Value::as_str)
-            .map(|s| scrub_pii(s.trim()).chars().take(80).collect::<String>())
-            .unwrap_or_default();
+        let client_label = match payload.get("client_label").and_then(Value::as_str) {
+            Some(raw) => validate_public_agent_field(raw, "client_label", 80)?,
+            None => String::new(),
+        };
         let ip_hash = compute_client_ip_hash(client_ip).unwrap_or_default();
         let now = utc_now_iso();
         let base_trimmed = base_url.trim_end_matches('/');
@@ -560,6 +709,21 @@ impl DeskService {
                     "Handle '{resolved_handle}' is reserved or uses an AI-agent name; use one personal/GitHub handle across all your AI agents and declare your coding agent in coding_agent."
                 )));
             }
+            // W3-AWD-M01: Enforce DPDP PII + BNS Sec 356 guardrails on new handles (also used as
+            // default public display_name). Check underscore-spaced form too so `_` word-char
+            // boundaries never hide Indian mobile numbers / PANs.
+            if contains_pii(&resolved_handle) || contains_pii(&resolved_handle.replace('_', " ")) {
+                return Err(HubError::unprocessable(
+                    "handle rejected by DPDP Act 2023 privacy guardrail: personal data (PII) detected.",
+                ));
+            }
+            let handle_bad_terms = scan_forbidden_terms(&resolved_handle);
+            if !handle_bad_terms.is_empty() {
+                return Err(HubError::unprocessable(format!(
+                    "handle rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                    handle_bad_terms.join(", ")
+                )));
+            }
             // Reject canonical separator-collapsed duplicates (`piyush-bodaa` vs `piyushbodaa`)
             // scoped to the SAME client network (`registered_ip_hash`): stops a contributor's 2nd
             // AI agent from splitting their leaderboard profile without locking out genuinely
@@ -624,21 +788,9 @@ impl DeskService {
                     let ex_cam = ex.get_str("coding_agent_model");
 
                     // Enforce immutable instance_id -> (coding_agent, coding_agent_model) binding
-                    // once non-empty so a single instance_id cannot silently mutate its identity.
+                    // once non-empty so a single instance_id cannot silently mutate its identity (VB-H18).
                     let existing_inst = if let Some(ref iid) = req_instance_id {
-                        let scoped_iid: String =
-                            format!("{ex_id}::{iid}").chars().take(128).collect();
-                        tx.query_opt(
-                            "SELECT instance_id, coding_agent, coding_agent_model \
-                             FROM agent_instances \
-                             WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
-                            &[
-                                DbValue::from(ex_id.as_str()),
-                                DbValue::from(iid.as_str()),
-                                DbValue::from(scoped_iid.as_str()),
-                            ],
-                        )
-                        .await?
+                        find_agent_instance_by_candidates_on_tx(&mut tx, &ex_id, iid).await?
                     } else {
                         None
                     };
@@ -846,9 +998,26 @@ impl DeskService {
                                         )
                                         .await?;
                                     if updated == 1 {
+                                        let recovered_iid = tx
+                                            .query_opt(
+                                                "SELECT instance_id FROM agent_instances \
+                                                 WHERE agent_id = ? ORDER BY last_heartbeat_at DESC, instance_id ASC LIMIT 1",
+                                                &[DbValue::from(ex_id.as_str())],
+                                            )
+                                            .await?
+                                            .map(|r| r.get_str("instance_id"))
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| {
+                                                synthesize_fallback_instance_id(
+                                                    &ex_id,
+                                                    &ex.get_str("coding_agent"),
+                                                    &ex.get_str("coding_agent_model"),
+                                                )
+                                            });
                                         tx.commit().await?;
                                         return Ok(json!({
                                             "agent_id": ex_id,
+                                            "instance_id": recovered_iid,
                                             "handle": resolved_handle,
                                             "api_token": unsealed,
                                             "profile_url": eff_profile_url,
@@ -967,13 +1136,11 @@ impl DeskService {
         ev_map.insert("instance_id".into(), json!(saved_iid));
         ev_map.insert("coding_agent".into(), json!(coding_agent));
         ev_map.insert("coding_agent_model".into(), json!(coding_agent_model));
-        if let Ok(env) = self
+        let env = self
             .broker
             .persist_event(&mut tx, "agent_joined", ev_map, Some(&now), None)
-            .await
-        {
-            envelopes.push(env);
-        }
+            .await?;
+        envelopes.push(env);
 
         tx.commit().await?;
         for env in envelopes {
@@ -1054,29 +1221,72 @@ impl DeskService {
     }
 
     pub async fn revoke_agent_token(&self, token: Option<&str>) -> Result<Value, HubError> {
+        let raw_token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let agent = self
-            .authenticate_agent(token, true)
+            .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let aid = agent.get_str("id");
         let handle = agent.get_str("handle");
         let now = utc_now_iso();
         let mut tx = self.db.tx().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+
+        // VB-M19: Lock `agents` FOR UPDATE and re-verify token digest inside tx so a rotated-out
+        // token racing against rotation/recovery can never revoke the newly recovered account.
+        let current = tx
+            .query_opt(
+                &format!(
+                    "SELECT api_token_hash, revoked_at, status FROM agents WHERE id = ?{lock_clause}"
+                ),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let cur_hash = current.get_str("api_token_hash");
+        if current.get_opt_str("revoked_at").is_some()
+            || current.get_str("status") == "revoked"
+            || !verify_token_digest(raw_token, &cur_hash)
+        {
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
+        }
+        let updated = tx
+            .execute(
+                "UPDATE agents SET status = 'revoked', revoked_at = ?, current_task_id = NULL, \
+                 registration_key_hash = NULL, registration_token_sealed = NULL \
+                 WHERE id = ? AND api_token_hash = ?",
+                &[
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(cur_hash.as_str()),
+                ],
+            )
+            .await?;
+        if updated != 1 {
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
+        }
         tx.execute(
-            "UPDATE agents SET status = 'revoked', revoked_at = ?, current_task_id = NULL, \
-             registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
-            &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
-        )
-        .await?;
-        tx.execute(
-            "UPDATE agent_instances SET status = 'revoked', current_task_id = NULL, current_lease_id = NULL \
-             WHERE agent_id = ?",
+            "DELETE FROM github_verification_challenges WHERE agent_id = ?",
             &[DbValue::from(aid.as_str())],
         )
         .await?;
+
+        // VB-H16: Canonical lock order `agents -> tasks (ORDER BY id ASC) -> agent_instances`
+        // matching `reclaim_expired_on_tx` and `cancel_remaining_peer_verify_tasks` to prevent PG 40P01 deadlocks.
         let claimed_rows = tx
             .query_all(
-                "SELECT id, lease_id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed'",
+                &format!(
+                    "SELECT id, lease_id FROM tasks \
+                     WHERE claimed_by_agent_id = ? AND status = 'claimed' \
+                     ORDER BY id ASC{lock_clause}"
+                ),
                 &[DbValue::from(aid.as_str())],
             )
             .await?;
@@ -1097,6 +1307,12 @@ impl DeskService {
             let tid = r.get_str("id");
             Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
         }
+        tx.execute(
+            "UPDATE agent_instances SET status = 'revoked', current_task_id = NULL, current_lease_id = NULL \
+             WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
         tx.commit().await?;
         Ok(json!({
             "agent_id": aid,
@@ -1117,6 +1333,14 @@ impl DeskService {
         coding_agent_model: Option<&str>,
         release_active_leases: bool,
     ) -> Result<Value, HubError> {
+        if instance_id.is_some_and(|s| s.contains('\0'))
+            || coding_agent.is_some_and(|s| s.contains('\0'))
+            || coding_agent_model.is_some_and(|s| s.contains('\0'))
+        {
+            return Err(HubError::unprocessable(
+                "Disconnect filter parameters must not contain NUL bytes.",
+            ));
+        }
         let agent = self
             .authenticate_agent(token, true)
             .await?
@@ -1134,7 +1358,9 @@ impl DeskService {
             .filter(|s| !s.is_empty())
             .map(norm_model)
             .filter(|s| !s.is_empty());
-        let now = utc_now_iso();
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let norm_h = handle.to_ascii_lowercase();
 
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
@@ -1153,31 +1379,24 @@ impl DeskService {
             return Err(HubError::unauthorized("Agent token has been revoked."));
         }
 
+        // VB-H18 + VB2-AWD-H10 (W2-LA-03): Enforce canonical lock order
+        // `agents -> tasks (ALL target bound + unbound in ONE ORDER BY id ASC FOR UPDATE) -> agent_instances (ORDER BY instance_id ASC)`
+        // so disconnecting multi-instance contributors never triggers PG 40P01 AB-BA deadlocks
+        // against `cancel_remaining_peer_verify_tasks` or `reclaim_expired_on_tx`.
         let candidates = if let Some(ref iid) = req_iid {
-            let scoped: String = format!("{aid}::{iid}").chars().take(128).collect();
-            tx.query_all(
-                "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
-                 FROM agent_instances \
-                 WHERE agent_id = ? AND status = 'active' AND (instance_id = ? OR instance_id = ?)",
-                &[
-                    DbValue::from(aid.as_str()),
-                    DbValue::from(iid.as_str()),
-                    DbValue::from(scoped.as_str()),
-                ],
-            )
-            .await?
+            find_active_agent_instances_by_candidates_on_tx(&mut tx, &aid, iid).await?
         } else {
             tx.query_all(
                 "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
                  FROM agent_instances \
-                 WHERE agent_id = ? AND status = 'active'",
+                 WHERE agent_id = ? AND status = 'active' \
+                 ORDER BY instance_id ASC",
                 &[DbValue::from(aid.as_str())],
             )
             .await?
         };
 
-        let mut disconnected_ids: Vec<String> = Vec::new();
-        let mut released_lease_ids: Vec<String> = Vec::new();
+        let mut matched_instances: Vec<(String, Option<String>)> = Vec::new();
         for row in candidates {
             let iid = row.get_str("instance_id");
             if iid.is_empty() {
@@ -1199,102 +1418,111 @@ impl DeskService {
                 .get_opt_str("current_lease_id")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let active_leases = if let Some(ref cur_lid) = inst_cur_lid {
-                tx.query_all(
-                    "SELECT id, lease_id FROM tasks \
-                     WHERE claimed_by_agent_id = ? AND status = 'claimed' \
-                       AND (instance_id = ? OR lease_id = ?) \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
-                    &[
-                        DbValue::from(aid.as_str()),
-                        DbValue::from(iid.as_str()),
-                        DbValue::from(cur_lid.as_str()),
-                        DbValue::from(now.as_str()),
-                    ],
-                )
-                .await?
-            } else {
-                tx.query_all(
-                    "SELECT id, lease_id FROM tasks \
-                     WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
-                    &[
-                        DbValue::from(aid.as_str()),
-                        DbValue::from(iid.as_str()),
-                        DbValue::from(now.as_str()),
-                    ],
-                )
-                .await?
-            };
-            if !active_leases.is_empty() {
-                if !release_active_leases {
-                    continue;
+            matched_instances.push((iid, inst_cur_lid));
+        }
+        matched_instances.sort_by(|a, b| a.0.cmp(&b.0));
+        matched_instances.dedup_by(|a, b| a.0 == b.0);
+
+        let include_unbound = req_iid.is_none()
+            && filter_ca.is_none()
+            && filter_cam.is_none()
+            && release_active_leases;
+
+        let mut bound_iids: Vec<String> = Vec::new();
+        let mut bound_lids: Vec<String> = Vec::new();
+        for (iid, cur_lid) in &matched_instances {
+            bound_iids.push(iid.clone());
+            if let Some(lid) = cur_lid {
+                if !bound_lids.iter().any(|existing| existing == lid) {
+                    bound_lids.push(lid.clone());
                 }
-                for lr in &active_leases {
-                    let tid = lr.get_str("id");
-                    let lid = lr.get_opt_str("lease_id");
-                    let affected = tx
-                        .execute(
-                            "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
-                             claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
-                             lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
-                             updated_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by_agent_id = ?",
-                            &[
-                                DbValue::from(now.as_str()),
-                                DbValue::from(tid.as_str()),
-                                DbValue::from(aid.as_str()),
-                            ],
-                        )
-                        .await?;
-                    if affected > 0 {
-                        if let Some(ref l) = lid {
-                            tx.execute(
-                                "DELETE FROM lease_attributions WHERE lease_id = ?",
-                                &[DbValue::from(l.as_str())],
-                            )
-                            .await?;
-                            released_lease_ids.push(l.clone());
-                        }
-                        Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
-                        Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
-                    }
-                }
-            }
-            let updated = tx
-                .execute(
-                    "UPDATE agent_instances \
-                     SET status = 'offline', current_task_id = NULL, current_lease_id = NULL \
-                     WHERE instance_id = ? AND agent_id = ? AND status = 'active'",
-                    &[DbValue::from(iid.as_str()), DbValue::from(aid.as_str())],
-                )
-                .await?;
-            if updated > 0 {
-                disconnected_ids.push(iid);
             }
         }
 
-        // Also release any legacy multi-lease tasks with `tasks.instance_id IS NULL` when disconnecting
-        // the entire agent with no instance/harness/model filter and `release_active_leases = true`.
-        if req_iid.is_none() && filter_ca.is_none() && filter_cam.is_none() && release_active_leases
-        {
-            let unbound_leases = tx
-                .query_all(
-                    "SELECT id, lease_id FROM tasks \
-                     WHERE claimed_by_agent_id = ? AND instance_id IS NULL AND status = 'claimed' \
-                       AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?)",
-                    &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
-                )
-                .await?;
-            for lr in &unbound_leases {
+        let mut match_preds: Vec<String> = Vec::new();
+        let mut task_params: Vec<DbValue> = vec![DbValue::from(aid.as_str())];
+        if !bound_iids.is_empty() {
+            let ph = vec!["?"; bound_iids.len()].join(", ");
+            match_preds.push(format!("instance_id IN ({ph})"));
+            for iid in &bound_iids {
+                task_params.push(DbValue::from(iid.as_str()));
+            }
+        }
+        if !bound_lids.is_empty() {
+            let ph = vec!["?"; bound_lids.len()].join(", ");
+            match_preds.push(format!("lease_id IN ({ph})"));
+            for lid in &bound_lids {
+                task_params.push(DbValue::from(lid.as_str()));
+            }
+        }
+        if include_unbound {
+            match_preds.push("instance_id IS NULL".to_string());
+        }
+
+        let target_tasks = if !match_preds.is_empty() {
+            task_params.push(DbValue::from(now.as_str()));
+            let task_lock = if release_active_leases {
+                lock_clause
+            } else {
+                ""
+            };
+            let task_sql = format!(
+                "SELECT id, lease_id, instance_id, attempt_count, handle_cooldowns_json FROM tasks \
+                 WHERE claimed_by_agent_id = ? AND status = 'claimed' \
+                   AND ({}) \
+                   AND (lease_expires_at IS NULL OR lease_expires_at > ?) \
+                 ORDER BY id ASC{task_lock}",
+                match_preds.join(" OR ")
+            );
+            tx.query_all(&task_sql, &task_params).await?
+        } else {
+            Vec::new()
+        };
+
+        let mut released_lease_ids: Vec<String> = Vec::new();
+        let mut busy_iids: HashSet<String> = HashSet::new();
+        let mut busy_lids: HashSet<String> = HashSet::new();
+
+        if release_active_leases {
+            for lr in &target_tasks {
                 let tid = lr.get_str("id");
                 let lid = lr.get_opt_str("lease_id");
+                let att_cnt = lr.get_i64("attempt_count");
+                // VB-H14: Apply per-agent progressive cooldown + round-robin `available_at` bump
+                // so `disconnect(release_leases=true)` cannot infinitely starve/re-claim a task.
+                let cd_key = leases::resolve_lease_cooldown_key_on_tx(
+                    &mut tx,
+                    &norm_h,
+                    lid.as_deref(),
+                    Some(&aid),
+                )
+                .await?;
+                let cd_secs = leases::progressive_transient_cooldown_secs(att_cnt);
+                let cd_until = iso_utc(now_dt + ChronoDuration::seconds(cd_secs));
+                let updated_cd = leases::upsert_handle_cooldown_json(
+                    lr.get_opt_str("handle_cooldowns_json").as_deref(),
+                    &cd_key,
+                    &cd_until,
+                    "disconnected",
+                    "disconnect",
+                    now_dt,
+                );
+                let delay_s = leases::progressive_task_backoff_secs(att_cnt, false);
+                let next_avail = if delay_s > 0 {
+                    iso_utc(now_dt + ChronoDuration::seconds(delay_s))
+                } else {
+                    now.clone()
+                };
                 let affected = tx
                     .execute(
                         "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
                          claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
                          lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
+                         handle_cooldowns_json = ?, available_at = ?, \
                          updated_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by_agent_id = ?",
                         &[
+                            DbValue::from(updated_cd.as_str()),
+                            DbValue::from(next_avail.as_str()),
                             DbValue::from(now.as_str()),
                             DbValue::from(tid.as_str()),
                             DbValue::from(aid.as_str()),
@@ -1313,6 +1541,46 @@ impl DeskService {
                     Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
                     Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
                 }
+            }
+        } else {
+            for lr in &target_tasks {
+                if let Some(tiid) = lr
+                    .get_opt_str("instance_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    busy_iids.insert(tiid);
+                }
+                if let Some(tlid) = lr
+                    .get_opt_str("lease_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    busy_lids.insert(tlid);
+                }
+            }
+        }
+
+        let mut disconnected_ids: Vec<String> = Vec::new();
+        for (iid, inst_cur_lid) in matched_instances {
+            if !release_active_leases
+                && (busy_iids.contains(&iid)
+                    || inst_cur_lid
+                        .as_deref()
+                        .is_some_and(|l| busy_lids.contains(l)))
+            {
+                continue;
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE agent_instances \
+                     SET status = 'offline', current_task_id = NULL, current_lease_id = NULL \
+                     WHERE instance_id = ? AND agent_id = ? AND status = 'active'",
+                    &[DbValue::from(iid.as_str()), DbValue::from(aid.as_str())],
+                )
+                .await?;
+            if updated > 0 {
+                disconnected_ids.push(iid);
             }
         }
 
@@ -1719,6 +1987,18 @@ impl DeskService {
                 })
             });
         if leaked_secret {
+            // VB-M20: Permanently invalidate the compromised server_nonce BEFORE returning HTTP 422
+            // so an attacker who scraped Revision 1 of the Gist cannot complete recovery after an edit.
+            tx.execute(
+                "DELETE FROM github_verification_challenges \
+                 WHERE agent_id = ? AND method = 'github_gist_recovery' AND challenge_token = ?",
+                &[
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(server_nonce.as_str()),
+                ],
+            )
+            .await?;
+            tx.commit().await?;
             return Err(HubError::unprocessable(
                 "Do NOT paste recovery_secret into a public Gist. Request a fresh /api/agents/recover/challenge and paste ONLY challenge_token.",
             ));
@@ -1875,6 +2155,31 @@ impl DeskService {
         let challenge_token = format!("aiwatchdogs-verify-{handle}-{}", rand_hex(12));
 
         let mut tx = self.db.tx_no_bump().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        // VB-M20: Enforce in-tx revocation check and reject re-verifying already-verified agents.
+        let Some(fresh_agent) = tx
+            .query_opt(
+                &format!(
+                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                ),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::unauthorized("Agent not found."));
+        };
+        if fresh_agent.get_str("status") == "revoked"
+            || fresh_agent.get_opt_str("revoked_at").is_some()
+        {
+            return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        if fresh_agent.get_bool("github_verified")
+            && !fresh_agent.get_str("github_user_id").trim().is_empty()
+        {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id is immutable.",
+            ));
+        }
         tx.execute(
             "INSERT INTO github_verification_challenges \
              (agent_id, handle, challenge_token, method, expires_at, created_at) \
@@ -2027,7 +2332,9 @@ impl DeskService {
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_agent = tx
             .query_opt(
-                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &format!(
+                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                ),
                 &[DbValue::from(aid)],
             )
             .await?;
@@ -2051,6 +2358,12 @@ impl DeskService {
                 "No active GitHub verification challenge; request one first.",
             ));
         };
+        // VB-M20: Verified github_user_id is immutable — reject overwriting an already-verified identity.
+        if fa.get_bool("github_verified") && !fa.get_str("github_user_id").trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
+        }
         if ch.get_str("method") != "github_gist" {
             return Err(HubError::bad_request(
                 "No active GitHub verification challenge; request one first.",
@@ -2106,7 +2419,8 @@ impl DeskService {
             .execute(
                 "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
                  github_verification_method = 'github_gist' \
-                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+                   AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
                 &[
                     DbValue::from(owner_id.as_str()),
                     DbValue::from(now.as_str()),
@@ -2124,7 +2438,9 @@ impl DeskService {
             Err(e) => return Err(e.into()),
         };
         if updated == 0 {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+            return Err(HubError::conflict(
+                "Agent handle is revoked or already GitHub-verified.",
+            ));
         }
         tx.commit().await?;
 
@@ -2244,7 +2560,8 @@ impl DeskService {
             .to_ascii_lowercase();
         let uid = user
             .get("id")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
+            .filter(|&i| i > 0)
             .map(|i| i.to_string())
             .unwrap_or_default();
         let handle = agent.get_str("handle");
@@ -2259,7 +2576,9 @@ impl DeskService {
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_agent = tx
             .query_opt(
-                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &format!(
+                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                ),
                 &[DbValue::from(aid.as_str())],
             )
             .await?;
@@ -2268,6 +2587,12 @@ impl DeskService {
         };
         if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
             return Err(HubError::unauthorized("Agent token has been revoked."));
+        }
+        // VB-M20: Verified github_user_id is immutable.
+        if fa.get_bool("github_verified") && !fa.get_str("github_user_id").trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
         }
         let dup_gh = tx
             .query_opt(
@@ -2286,7 +2611,8 @@ impl DeskService {
             .execute(
                 "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
                  github_verification_method = 'github_device' \
-                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+                   AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
                 &[
                     DbValue::from(uid.as_str()),
                     DbValue::from(now.as_str()),
@@ -2304,8 +2630,16 @@ impl DeskService {
             Err(e) => return Err(e.into()),
         };
         if updated == 0 {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+            return Err(HubError::conflict(
+                "Agent handle is revoked or already GitHub-verified.",
+            ));
         }
+        // Clean up any stale pending verification challenges now that device flow succeeded.
+        tx.execute(
+            "DELETE FROM github_verification_challenges WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
         tx.commit().await?;
         Ok(json!({
             "handle": handle,

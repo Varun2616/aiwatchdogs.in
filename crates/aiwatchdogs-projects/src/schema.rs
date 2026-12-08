@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::safety::{
-    scan_forbidden_terms, scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
+    is_classified_sensitive_key, normalize_sensitive_key, scan_forbidden_terms,
+    scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
 };
 use aiwatchdogs_core::usage::{DEFAULT_WORK_TYPE, MAX_TOKENS, WORK_TYPES};
 use chrono::NaiveDate;
@@ -105,6 +106,9 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "secondary_records",
     "secondary_dataset_url",
     "secondary_sha256",
+    "observed_sha256",
+    "digest_verified",
+    "secondary_digest_verified",
     "max_download_bytes",
     "max_decompressed_bytes",
     "max_compression_ratio",
@@ -114,6 +118,7 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "max_pdf_chars",
     "_archive_member",
     "_extract_html_text",
+    "source_discovery",
 ];
 
 /// Canonical sequential public project codes (`P1`..`P29`).
@@ -152,8 +157,20 @@ pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
 const HUB_SPAWNED_REF_KEYS: &[&str] = &[
     "second_model_for_task_id",
     "corroborates_task_id",
+    "corroborates_task_ids",
     "parent_task_id",
     "discovered_by_task_id",
+    "trigger_reading_task_id",
+];
+
+const FORBIDDEN_HUB_LINEAGE_KEYS: &[&str] = &[
+    "hub_spawned",
+    "second_model_for_task_id",
+    "corroborates_task_id",
+    "corroborates_task_ids",
+    "parent_task_id",
+    "discovered_by_task_id",
+    "trigger_reading_task_id",
 ];
 
 const FORBIDDEN_PAYLOAD_ALIAS_KEYS: &[&str] = &[
@@ -197,7 +214,7 @@ const S1_INTERNAL_TLD_SUFFIXES: &[&str] = &[
     "alt",
 ];
 
-const S1_BARE_PUBLIC_SUFFIXES: &[&str] = &[
+pub const S1_BARE_PUBLIC_SUFFIXES: &[&str] = &[
     "gov.in",
     "nic.in",
     "co.in",
@@ -225,9 +242,14 @@ const S1_BARE_PUBLIC_SUFFIXES: &[&str] = &[
     "com.cn",
     "gov.cn",
     "github.io",
+    "githubusercontent.com",
     "cloudfront.net",
     "amazonaws.com",
     "s3.amazonaws.com",
+    "blob.core.windows.net",
+    "r2.dev",
+    "storage.cloud.google.com",
+    "storage.googleapis.com",
     "vercel.app",
     "netlify.app",
     "pages.dev",
@@ -237,6 +259,38 @@ const S1_BARE_PUBLIC_SUFFIXES: &[&str] = &[
     "appspot.com",
     "azurewebsites.net",
 ];
+
+/// Return `true` if `host` is a bare public suffix, multi-tenant cloud endpoint
+/// (including regional `s3.<region>.amazonaws.com`), or unscoped GitHub host.
+pub fn is_disallowed_bare_public_suffix(host: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if S1_BARE_PUBLIC_SUFFIXES.contains(&norm.as_str()) {
+        return true;
+    }
+    if norm == "github.com"
+        || norm.ends_with(".github.com")
+        || norm == "githubusercontent.com"
+        || norm.ends_with(".githubusercontent.com")
+    {
+        return true;
+    }
+    let labels: Vec<&str> = norm.split('.').collect();
+    // Regional bare AWS S3 endpoints like `s3.ap-south-1.amazonaws.com` or `s3-ap-south-1.amazonaws.com`.
+    if labels.len() == 4 && labels[0] == "s3" && labels[2] == "amazonaws" && labels[3] == "com" {
+        return true;
+    }
+    if labels.len() == 3
+        && labels[0].starts_with("s3-")
+        && labels[1] == "amazonaws"
+        && labels[2] == "com"
+    {
+        return true;
+    }
+    false
+}
 
 const URL_LIKE_CTX_KEYS: &[&str] = &[
     "url",
@@ -367,8 +421,12 @@ static PII_PARENTAGE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid PII_PARENTAGE_WORD_RE")
 });
 static PII_RESIDENTIAL_RO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bR/[Oo]\.?\s+([A-Za-z][A-Za-z0-9\s.,/-]{0,60})")
+    Regex::new(r"(?i)\bR/[Oo]\.?\s+([A-Za-z0-9#][A-Za-z0-9\s.,/#-]{0,60})")
         .expect("valid PII_RESIDENTIAL_RO_RE")
+});
+static PII_INVISIBLE_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\p{Cf}\p{Mn}\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+        .expect("valid PII_INVISIBLE_STRIP_RE")
 });
 static PII_RO_PUBLIC_WORK_ALLOW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\A(?:street\s+from|road\b|culvert|drain|bridge|school|building|pipe|water|central\s+jail|district\s+jail|sub[\s-]*jail|prison)")
@@ -428,6 +486,41 @@ pub fn decode_url_path_fully(path: &str, max_passes: usize) -> String {
     cur
 }
 
+/// Iteratively percent-decode a URL component up to `max_passes` times, failing closed if
+/// decoding does not stabilize within `max_passes` (rejecting 4x+ nested `%25...` smuggling)
+/// or if any raw/decoded pass contains NUL bytes (`\0`) or backslashes (`\`).
+pub fn decode_url_path_checked(path: &str, max_passes: usize) -> Result<String, String> {
+    if path.contains('\0') {
+        return Err("must not contain NUL bytes.".to_string());
+    }
+    if path.contains('\\') {
+        return Err("must not contain backslash path segments.".to_string());
+    }
+    let mut cur = path.to_string();
+    for _ in 0..max_passes {
+        let nxt = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
+        if nxt.contains('\0') {
+            return Err("must not contain percent-encoded NUL bytes.".to_string());
+        }
+        if nxt.contains('\\') {
+            return Err("must not contain percent-encoded backslash characters.".to_string());
+        }
+        if nxt == cur {
+            return Ok(cur);
+        }
+        cur = nxt;
+    }
+    // Verify stabilization after `max_passes` passes.
+    let probe = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
+    if probe != cur {
+        return Err("must not contain nested multi-pass percent-encoding.".to_string());
+    }
+    if cur.contains('\0') || cur.contains('\\') {
+        return Err("must not contain NUL or backslash characters.".to_string());
+    }
+    Ok(cur)
+}
+
 /// Extract the unnormalized raw path from a URL string before `Url::parse` resolves dot segments.
 fn extract_raw_url_path(url: &str) -> String {
     let trimmed = url.trim();
@@ -446,9 +539,12 @@ fn extract_raw_url_path(url: &str) -> String {
 }
 
 /// Return an error string if a GitHub/Gist raw URL is not pinned to a 40-char lowercase hex
-/// commit SHA or contains path-traversal (`..` / `%2e%2e` / backslash) segments.
+/// commit SHA or contains path-traversal (`..` / `%2e%2e` / backslash / NUL / nested `%25`) segments.
 pub fn validate_github_immutability(url: &str) -> Option<String> {
     let trimmed = url.trim();
+    if trimmed.contains('\0') {
+        return Some("must not contain NUL characters.".to_string());
+    }
     if trimmed.contains('\\') {
         return Some("must not contain backslash characters.".to_string());
     }
@@ -463,9 +559,23 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         .trim_end_matches('.')
         .to_string();
     let raw_path = extract_raw_url_path(trimmed);
-    let decoded_path = decode_url_path_fully(&raw_path, 4);
+    let decoded_path = match decode_url_path_checked(&raw_path, 4) {
+        Ok(p) => p,
+        Err(err) => return Some(err),
+    };
     let parsed_path = parsed.path().to_string();
-    let parsed_decoded = decode_url_path_fully(&parsed_path, 4);
+    let parsed_decoded = match decode_url_path_checked(&parsed_path, 4) {
+        Ok(p) => p,
+        Err(err) => return Some(err),
+    };
+    let decoded_query = if let Some(q) = parsed.query() {
+        match decode_url_path_checked(q, 4) {
+            Ok(dq) => Some(dq),
+            Err(err) => return Some(err),
+        }
+    } else {
+        None
+    };
 
     for candidate in [&raw_path, &decoded_path, &parsed_path, &parsed_decoded] {
         let norm = candidate.replace('\\', "/");
@@ -474,6 +584,9 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         }
         if candidate.contains('\\') {
             return Some("must not contain backslash path segments.".to_string());
+        }
+        if candidate.contains('\0') {
+            return Some("must not contain NUL characters.".to_string());
         }
     }
 
@@ -487,10 +600,30 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         "codeload.github.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "user-images.githubusercontent.com"
     ) {
         return Some(format!(
             "must not use mutable GitHub download host '{host}'; pin a 40-character commit SHA on raw.githubusercontent.com."
         ));
+    }
+    if host == "media.githubusercontent.com" {
+        let check_media = |p: &str| {
+            let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+            parts.len() >= 5
+                && parts[0].eq_ignore_ascii_case("media")
+                && COMMIT_SHA40_RE.is_match(parts[3])
+        };
+        if !check_media(&raw_path)
+            || !check_media(&decoded_path)
+            || !check_media(&parsed_path)
+            || !check_media(&parsed_decoded)
+        {
+            return Some(
+                "must pin a full 40-character commit SHA (lowercase hex) on media.githubusercontent.com."
+                    .to_string(),
+            );
+        }
     }
     if host == "raw.githubusercontent.com"
         && (!PINNED_GITHUB_RAW_PATH_RE.is_match(&raw_path)
@@ -504,38 +637,51 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         );
     }
     if host == "github.com" || host == "www.github.com" {
-        let low_dec = decoded_path.to_ascii_lowercase();
-        let low_parsed = parsed_decoded.to_ascii_lowercase();
-        if low_dec.contains("/archive/")
-            || low_parsed.contains("/archive/")
-            || low_dec.contains("/releases/")
-            || low_parsed.contains("/releases/")
-            || low_dec.contains("/tarball/")
-            || low_parsed.contains("/tarball/")
-            || low_dec.contains("/zipball/")
-            || low_parsed.contains("/zipball/")
-        {
-            return Some(
-                "must not use mutable GitHub /archive/, /releases/, /tarball/, or /zipball/ download URLs."
-                    .to_string(),
-            );
-        }
+        let has_raw_query_in = |q_str: &str| -> bool {
+            q_str.split('&').any(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                k.trim().eq_ignore_ascii_case("raw")
+                    && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
+            })
+        };
         let has_raw_query = parsed.query_pairs().any(|(k, v)| {
             k.eq_ignore_ascii_case("raw")
                 && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
-        });
-        if low_dec.contains("/raw/") || low_parsed.contains("/raw/") || has_raw_query {
-            let check_parts = |p: &str| {
-                let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-                parts.len() >= 5
-                    && matches!(parts[2].to_ascii_lowercase().as_str(), "raw" | "blob")
-                    && COMMIT_SHA40_RE.is_match(parts[3])
-            };
-            if !check_parts(&decoded_path) || !check_parts(&parsed_decoded) {
+        }) || decoded_query.as_deref().is_some_and(has_raw_query_in);
+
+        for cand in [&decoded_path, &parsed_decoded] {
+            let parts: Vec<String> = cand
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            // Reject mutable download routes regardless of trailing slash
+            // (`/org/repo/tarball`, `/org/repo/zipball`, `/org/repo/archive/...`, `/org/repo/releases/...`).
+            if parts
+                .iter()
+                .skip(2)
+                .any(|seg| matches!(seg.as_str(), "archive" | "releases" | "tarball" | "zipball"))
+            {
                 return Some(
-                    "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
+                    "must not use mutable GitHub /archive/, /releases/, /tarball, or /zipball download URLs."
                         .to_string(),
                 );
+            }
+            let route = parts.get(2).map(String::as_str);
+            let is_ref_route = matches!(route, Some("raw" | "blob" | "tree" | "blame"));
+            if is_ref_route || has_raw_query {
+                let min_parts = if route == Some("tree") { 4 } else { 5 };
+                let pinned = parts.len() >= min_parts
+                    && matches!(route, Some("raw" | "blob" | "tree" | "blame"))
+                    && parts
+                        .get(3)
+                        .is_some_and(|sha| COMMIT_SHA40_RE.is_match(sha));
+                if !pinned {
+                    return Some(
+                        "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -563,12 +709,16 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
             let is_mutable_repo_endpoint = parts.iter().any(|p| {
                 matches!(
                     p.as_str(),
-                    "tarball" | "zipball" | "contents" | "releases" | "archive"
+                    "tarball" | "zipball" | "contents" | "releases" | "archive" | "readme"
                 )
             });
+            let is_unpinned_git_tree = parts
+                .windows(2)
+                .any(|w| w[0] == "git" && matches!(w[1].as_str(), "trees" | "refs"))
+                && !parts.last().is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
             let is_unpinned_gist_api = parts.first().map(String::as_str) == Some("gists")
                 && !parts.get(2).is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
-            if is_mutable_repo_endpoint || is_unpinned_gist_api {
+            if is_mutable_repo_endpoint || is_unpinned_git_tree || is_unpinned_gist_api {
                 return Some(
                     "must not use mutable api.github.com download/content endpoints; pin a 40-character commit SHA on raw.githubusercontent.com."
                         .to_string(),
@@ -609,6 +759,18 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
                     }
                 }
             }
+            // Bare `https://gist.github.com/<user>/<gist_id>` resolves to mutable latest revision.
+            let pinned_gist = (parts.len() >= 3 && COMMIT_SHA40_RE.is_match(parts[2]))
+                || (parts.len() >= 4
+                    && (parts[2].eq_ignore_ascii_case("raw")
+                        || parts[2].eq_ignore_ascii_case("archive"))
+                    && COMMIT_SHA40_RE.is_match(parts[3]));
+            if !pinned_gist {
+                return Some(
+                    "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
+                        .to_string(),
+                );
+            }
         }
     }
     None
@@ -639,6 +801,7 @@ fn map_has_hub_spawned_marker(obj: &Map<String, Value>) -> bool {
             let has_text = match val {
                 Value::String(s) => !s.trim().is_empty(),
                 Value::Number(_) => true,
+                Value::Array(arr) => !arr.is_empty(),
                 _ => false,
             };
             if has_text {
@@ -675,7 +838,7 @@ pub fn is_hub_spawned_task(task_id: &str, payload: &Value) -> bool {
         if map_has_hub_spawned_marker(ctx) {
             return true;
         }
-        for sub_key in ["reading", "cross_check", "discovery"] {
+        for sub_key in ["reading", "cross_check", "discovery", "source_discovery"] {
             if let Some(sub) = ctx.get(sub_key).and_then(Value::as_object) {
                 if map_has_hub_spawned_marker(sub) {
                     return true;
@@ -754,6 +917,18 @@ pub fn filter_completed_ub_payload(
     payload: &Value,
     completed_ub_keys: &HashSet<(String, String, String, String)>,
 ) -> (Value, bool) {
+    let lines_explicitly_empty = payload
+        .as_object()
+        .and_then(|o| o.get("context"))
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("union_budget"))
+        .and_then(Value::as_object)
+        .and_then(|ub| ub.get("lines"))
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if lines_explicitly_empty {
+        return (payload.clone(), false);
+    }
     if completed_ub_keys.is_empty() {
         return (payload.clone(), true);
     }
@@ -867,9 +1042,17 @@ impl<'a> ValidationCaches<'a> {
     }
 }
 
+#[inline]
+fn is_ascii_split_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'.' | b'-' | b'_' | b'*' | b'/' | b'\'' | b',' | b'|' | b'+' | b'~' | b'`' | b'\\' | b'"'
+    )
+}
+
 /// Return `true` when `lb` contains `>= 4` consecutive single ASCII letters separated by
-/// single `' '` or `'_'` bytes (matching `aiwatchdogs_core::safety::spaced_single_letter_runs`
-/// after `normalized.replace('_', " ")`).
+/// 1+ whitespace or intra-word split punctuation bytes (matching
+/// `aiwatchdogs_core::safety::spaced_single_letter_runs`).
 fn has_spaced_single_letter_run(lb: &[u8]) -> bool {
     let mut i = 0usize;
     while i < lb.len() {
@@ -878,19 +1061,30 @@ fn has_spaced_single_letter_run(lb: &[u8]) -> bool {
             && (i + 1 == lb.len() || !lb[i + 1].is_ascii_alphabetic())
         {
             let mut count = 1usize;
-            let mut j = i;
-            while j + 2 < lb.len()
-                && matches!(lb[j + 1], b' ' | b'_')
-                && lb[j + 2].is_ascii_alphabetic()
-                && (j + 3 == lb.len() || !lb[j + 3].is_ascii_alphabetic())
-            {
-                j += 2;
-                count += 1;
-                if count >= 4 {
-                    return true;
+            let mut cur = i;
+            loop {
+                let mut k = cur + 1;
+                while k < lb.len()
+                    && (matches!(lb[k], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                        || is_ascii_split_punct(lb[k]))
+                {
+                    k += 1;
+                }
+                if k > cur + 1
+                    && k < lb.len()
+                    && lb[k].is_ascii_alphabetic()
+                    && (k + 1 == lb.len() || !lb[k + 1].is_ascii_alphabetic())
+                {
+                    count += 1;
+                    if count >= 4 {
+                        return true;
+                    }
+                    cur = k;
+                } else {
+                    break;
                 }
             }
-            i = j + 1;
+            i = cur + 1;
         } else {
             i += 1;
         }
@@ -902,8 +1096,8 @@ fn has_spaced_single_letter_run(lb: &[u8]) -> bool {
 ///
 /// Guarantees exact semantic equivalence: for pure printable ASCII inputs (without `\r` or other
 /// stripped control chars), checks the ASCII-lowercased string, spaced single-letter runs
-/// (`>= 4` single ASCII letters separated by `' '` or `'_'`), and the intra-word-punctuation-
-/// collapsed view (`[.\-_*/']`) against every stem in `TERM_STEMS`; invokes the full
+/// (`>= 4` single ASCII letters separated by whitespace/split-punct), and the intra-word-punctuation-
+/// collapsed view against every stem in `TERM_STEMS`; invokes the full
 /// normalizer/regex scan whenever any stem or spaced run is present or the input contains
 /// non-ASCII or control bytes.
 fn scan_terms_fast(text: &str) -> Vec<String> {
@@ -922,10 +1116,9 @@ fn scan_terms_fast(text: &str) -> Vec<String> {
             let mut has_intraword_punct = false;
             let mut i = 0usize;
             while i < lb.len() {
-                if matches!(lb[i], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'') {
+                if is_ascii_split_punct(lb[i]) {
                     let mut j = i;
-                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'')
-                    {
+                    while j < lb.len() && is_ascii_split_punct(lb[j]) {
                         j += 1;
                     }
                     if i > 0
@@ -944,14 +1137,13 @@ fn scan_terms_fast(text: &str) -> Vec<String> {
             if !has_intraword_punct {
                 return Vec::new();
             }
-            // Collapse intra-word [.\-_*/'] runs and check stems again before falling back.
+            // Collapse intra-word split punctuation runs and check stems again before falling back.
             let mut collapsed = String::with_capacity(lower.len());
             let mut k = 0usize;
             while k < lb.len() {
-                if matches!(lb[k], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'') {
+                if is_ascii_split_punct(lb[k]) {
                     let mut j = k;
-                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*' | b'/' | b'\'')
-                    {
+                    while j < lb.len() && is_ascii_split_punct(lb[j]) {
                         j += 1;
                     }
                     let prev_alpha = k > 0 && lb[k - 1].is_ascii_alphabetic();
@@ -1151,6 +1343,47 @@ impl ScalarKey {
     }
 }
 
+const EXPLICIT_MEASURE_SUFFIXES: &[&str] = &[
+    "_inr",
+    "_rupees",
+    "_rs",
+    "_crore",
+    "_cr",
+    "_lakh",
+    "_lakhs",
+    "_usd",
+    "_amt",
+    "_amount",
+    "_cost",
+    "_price",
+    "_budget",
+    "_spend",
+    "_outlay",
+    "_exposure",
+    "_pct",
+    "_percent",
+    "_ratio",
+    "_rate",
+    "_share",
+    "_days",
+    "_months",
+    "_years",
+    "_year",
+    "_ms",
+    "_sec",
+    "_seconds",
+    "_bytes",
+];
+
+fn is_sensitive_ancestor_key(k: &str) -> bool {
+    is_classified_sensitive_key(k)
+}
+
+fn is_explicit_measure_key(k: &str) -> bool {
+    let norm = normalize_sensitive_key(k);
+    !norm.is_empty() && EXPLICIT_MEASURE_SUFFIXES.iter().any(|s| norm.ends_with(s))
+}
+
 fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
     let mut pairs: HashSet<(String, ScalarKey)> = HashSet::new();
     let mut bare: HashSet<ScalarKey> = HashSet::new();
@@ -1159,6 +1392,7 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
     fn walk(
         item: &Value,
         key: Option<&str>,
+        inherited_sensitive: Option<&str>,
         depth: usize,
         pairs: &mut HashSet<(String, ScalarKey)>,
         bare: &mut HashSet<ScalarKey>,
@@ -1186,16 +1420,44 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
                         pairs.insert((k.clone(), ScalarKey::Null));
                     }
-                    walk(v, Some(k.as_str()), depth + 1, pairs, bare, depth_exceeded);
+                    let next_inherited = if is_sensitive_ancestor_key(k) {
+                        Some(k.as_str())
+                    } else if is_explicit_measure_key(k) {
+                        None
+                    } else {
+                        inherited_sensitive
+                    };
+                    walk(
+                        v,
+                        Some(k.as_str()),
+                        next_inherited,
+                        depth + 1,
+                        pairs,
+                        bare,
+                        depth_exceeded,
+                    );
                 }
             }
             Value::Array(arr) => {
                 for v in arr {
-                    walk(v, key, depth + 1, pairs, bare, depth_exceeded);
+                    walk(
+                        v,
+                        key,
+                        inherited_sensitive,
+                        depth + 1,
+                        pairs,
+                        bare,
+                        depth_exceeded,
+                    );
                 }
             }
             _ => {
                 if let Some(sk) = ScalarKey::from_value(item) {
+                    if let Some(anc) = inherited_sensitive {
+                        if key != Some(anc) {
+                            pairs.insert((anc.to_string(), sk.clone()));
+                        }
+                    }
                     match key {
                         Some(k) => {
                             pairs.insert((k.to_string(), sk));
@@ -1213,9 +1475,11 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
         if matches!(v, Value::Object(_) | Value::Array(_)) {
             pairs.insert((k.clone(), ScalarKey::Null));
         }
+        let inherited = is_sensitive_ancestor_key(k).then_some(k.as_str());
         walk(
             v,
             Some(k.as_str()),
+            inherited,
             1,
             &mut pairs,
             &mut bare,
@@ -1228,7 +1492,9 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
     if depth_exceeded {
         anchored_tags.push("max_depth_exceeded".to_string());
     }
-    let mut check_person_anchored = |s: &str| {
+    let mut check_person_anchored = |raw_s: &str| {
+        let stripped = PII_INVISIBLE_STRIP_RE.replace_all(raw_s, "");
+        let s = stripped.as_ref();
         if PII_PARENTAGE_CODE_RE.is_match(s) || PII_PARENTAGE_WORD_RE.is_match(s) {
             anchored_tags.push("parentage_name".to_string());
         }
@@ -1270,6 +1536,52 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
 // ============================================================================
 // Methodology Context Validators
 // ============================================================================
+
+fn validate_p1_part(part: &Map<String, Value>, pwhere: &str, errors: &mut Vec<String>) {
+    match part.get("pattern").and_then(Value::as_str) {
+        None => errors.push(format!(
+            "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
+        )),
+        Some(pat) if pat.trim().is_empty() || pat.chars().count() > MAX_PATTERN_LEN => {
+            errors.push(format!(
+                "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
+            ));
+        }
+        Some(pat) if is_unsafe_regex(pat) => {
+            errors.push(format!(
+                "{pwhere}.pattern uses unsafe backtracking constructs (ReDoS risk)."
+            ));
+        }
+        Some(pat) => {
+            if let Err(exc) = RegexBuilder::new(pat)
+                .size_limit(REGEX_COMPILE_SIZE_LIMIT_BYTES)
+                .build()
+            {
+                errors.push(format!("{pwhere}.pattern is not a valid regex: {exc}"));
+            }
+        }
+    }
+    if let Some(idx_val) = part.get("index") {
+        let valid_idx = idx_val.as_i64().is_some_and(|v| (0..=50).contains(&v));
+        if !valid_idx {
+            errors.push(format!(
+                "{pwhere}.index must be a non-negative integer <= 50."
+            ));
+        }
+    }
+    for wkey in ["lines_before", "lines_after"] {
+        if let Some(win_val) = part.get(wkey) {
+            let valid_win = win_val
+                .as_i64()
+                .is_some_and(|v| (0..=MAX_PART_WINDOW_LINES).contains(&v));
+            if !valid_win {
+                errors.push(format!(
+                    "{pwhere}.{wkey} must be a whole number from 0 to {MAX_PART_WINDOW_LINES}."
+                ));
+            }
+        }
+    }
+}
 
 fn validate_p1_context<'a>(
     ctx: &'a Map<String, Value>,
@@ -1322,6 +1634,10 @@ fn validate_p1_context<'a>(
             None => errors.push(format!(
                 "{bwhere}.parts must be a list of at most 30 items."
             )),
+            Some([]) => {
+                // Single-part shorthand: `police.rs` treats `spec` itself as the sole part.
+                validate_p1_part(spec, &bwhere, errors);
+            }
             Some(parts) => {
                 for (pi, part_val) in parts.iter().enumerate() {
                     let pwhere = format!("{bwhere}.parts[{pi}]");
@@ -1329,51 +1645,7 @@ fn validate_p1_context<'a>(
                         errors.push(format!("{pwhere} must be an object."));
                         continue;
                     };
-                    match part.get("pattern").and_then(Value::as_str) {
-                        None => errors.push(format!(
-                            "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
-                        )),
-                        Some(pat)
-                            if pat.trim().is_empty() || pat.chars().count() > MAX_PATTERN_LEN =>
-                        {
-                            errors.push(format!(
-                                "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
-                            ));
-                        }
-                        Some(pat) if is_unsafe_regex(pat) => {
-                            errors.push(format!(
-                                "{pwhere}.pattern uses unsafe backtracking constructs (ReDoS risk)."
-                            ));
-                        }
-                        Some(pat) => {
-                            if let Err(exc) = RegexBuilder::new(pat)
-                                .size_limit(REGEX_COMPILE_SIZE_LIMIT_BYTES)
-                                .build()
-                            {
-                                errors.push(format!("{pwhere}.pattern is not a valid regex: {exc}"));
-                            }
-                        }
-                    }
-                    if let Some(idx_val) = part.get("index") {
-                        let valid_idx = idx_val.as_i64().is_some_and(|v| (0..=50).contains(&v));
-                        if !valid_idx {
-                            errors.push(format!(
-                                "{pwhere}.index must be a non-negative integer <= 50."
-                            ));
-                        }
-                    }
-                    for wkey in ["lines_before", "lines_after"] {
-                        if let Some(win_val) = part.get(wkey) {
-                            let valid_win = win_val
-                                .as_i64()
-                                .is_some_and(|v| (0..=MAX_PART_WINDOW_LINES).contains(&v));
-                            if !valid_win {
-                                errors.push(format!(
-                                    "{pwhere}.{wkey} must be a whole number from 0 to {MAX_PART_WINDOW_LINES}."
-                                ));
-                            }
-                        }
-                    }
+                    validate_p1_part(part, &pwhere, errors);
                 }
             }
         }
@@ -1398,10 +1670,18 @@ fn validate_p1_context<'a>(
                                 }
                             }
                             let ref_url = r_obj.get("source_url");
-                            if !is_null_or_empty_str(ref_url) && !caches.is_https_val(ref_url) {
-                                errors.push(format!(
-                                    "{bwhere}.references.{rname}.source_url must be a public https:// link."
-                                ));
+                            if !is_null_or_empty_str(ref_url) {
+                                if !caches.is_https_val(ref_url) {
+                                    errors.push(format!(
+                                        "{bwhere}.references.{rname}.source_url must be a public https:// link."
+                                    ));
+                                } else if let Some(u) = ref_url.and_then(Value::as_str) {
+                                    if let Some(clean_err) = validate_url_clean(u, true) {
+                                        errors.push(format!(
+                                            "{bwhere}.references.{rname}.source_url {clean_err}"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1431,21 +1711,30 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             "{where_}.payload.context.reading.document_type must be a short non-empty string."
         ));
     }
+    const MAX_R1_PAGE_COUNT: i64 = 50_000;
+    let mut valid_page_count: Option<i64> = None;
     if let Some(pc) = reading.get("page_count") {
-        if !pc.is_null() && !pc.as_i64().is_some_and(|v| v >= 1) {
-            errors.push(format!(
-                "{where_}.payload.context.reading.page_count must be a positive integer."
-            ));
+        if !pc.is_null() {
+            match pc.as_i64() {
+                Some(v) if (1..=MAX_R1_PAGE_COUNT).contains(&v) => valid_page_count = Some(v),
+                _ => errors.push(format!(
+                    "{where_}.payload.context.reading.page_count must be an integer between 1 and {MAX_R1_PAGE_COUNT}."
+                )),
+            }
         }
     }
     if let Some(tp) = reading.get("table_pages") {
         if !tp.is_null() {
+            let mut end_page: Option<i64> = None;
             let valid = tp.as_array().is_some_and(|arr| {
                 if arr.len() != 2 {
                     return false;
                 }
                 match (arr[0].as_i64(), arr[1].as_i64()) {
-                    (Some(a), Some(b)) => a >= 1 && b >= 1 && a <= b,
+                    (Some(a), Some(b)) if a >= 1 && b >= 1 && a <= b && b <= MAX_R1_PAGE_COUNT => {
+                        end_page = Some(b);
+                        true
+                    }
                     _ => false,
                 }
             });
@@ -1453,6 +1742,12 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
                 errors.push(format!(
                     "{where_}.payload.context.reading.table_pages must be [start_page, end_page]."
                 ));
+            } else if let (Some(b), Some(pc)) = (end_page, valid_page_count) {
+                if b > pc {
+                    errors.push(format!(
+                        "{where_}.payload.context.reading.table_pages end_page ({b}) exceeds page_count ({pc})."
+                    ));
+                }
             }
         }
     }
@@ -1578,7 +1873,7 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
 }
 
-fn is_valid_s1_allowed_domain(raw: &str) -> bool {
+pub fn is_valid_s1_allowed_domain(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || raw != trimmed
@@ -1625,17 +1920,13 @@ fn is_valid_s1_allowed_domain(raw: &str) -> bool {
     if entry.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
-    if matches!(
-        entry.as_str(),
-        "github.com"
-            | "www.github.com"
-            | "raw.githubusercontent.com"
-            | "raw.github.com"
-            | "gist.github.com"
-            | "gist.githubusercontent.com"
-            | "codeload.github.com"
-            | "api.github.com"
-    ) {
+    // Reject bare or subdomain GitHub hosts unless repo-scoped (`github.com/<o>/<r>` or
+    // `raw.githubusercontent.com/<o>/<r>`), preventing unscoped attacker repo allowlisting.
+    if entry == "github.com"
+        || entry.ends_with(".github.com")
+        || entry == "githubusercontent.com"
+        || entry.ends_with(".githubusercontent.com")
+    {
         return false;
     }
     let labels: Vec<&str> = entry.split('.').collect();
@@ -1659,8 +1950,7 @@ fn is_valid_s1_allowed_domain(raw: &str) -> bool {
     if !tld_ok {
         return false;
     }
-    if S1_INTERNAL_TLD_SUFFIXES.contains(&tld) || S1_BARE_PUBLIC_SUFFIXES.contains(&entry.as_str())
-    {
+    if S1_INTERNAL_TLD_SUFFIXES.contains(&tld) || is_disallowed_bare_public_suffix(&entry) {
         return false;
     }
     validate_safe_http_url_opts(&format!("https://{entry}/"), true, false, 2048).is_ok()
@@ -1924,7 +2214,8 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
             continue;
         };
         match item.get("key").and_then(Value::as_str) {
-            Some(k) if !k.trim().is_empty() && k.chars().count() <= 40 && seen.insert(k) => {}
+            Some(k) if !k.trim().is_empty() && k.chars().count() <= 40 && seen.insert(k.trim()) => {
+            }
             _ => errors.push(format!(
                 "{lwhere}.key must be a short key, unique in the task."
             )),
@@ -2182,12 +2473,11 @@ fn validate_p5_context<'a>(
             "{base}.source_document_title is required (<= 240 chars)."
         ));
     }
-    if let Some(ref_url) = ctx.get("retrieval_url") {
-        if !ref_url.is_null() && !caches.is_https_val(Some(ref_url)) {
-            errors.push(format!(
-                "{where_}.payload.context.retrieval_url must be a public https:// URL."
-            ));
-        }
+    let ref_url = ctx.get("retrieval_url");
+    if !is_null_or_empty_str(ref_url) && !caches.is_https_val(ref_url) {
+        errors.push(format!(
+            "{where_}.payload.context.retrieval_url must be a public https:// URL."
+        ));
     }
 }
 
@@ -2289,15 +2579,20 @@ fn validate_p6_context<'a>(
         }
     }
     let portal_url = spec.get("portal_url");
-    if !is_null_or_empty_str(portal_url) && !caches.is_https_val(portal_url) {
-        errors.push(format!("{base}.portal_url must be a public https:// URL."));
-    }
-    if let Some(ref_url) = ctx.get("retrieval_url") {
-        if !ref_url.is_null() && !caches.is_https_val(Some(ref_url)) {
-            errors.push(format!(
-                "{where_}.payload.context.retrieval_url must be a public https:// URL."
-            ));
+    if !is_null_or_empty_str(portal_url) {
+        if !caches.is_https_val(portal_url) {
+            errors.push(format!("{base}.portal_url must be a public https:// URL."));
+        } else if let Some(u) = portal_url.and_then(Value::as_str) {
+            if let Some(clean_err) = validate_url_clean(u, true) {
+                errors.push(format!("{base}.portal_url {clean_err}"));
+            }
         }
+    }
+    let ref_url = ctx.get("retrieval_url");
+    if !is_null_or_empty_str(ref_url) && !caches.is_https_val(ref_url) {
+        errors.push(format!(
+            "{where_}.payload.context.retrieval_url must be a public https:// URL."
+        ));
     }
 }
 
@@ -2372,13 +2667,7 @@ fn validate_p7_context<'a>(
     }
     for (fname, max_len) in [("portal", 120), ("jurisdiction", 120), ("authority", 200)] {
         match spec.get(fname).and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
-                if !caches.scan_terms_str(s).is_empty() {
-                    errors.push(format!(
-                        "{base}.{fname} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {}
             _ => errors.push(format!(
                 "{base}.{fname} must be non-empty text (<= {max_len} chars)."
             )),
@@ -2438,8 +2727,14 @@ fn validate_p7_context<'a>(
                 errors.push(format!("{base}.record_selector.match_value is required."));
             }
             let rurl = sel.get("record_url");
-            if !is_null_or_empty_str(rurl) && !caches.is_https_val(rurl) {
-                errors.push(format!("{base}.record_selector.record_url invalid."));
+            if !is_null_or_empty_str(rurl) {
+                if !caches.is_https_val(rurl) {
+                    errors.push(format!("{base}.record_selector.record_url invalid."));
+                } else if let Some(u) = rurl.and_then(Value::as_str) {
+                    if let Some(clean_err) = validate_url_clean(u, true) {
+                        errors.push(format!("{base}.record_selector.record_url {clean_err}"));
+                    }
+                }
             }
         }
     }
@@ -2571,13 +2866,7 @@ fn validate_p8_context<'a>(
         .unwrap_or("");
     if matches!(jlevel, Some("state" | "ut")) {
         match state_or_ut.and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
-                if !caches.scan_terms_str(s.trim()).is_empty() {
-                    errors.push(format!(
-                        "{base}.state_or_ut contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {}
             _ => errors.push(format!(
                 "{base}.state_or_ut is required (<= 80 chars) for state/ut tasks."
             )),
@@ -2598,40 +2887,34 @@ fn validate_p8_context<'a>(
 
     match spec.get("jurisdiction").and_then(Value::as_str) {
         Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
-            if !caches.scan_terms_str(jur).is_empty() {
+            let jur_t = jur.trim();
+            if jlevel == Some("union") && jur_t != "Union of India" {
                 errors.push(format!(
-                    "{base}.jurisdiction contains prohibited non-neutral terminology."
+                    "{base}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
                 ));
-            } else {
-                let jur_t = jur.trim();
-                if jlevel == Some("union") && jur_t != "Union of India" {
+            } else if jlevel == Some("state") {
+                if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
                     errors.push(format!(
-                        "{base}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
+                        "{base}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
                     ));
-                } else if jlevel == Some("state") {
-                    if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
-                        errors.push(format!(
-                            "{base}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
-                        ));
-                    } else if !clean_state_or_ut.is_empty()
-                        && jur_t != format!("State:{clean_state_or_ut}")
-                    {
-                        errors.push(format!(
-                            "{base}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
-                        ));
-                    }
-                } else if jlevel == Some("ut") {
-                    if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
-                        errors.push(format!(
-                            "{base}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
-                        ));
-                    } else if !clean_state_or_ut.is_empty()
-                        && jur_t != format!("UT:{clean_state_or_ut}")
-                    {
-                        errors.push(format!(
-                            "{base}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
-                        ));
-                    }
+                } else if !clean_state_or_ut.is_empty()
+                    && jur_t != format!("State:{clean_state_or_ut}")
+                {
+                    errors.push(format!(
+                        "{base}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
+                    ));
+                }
+            } else if jlevel == Some("ut") {
+                if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
+                    errors.push(format!(
+                        "{base}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
+                    ));
+                } else if !clean_state_or_ut.is_empty()
+                    && jur_t != format!("UT:{clean_state_or_ut}")
+                {
+                    errors.push(format!(
+                        "{base}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
+                    ));
                 }
             }
         }
@@ -2715,13 +2998,7 @@ fn validate_p8_context<'a>(
     ];
     for &(fname, max_len) in required_text_fields {
         match spec.get(fname).and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
-                if !caches.scan_terms_str(s).is_empty() {
-                    errors.push(format!(
-                        "{base}.{fname} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {}
             _ => errors.push(format!(
                 "{base}.{fname} must be non-empty text (<= {max_len} chars)."
             )),
@@ -2735,13 +3012,7 @@ fn validate_p8_context<'a>(
         let val = spec.get(opt_fname);
         if !is_null_or_empty_str(val) {
             match val.and_then(Value::as_str) {
-                Some(s) if s.chars().count() <= max_len => {
-                    if !caches.scan_terms_str(s).is_empty() {
-                        errors.push(format!(
-                            "{base}.{opt_fname} contains prohibited non-neutral terminology."
-                        ));
-                    }
-                }
+                Some(s) if s.chars().count() <= max_len => {}
                 _ => errors.push(format!(
                     "{base}.{opt_fname} must be text (<= {max_len} chars)."
                 )),
@@ -2792,27 +3063,20 @@ fn validate_p8_context<'a>(
     }
 
     for tok_field in ["promise_evidence_tokens", "walkback_evidence_tokens"] {
-        match spec.get(tok_field).and_then(Value::as_array) {
-            Some(toks)
-                if (2..=10).contains(&toks.len())
+        let ok = spec
+            .get(tok_field)
+            .and_then(Value::as_array)
+            .is_some_and(|toks| {
+                (2..=10).contains(&toks.len())
                     && toks.iter().all(|t| {
                         t.as_str()
                             .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
-                    }) =>
-            {
-                if toks
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|s| !caches.scan_terms_str(s).is_empty())
-                {
-                    errors.push(format!(
-                        "{base}.{tok_field} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
-            _ => errors.push(format!(
+                    })
+            });
+        if !ok {
+            errors.push(format!(
                 "{base}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
-            )),
+            ));
         }
     }
 
@@ -2834,9 +3098,9 @@ fn validate_p8_context<'a>(
         }
     }
     if let Some(ly) = spec.get("launch_year") {
-        if !ly.is_null() && ly.as_i64().is_none() {
+        if !ly.is_null() && !ly.as_i64().is_some_and(|y| (1947..=2027).contains(&y)) {
             errors.push(format!(
-                "{base}.launch_year must be an integer when provided."
+                "{base}.launch_year must be an integer between 1947 and 2027 when provided."
             ));
         }
     }
@@ -2979,13 +3243,7 @@ fn validate_p9_context<'a>(
         .unwrap_or("");
     if matches!(jlevel, Some("state" | "ut")) {
         match state_or_ut.and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
-                if !caches.scan_terms_str(s.trim()).is_empty() {
-                    errors.push(format!(
-                        "{prefix}.state_or_ut contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {}
             _ => errors.push(format!(
                 "{prefix}.state_or_ut is required (<= 80 chars) for state/ut tasks."
             )),
@@ -3006,40 +3264,34 @@ fn validate_p9_context<'a>(
 
     match spec.get("jurisdiction").and_then(Value::as_str) {
         Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
-            if !caches.scan_terms_str(jur).is_empty() {
+            let jur_t = jur.trim();
+            if jlevel == Some("union") && jur_t != "Union of India" {
                 errors.push(format!(
-                    "{prefix}.jurisdiction contains prohibited non-neutral terminology."
+                    "{prefix}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
                 ));
-            } else {
-                let jur_t = jur.trim();
-                if jlevel == Some("union") && jur_t != "Union of India" {
+            } else if jlevel == Some("state") {
+                if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
                     errors.push(format!(
-                        "{prefix}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
+                        "{prefix}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
                     ));
-                } else if jlevel == Some("state") {
-                    if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
-                        errors.push(format!(
-                            "{prefix}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
-                        ));
-                    } else if !clean_state_or_ut.is_empty()
-                        && jur_t != format!("State:{clean_state_or_ut}")
-                    {
-                        errors.push(format!(
-                            "{prefix}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
-                        ));
-                    }
-                } else if jlevel == Some("ut") {
-                    if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
-                        errors.push(format!(
-                            "{prefix}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
-                        ));
-                    } else if !clean_state_or_ut.is_empty()
-                        && jur_t != format!("UT:{clean_state_or_ut}")
-                    {
-                        errors.push(format!(
-                            "{prefix}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
-                        ));
-                    }
+                } else if !clean_state_or_ut.is_empty()
+                    && jur_t != format!("State:{clean_state_or_ut}")
+                {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
+                    ));
+                }
+            } else if jlevel == Some("ut") {
+                if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
+                    ));
+                } else if !clean_state_or_ut.is_empty()
+                    && jur_t != format!("UT:{clean_state_or_ut}")
+                {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
+                    ));
                 }
             }
         }
@@ -3247,13 +3499,7 @@ fn validate_p9_context<'a>(
     ];
     for &(fname, max_len) in required_text_fields {
         match spec.get(fname).and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
-                if !caches.scan_terms_str(s).is_empty() {
-                    errors.push(format!(
-                        "{prefix}.{fname} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {}
             _ => errors.push(format!(
                 "{prefix}.{fname} must be non-empty text (<= {max_len} chars)."
             )),
@@ -3261,27 +3507,20 @@ fn validate_p9_context<'a>(
     }
 
     for tok_field in ["schedule_evidence_tokens", "outcome_evidence_tokens"] {
-        match spec.get(tok_field).and_then(Value::as_array) {
-            Some(toks)
-                if (2..=10).contains(&toks.len())
+        let ok = spec
+            .get(tok_field)
+            .and_then(Value::as_array)
+            .is_some_and(|toks| {
+                (2..=10).contains(&toks.len())
                     && toks.iter().all(|t| {
                         t.as_str()
                             .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
-                    }) =>
-            {
-                if toks
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|s| !caches.scan_terms_str(s).is_empty())
-                {
-                    errors.push(format!(
-                        "{prefix}.{tok_field} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
-            _ => errors.push(format!(
+                    })
+            });
+        if !ok {
+            errors.push(format!(
                 "{prefix}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
-            )),
+            ));
         }
     }
 
@@ -3465,41 +3704,41 @@ fn validate_p10_context<'a>(
         .unwrap_or("");
     match spec.get("jurisdiction").and_then(Value::as_str) {
         Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
-            if !caches.scan_terms_str(jur).is_empty() {
-                errors.push(format!(
-                    "{prefix}.jurisdiction contains prohibited non-neutral terminology."
-                ));
-            } else {
-                let jur_s = jur.trim();
-                if jur_s == "Union of India" {
-                    if state_ut.is_some_and(|v| !v.is_null()) {
-                        errors.push(format!(
-                            "{prefix}.state_ut must be null when jurisdiction is 'Union of India'."
-                        ));
-                    }
-                } else if let Some(rest) = jur_s.strip_prefix("State:") {
-                    let rest_t = rest.trim();
-                    if rest_t.is_empty() {
-                        errors.push(format!("{prefix}.jurisdiction must be 'State:<Name>'."));
-                    } else if clean_state_ut.is_empty() || clean_state_ut != rest_t {
-                        errors.push(format!(
-                            "{prefix}.state_ut must match '{rest_t}' when jurisdiction is '{jur_s}'."
-                        ));
-                    }
-                } else if let Some(rest) = jur_s.strip_prefix("UT:") {
-                    let rest_t = rest.trim();
-                    if rest_t.is_empty() {
-                        errors.push(format!("{prefix}.jurisdiction must be 'UT:<Name>'."));
-                    } else if clean_state_ut.is_empty() || clean_state_ut != rest_t {
-                        errors.push(format!(
-                            "{prefix}.state_ut must match '{rest_t}' when jurisdiction is '{jur_s}'."
-                        ));
-                    }
-                } else {
+            let jur_s = jur.trim();
+            if jur_s == "Union of India" {
+                if state_ut.is_some_and(|v| !v.is_null()) {
                     errors.push(format!(
-                        "{prefix}.jurisdiction must be 'Union of India', 'State:<Name>', or 'UT:<Name>'."
+                        "{prefix}.state_ut must be null when jurisdiction is 'Union of India'."
                     ));
                 }
+            } else if let Some(rest) = jur_s.strip_prefix("State:") {
+                let rest_t = rest.trim();
+                if rest_t.is_empty() {
+                    errors.push(format!("{prefix}.jurisdiction must be 'State:<Name>'."));
+                } else if clean_state_ut.is_empty()
+                    || clean_state_ut != rest_t
+                    || jur_s != format!("State:{clean_state_ut}")
+                {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction ('{jur_s}') must match 'State:{clean_state_ut}'."
+                    ));
+                }
+            } else if let Some(rest) = jur_s.strip_prefix("UT:") {
+                let rest_t = rest.trim();
+                if rest_t.is_empty() {
+                    errors.push(format!("{prefix}.jurisdiction must be 'UT:<Name>'."));
+                } else if clean_state_ut.is_empty()
+                    || clean_state_ut != rest_t
+                    || jur_s != format!("UT:{clean_state_ut}")
+                {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction ('{jur_s}') must match 'UT:{clean_state_ut}'."
+                    ));
+                }
+            } else {
+                errors.push(format!(
+                    "{prefix}.jurisdiction must be 'Union of India', 'State:<Name>', or 'UT:<Name>'."
+                ));
             }
         }
         _ => errors.push(format!(
@@ -3509,13 +3748,7 @@ fn validate_p10_context<'a>(
 
     if let Some(sv) = state_ut.filter(|v| !v.is_null()) {
         match sv.as_str() {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
-                if !caches.scan_terms_str(s.trim()).is_empty() {
-                    errors.push(format!(
-                        "{prefix}.state_ut contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {}
             _ => errors.push(format!(
                 "{prefix}.state_ut must be null or non-empty text (<= 80 chars)."
             )),
@@ -3536,13 +3769,7 @@ fn validate_p10_context<'a>(
     ];
     for &(fname, max_len) in required_text_fields {
         match spec.get(fname).and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
-                if !caches.scan_terms_str(s).is_empty() {
-                    errors.push(format!(
-                        "{prefix}.{fname} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {}
             _ => errors.push(format!(
                 "{prefix}.{fname} must be non-empty text (<= {max_len} chars)."
             )),
@@ -3559,13 +3786,7 @@ fn validate_p10_context<'a>(
         let val = spec.get(fname);
         if !is_null_or_empty_str(val) {
             match val.and_then(Value::as_str) {
-                Some(s) if s.chars().count() <= max_len => {
-                    if !caches.scan_terms_str(s).is_empty() {
-                        errors.push(format!(
-                            "{prefix}.{fname} contains prohibited non-neutral terminology."
-                        ));
-                    }
-                }
+                Some(s) if s.chars().count() <= max_len => {}
                 _ => errors.push(format!(
                     "{prefix}.{fname} must be text (<= {max_len} chars)."
                 )),
@@ -3690,12 +3911,13 @@ fn validate_p10_context<'a>(
         }
     }
 
-    let computed_overrun = overrun_int.or_else(|| match (acq_dt, rel_dt) {
+    let date_overrun = match (acq_dt, rel_dt) {
         (Some(a), Some(r)) if r >= a => Some((r - a).num_days()),
         _ => None,
-    });
+    };
     if mech == Some("timely_release_or_compliant")
-        && (computed_overrun.is_some_and(|d| d > 1)
+        && (overrun_int.is_some_and(|d| d > 1)
+            || date_overrun.is_some_and(|d| d > 1)
             || spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true))
             || spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true)))
     {
@@ -3716,27 +3938,20 @@ fn validate_p10_context<'a>(
         "custody_order_evidence_tokens",
         "contempt_or_outcome_evidence_tokens",
     ] {
-        match spec.get(tok_field).and_then(Value::as_array) {
-            Some(toks)
-                if (2..=10).contains(&toks.len())
+        let ok = spec
+            .get(tok_field)
+            .and_then(Value::as_array)
+            .is_some_and(|toks| {
+                (2..=10).contains(&toks.len())
                     && toks.iter().all(|t| {
                         t.as_str()
                             .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
-                    }) =>
-            {
-                if toks
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|s| !caches.scan_terms_str(s).is_empty())
-                {
-                    errors.push(format!(
-                        "{prefix}.{tok_field} contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
-            _ => errors.push(format!(
+                    })
+            });
+        if !ok {
+            errors.push(format!(
                 "{prefix}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
-            )),
+            ));
         }
     }
 
@@ -3869,19 +4084,77 @@ fn validate_common_record_selector<'a>(
     let shint = sel.get("section_hint");
     if !is_null_or_empty_str(shint) {
         match shint.and_then(Value::as_str) {
-            Some(s) if s.chars().count() <= 120 => {
-                if !caches.scan_terms_str(s).is_empty() {
-                    errors.push(format!(
-                        "{prefix}.section_hint contains prohibited non-neutral terminology."
-                    ));
-                }
-            }
+            Some(s) if s.chars().count() <= 120 => {}
             _ => errors.push(format!("{prefix}.section_hint must be <= 120 chars.")),
         }
     }
     let rurl = sel.get("record_url");
-    if !is_null_or_empty_str(rurl) && !caches.is_https_val(rurl) {
-        errors.push(format!("{prefix}.record_url invalid."));
+    if !is_null_or_empty_str(rurl) {
+        if !caches.is_https_val(rurl) {
+            errors.push(format!("{prefix}.record_url invalid."));
+        } else if let Some(u) = rurl.and_then(Value::as_str) {
+            if let Some(clean_err) = validate_url_clean(u, true) {
+                errors.push(format!("{prefix}.record_url {clean_err}"));
+            }
+        }
+    }
+}
+
+/// Strict P9 rule (`VF-M10`): rejects `"delay_days": 0` when `disruption_type == "delayed"`.
+///
+/// Exported separately from `validate_project` so PR 1 stays green against `main`'s existing
+/// `projects/auditing-government-exams.json` before `stack-07` remediates the 130 legacy rows;
+/// `validate_project_strict` enforces this unconditionally.
+pub fn validate_p9_delayed_nonzero(
+    spec: &Map<String, Value>,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) {
+    let dtype = spec.get("disruption_type").and_then(Value::as_str);
+    let delay_days = spec.get("delay_days").and_then(Value::as_i64);
+    if dtype == Some("delayed") && delay_days == Some(0) {
+        errors.push(format!(
+            "{prefix}.delay_days must be null or > 0 when disruption_type is 'delayed'."
+        ));
+    }
+}
+
+/// Strict P10 rule (`VF-M09`): enforces `contempt_filing_date >= acquittal_order_date` and
+/// `contempt_order_date >= acquittal_order_date` when both dates are present.
+///
+/// Exported separately from `validate_project` so PR 1 stays green against `main`'s existing
+/// `projects/innocent-but-locked-up.json` before `stack-07` fixes the 3 legacy date inversions;
+/// `validate_project_strict` enforces this unconditionally.
+pub fn validate_p10_contempt_chronology(
+    spec: &Map<String, Value>,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) {
+    let acq_dt = spec
+        .get("acquittal_order_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let cf_dt = spec
+        .get("contempt_filing_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let co_dt = spec
+        .get("contempt_order_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    if let (Some(a), Some(cf)) = (acq_dt, cf_dt) {
+        if cf < a {
+            errors.push(format!(
+                "{prefix}.contempt_filing_date ({cf}) must not precede acquittal_order_date ({a})."
+            ));
+        }
+    }
+    if let (Some(a), Some(co)) = (acq_dt, co_dt) {
+        if co < a {
+            errors.push(format!(
+                "{prefix}.contempt_order_date ({co}) must not precede acquittal_order_date ({a})."
+            ));
+        }
     }
 }
 
@@ -3956,13 +4229,28 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
 
     let project_code = data.get("project_code");
     if !is_null_or_empty_str(project_code) {
-        let code_ok = project_code.and_then(Value::as_str).is_some_and(|s| {
+        let code_str = project_code.and_then(Value::as_str).filter(|s| {
             !s.contains('\n') && !s.contains('\r') && PROJECT_CODE_RE.is_match(s.trim())
         });
-        if !code_ok {
-            errors.push(
-                "'project_code' must be a sequential project code like P1, P2, P3.".to_string(),
-            );
+        match code_str {
+            None => {
+                errors.push(
+                    "'project_code' must be a sequential project code like P1, P2, P3.".to_string(),
+                );
+            }
+            Some(raw_code) => {
+                let trimmed_code = raw_code.trim();
+                if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
+                    .iter()
+                    .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed_code))
+                {
+                    if slug_str.is_some_and(|s| !s.eq_ignore_ascii_case(owner_slug)) {
+                        errors.push(format!(
+                            "'project_code' '{trimmed_code}' is reserved for canonical project '{owner_slug}'."
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -4052,8 +4340,14 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     errors.push("'posted_by.name' must be at most 120 characters.".to_string());
                 }
                 let url_val = pb.get("url");
-                if !is_null_or_empty_str(url_val) && !caches.is_https_val(url_val) {
-                    errors.push("'posted_by.url' must be a public https:// link.".to_string());
+                if !is_null_or_empty_str(url_val) {
+                    if !caches.is_https_val(url_val) {
+                        errors.push("'posted_by.url' must be a public https:// link.".to_string());
+                    } else if let Some(u) = url_val.and_then(Value::as_str) {
+                        if let Some(clean_err) = validate_url_clean(u, true) {
+                            errors.push(format!("'posted_by.url' {clean_err}"));
+                        }
+                    }
                 }
                 let handle_val = pb.get("handle");
                 if !is_null_or_empty_str(handle_val)
@@ -4135,6 +4429,14 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     errors.push(format!(
                         "sources[{i}] needs a 'name' (<= 200 chars) and a public https:// 'url'."
                     ));
+                } else if let Some(u) = src_val
+                    .as_object()
+                    .and_then(|s| s.get("url"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(clean_err) = validate_url_clean(u, true) {
+                        errors.push(format!("sources[{i}].url {clean_err}"));
+                    }
                 }
             }
         }
@@ -4396,6 +4698,30 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 "{where_}.depends_on is not supported: every task must stand on its own."
             ));
         }
+        if let Some(tt) = task.get("task_type").filter(|v| !v.is_null()) {
+            if tt.as_str() != Some("anomaly_scan") {
+                errors.push(format!(
+                    "{where_}.task_type is Hub-internal and must be omitted or 'anomaly_scan'."
+                ));
+            }
+        }
+        if task.get("work_type").is_some_and(|v| !v.is_null()) {
+            errors.push(format!(
+                "{where_}.work_type is Hub-internal; use 'type' instead."
+            ));
+        }
+        let mut forbidden_task_lineage: Vec<&str> = FORBIDDEN_HUB_LINEAGE_KEYS
+            .iter()
+            .copied()
+            .filter(|k| task.contains_key(*k))
+            .collect();
+        forbidden_task_lineage.sort_unstable();
+        if !forbidden_task_lineage.is_empty() {
+            errors.push(format!(
+                "{where_} must not set Hub-internal lineage keys: {}.",
+                forbidden_task_lineage.join(", ")
+            ));
+        }
 
         let Some(payload) = task.get("payload").and_then(Value::as_object) else {
             errors.push(format!("{where_}.payload is required."));
@@ -4405,6 +4731,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         let mut forbidden_payload_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
             .iter()
             .chain(FORBIDDEN_PAYLOAD_ALIAS_KEYS.iter())
+            .chain(FORBIDDEN_HUB_LINEAGE_KEYS.iter())
             .copied()
             .filter(|k| payload.contains_key(*k))
             .collect();
@@ -4412,7 +4739,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         forbidden_payload_present.dedup();
         if !forbidden_payload_present.is_empty() {
             errors.push(format!(
-                "{where_}.payload must not set forbidden loader or unvalidated reference alias keys: {}.",
+                "{where_}.payload must not set forbidden loader, lineage, or unvalidated reference alias keys: {}.",
                 forbidden_payload_present.join(", ")
             ));
         }
@@ -4511,8 +4838,38 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     errors.push(format!("{where_}.payload.secondary_url {gh_err}"));
                 }
             }
-            let sec_sha_ok = payload
-                .get("secondary_expected_sha256")
+        }
+
+        let pl_sec_sha = payload.get("secondary_expected_sha256");
+        let ctx_obj_pre = payload.get("context").and_then(Value::as_object);
+        let has_non_empty_url_list = |v: Option<&Value>| -> bool {
+            v.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        };
+
+        if !is_null_or_empty_str(pl_sec_sha) {
+            let sec_sha_ok = pl_sec_sha
+                .and_then(Value::as_str)
+                .is_some_and(|s| SHA256_RE.is_match(s));
+            if !sec_sha_ok {
+                errors.push(format!(
+                    "{where_}.payload.secondary_expected_sha256 must be a 64-character lowercase SHA-256."
+                ));
+            }
+        }
+
+        let has_any_secondary_url = !is_null_or_empty_str(sec_url)
+            || !is_null_or_empty_str(payload.get("secondary_archive_url"))
+            || has_non_empty_url_list(payload.get("secondary_fallback_urls"))
+            || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("secondary_archive_url")))
+            || has_non_empty_url_list(ctx_obj_pre.and_then(|c| c.get("secondary_fallback_urls")));
+        if has_any_secondary_url {
+            let ctx_sec_sha_pre = ctx_obj_pre.and_then(|c| c.get("secondary_expected_sha256"));
+            let eff_sec_sha = if !is_null_or_empty_str(pl_sec_sha) {
+                pl_sec_sha
+            } else {
+                ctx_sec_sha_pre
+            };
+            let sec_sha_ok = eff_sec_sha
                 .and_then(Value::as_str)
                 .is_some_and(|s| SHA256_RE.is_match(s));
             if !sec_sha_ok {
@@ -4523,11 +4880,14 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         }
 
         let sha_val = payload.get("expected_sha256");
-        let ctx_obj_pre = payload.get("context").and_then(Value::as_object);
         let has_any_primary_url = !is_null_or_empty_str(url_val)
             || !is_null_or_empty_str(payload.get("dataset_url"))
+            || !is_null_or_empty_str(payload.get("archive_url"))
+            || has_non_empty_url_list(payload.get("fallback_urls"))
             || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("retrieval_url")))
             || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("dataset_url")))
+            || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("archive_url")))
+            || has_non_empty_url_list(ctx_obj_pre.and_then(|c| c.get("fallback_urls")))
             || !is_null_or_empty_str(ctx_obj_pre.and_then(|c| c.get("url")));
         if requires_pinned_file || has_any_primary_url || !is_null_or_empty_str(sha_val) {
             let sha_ok = sha_val
@@ -4550,10 +4910,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
             _ => errors.push(format!("{where_}.payload.official_publisher is required.")),
         }
-        if !caches.is_https_val(payload.get("source_landing_page")) {
+        let pl_landing = payload.get("source_landing_page");
+        if !caches.is_https_val(pl_landing) {
             errors.push(format!(
                 "{where_}.payload.source_landing_page must be a public https:// link."
             ));
+        } else if let Some(u) = pl_landing.and_then(Value::as_str) {
+            if let Some(clean_err) = validate_url_clean(u, true) {
+                errors.push(format!("{where_}.payload.source_landing_page {clean_err}"));
+            }
         }
 
         // Validate top-level payload archive member selectors across ALL methodologies.
@@ -4573,15 +4938,33 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     );
                     let mut forbidden_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
                         .iter()
+                        .chain(FORBIDDEN_HUB_LINEAGE_KEYS.iter())
                         .copied()
                         .filter(|k| ctx.contains_key(*k))
                         .collect();
                     forbidden_present.sort_unstable();
+                    forbidden_present.dedup();
                     if !forbidden_present.is_empty() {
                         errors.push(format!(
-                            "{where_}.payload.context must not override loader controls: {}.",
+                            "{where_}.payload.context must not override loader controls or Hub lineage keys: {}.",
                             forbidden_present.join(", ")
                         ));
+                    }
+                    for sub_key in ["reading", "cross_check", "discovery", "source_discovery"] {
+                        if let Some(sub_obj) = ctx.get(sub_key).and_then(Value::as_object) {
+                            let mut sub_lineage: Vec<&str> = FORBIDDEN_HUB_LINEAGE_KEYS
+                                .iter()
+                                .copied()
+                                .filter(|k| sub_obj.contains_key(*k))
+                                .collect();
+                            sub_lineage.sort_unstable();
+                            if !sub_lineage.is_empty() {
+                                errors.push(format!(
+                                    "{where_}.payload.context.{sub_key} must not set Hub-internal lineage keys: {}.",
+                                    sub_lineage.join(", ")
+                                ));
+                            }
+                        }
                     }
                     let mut forbidden_ctx_aliases: Vec<&str> = FORBIDDEN_CONTEXT_ALIAS_KEYS
                         .iter()
@@ -4697,10 +5080,18 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     }
 
                     let ctx_landing = ctx.get("source_landing_page");
-                    if !is_null_or_empty_str(ctx_landing) && !caches.is_https_val(ctx_landing) {
-                        errors.push(format!(
-                            "{where_}.payload.context.source_landing_page must be a public https:// link."
-                        ));
+                    if !is_null_or_empty_str(ctx_landing) {
+                        if !caches.is_https_val(ctx_landing) {
+                            errors.push(format!(
+                                "{where_}.payload.context.source_landing_page must be a public https:// link."
+                            ));
+                        } else if let Some(u) = ctx_landing.and_then(Value::as_str) {
+                            if let Some(clean_err) = validate_url_clean(u, true) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.source_landing_page {clean_err}"
+                                ));
+                            }
+                        }
                     }
 
                     for ctx_url_key in [
@@ -5136,11 +5527,56 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ub1MatcherState {
+        None,
+        RootContext,
+        InUnionBudget,
+        InLinesArray,
+        InLineObj,
+        InRowsArray,
+        InRowObj,
+    }
+
+    fn validate_url_like_ctx_value<'a>(
+        val: &'a Value,
+        label: &str,
+        caches: &mut ValidationCaches<'a>,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        match val {
+            Value::Null => true,
+            Value::String(s) if s.trim().is_empty() => true,
+            Value::String(_) if caches.is_https_val(Some(val)) => true,
+            Value::String(_) => {
+                errors.push(format!("{label} must be a public https:// link."));
+                false
+            }
+            Value::Array(arr) => {
+                let mut all_valid = true;
+                for (idx, it) in arr.iter().enumerate() {
+                    if it.is_null() || it.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        continue;
+                    }
+                    if !caches.is_https_val(Some(it)) {
+                        all_valid = false;
+                        errors.push(format!("{label}[{idx}] must be a public https:// link."));
+                    }
+                }
+                all_valid
+            }
+            _ => {
+                errors.push(format!("{label} must be a public https:// link."));
+                false
+            }
+        }
+    }
+
     fn scan_context_blobs<'a>(
         obj: &'a Value,
         prefix: &str,
         is_ub1_task: bool,
-        in_ub_printed_matcher: bool,
+        ub_state: Ub1MatcherState,
         depth: usize,
         caches: &mut ValidationCaches<'a>,
         errors: &mut Vec<String>,
@@ -5173,32 +5609,43 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             ));
                         }
                     }
-                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
-                        let is_validated_https = match cv {
-                            Value::String(_) => caches.is_https_val(Some(cv)),
-                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
-                            Value::Null => true,
-                            _ => false,
-                        };
-                        if is_validated_https {
-                            continue;
-                        }
-                    }
-                    // Verbatim official printed Union Budget head names under
-                    // union_budget.lines[*].estimates/actuals must match MoF PDFs verbatim
-                    // (e.g. "Losses due to Frauds", "International Corruption Hunters Alliance").
-                    if is_ub1_task && in_ub_printed_matcher && ck == "name" {
+                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str())
+                        && validate_url_like_ctx_value(cv, &child_prefix, caches, errors)
+                    {
                         continue;
                     }
-                    let child_ub = is_ub1_task
-                        && (in_ub_printed_matcher
-                            || (matches!(ck.as_str(), "estimates" | "actuals")
-                                && prefix.contains(".union_budget.lines[")));
+                    // Verbatim official printed Union Budget head names under
+                    // payload.context.union_budget.lines[*].{estimates,actuals}[*].name
+                    // (direct string values ONLY) must match MoF PDFs verbatim
+                    // (e.g. "Losses due to Frauds", "International Corruption Hunters Alliance").
+                    if is_ub1_task
+                        && ub_state == Ub1MatcherState::InRowObj
+                        && ck == "name"
+                        && cv.is_string()
+                    {
+                        continue;
+                    }
+                    let next_ub_state = if !is_ub1_task {
+                        Ub1MatcherState::None
+                    } else {
+                        match (ub_state, ck.as_str()) {
+                            (Ub1MatcherState::RootContext, "union_budget") => {
+                                Ub1MatcherState::InUnionBudget
+                            }
+                            (Ub1MatcherState::InUnionBudget, "lines") => {
+                                Ub1MatcherState::InLinesArray
+                            }
+                            (Ub1MatcherState::InLineObj, "estimates" | "actuals") => {
+                                Ub1MatcherState::InRowsArray
+                            }
+                            _ => Ub1MatcherState::None,
+                        }
+                    };
                     scan_context_blobs(
                         cv,
                         &child_prefix,
                         is_ub1_task,
-                        child_ub,
+                        next_ub_state,
                         depth + 1,
                         caches,
                         errors,
@@ -5206,13 +5653,22 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 }
             }
             Value::Array(arr) => {
+                let elem_ub_state = if !is_ub1_task {
+                    Ub1MatcherState::None
+                } else {
+                    match ub_state {
+                        Ub1MatcherState::InLinesArray => Ub1MatcherState::InLineObj,
+                        Ub1MatcherState::InRowsArray => Ub1MatcherState::InRowObj,
+                        _ => Ub1MatcherState::None,
+                    }
+                };
                 for (idx, item) in arr.iter().enumerate() {
                     let child_prefix = format!("{prefix}[{idx}]");
                     scan_context_blobs(
                         item,
                         &child_prefix,
                         is_ub1_task,
-                        in_ub_printed_matcher,
+                        elem_ub_state,
                         depth + 1,
                         caches,
                         errors,
@@ -5239,7 +5695,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 ));
             }
             let label = format!("posted_by.{pk}");
-            scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
+            scan_context_blobs(
+                pv,
+                &label,
+                false,
+                Ub1MatcherState::None,
+                0,
+                &mut caches,
+                &mut errors,
+            );
         }
     }
     if let Some(sources) = sources_arr {
@@ -5257,7 +5721,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     }
                     if !sv.is_string() {
                         let label = format!("sources[{i}].{sk}");
-                        scan_context_blobs(sv, &label, false, false, 0, &mut caches, &mut errors);
+                        scan_context_blobs(
+                            sv,
+                            &label,
+                            false,
+                            Ub1MatcherState::None,
+                            0,
+                            &mut caches,
+                            &mut errors,
+                        );
                     }
                 }
             }
@@ -5289,7 +5761,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         if tk == "enlisted_pr_url" && (tv.is_null() || caches.is_https_val(Some(tv))) {
             continue;
         }
-        scan_context_blobs(tv, tk, false, false, 0, &mut caches, &mut errors);
+        scan_context_blobs(
+            tv,
+            tk,
+            false,
+            Ub1MatcherState::None,
+            0,
+            &mut caches,
+            &mut errors,
+        );
     }
 
     for (i, task_val) in tasks.iter().enumerate() {
@@ -5300,7 +5780,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 .and_then(Value::as_str)
                 .or(proj_method);
             let is_ub1_task = task_code == Some(UNION_BUDGET_METHODOLOGY);
-            for fk in ["title", "instructions", "dataset_key", "estimate_basis"] {
+            for fk in [
+                "id",
+                "title",
+                "instructions",
+                "dataset_key",
+                "estimate_basis",
+            ] {
                 if let Some(s) = task.get(fk).and_then(Value::as_str) {
                     let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
                     for term in terms {
@@ -5333,7 +5819,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     ));
                 }
                 let label = format!("tasks[{i}].{tk}");
-                scan_context_blobs(tv, &label, false, false, 0, &mut caches, &mut errors);
+                scan_context_blobs(
+                    tv,
+                    &label,
+                    false,
+                    Ub1MatcherState::None,
+                    0,
+                    &mut caches,
+                    &mut errors,
+                );
             }
             if let Some(pl) = task.get("payload").and_then(Value::as_object) {
                 for (pk, pv) in pl {
@@ -5346,24 +5840,26 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             "tasks[{i}].payload.{pk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
                         ));
                     }
-                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str()) {
-                        let is_validated_https = match pv {
-                            Value::String(_) => caches.is_https_val(Some(pv)),
-                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
-                            Value::Null => true,
-                            _ => false,
-                        };
-                        if is_validated_https {
-                            continue;
-                        }
+                    let label = format!("tasks[{i}].payload.{pk}");
+                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str())
+                        && validate_url_like_ctx_value(pv, &label, &mut caches, &mut errors)
+                    {
+                        continue;
                     }
                     if matches!(pk.as_str(), "expected_sha256" | "secondary_expected_sha256")
                         && pv.as_str().is_some_and(|s| SHA256_RE.is_match(s))
                     {
                         continue;
                     }
-                    let label = format!("tasks[{i}].payload.{pk}");
-                    scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
+                    scan_context_blobs(
+                        pv,
+                        &label,
+                        false,
+                        Ub1MatcherState::None,
+                        0,
+                        &mut caches,
+                        &mut errors,
+                    );
                 }
                 if let Some(ctx_val) = pl.get("context").filter(|v| v.is_object()) {
                     let prefix = format!("tasks[{i}].payload.context");
@@ -5371,7 +5867,11 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         ctx_val,
                         &prefix,
                         is_ub1_task,
-                        false,
+                        if is_ub1_task {
+                            Ub1MatcherState::RootContext
+                        } else {
+                            Ub1MatcherState::None
+                        },
                         0,
                         &mut caches,
                         &mut errors,
@@ -5407,7 +5907,15 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     ));
                 }
                 let label = format!("planned_tasks[{i}].{pk}");
-                scan_context_blobs(pv, &label, false, false, 0, &mut caches, &mut errors);
+                scan_context_blobs(
+                    pv,
+                    &label,
+                    false,
+                    Ub1MatcherState::None,
+                    0,
+                    &mut caches,
+                    &mut errors,
+                );
             }
         }
     }
@@ -5423,5 +5931,48 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         ));
     }
 
+    // Enforce strict VF-M09 (P10 contempt chronology) and VF-M10 (P9 delayed non-zero delay_days)
+    // rules directly during standard manifest validation now that P9/P10 manifests are remediated.
+    let proj_method = data.get("methodology_code").and_then(Value::as_str);
+    if let Some(tasks) = data.get("tasks").and_then(Value::as_array) {
+        for (i, task_val) in tasks.iter().enumerate() {
+            let Some(task) = task_val.as_object() else {
+                continue;
+            };
+            let code = task
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .or(proj_method);
+            let ctx = task
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("context"))
+                .and_then(Value::as_object);
+            if code == Some(AUDITING_GOVERNMENT_EXAMS_METHODOLOGY) {
+                if let Some(spec) = ctx
+                    .and_then(|c| c.get("auditing_government_exams"))
+                    .and_then(Value::as_object)
+                {
+                    let prefix = format!("tasks[{i}].payload.context.auditing_government_exams");
+                    validate_p9_delayed_nonzero(spec, &prefix, &mut errors);
+                }
+            } else if code == Some(INNOCENT_BUT_LOCKED_UP_METHODOLOGY) {
+                if let Some(spec) = ctx
+                    .and_then(|c| c.get("innocent_but_locked_up"))
+                    .and_then(Value::as_object)
+                {
+                    let prefix = format!("tasks[{i}].payload.context.innocent_but_locked_up");
+                    validate_p10_contempt_chronology(spec, &prefix, &mut errors);
+                }
+            }
+        }
+    }
+
     errors
+}
+
+/// Strict project manifest validation including `VF-M09` (P10 contempt chronology) and `VF-M10`
+/// (P9 `delayed` non-zero `delay_days`) rules (now enforced directly by [`validate_project`]).
+pub fn validate_project_strict(value: &Value, filename_stem: Option<&str>) -> Vec<String> {
+    validate_project(value, filename_stem)
 }

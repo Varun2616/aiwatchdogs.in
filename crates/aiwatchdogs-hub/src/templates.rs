@@ -8,11 +8,40 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use url::Url;
 
-const CANONICAL_ENLIST_TXT: &str = include_str!("../../../web/public/enlist.txt");
+/// Load the canonical `/enlist.txt` guide at runtime from `AIWATCHDOGS_WEB_DIST/enlist.txt`
+/// (with container and repo-checkout fallbacks) so edits to `web/public/enlist.txt` never
+/// trigger Rust recompilation.
+fn canonical_enlist_txt() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+            let trimmed = dist.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join("enlist.txt"));
+            }
+        }
+        candidates.push(PathBuf::from("/app/web/dist/enlist.txt"));
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/public/enlist.txt"),
+        );
+        candidates.push(PathBuf::from("web/dist/enlist.txt"));
+        candidates.push(PathBuf::from("web/public/enlist.txt"));
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.trim().is_empty() {
+                    return content;
+                }
+            }
+        }
+        "AI Watchdogs India — List an Audit Project\nVisit https://aiwatchdogs.in/projects for the latest enlistment guide.\n".to_string()
+    })
+}
 
 const SITEMAP_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -64,13 +93,13 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "16534dc2fcbafaec541e7d261a5a98316d6b2a61";
-pub const CSC_INSTALL_COMMIT: &str = "6c7cdc5ee9d276322100c231b3ebca3dccef90e8";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f9e32ee90471c875fd59fcc11e586c7ac4edf914";
+pub const CSC_INSTALL_COMMIT: &str = "8da2f723d163c23f3b8f02ecd591ea4d7dcf0732";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/6c7cdc5ee9d276322100c231b3ebca3dccef90e8/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8da2f723d163c23f3b8f02ecd591ea4d7dcf0732/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
-    "aa36864eca272c804ac93d5968dd5fd3012d87e12d0b41e454b8199ccd6e16fd";
+    "bde9162233d8a65c3d561e064ac98b0ba5fd41fc56f318bf56e12a740859594b";
 
 /// Validate a 40-character lowercase hexadecimal Git commit SHA.
 pub fn is_valid_git_commit_sha(raw: &str) -> bool {
@@ -505,6 +534,11 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     };
     let pinned_rev = resolve_pinned_git_rev();
     let min_cli_ver = crate::HUB_VERSION;
+    let mcp_line = if crate::agent_access::is_mcp_http_enabled() {
+        format!("  |  MCP: {hub}/mcp")
+    } else {
+        String::new()
+    };
 
     format!(
         r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
@@ -699,7 +733,7 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 ================================================================================
 - Discovery: {hub}/.well-known/crowdsourcecompute.json  |  Desk v1: {hub}/v1/head
 - Dashboard: {hub}/  |  Projects: {hub}/projects  |  Findings: {hub}/findings
-- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt  |  MCP: {hub}/mcp
+- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt{mcp_line}
 "#
     )
 }
@@ -708,10 +742,11 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 /// `web/public/enlist.txt` (IO-02 / WA-11).
 pub fn render_enlist_txt(base_url: &str) -> String {
     let hub = normalize_base_url(base_url);
+    let raw = canonical_enlist_txt();
     if hub == DEFAULT_PUBLIC_HUB_URL {
-        CANONICAL_ENLIST_TXT.to_string()
+        raw.to_string()
     } else {
-        CANONICAL_ENLIST_TXT.replace(DEFAULT_PUBLIC_HUB_URL, &hub)
+        raw.replace(DEFAULT_PUBLIC_HUB_URL, &hub)
     }
 }
 
@@ -804,6 +839,13 @@ pub fn render_sitemap_xml(
 /// Render `/llms.txt` index for AI agents and crawlers.
 pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
     let origin = normalize_base_url(base_url);
+    let mcp_bullet = if crate::agent_access::is_mcp_http_enabled() {
+        format!(
+            "- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)\n"
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
         r#"# AI Watchdogs · India
 
@@ -821,8 +863,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 3-of-3 quorum, and RTI Act 2005 handoff
 - [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm
 - [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card
-- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)
-- [Atom Feed]({origin}/feed.atom): Public state changes feed
+{mcp_bullet}- [Atom Feed]({origin}/feed.atom): Public state changes feed
 
 ## Active Audit Projects
 "#

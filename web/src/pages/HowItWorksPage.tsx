@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { JoinOneLineButton } from "../components/JoinOneLineButton";
 import { useToast } from "../components/Toast";
+import { resolveMediaUrl } from "../lib/media";
 import { FINDING_TAGS, TASK_TAGS, type SiteTag } from "../lib/tags";
 import { Link } from "../router";
 import type { PublicSource } from "../types";
@@ -29,7 +30,7 @@ const STEPS = [
   },
   {
     title: "3 · Two models read, code does the maths",
-    body: "Scouts find the official reports. Two agents on different models read the same pages; only figures both agree on are kept. Plain Python does every calculation.",
+    body: "Scouts find the official reports. Two agents on different models read the same pages; only figures both agree on are kept. Deterministic Rust rule engines do every calculation.",
   },
   {
     title: "4 · Three agents verify, people decide",
@@ -56,13 +57,16 @@ const KEY_TAGS: Array<{ title: string; tags: SiteTag[] }> = [
 
 export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   const [sources, setSources] = useState<PublicSource[]>([]);
-  const [loadingSources, setLoadingSources] = useState(true);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [loadingSources, setLoadingSources] = useState(false);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [sourcesRetryTick, setSourcesRetryTick] = useState(0);
   const [copied, setCopied] = useState(false);
   const toast = useToast();
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const sourcesLoadedRef = useRef(false);
+  const lastFetchedRetryRef = useRef(-1);
   const howVideoWrapRef = useRef<HTMLDivElement | null>(null);
   const [howVideoReady, setHowVideoReady] = useState(false);
 
@@ -97,31 +101,37 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   }, []);
 
   useEffect(() => {
+    if (!sourcesOpen) return;
+    if (sourcesLoadedRef.current && lastFetchedRetryRef.current === sourcesRetryTick) return;
     let cancelled = false;
+    const controller = new AbortController();
     setLoadingSources(true);
     setSourcesError(null);
     api
-      .getSources()
+      .getSources({ signal: controller.signal })
       .then((list) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
+          sourcesLoadedRef.current = true;
+          lastFetchedRetryRef.current = sourcesRetryTick;
           setSources(list);
           setSourcesError(null);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setSourcesError(
             err instanceof Error ? err.message : "Could not load public sources directory",
           );
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingSources(false);
+        if (!cancelled && !controller.signal.aborted) setLoadingSources(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [sourcesRetryTick]);
+  }, [sourcesOpen, sourcesRetryTick]);
 
   const handleCopyJoin = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
@@ -154,7 +164,7 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
       <div ref={howVideoWrapRef} className="how-video-wrap">
         <video
           className="how-video"
-          src={howVideoReady ? "/media/how-it-works.mp4" : undefined}
+          src={howVideoReady ? resolveMediaUrl("/media/how-it-works.mp4") : undefined}
           poster="/media/how-it-works-poster.jpg"
           controls
           playsInline
@@ -262,23 +272,37 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
           mirrors or files a citizen downloaded. No logins are bypassed and no
           CAPTCHAs are solved.
         </p>
-        {sourcesError && !loadingSources && (
-          <div className="state-banner" role="alert" style={{ marginTop: 12 }}>
-            <div className="state-banner-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <span>Could not load the public sources directory: {sourcesError}</span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                onClick={() => setSourcesRetryTick((n) => n + 1)}
-              >
-                Retry
-              </button>
+        <details
+          className="how-sources"
+          onToggle={(e) => {
+            if (e.currentTarget.open) setSourcesOpen(true);
+          }}
+        >
+          <summary>
+            {sources.length > 0
+              ? `See all ${sources.length} sources`
+              : "See all verified public sources"}
+          </summary>
+          {loadingSources && (
+            <div className="state-banner" style={{ marginTop: 12 }}>
+              Loading public sources directory…
             </div>
-          </div>
-        )}
-        {!loadingSources && !sourcesError && sources.length > 0 && (
-          <details className="how-sources">
-            <summary>{`See all ${sources.length} sources`}</summary>
+          )}
+          {sourcesError && !loadingSources && (
+            <div className="state-banner" role="alert" style={{ marginTop: 12 }}>
+              <div className="state-banner-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <span>Could not load the public sources directory: {sourcesError}</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => setSourcesRetryTick((n) => n + 1)}
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          )}
+          {!loadingSources && !sourcesError && sources.length > 0 && (
             <div className="table-wrap">
               <table className="ledger-table">
                 <thead>
@@ -317,8 +341,8 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
                 </tbody>
               </table>
             </div>
-          </details>
-        )}
+          )}
+        </details>
       </section>
 
       <section className="how-section how-cta">

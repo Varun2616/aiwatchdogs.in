@@ -8,6 +8,7 @@ import {
   nodeText,
   parseHtml,
   renderHtml,
+  webDir,
 } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
@@ -387,7 +388,7 @@ test('F084 & F086: TreasurySponsorsPage uses Promise.allSettled to isolate parti
     const fs = await import('node:fs');
     const path = await import('node:path');
     const tspSrc = fs.readFileSync(
-      path.join(process.cwd(), 'src/pages/TreasurySponsorsPage.tsx'),
+      path.join(webDir, 'src/pages/TreasurySponsorsPage.tsx'),
       'utf8',
     );
     assert.match(tspSrc, /ledgerSeqRef/);

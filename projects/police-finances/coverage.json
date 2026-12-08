@@ -1,0 +1,208 @@
+{
+  "project_slug": "police-finances",
+  "project_code": "P1",
+  "methodology_code": "P1",
+  "title": "Audit the finances of India's police departments: their books, budgets and every rupee spent",
+  "total_tasks": 100,
+  "planned_tasks_count": 13,
+  "unique_documents_count": 26,
+  "documents_count": 26,
+  "unique_jurisdictions_count": 43,
+  "by_jurisdiction": [
+    {
+      "jurisdiction": "Union of India (Assam Rifles)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Border Security Force)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Central Industrial Security Force)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Central Reserve Police Force)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Indo-Tibetan Border Police)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (National Security Guard)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Sashastra Seema Bal)",
+      "tasks": 4
+    },
+    {
+      "jurisdiction": "Union of India (Central Police Organisations)",
+      "tasks": 3
+    },
+    {
+      "jurisdiction": "Union of India (Delhi Police)",
+      "tasks": 3
+    },
+    {
+      "jurisdiction": "Union of India (Intelligence Bureau)",
+      "tasks": 3
+    },
+    {
+      "jurisdiction": "Union of India (Special Protection Group)",
+      "tasks": 3
+    },
+    {
+      "jurisdiction": "State:Andhra Pradesh",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Arunachal Pradesh",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Assam",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Goa",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Gujarat",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Haryana",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Kerala",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Manipur",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Meghalaya",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Mizoram",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Puducherry",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Tamil Nadu",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Telangana",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Tripura",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Uttarakhand",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Andaman and Nicobar Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Border Infrastructure and Management (Union))",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Chandigarh Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Criminology and forensic science (Union))",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Dadra and Nagar Haveli and Daman and Diu Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Jammu and Kashmir Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Ladakh Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Lakshadweep Police)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Modernisation Plan IV for Central Armed Police Forces)",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Modernisation of Police Forces (Union assistance to States))",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Police Infrastructure scheme (Union))",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "Union of India (Police education, training and research (Union))",
+      "tasks": 2
+    },
+    {
+      "jurisdiction": "State:Maharashtra",
+      "tasks": 1
+    },
+    {
+      "jurisdiction": "State:Maharashtra (Greater Mumbai)",
+      "tasks": 1
+    },
+    {
+      "jurisdiction": "State:Odisha",
+      "tasks": 1
+    },
+    {
+      "jurisdiction": "State:Telangana (Hyderabad City Police)",
+      "tasks": 1
+    }
+  ],
+  "by_fiscal_year": [
+    {
+      "fiscal_year": "FY2021-24",
+      "tasks": 7
+    },
+    {
+      "fiscal_year": "FY2022-25",
+      "tasks": 11
+    },
+    {
+      "fiscal_year": "FY2023-26",
+      "tasks": 20
+    },
+    {
+      "fiscal_year": "FY2024-27",
+      "tasks": 60
+    },
+    {
+      "fiscal_year": "FY2025-27",
+      "tasks": 2
+    }
+  ],
+  "documents_index": "documents.csv"
+}

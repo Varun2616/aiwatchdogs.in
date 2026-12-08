@@ -1084,8 +1084,8 @@ test('WA-12: AgentViewPanel renders <main id="main-content">, detects HTML fallb
       assert.equal(main.getAttribute('tabindex'), '-1');
       assert.match(
         mounted.container.textContent,
-        /Error:.*unavailable on this static dev server/,
-        'HTML fallback without doctype or text/html content-type must still be rejected',
+        /Error:.*temporarily unavailable/,
+        'HTML fallback without doctype or text/html content-type must still be rejected with production copy',
       );
     } finally {
       await mounted.cleanup();

@@ -1,41 +1,10 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModules } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum3-web-test-'));
-const clientOut = path.join(tmpDir, 'client.mjs');
-const tagsOut = path.join(tmpDir, 'tags.mjs');
-
-await Promise.all([
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/api/client.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: clientOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/tags.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: tagsOut,
-  }),
-]);
-
-const clientMod = await import(pathToFileURL(clientOut).href);
-const tagsMod = await import(pathToFileURL(tagsOut).href);
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const mods = await loadWebModules(['src/api/client.ts', 'src/lib/tags.ts']);
+const clientMod = mods['src/api/client.ts'];
+const tagsMod = mods['src/lib/tags.ts'];
 
 test('normalizeFinding defaults required_quorum to 3 and preserves explicit server quorum values', () => {
   const defaultFinding = clientMod.normalizeFinding({

@@ -651,7 +651,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     let w1_lease = w1c["lease_id"].as_str().expect("w1_lease");
     let valid_w1_obs = |domain: &str| {
         let mut checks = serde_json::Map::new();
-        for &k in aiwatchdogs_engines::gigw_matrix::W1_CHECKS {
+        for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
             checks.insert(k.to_string(), json!("not_observed"));
         }
         checks.insert("contact_link".into(), json!("observed"));

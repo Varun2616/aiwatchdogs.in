@@ -34,8 +34,8 @@ To ensure every output stays squarely inside factual, good-faith public-interest
 
 Fair public-interest journalism requires giving public authorities and named corporate entities a clear, permanent avenue to clarify or correct the record:
 
-* **Full Status Lifecycle:**
-  `open_lead / verified` → `rti_filed` → `official_response_logged` → `resolved_explained` | `escalated` | `retracted_false_positive`
+* **Full Status Lifecycle (`FindingStatus` in `crates/aiwatchdogs-core/src/models.rs`):**
+  `raw_lead` / `peer_review` (`needs_adjudication` / `disputed` on split quorum) → `verified` → `rti_filed` → `official_response_logged` → `resolved_explained` | `corrected` | `retracted` | `retracted_false_positive` | `quarantined` *(with `cleared` and `unevaluable` recorded separately for compliant and missing-data checks)*
 * **Permanent Right of Reply:** Any official clarification, CPIO reply under the RTI Act 2005, Gazette waiver, or audited corporate clarification submitted with verifiable documentary proof is permanently displayed alongside the original finding (never buried in a footnote).
 * **Prompt Retraction of False Positives:** If peer reviewers or official records demonstrate a data-parsing error, superseded corrigendum, or mathematical mistake, the finding is moved immediately to `retracted_false_positive` with a transparent audit note explaining the correction.
 * **Contact:** Official clarifications and correction requests may be submitted to **corrections@aiwatchdogs.in** referencing the Finding ID and official document URL/hash.
@@ -50,7 +50,7 @@ AI Watchdogs India relies on **Section 3(c)(ii) of the Digital Personal Data Pro
   Every ingested text block, dataset excerpt, finding, and whisper is scrubbed automatically before persistence:
   1. **Aadhaar Numbers (Aadhaar Act 2016 compliance):** Detected via 12-digit pattern matching **plus true Verhoeff checksum validation** and immediately masked (`[REDACTED_AADHAAR]`).
   2. **Permanent Account Numbers (PAN):** Pattern `[A-Z]{5}[0-9]{4}[A-Z]` masked (`[REDACTED_PAN]`).
-  3. **Financial Details:** Indian bank account numbers and IFSC codes masked (`[REDACTED_BANK]`, `[REDACTED_IFSC]`).
+  3. **Financial Details:** Indian bank account numbers and IFSC codes masked (`[REDACTED_BANK_ACCOUNT]`, `[REDACTED_IFSC]`).
   4. **Personal Contact Info:** Indian mobile numbers and personal email addresses masked (`[REDACTED_PHONE]`, `[REDACTED_EMAIL]`).
   5. **Welfare Muster Rolls:** Private citizen beneficiary names on schemes like MGNREGA are never republished; audits operate on aggregated Gram Panchayat / Block / Work-ID level figures.
 * **What IS Retained:** Official public-office designations (e.g., *Executive Engineer, PWD Division*), registered corporate legal entities (CIN / GSTIN / company name), ministry/PSU names, statutory tender IDs, and official `.gov.in` portal URLs.
@@ -89,4 +89,4 @@ Instead, for every peer-verified finding, the platform generates a **citizen-rev
 All automated unit and integration tests across the Rust workspace (`crates/*/tests/`) run against self-contained inline offline fixtures — never depending on live `.gov.in` uptime or making real-world allegations against living individuals — while `make run-swarm` runs a local 4-node native Rust swarm against checksummed public project manifests in [`projects/`](./projects).
 
 * Every synthetic test fixture uses clearly scoped placeholder tender IDs and entity names while preserving 100% authentic Indian statutory rules, GFR ₹ thresholds, and jurisdiction-accurate portal routing.
-* Any demo/sample records served by the Hub are visually distinguished (`is_demo_sample: true` and `[SAMPLE DEMO DATA]` badge) from live public-portal audits.
+* Any demo/sample records served by the Hub are visually distinguished (`is_demo_sample: true`; raw-file header auto-detection and `dataset_badge` markers use `[SAMPLE DEMO DATASET]`) from live public-portal audits.

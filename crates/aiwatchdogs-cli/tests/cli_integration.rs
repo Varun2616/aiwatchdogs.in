@@ -708,14 +708,14 @@ fn providers_editorial_rupee_units_gemini_thoughts_openai_reasoning_and_atomic_b
     assert_eq!(usage.completion_tokens, Some(350)); // 40 candidates + 310 thoughts!
     assert_eq!(usage.thoughts_tokens, Some(310));
 
-    // 3. OpenAI reasoning models (o3, o4-mini, gpt-5) use max_completion_tokens & omit temperature
+    // 3. OpenAI reasoning models (o3, o4-mini, gpt-5) use max_completion_tokens with reasoning headroom & omit temperature (VB-L65)
     let req_o3 = build_openai_chat_request("openai", "o3", "sys", "user", 512);
-    assert_eq!(req_o3["max_completion_tokens"], 512);
+    assert_eq!(req_o3["max_completion_tokens"], 512 + 1024);
     assert!(req_o3.get("max_tokens").is_none());
     assert!(req_o3.get("temperature").is_none());
 
     let req_gpt5 = build_openai_chat_request("openai", "gpt-5", "sys", "user", 1024);
-    assert_eq!(req_gpt5["max_completion_tokens"], 1024);
+    assert_eq!(req_gpt5["max_completion_tokens"], 1024 + 2048);
     assert!(req_gpt5.get("temperature").is_none());
 
     let req_4o = build_openai_chat_request("openai", "gpt-4o-mini", "sys", "user", 512);
@@ -1197,7 +1197,8 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
                     "live-swarm-m1",
                     "--max-tasks",
                     "1",
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                 ])
                 .output()
                 .expect("run author")
@@ -1245,7 +1246,8 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
                     "live-swarm-m1",
                     "--max-tasks",
                     "1",
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                 ])
                 .output()
                 .expect("run peer verifier")
@@ -1609,7 +1611,8 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
                     "tsk-r1-manual",
                     "--out",
                     "bundle.json",
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                 ])
                 .output()
                 .expect("read-claim")
@@ -1734,7 +1737,8 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
                     "--out",
                     out_p.to_str().expect("out_p"),
                     "--render-scans",
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                 ])
                 .output()
                 .expect("read-claim bad scan")
@@ -2333,7 +2337,8 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
                     "R1",
                     "--out",
                     sb.to_str().expect("sb"),
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                     "--allow-insecure-http",
                 ])
                 .output()
@@ -2555,7 +2560,8 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
                     "--max-tasks",
                     "2",
                     "--allow-insecure-http",
-                    "--allow-local-files",
+                    "--allow-private-urls",
+                    "--allow-insecure-source-http",
                 ])
                 .output()
                 .expect("run fatal loop")

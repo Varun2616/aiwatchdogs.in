@@ -13,9 +13,11 @@ import {
   isProposalMission,
   projectCodeFor,
   safeExternalUrl,
+  truncateChars,
 } from '../utils';
 
 interface FindingsPageProps {
+  initialMissions?: MissionItem[];
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
 }
@@ -35,6 +37,19 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
 ];
 
 const MAX_SEARCH_LENGTH = 120;
+export const MIN_FINDINGS_SEARCH_CHARS = 2;
+
+/**
+ * Normalize a findings search query against the Hub's 2-character minimum
+ * (`GET /api/findings?search=` rejects 1-char queries with HTTP 422).
+ * Returns `null` when the user has typed only 1 character so callers hold off firing a request.
+ */
+export function normalizeFindingsSearchQuery(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  if (Array.from(trimmed).length < MIN_FINDINGS_SEARCH_CHARS) return null;
+  return trimmed;
+}
 
 // Short human-readable fallback titles keyed by slug; project codes derive from the
 // canonical `SLUG_PROJECT_CODES` map in `../utils` so new projects are registered once.
@@ -85,10 +100,13 @@ const TOPICS: Array<{ slug: string; code: string; label: string }> = Object.entr
 
 function clip(text: string | null | undefined, max: number): string {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  const cut = clean.slice(0, max - 1);
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
   const space = cut.lastIndexOf(' ');
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return space > cut.length * 0.6
+    ? `${cut.slice(0, space).trimEnd()}…`
+    : truncateChars(clean, max);
 }
 
 /** Pulse names its source in a few words; use a body's own abbreviation when it gives one. */
@@ -142,9 +160,12 @@ function parseValidDateParam(qs: string): string {
   return isValidCalendarDate(d) ? d : '';
 }
 
+const VALID_STATUS_KEYS = new Set(FINDING_FILTER_OPTIONS.map((o) => o.value));
+
 function parseStatusParam(qs: string): string {
   const raw = (new URLSearchParams(qs).get('status') || '').trim().toLowerCase();
-  return raw === 'peer_review' ? 'in_review' : raw;
+  const normalized = raw === 'peer_review' ? 'in_review' : raw;
+  return VALID_STATUS_KEYS.has(normalized) ? normalized : '';
 }
 
 function parseMissionParam(qs: string): string {
@@ -178,7 +199,6 @@ function PulseItem({
   const headline = finding.headline || clip(finding.title, 140);
   const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
   const status = getFindingTag(finding.status);
-  const verified = finding.status === 'verified';
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
   const sourceIsOfficial = Boolean(
@@ -196,6 +216,23 @@ function PulseItem({
 
   return (
     <li className="pulse-item">
+      <div className="pulse-top">
+        <span className={`pulse-status ${status.badgeClass}`} title={status.description}>
+          {status.label}
+          {checks}
+        </span>
+        {finding.is_demo_sample && (
+          <span
+            className="badge badge-demo-sample"
+            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+          >
+            Demo / sample
+          </span>
+        )}
+        <span className="pulse-when">
+          {formatRelativeTime(finding.verified_at || finding.created_at)}
+        </span>
+      </div>
       <a
         className="pulse-headline"
         href={`/findings/${encodeURIComponent(String(finding.id))}`}
@@ -209,14 +246,7 @@ function PulseItem({
       </a>
       {brief && <p className="pulse-brief">{brief}</p>}
       <div className="pulse-meta">
-        <span className="pulse-when">
-          {formatRelativeTime(finding.verified_at || finding.created_at)}
-          {entity && <> — {entity}</>}
-        </span>
-        <span className={verified ? 'pulse-status pulse-status-verified' : 'pulse-status'} title={status.description}>
-          {status.label}
-          {checks}
-        </span>
+        {entity && <span className="pulse-entity">{entity}</span>}
         {source && (
           <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
             {sourceLabel}
@@ -235,12 +265,19 @@ function PulseItem({
   );
 }
 
-export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps) {
+export function FindingsPage({
+  initialMissions,
+  onSelectFinding,
+  refreshTick,
+}: FindingsPageProps) {
   const { pathname, search: urlSearch, hash, navigate } = useRouter();
   const [status, setStatus] = useState(() => parseStatusParam(urlSearch));
   const [topic, setTopic] = useState(() => parseMissionParam(urlSearch));
   const [sort, setSort] = useState<SortKey>(() => parseSortParam(urlSearch));
   const [search, setSearch] = useState(() => parseSearchParam(urlSearch));
+  const [debouncedSearch, setDebouncedSearch] = useState(
+    () => normalizeFindingsSearchQuery(parseSearchParam(urlSearch)) ?? '',
+  );
   const [page, setPage] = useState(() => parsePageParam(urlSearch));
   const [findings, setFindings] = useState<FindingItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -345,6 +382,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
     const urlQuery = parseSearchParam(effectiveSearch);
     if (prevQs !== null && urlQuery !== parseSearchParam(prevQs)) {
       setSearch((prev) => (prev.trim() === urlQuery.trim() ? prev : urlQuery));
+      const nextDebounced = normalizeFindingsSearchQuery(urlQuery) ?? '';
+      setDebouncedSearch((prev) => (prev === nextDebounced ? prev : nextDebounced));
     }
 
     const urlPage = parsePageParam(effectiveSearch);
@@ -364,96 +403,117 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   );
 
   // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
-  const defaultView = !status && !topic && !search.trim() && !day && sort === 'latest';
+  const defaultView = !status && !topic && !debouncedSearch && !day && sort === 'latest';
 
   useEffect(() => {
     if (!defaultView) return;
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .getFindings({ sort: 'top', min_score: 1, limit: FEATURED_COUNT })
+      .getFindings(
+        { sort: 'top', min_score: 1, limit: FEATURED_COUNT },
+        { signal: controller.signal },
+      )
       .then((res) => {
-        if (!cancelled) setFeatured(res.items);
+        if (!cancelled && !controller.signal.aborted) setFeatured(res.items);
       })
       .catch(() => {
-        if (!cancelled) setFeatured([]);
+        if (!cancelled && !controller.signal.aborted) setFeatured([]);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [defaultView, refreshTick]);
 
   useEffect(() => {
+    if (initialMissions && initialMissions.length > 0 && refreshTick === 0) {
+      setProjects(projectTrends(initialMissions));
+      return;
+    }
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .getMissions()
+      .getMissions({ signal: controller.signal })
       .then((missions) => {
-        if (!cancelled) setProjects(projectTrends(missions));
+        if (!cancelled && !controller.signal.aborted) setProjects(projectTrends(missions));
       })
       .catch(() => {
-        if (!cancelled)
+        if (!cancelled && !controller.signal.aborted)
           setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [refreshTick]);
+  }, [initialMissions, refreshTick]);
 
-  // Debounce syncing typed search query into the shareable URL.
+  // Debounce syncing typed search query into the shareable URL & API query (holding off on 1-char input).
   useEffect(() => {
+    const normalized = normalizeFindingsSearchQuery(search);
+    if (normalized === null) return;
     const currentUrlSearch = parseSearchParam(urlSearchRef.current).trim();
-    const nextTrimmed = search.trim();
-    if (nextTrimmed === currentUrlSearch) return;
+    if (normalized === debouncedSearch && normalized === currentUrlSearch) return;
     const timer = window.setTimeout(() => {
-      syncUrlParams({ search: nextTrimmed, page: 0 });
+      setDebouncedSearch((prev) => (prev === normalized ? prev : normalized));
+      if (normalized !== currentUrlSearch) {
+        syncUrlParams({ search: normalized, page: 0 });
+      }
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [search, syncUrlParams]);
+  }, [search, debouncedSearch, syncUrlParams]);
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    const safeSearch = normalizeFindingsSearchQuery(debouncedSearch) ?? '';
     setLoading(true);
     setError(null);
-    const timer = window.setTimeout(() => {
-      api
-        .getFindings({
+    api
+      .getFindings(
+        {
           status: status || undefined,
           mission: topic || undefined,
           sort,
-          search: search.trim() || undefined,
+          search: safeSearch || undefined,
           date: day || undefined,
           limit: PAGE_SIZE,
           offset: page * PAGE_SIZE,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          const nextTotalPages = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
-          const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
-          if (page > 0 && res.items.length === 0 && clampedPage !== page) {
-            setTotal(res.total);
-            setHasMore(false);
-            setPage(clampedPage);
-            syncUrlParams({ page: clampedPage });
-            return;
-          }
-          setFindings(res.items);
+        },
+        { signal: controller.signal },
+      )
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        const nextTotalPages = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+        const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
+        if (page > 0 && res.items.length === 0 && clampedPage !== page) {
           setTotal(res.total);
-          setHasMore(res.has_more);
-        })
-        .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load findings');
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, 150);
+          setHasMore(false);
+          setPage(clampedPage);
+          syncUrlParams({ page: clampedPage });
+          return;
+        }
+        setFindings(res.items);
+        setTotal(res.total);
+        setHasMore(res.has_more);
+      })
+      .catch((err) => {
+        if (!cancelled && !controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Failed to load findings');
+        }
+      })
+      .finally(() => {
+        if (!cancelled && !controller.signal.aborted) setLoading(false);
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [status, topic, search, sort, day, page, refreshTick, retryTick]);
+  }, [status, topic, debouncedSearch, sort, day, page, refreshTick, retryTick, syncUrlParams]);
 
-  const filtered = Boolean(status || topic || search || day);
+  const isSearchTooShort = normalizeFindingsSearchQuery(search) === null;
+  const filtered = Boolean(status || topic || debouncedSearch || day);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const isOutOfRangePage = page > 0 && findings.length === 0 && (total > 0 || page >= totalPages);
   const goToPage = (next: number) => {
@@ -477,15 +537,32 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
               type="search"
               placeholder="Search a ministry, state, exam…"
               aria-label="Search findings"
+              aria-describedby={isSearchTooShort ? 'findings-search-min-hint' : undefined}
               maxLength={MAX_SEARCH_LENGTH}
               value={search}
               onChange={(e) => {
                 const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
                 setSearch(next);
-                setPage(0);
-                if (!next.trim()) syncUrlParams({ search: '', page: 0 });
+                if (normalizeFindingsSearchQuery(next) !== null) {
+                  setPage(0);
+                }
+                if (!next.trim()) {
+                  setDebouncedSearch('');
+                  syncUrlParams({ search: '', page: 0 });
+                }
               }}
             />
+            {isSearchTooShort && (
+              <span
+                id="findings-search-min-hint"
+                className="task-search-min-hint"
+                role="status"
+                aria-live="polite"
+                style={{ fontSize: 11.5, color: 'var(--ink-3)', flexShrink: 0 }}
+              >
+                Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
+              </span>
+            )}
             {search.length >= MAX_SEARCH_LENGTH - 25 && (
               <span
                 className="font-mono tabular"
@@ -599,7 +676,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           ? 'Loading…'
           : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${
               day ? ` made on ${formatDay(day)}` : ''
-            }${filtered && !(day && !status && !topic && !search) ? ' match' : ''}`}
+            }${filtered && !(day && !status && !topic && !debouncedSearch) ? ' match' : ''}`}
       </p>
 
       {error && (
@@ -636,7 +713,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
                 Go to page {(total > 0 ? totalPages : 1).toLocaleString('en-IN')}
               </button>
             </div>
-          ) : day && !status && !topic && !search ? (
+          ) : day && !status && !topic && !debouncedSearch ? (
             `No findings were made on ${formatDay(day)}. Pick another day.`
           ) : filtered ? (
             'Nothing matches these filters. Try a different topic or clear the search.'

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -23,13 +24,159 @@ use crate::gov_pages::observe_html_pages;
 use crate::reading_verifier::{verify_budget_extraction, verify_document_extraction};
 use crate::registry::{
     build_canonical_fingerprint_context, get_engine_fingerprint, get_engine_script_hash,
-    is_supported_methodology, run_engine, DISPATCHABLE_METHODOLOGIES,
+    is_cataloged_methodology, run_engine, DISPATCHABLE_METHODOLOGIES,
 };
 use crate::{Context, EngineError, Record};
 
 pub const REPRODUCE_AS_OF_DATE: &str = "2026-11-28";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MAX_READING_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PROJECT_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+fn read_regular_file_bounded_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refused non-regular file '{}'", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' exceeds maximum permitted size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
 
 static SHA256_HEX64_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{64}$").expect("valid SHA256_HEX64_RE"));
@@ -932,7 +1079,7 @@ fn verify_pinned_reading_bundles(
             let min_rows = rc
                 .and_then(|r| r.get("min_rows"))
                 .and_then(Value::as_u64)
-                .map(|v| v as usize)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX).clamp(1, 10_000))
                 .unwrap_or(2);
 
             let joined = base_dir.join(rel_path);
@@ -951,20 +1098,14 @@ fn verify_pinned_reading_bundles(
                 ));
                 continue;
             }
-            if !target.is_file() {
-                errors.push(format!(
-                    "{slug}/{tid}: missing pinned page_texts_path ({rel_path:?})"
-                ));
-                continue;
-            }
-
-            let raw_bytes = match fs::read(&target) {
-                Ok(b) => b,
-                Err(e) => {
-                    errors.push(format!("{slug}/{tid}: unreadable page_texts file ({e})"));
-                    continue;
-                }
-            };
+            let raw_bytes =
+                match read_regular_file_bounded_nofollow(&target, MAX_READING_BUNDLE_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{slug}/{tid}: unreadable page_texts file ({e})"));
+                        continue;
+                    }
+                };
             let actual_sha = compute_sha256(&raw_bytes);
             if expected_sha.is_empty() {
                 errors.push(format!(
@@ -1272,7 +1413,7 @@ pub(crate) fn run_reproduce_suite_with_details(
                         }
                     }
                 }
-                if is_supported_methodology(&tm) {
+                if is_cataloged_methodology(&tm) {
                     let task_ctx = build_task_fingerprint_context(payload);
                     let task_hash = get_engine_script_hash(&tm, &task_ctx)?;
                     distinct_task_hashes.insert(task_hash.clone());
@@ -1282,7 +1423,7 @@ pub(crate) fn run_reproduce_suite_with_details(
                         "engine_script_hash": task_hash,
                     }));
                 }
-            } else if is_supported_methodology(&tm) {
+            } else if is_cataloged_methodology(&tm) {
                 let task_hash = get_engine_script_hash(&tm, &Context::new())?;
                 distinct_task_hashes.insert(task_hash.clone());
                 task_script_entries.push(json!({
@@ -1294,13 +1435,14 @@ pub(crate) fn run_reproduce_suite_with_details(
         }
 
         for m in &proj_methods {
-            if is_supported_methodology(m) && !engine_fingerprints.contains_key(m) {
+            if is_cataloged_methodology(m) && !engine_fingerprints.contains_key(m) {
                 let fp = get_engine_fingerprint(m, &Context::new(), Some(REPRODUCE_AS_OF_DATE))?;
                 engine_fingerprints.insert(m.clone(), fp);
             }
         }
 
-        let manifest_bytes = fs::read(&pf.path)?;
+        let manifest_bytes =
+            read_regular_file_bounded_nofollow(&pf.path, MAX_PROJECT_MANIFEST_BYTES)?;
         let manifest_sha = compute_sha256(&manifest_bytes);
         let method_fp = engine_fingerprints.get(&proj_method);
         let task_script_hashes_sha256 = if task_script_entries.is_empty() {
@@ -1671,6 +1813,118 @@ mod tests {
             summary[0]["engine_script_hash"].as_str(),
             Some(live_res.script_hash.as_str()),
             "reproduce_suite engine_script_hash must match live run_engine when payload.context.as_of_date is set"
+        );
+    }
+
+    #[test]
+    fn vb_m105_read_regular_file_bounded_nofollow_enforces_size_and_symlink_guards() {
+        let dir = TempDir::new().expect("tempdir");
+        let small = dir.path().join("ok.json");
+        fs::write(&small, b"{\"ok\":true}").unwrap();
+        let bytes = read_regular_file_bounded_nofollow(&small, 1024).expect("small file ok");
+        assert_eq!(bytes, b"{\"ok\":true}");
+
+        // Reject oversized file
+        assert!(
+            read_regular_file_bounded_nofollow(&small, 4).is_err(),
+            "file exceeding max_bytes must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.json");
+            symlink(&small, &link).unwrap();
+            assert!(
+                read_regular_file_bounded_nofollow(&link, 1024).is_err(),
+                "O_NOFOLLOW must reject symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn vb2_m27_reproduce_suite_includes_w1_and_r1_fingerprints() {
+        let pdir = repo_projects_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let w1_bytes =
+            fs::read(pdir.join("gov-in-public-information.json")).expect("read W1 manifest");
+
+        // W1 manifest (truncated to 1 task for fast test execution)
+        let mut w1_manifest: Value = serde_json::from_slice(&w1_bytes).expect("parse W1 manifest");
+        if let Some(tasks) = w1_manifest.get_mut("tasks").and_then(Value::as_array_mut) {
+            tasks.truncate(1);
+        }
+        fs::write(
+            tmp.path().join("gov-in-public-information.json"),
+            serde_json::to_vec_pretty(&w1_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Synthetic R1 manifest using a real schema-valid R1 task from union-budget-unspent-funds.json
+        let ub_bytes =
+            fs::read(pdir.join("union-budget-unspent-funds.json")).expect("read UB1 manifest");
+        let ub_manifest: Value = serde_json::from_slice(&ub_bytes).expect("parse UB1 manifest");
+        let mut real_r1_task = ub_manifest["tasks"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t["methodology_code"].as_str() == Some("R1"))
+            })
+            .expect("expected at least one R1 task in union-budget-unspent-funds.json")
+            .clone();
+        if let Some(reading) = real_r1_task
+            .pointer_mut("/payload/context/reading")
+            .and_then(Value::as_object_mut)
+        {
+            reading.remove("page_texts_path");
+            reading.remove("expected_extraction_path");
+            reading.remove("golden_expected");
+        }
+        let mut r1_manifest = w1_manifest;
+        r1_manifest["slug"] = json!("synthetic-r1-audit");
+        r1_manifest["methodology_code"] = json!("R1");
+        if let Some(obj) = r1_manifest.as_object_mut() {
+            obj.remove("project_code");
+        }
+        r1_manifest["tasks"] = json!([real_r1_task]);
+        fs::write(
+            tmp.path().join("synthetic-r1-audit.json"),
+            serde_json::to_vec_pretty(&r1_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (rep, summary) =
+            run_reproduce_suite_with_details(tmp.path()).expect("reproduce suite on W1+R1 tempdir");
+        assert_eq!(summary.len(), 2);
+        let mut saw_w1 = false;
+        let mut saw_r1 = false;
+        for proj in &summary {
+            let code = proj["methodology_code"].as_str().unwrap_or("");
+            if code == "W1" {
+                saw_w1 = true;
+            } else if code == "R1" {
+                saw_r1 = true;
+            }
+            assert!(
+                proj["engine_script_hash"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64),
+                "{code} project summary must have 64-char engine_script_hash, got: {:?}",
+                proj["engine_script_hash"]
+            );
+            assert!(
+                proj["ruleset_version"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "{code} project summary must have non-empty ruleset_version, got: {:?}",
+                proj["ruleset_version"]
+            );
+        }
+        assert!(saw_w1 && saw_r1, "expected both W1 and R1 summaries");
+        assert_eq!(rep.release_hash.len(), 64);
+        assert!(
+            rep.engines_executed >= 2,
+            "both W1 and R1 must be included in release_hash engines map"
         );
     }
 }

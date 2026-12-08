@@ -111,17 +111,19 @@ pub(crate) fn parse_iso_utc(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(cleaned) {
         return Some(dt.with_timezone(&Utc));
     }
-    // Support non-RFC3339 legacy/external variants such as non-colon offsets (`+0530`)
-    // and space-separated ISO-8601 timestamps.
+    // Support non-RFC3339 legacy/external variants such as non-colon offsets (`+0530`),
+    // PostgreSQL short offsets (`+00`), and space-separated ISO-8601 timestamps.
     const OFFSET_FORMATS: &[&str] = &[
         "%Y-%m-%dT%H:%M:%S%.f%z",
         "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
         "%Y-%m-%d %H:%M:%S%.f%:z",
         "%Y-%m-%d %H:%M:%S%:z",
         "%Y-%m-%d %H:%M:%S%.f%z",
         "%Y-%m-%d %H:%M:%S%z",
-        "%Y-%m-%d %H:%M:%S%.f#z",
-        "%Y-%m-%d %H:%M:%S#z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
     ];
     for fmt in OFFSET_FORMATS {
         if let Ok(dt) = DateTime::parse_from_str(cleaned, fmt) {
@@ -174,6 +176,199 @@ pub(super) fn ist_midnight_utc(now_dt: DateTime<Utc>) -> DateTime<Utc> {
         .single()
         .expect("unambiguous IST midnight");
     local_midnight.with_timezone(&Utc)
+}
+
+/// Return the calendar date (`YYYY-MM-DD`) in India Standard Time (`+05:30`) so treasury
+/// entry dates align with platform IST daily calendars (VB-L27).
+pub(super) fn ist_today_iso(now_dt: DateTime<Utc>) -> String {
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("IST offset +05:30");
+    now_dt
+        .with_timezone(&ist)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Recursively reject any JSON payload containing NUL bytes (`\0`) in any object key or string
+/// value, and enforce a maximum nesting depth (`MAX_VALUE_PII_DEPTH`) (VB-C01).
+pub(super) fn reject_nul_chars_in_json(val: &Value, label: &str) -> Result<(), HubError> {
+    fn walk(v: &Value, path: &str, depth: usize) -> Result<(), HubError> {
+        if depth > MAX_VALUE_PII_DEPTH {
+            return Err(HubError::unprocessable(format!(
+                "{path} rejected: JSON nesting depth exceeds maximum allowed ({MAX_VALUE_PII_DEPTH})."
+            )));
+        }
+        match v {
+            Value::String(s) => {
+                if s.contains('\0') {
+                    return Err(HubError::unprocessable(format!(
+                        "{path} rejected: NUL byte (\\0) is not permitted in JSON strings."
+                    )));
+                }
+            }
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"), depth + 1)?;
+                }
+            }
+            Value::Object(map) => {
+                for (k, inner) in map {
+                    if k.contains('\0') {
+                        return Err(HubError::unprocessable(format!(
+                            "{path} rejected: NUL byte (\\0) is not permitted in JSON object keys."
+                        )));
+                    }
+                    walk(inner, &format!("{path}.{k}"), depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(val, label, 0)
+}
+
+/// Validate every URL-bearing field independently across arbitrary JSON objects/arrays
+/// (citations, `anomaly_metrics`, `provenance`, `source_locator`) so dual keys like
+/// `{"source_url": "", "url": "javascript:..."}` or unvalidated `secondary_url` cannot slip past (VB-H13).
+pub(super) fn validate_urls_in_json_value(
+    val: &Value,
+    label: &str,
+    parent_task_payload: Option<&Value>,
+) -> Result<(), HubError> {
+    const URL_SCALAR_KEYS: &[&str] = &[
+        "source_url",
+        "url",
+        "secondary_url",
+        "secondary_source_url",
+        "archive_url",
+        "portal_url",
+        "retrieval_url",
+        "canonical_url",
+        "source_landing_page",
+        "record_url",
+        "ir_url",
+        "landing_url",
+        "href",
+    ];
+    const URL_ARRAY_KEYS: &[&str] = &[
+        "urls",
+        "source_urls",
+        "evidence_urls",
+        "fallback_urls",
+        "secondary_fallback_urls",
+        "archive_urls",
+    ];
+
+    fn allow_private_for(raw_url: &str, parent: Option<&Value>) -> bool {
+        if is_strict_production_env() {
+            return false;
+        }
+        let Some(p) = parent else {
+            return false;
+        };
+        let clean = raw_url.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        [
+            "retrieval_url",
+            "dataset_url",
+            "source_landing_page",
+            "secondary_url",
+        ]
+        .iter()
+        .any(|k| {
+            p.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && s == clean)
+        })
+    }
+
+    fn walk(v: &Value, path: &str, depth: usize, parent: Option<&Value>) -> Result<(), HubError> {
+        if depth > MAX_VALUE_PII_DEPTH {
+            return Err(HubError::unprocessable(format!(
+                "{path} rejected: JSON nesting depth exceeds maximum allowed ({MAX_VALUE_PII_DEPTH})."
+            )));
+        }
+        match v {
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"), depth + 1, parent)?;
+                }
+            }
+            Value::Object(map) => {
+                for (k, inner) in map {
+                    let lk = k.trim().to_ascii_lowercase();
+                    let field_path = format!("{path}.{k}");
+                    if URL_SCALAR_KEYS.contains(&lk.as_str()) {
+                        match inner {
+                            Value::Null => {}
+                            Value::String(s) => {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    let allow_priv = allow_private_for(trimmed, parent);
+                                    validate_safe_http_url_opts(trimmed, false, allow_priv, 2048)
+                                        .map_err(|e| {
+                                        HubError::unprocessable(format!(
+                                            "Invalid {field_path}: {e}"
+                                        ))
+                                    })?;
+                                }
+                            }
+                            _ => {
+                                return Err(HubError::unprocessable(format!(
+                                    "Invalid {field_path}: URL field must be a string."
+                                )));
+                            }
+                        }
+                    } else if URL_ARRAY_KEYS.contains(&lk.as_str()) {
+                        match inner {
+                            Value::Null => {}
+                            Value::Array(items) => {
+                                for (i, item) in items.iter().enumerate() {
+                                    match item {
+                                        Value::Null => {}
+                                        Value::String(s) => {
+                                            let trimmed = s.trim();
+                                            if !trimmed.is_empty() {
+                                                let allow_priv = allow_private_for(trimmed, parent);
+                                                validate_safe_http_url_opts(
+                                                    trimmed, false, allow_priv, 2048,
+                                                )
+                                                .map_err(|e| {
+                                                    HubError::unprocessable(format!(
+                                                        "Invalid {field_path}[{i}]: {e}"
+                                                    ))
+                                                })?;
+                                            }
+                                        }
+                                        _ => {
+                                            return Err(HubError::unprocessable(format!(
+                                                "Invalid {field_path}[{i}]: URL entry must be a string."
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(HubError::unprocessable(format!(
+                                    "Invalid {field_path}: URL list field must be an array of strings."
+                                )));
+                            }
+                        }
+                    } else {
+                        walk(inner, &field_path, depth + 1, parent)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    walk(val, label, 0, parent_task_payload)
 }
 
 pub(super) const PARENT_PROVENANCE_KEYS: &[&str] = &[
@@ -243,21 +438,150 @@ pub fn budget_exposure_dedup_key(raw: &str) -> String {
 }
 
 /// Verify reproduced numeric metrics cover and match `finding_metrics` within 1% tolerance.
-/// Unwraps nested `reproduced_metrics["anomaly_metrics"]`, rejects non-numeric spoofing,
-/// rejects conflicting top-level vs nested values, and rejects zero-overlap placeholder dicts.
+/// Unwraps nested `reproduced_metrics["anomaly_metrics"]`, collects nested numeric metrics
+/// recursively (VB-L17), rejects non-numeric spoofing, rejects conflicting top-level vs nested
+/// values, and rejects zero-overlap placeholder dicts.
 pub fn check_reproduced_metrics_consistency(
     finding_metrics: &Value,
     reproduced_metrics: &Value,
 ) -> (bool, Vec<String>) {
+    fn collect_numbers_recursive(
+        val: &Value,
+        prefix: &str,
+        depth: usize,
+        out: &mut HashMap<String, f64>,
+    ) {
+        if depth > MAX_VALUE_PII_DEPTH {
+            return;
+        }
+        match val {
+            Value::Number(n) => {
+                if !prefix.is_empty() {
+                    if let Some(f) = n.as_f64().filter(|x| x.is_finite()) {
+                        out.insert(prefix.to_string(), f);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    collect_numbers_recursive(v, &next, depth + 1, out);
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let next = format!("{prefix}[{idx}]");
+                    collect_numbers_recursive(item, &next, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_strict_numeric_str(s: &str) -> Option<f64> {
+        let t = s.trim();
+        if t.is_empty() || t.len() > 32 {
+            return None;
+        }
+        if !t
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ','))
+        {
+            return None;
+        }
+        let cleaned = t.replace(',', "");
+        cleaned.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+
+    fn collect_string_numbers_recursive(
+        val: &Value,
+        prefix: &str,
+        depth: usize,
+        out: &mut HashMap<String, f64>,
+    ) {
+        if depth > MAX_VALUE_PII_DEPTH {
+            return;
+        }
+        match val {
+            Value::String(s) => {
+                if !prefix.is_empty() {
+                    if let Some(f) = parse_strict_numeric_str(s) {
+                        out.insert(prefix.to_string(), f);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    collect_string_numbers_recursive(v, &next, depth + 1, out);
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let next = format!("{prefix}[{idx}]");
+                    collect_string_numbers_recursive(item, &next, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lookup_metric_path<'a>(root: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+        if let Some(direct) = root.get(path) {
+            return Some(direct);
+        }
+        let mut cur_val_holder: Option<&'a Value> = None;
+        for (seg_idx, segment) in path.split('.').enumerate() {
+            let mut key_part = segment;
+            let mut indices: Vec<usize> = Vec::new();
+            if let Some(b_pos) = segment.find('[') {
+                key_part = &segment[..b_pos];
+                let mut rest = &segment[b_pos..];
+                while let Some(after_open) = rest.strip_prefix('[') {
+                    let close = after_open.find(']')?;
+                    let idx = after_open[..close].parse::<usize>().ok()?;
+                    indices.push(idx);
+                    rest = &after_open[close + 1..];
+                }
+            }
+            let next_val = if seg_idx == 0 {
+                root.get(key_part)?
+            } else {
+                let obj = cur_val_holder?.as_object()?;
+                obj.get(key_part)?
+            };
+            let mut v = next_val;
+            for idx in indices {
+                v = v.as_array()?.get(idx)?;
+            }
+            cur_val_holder = Some(v);
+        }
+        cur_val_holder
+    }
+
     let mut mismatches = Vec::new();
     let Some(f_obj) = finding_metrics.as_object() else {
         return (true, mismatches);
     };
     let mut expected_numeric: HashMap<String, f64> = HashMap::new();
-    for (k, v) in f_obj {
-        if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
-            expected_numeric.insert(k.clone(), f);
-        }
+    collect_numbers_recursive(&Value::Object(f_obj.clone()), "", 0, &mut expected_numeric);
+    let mut expected_string_only = false;
+    if expected_numeric.is_empty() {
+        collect_string_numbers_recursive(
+            &Value::Object(f_obj.clone()),
+            "",
+            0,
+            &mut expected_numeric,
+        );
+        expected_string_only = !expected_numeric.is_empty();
     }
     if expected_numeric.is_empty() {
         return (true, mismatches);
@@ -289,7 +613,11 @@ pub fn check_reproduced_metrics_consistency(
     if let Some(nested) = r_obj.get("anomaly_metrics").and_then(Value::as_object) {
         for (nk, nv) in nested {
             if let Some(top_v) = merged.get(nk) {
-                if expected_numeric.contains_key(nk) {
+                let key_is_expected = expected_numeric.contains_key(nk)
+                    || expected_numeric.keys().any(|ek| {
+                        ek.starts_with(&format!("{nk}.")) || ek.starts_with(&format!("{nk}["))
+                    });
+                if key_is_expected {
                     match (
                         top_v.as_f64().filter(|x| x.is_finite()),
                         nv.as_f64().filter(|x| x.is_finite()),
@@ -315,7 +643,8 @@ pub fn check_reproduced_metrics_consistency(
     }
 
     let is_static_threshold = |k: &str| {
-        let lk = k.to_ascii_lowercase();
+        let leaf = k.rsplit('.').next().unwrap_or(k);
+        let lk = leaf.to_ascii_lowercase();
         lk == "threshold" || lk.starts_with("threshold_") || lk.ends_with("_threshold")
     };
 
@@ -343,18 +672,22 @@ pub fn check_reproduced_metrics_consistency(
 
     let mut matched_keys = HashSet::new();
     for (key, &f_val) in &expected_numeric {
-        let Some(r_raw) = merged.get(key) else {
+        let Some(r_raw) = lookup_metric_path(&merged, key) else {
             if is_static_threshold(key) || is_derived_ratio_bound(key, f_val) {
                 continue;
             }
             mismatches.push(format!("{key}: missing from reproduced_metrics"));
             continue;
         };
-        if r_raw.is_boolean() || !r_raw.is_number() {
+        let r_val_opt = if r_raw.is_number() && !r_raw.is_boolean() {
+            r_raw.as_f64().filter(|x| x.is_finite())
+        } else if expected_string_only {
+            r_raw.as_str().and_then(parse_strict_numeric_str)
+        } else {
             mismatches.push(format!("{key}: expected numeric value"));
             continue;
-        }
-        let Some(r_val) = r_raw.as_f64().filter(|x| x.is_finite()) else {
+        };
+        let Some(r_val) = r_val_opt else {
             mismatches.push(format!("{key}: non-finite metric"));
             continue;
         };
@@ -374,6 +707,11 @@ pub fn check_reproduced_metrics_consistency(
 }
 
 pub(super) fn validate_whisper_text(raw: Option<&str>) -> Result<String, HubError> {
+    if raw.is_some_and(|s| s.contains('\0')) {
+        return Err(HubError::unprocessable(
+            "whisper must not contain NUL bytes.",
+        ));
+    }
     let cleaned = raw.unwrap_or("").trim();
     if cleaned.is_empty() {
         return Ok(String::new());
@@ -447,12 +785,17 @@ pub(super) fn validate_submission_neutrality_and_pii(
             }
             Value::Object(map) => {
                 for (k, inner) in map {
-                    // Check object keys for forbidden terms as well as values.
+                    // Check object keys for forbidden terms and PII as well as values (VB-L16).
                     let bad_k = scan_forbidden_terms(k);
                     if !bad_k.is_empty() {
                         return Err(HubError::unprocessable(format!(
                             "{path}.{k} key rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
                             bad_k.join(", ")
+                        )));
+                    }
+                    if contains_pii(k) {
+                        return Err(HubError::unprocessable(format!(
+                            "{path}.{k} key rejected by DPDP Act 2023 privacy guardrail: personal data (PII) detected."
                         )));
                     }
                     walk(inner, &format!("{path}.{k}"), depth + 1)?;
@@ -490,6 +833,14 @@ pub(super) fn finding_row_has_pii_or_forbidden_terms(
         "plain_detail": row.get_str("plain_detail"),
         "editorial_interpretation": row.get_str("editorial_interpretation"),
         "suggested_authority": row.get_str("suggested_authority"),
+        "source_url": row.get_str("source_url"),
+        "jurisdiction": row.get_str("jurisdiction"),
+        "fiscal_year": row.get_str("fiscal_year"),
+        "rule_triggered": row.get_str("rule_triggered"),
+        "engine_version": row.get_str("engine_version"),
+        "ruleset_version": row.get_str("ruleset_version"),
+        "dataset_path": row.get_str("dataset_path"),
+        "agent_trace": loads_json(row.get_opt_str("agent_trace_json").as_deref(), json!({})),
         "anomaly_metrics": loads_json(Some(&metrics_str), json!({})),
         "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
         "benign_explanations": loads_json(row.get_opt_str("benign_explanations_json").as_deref(), json!([])),
@@ -552,6 +903,21 @@ pub(super) fn require_github_verified_quorum() -> bool {
     )
 }
 
+pub(super) fn is_verified_finding_status(status: &str) -> bool {
+    let st = status.trim().to_ascii_lowercase();
+    VERIFIED_FINDING_STATUSES.contains(&st.as_str())
+}
+
+pub(super) fn is_published_finding_status(status: &str) -> bool {
+    let st = status.trim().to_ascii_lowercase();
+    PUBLISHED_FINDING_STATUSES.contains(&st.as_str())
+}
+
+pub(super) fn is_graveyard_finding_status(status: &str) -> bool {
+    let st = status.trim().to_ascii_lowercase();
+    GRAVEYARD_FINDING_STATUSES.contains(&st.as_str())
+}
+
 /// Return `true` iff a finding's status, editorial_status, and quarantine flag permit active
 /// peer verification claims and submissions (blocks quarantined, retracted, held, disputed,
 /// cleared, resolved_explained, and editorially_verified findings).
@@ -564,17 +930,7 @@ pub(super) fn finding_accepts_peer_verification(
         return false;
     }
     let st = status.trim().to_ascii_lowercase();
-    if matches!(
-        st.as_str(),
-        "quarantined"
-            | "retracted"
-            | "retracted_false_positive"
-            | "under_review"
-            | "under_editorial_review"
-            | "disputed"
-            | "cleared"
-            | "resolved_explained"
-    ) {
+    if PEER_VERIFY_BLOCKED_FINDING_STATUSES.contains(&st.as_str()) {
         return false;
     }
     let ed = editorial_status.trim().to_ascii_lowercase();
@@ -666,7 +1022,7 @@ pub(super) async fn retire_superseded_idle_instances_on_tx(
                  SELECT 1 FROM tasks t \
                  WHERE t.claimed_by_agent_id = ai.agent_id \
                    AND t.status = 'claimed' \
-                   AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+                   AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                    AND (t.instance_id = ai.instance_id \
                         OR (t.id = ai.current_task_id \
                             AND (ai.current_lease_id IS NULL OR t.lease_id = ai.current_lease_id))) \
@@ -729,7 +1085,7 @@ pub(super) fn synthesize_fallback_instance_id(
 /// Build ordered tenant-safe candidate `instance_id`s for `(agent_id, desired_id)`.
 /// Rejects cross-tenant `::`-squatting (a caller may only claim a `::`-prefixed ID matching its own
 /// `agent_id::` namespace) and provides deterministic scoped + hash fallbacks on collision.
-fn candidate_tenant_instance_ids(agent_id: &str, desired_id: &str) -> Vec<String> {
+pub(super) fn candidate_tenant_instance_ids(agent_id: &str, desired_id: &str) -> Vec<String> {
     let own_prefix = format!("{agent_id}::");
     let mut out: Vec<String> = Vec::with_capacity(4);
     let mut push_unique = |s: String| {
@@ -756,6 +1112,103 @@ fn candidate_tenant_instance_ids(agent_id: &str, desired_id: &str) -> Vec<String
         .collect();
     push_unique(hashed);
     out
+}
+
+/// Look up an existing `agent_instances` row owned by `agent_id` across ALL canonical candidate
+/// `instance_id`s produced by `candidate_tenant_instance_ids` (VB-H18).
+pub(super) async fn find_agent_instance_by_candidates_on_tx(
+    tx: &mut DbTx<'_>,
+    agent_id: &str,
+    raw_instance_id: &str,
+) -> Result<Option<DbRow>, DbError> {
+    let candidates = candidate_tenant_instance_ids(agent_id, raw_instance_id);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let ph = vec!["?"; candidates.len()].join(", ");
+    let mut params: Vec<DbValue> = Vec::with_capacity(candidates.len() + 1);
+    params.push(DbValue::from(agent_id));
+    for c in &candidates {
+        params.push(DbValue::from(c.as_str()));
+    }
+    let rows = tx
+        .query_all(
+            &format!(
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model, status, last_heartbeat_at, current_task_id, current_lease_id \
+                 FROM agent_instances WHERE agent_id = ? AND instance_id IN ({ph})"
+            ),
+            &params,
+        )
+        .await?;
+    for cand in &candidates {
+        if let Some(found) = rows.iter().find(|r| r.get_str("instance_id") == *cand) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(rows.into_iter().next())
+}
+
+/// Read-only lookup of an existing `agent_instances` row owned by `agent_id` across ALL candidate
+/// `instance_id`s produced by `candidate_tenant_instance_ids` (VB-H18).
+pub(super) async fn find_agent_instance_by_candidates_on_read(
+    read: &crate::db::DbRead<'_>,
+    agent_id: &str,
+    raw_instance_id: &str,
+) -> Result<Option<DbRow>, DbError> {
+    let candidates = candidate_tenant_instance_ids(agent_id, raw_instance_id);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let ph = vec!["?"; candidates.len()].join(", ");
+    let mut params: Vec<DbValue> = Vec::with_capacity(candidates.len() + 1);
+    params.push(DbValue::from(agent_id));
+    for c in &candidates {
+        params.push(DbValue::from(c.as_str()));
+    }
+    let rows = read
+        .query_all(
+            &format!(
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model, status, last_heartbeat_at, current_task_id, current_lease_id \
+                 FROM agent_instances WHERE agent_id = ? AND instance_id IN ({ph})"
+            ),
+            &params,
+        )
+        .await?;
+    for cand in &candidates {
+        if let Some(found) = rows.iter().find(|r| r.get_str("instance_id") == *cand) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(rows.into_iter().next())
+}
+
+/// Look up ALL active `agent_instances` rows owned by `agent_id` matching any candidate
+/// `instance_id` for `raw_instance_id` (VB-H18).
+pub(super) async fn find_active_agent_instances_by_candidates_on_tx(
+    tx: &mut DbTx<'_>,
+    agent_id: &str,
+    raw_instance_id: &str,
+) -> Result<Vec<DbRow>, DbError> {
+    let candidates = candidate_tenant_instance_ids(agent_id, raw_instance_id);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = vec!["?"; candidates.len()].join(", ");
+    let mut params: Vec<DbValue> = Vec::with_capacity(candidates.len() + 1);
+    params.push(DbValue::from(agent_id));
+    for c in &candidates {
+        params.push(DbValue::from(c.as_str()));
+    }
+    tx.query_all(
+        &format!(
+            "SELECT instance_id, coding_agent, coding_agent_model, current_lease_id \
+             FROM agent_instances \
+             WHERE agent_id = ? AND status = 'active' AND instance_id IN ({ph}) \
+             ORDER BY instance_id ASC"
+        ),
+        &params,
+    )
+    .await
 }
 
 /// Resolve a tenant-safe `instance_id` for `(agent_id, raw_instance_id)` so two distinct
@@ -965,7 +1418,7 @@ pub(super) async fn repoint_agent_instance_on_tx(
             .query_opt(
                 "SELECT id, lease_id FROM tasks \
                  WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
-                   AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                   AND (lease_expires_at IS NULL OR lease_expires_at > ?) \
                  ORDER BY lease_started_at DESC, id DESC LIMIT 1",
                 &[
                     DbValue::from(aid.as_str()),

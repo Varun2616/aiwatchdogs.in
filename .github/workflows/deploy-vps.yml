@@ -1,0 +1,427 @@
+name: Build & Deploy Option B VPS (GHCR)
+
+# Builds the slim hub-only `Dockerfile.vps` image on free GitHub-hosted runners, pushes
+# to GHCR (`ghcr.io/<owner>/aiwatchdogs-hub`), and—when VPS SSH secrets are configured
+# in the `production` GitHub environment—rolls the Option B India VPS cleanly using
+# immutable `@sha256:` digests, strict host-key pinning, 4-job least-privilege separation
+# (mark-pending `statuses:write` only -> build `packages:write` -> deploy `packages:read` only
+# -> status `statuses:write` only), and full profile reconciliation.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile.vps"
+      - "docker-compose.yml"
+      - "docker-compose.prod.yml"
+      - "crates/aiwatchdogs-core/**"
+      - "crates/aiwatchdogs-connectors/**"
+      - "crates/aiwatchdogs-projects/**"
+      - "crates/aiwatchdogs-verifiers/**"
+      - "crates/aiwatchdogs-engines/**"
+      - "crates/aiwatchdogs-hub/**"
+      - "crates/aiwatchdogs-cli/**"
+      - "web/index.html"
+      - "web/package.json"
+      - "web/package-lock.json"
+      - "web/vite.config.ts"
+      - "web/tsconfig*.json"
+      - "web/src/**"
+      - "web/public/**"
+      - "projects/**"
+      - "ops/**"
+      - ".github/workflows/deploy-vps.yml"
+  workflow_dispatch:
+    inputs:
+      deploy_profile:
+        description: "Docker Compose profile on VPS (tunnel = Mode B2 cloudflared [recommended], tls = Mode B1 Origin CA)"
+        required: false
+        type: choice
+        default: "tunnel"
+        options:
+          - tunnel
+          - tls
+
+permissions: {}
+
+concurrency:
+  group: deploy-vps-main
+  cancel-in-progress: false
+
+jobs:
+  mark-deploy-pending:
+    name: Mark Option B VPS Deploy Pending
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post pending deploy/vps GitHub commit status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
+            -f state="pending" \
+            -f context="deploy/vps" \
+            -f description="Deploying ${COMMIT_SHA:0:7} to Option B VPS" \
+            -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
+
+  build-and-push:
+    name: Build & Push Slim Hub Image to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute lowercased GHCR image repository name
+        id: meta
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          if ! [[ "${OWNER_LOWER}" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid lowercased repository owner '${OWNER_LOWER}'" >&2
+            exit 1
+          fi
+          echo "image_repo=ghcr.io/${OWNER_LOWER}/aiwatchdogs-hub" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push GHCR image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.vps
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_repo }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image_repo }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VITE_GA_MEASUREMENT_ID=${{ vars.VITE_GA_MEASUREMENT_ID || '' }}
+            VITE_MEDIA_BASE_URL=${{ vars.VITE_MEDIA_BASE_URL || '' }}
+          cache-from: type=gha,scope=docker-vps
+          cache-to: type=gha,mode=max,scope=docker-vps
+
+  deploy-vps:
+    name: Rolling Deploy to Option B India VPS
+    needs: build-and-push
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      skipped: ${{ steps.deploy.outputs.skipped }}
+    steps:
+      - name: Pull immutable digest & reconcile Option B stack on VPS over verified SSH
+        id: deploy
+        shell: bash
+        env:
+          GHCR_PULL_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          COMMIT_SHA: ${{ github.sha }}
+          IMAGE_REPO: ${{ needs.build-and-push.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER || 'aiwatchdogs' }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/aiwatchdogs' }}
+          VPS_HEALTH_URL: ${{ vars.VPS_HEALTH_URL || 'https://aiwatchdogs.in/health?live=1' }}
+          DEPLOY_PROFILE: ${{ inputs.deploy_profile || vars.VPS_DEPLOY_PROFILE || 'tunnel' }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${IMAGE_REPO}" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/aiwatchdogs-hub$ ]]; then
+            echo "ERROR: invalid IMAGE_REPO '${IMAGE_REPO}'" >&2
+            exit 1
+          fi
+          if ! [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid IMAGE_DIGEST '${IMAGE_DIGEST}'" >&2
+            exit 1
+          fi
+          if ! [[ "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: invalid COMMIT_SHA '${COMMIT_SHA}'" >&2
+            exit 1
+          fi
+          if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
+            echo "ERROR: invalid GH_ACTOR '${GH_ACTOR}'" >&2
+            exit 1
+          fi
+          IMAGE_REF="${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+          if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ]; then
+            echo "skipped=true" >> "${GITHUB_OUTPUT}"
+            echo "::notice::VPS_HOST or VPS_SSH_KEY secret is not configured yet; image ${IMAGE_REF} pushed to GHCR and ready for cutover."
+            exit 0
+          fi
+          echo "skipped=false" >> "${GITHUB_OUTPUT}"
+
+          # Fail closed if pinned SSH host key is absent (NEVER fall back to TOFU ssh-keyscan).
+          if [ -z "${VPS_SSH_KNOWN_HOSTS}" ]; then
+            echo "::error::VPS_SSH_KNOWN_HOSTS secret is required for SSH host key verification (silent ssh-keyscan TOFU is disabled). See ops/OPTION_B_RUNBOOK.md." >&2
+            exit 1
+          fi
+
+          if ! [[ "${DEPLOY_PROFILE}" =~ ^(tls|tunnel)$ ]]; then
+            echo "ERROR: invalid DEPLOY_PROFILE '${DEPLOY_PROFILE}'" >&2
+            exit 1
+          fi
+          if ! [[ "${VPS_HOST}" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]]; then
+            echo "ERROR: invalid VPS_HOST '${VPS_HOST}'" >&2
+            exit 1
+          fi
+          if ! [[ "${VPS_PORT}" =~ ^[0-9]+$ ]] || [ "${VPS_PORT}" -lt 1 ] || [ "${VPS_PORT}" -gt 65535 ]; then
+            echo "ERROR: invalid VPS_PORT '${VPS_PORT}' (must be integer 1..65535)" >&2
+            exit 1
+          fi
+          if ! [[ "${VPS_APP_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "ERROR: invalid VPS_APP_DIR '${VPS_APP_DIR}'" >&2
+            exit 1
+          fi
+          HEALTH_URL_RE='^https://[A-Za-z0-9._:/?=&%-]+$'
+          if ! [[ "${VPS_HEALTH_URL}" =~ ${HEALTH_URL_RE} ]]; then
+            echo "ERROR: invalid VPS_HEALTH_URL '${VPS_HEALTH_URL}' (must start with https://)" >&2
+            exit 1
+          fi
+          if ! [[ "${VPS_USER}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: invalid VPS_USER '${VPS_USER}'" >&2
+            exit 1
+          fi
+
+          SSH_DIR="$(mktemp -d -t awd-ssh-XXXXXX)"
+          trap 'rm -rf "${SSH_DIR}"' EXIT
+          chmod 0700 "${SSH_DIR}"
+          printf '%s\n' "${VPS_SSH_KEY}" > "${SSH_DIR}/id_ed25519"
+          chmod 0600 "${SSH_DIR}/id_ed25519"
+          printf '%s\n' "${VPS_SSH_KNOWN_HOSTS}" > "${SSH_DIR}/known_hosts"
+          chmod 0600 "${SSH_DIR}/known_hosts"
+
+          SSH_OPTS=(
+            -i "${SSH_DIR}/id_ed25519"
+            -p "${VPS_PORT}"
+            -o BatchMode=yes
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=20
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=${SSH_DIR}/known_hosts"
+          )
+
+          REMOTE_B64="$(base64 -w0 <<'REMOTE'
+          set -euo pipefail
+          APP_DIR="$1"
+          IMG="$2"
+          PROFILE="$3"
+          SHA="$4"
+          ACTOR="$5"
+
+          # Read ephemeral least-privilege (packages:read only) GHCR token from stdin into a
+          # private temporary DOCKER_CONFIG so both private and public GHCR packages pull cleanly
+          # without persisting credentials on disk or forwarding any write-scoped token.
+          IFS= read -r REG_TOKEN || REG_TOKEN=""
+          DOCKER_CONFIG="$(mktemp -d -t awd-docker-XXXXXX)"
+          export DOCKER_CONFIG
+          chmod 0700 "${DOCKER_CONFIG}"
+          cleanup_docker_auth() {
+            if [ -n "${DOCKER_CONFIG:-}" ] && [ -d "${DOCKER_CONFIG}" ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              rm -rf "${DOCKER_CONFIG}"
+            fi
+          }
+          trap cleanup_docker_auth EXIT
+
+          if [ -n "${REG_TOKEN}" ]; then
+            printf '%s\n' "${REG_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin >/dev/null
+          fi
+          unset REG_TOKEN
+
+          cd "${APP_DIR}"
+          CADDY_FILE="ops/Caddyfile.tunnel"
+          CADDY_SERVICE="caddy-tunnel"
+          if [ "${PROFILE}" = "tls" ]; then
+            CADDY_FILE="ops/Caddyfile.cloudflare"
+            CADDY_SERVICE="caddy"
+          fi
+          LITESTREAM_FILE="ops/litestream.yml"
+
+          # Checkout exact commit SHA so ops/*, Caddyfiles, and Compose match the built image.
+          git fetch origin "${SHA}" --depth=1
+          git checkout -q --force FETCH_HEAD
+
+          NEW_CADDY_HASH=""
+          if [ -f "${CADDY_FILE}" ]; then
+            NEW_CADDY_HASH="$(sha256sum "${CADDY_FILE}" | awk '{print $1}')"
+          fi
+          NEW_LITESTREAM_HASH=""
+          if [ -f "${LITESTREAM_FILE}" ]; then
+            NEW_LITESTREAM_HASH="$(sha256sum "${LITESTREAM_FILE}" | awk '{print $1}')"
+          fi
+
+          # Persist immutable digest ref, pinned rev, and sidecar config hashes atomically into
+          # .env.release so manual Compose operations never silently downgrade hub to a stale :latest
+          # tag and Docker Compose container labels automatically trigger sidecar recreation on drift.
+          (
+            umask 077
+            printf 'AIWATCHDOGS_IMAGE=%s\nAIWATCHDOGS_PINNED_GIT_REV=%s\nAIWATCHDOGS_CADDY_CONFIG_SHA256=%s\nAIWATCHDOGS_LITESTREAM_CONFIG_SHA256=%s\n' \
+              "${IMG}" "${SHA}" "${NEW_CADDY_HASH}" "${NEW_LITESTREAM_HASH}" > .env.release.tmp
+            mv -f .env.release.tmp .env.release
+          )
+
+          COMPOSE_ARGS=(
+            --env-file .env
+            --env-file .env.release
+            -f docker-compose.yml
+            -f docker-compose.prod.yml
+            --profile "${PROFILE}"
+          )
+
+          docker compose "${COMPOSE_ARGS[@]}" pull
+          # Purge ephemeral GHCR auth immediately after pull before reconciling containers.
+          cleanup_docker_auth
+          unset DOCKER_CONFIG
+
+          docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait --wait-timeout 480
+
+          # Single-file bind mounts (`./ops/Caddyfile.*`, `./ops/litestream.yml`) stay pinned to
+          # unlinked inodes after `git checkout` replaces a file — and a prior failed deploy leaves
+          # on-disk files already updated while the running container still serves the old inode.
+          # Compare the SHA-256 of the config file INSIDE each running container against disk so
+          # any stale bind-mount inode is guaranteed to be recreated cleanly.
+          live_container_sha256() {
+            local svc="$1"
+            local path="$2"
+            local out=""
+            if out="$(docker compose "${COMPOSE_ARGS[@]}" exec -T "${svc}" sha256sum "${path}" 2>/dev/null)"; then
+              printf '%s\n' "${out}" | awk '{print $1}'
+            elif out="$(docker compose "${COMPOSE_ARGS[@]}" exec -T "${svc}" cat "${path}" 2>/dev/null | sha256sum)"; then
+              printf '%s\n' "${out}" | awk '{print $1}'
+            fi
+          }
+
+          RECREATE_SVCS=()
+          if [ -n "${NEW_CADDY_HASH}" ]; then
+            LIVE_CADDY_HASH="$(live_container_sha256 "${CADDY_SERVICE}" /etc/caddy/Caddyfile)"
+            if [ "${LIVE_CADDY_HASH}" != "${NEW_CADDY_HASH}" ]; then
+              echo "Detected stale /etc/caddy/Caddyfile in ${CADDY_SERVICE} (live=${LIVE_CADDY_HASH:-<unreadable>} != disk=${NEW_CADDY_HASH}); scheduling recreate"
+              RECREATE_SVCS+=("${CADDY_SERVICE}")
+            fi
+          fi
+          if [ -n "${NEW_LITESTREAM_HASH}" ]; then
+            LIVE_LITESTREAM_HASH="$(live_container_sha256 litestream /etc/litestream.yml)"
+            if [ "${LIVE_LITESTREAM_HASH}" != "${NEW_LITESTREAM_HASH}" ]; then
+              echo "Detected stale /etc/litestream.yml in litestream (live=${LIVE_LITESTREAM_HASH:-<unreadable>} != disk=${NEW_LITESTREAM_HASH}); scheduling recreate"
+              RECREATE_SVCS+=("litestream")
+            fi
+          fi
+          if [ "${#RECREATE_SVCS[@]}" -gt 0 ]; then
+            docker compose "${COMPOSE_ARGS[@]}" up -d --force-recreate --no-deps --wait "${RECREATE_SVCS[@]}"
+            if [ -n "${NEW_CADDY_HASH}" ]; then
+              POST_CADDY_HASH="$(live_container_sha256 "${CADDY_SERVICE}" /etc/caddy/Caddyfile)"
+              if [ "${POST_CADDY_HASH}" != "${NEW_CADDY_HASH}" ]; then
+                echo "ERROR: ${CADDY_SERVICE} /etc/caddy/Caddyfile still mismatched after recreate (live=${POST_CADDY_HASH:-<unreadable>} != disk=${NEW_CADDY_HASH})" >&2
+                exit 1
+              fi
+            fi
+            if [ -n "${NEW_LITESTREAM_HASH}" ]; then
+              POST_LITESTREAM_HASH="$(live_container_sha256 litestream /etc/litestream.yml)"
+              if [ "${POST_LITESTREAM_HASH}" != "${NEW_LITESTREAM_HASH}" ]; then
+                echo "ERROR: litestream /etc/litestream.yml still mismatched after recreate (live=${POST_LITESTREAM_HASH:-<unreadable>} != disk=${NEW_LITESTREAM_HASH})" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          docker image prune -f --filter "until=72h" >/dev/null || true
+          REMOTE
+          )"
+
+          # Intentional client-side expansion of strictly validated arguments and base64 script;
+          # stdin carries ONLY the job-scoped read-only packages:read token (zero write scopes).
+          # shellcheck disable=SC2029
+          printf '%s\n' "${GHCR_PULL_TOKEN}" | ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
+            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${COMMIT_SHA}' '${GH_ACTOR}'"
+
+          HEALTH_OK="false"
+          for _ in $(seq 1 18); do
+            if curl -fsS --max-time 5 "${VPS_HEALTH_URL}" | grep -Eq '"db_ok":true.*"status":"ok"|"status":"ok".*"db_ok":true'; then
+              HEALTH_OK="true"
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "${HEALTH_OK}" != "true" ]; then
+            echo "ERROR: ${VPS_HEALTH_URL} did not report healthy after deploy" >&2
+            exit 1
+          fi
+
+          echo "Deployed ${IMAGE_REF} successfully and verified ${VPS_HEALTH_URL}"
+
+  record-deploy-status:
+    name: Record Option B VPS Deploy Status
+    needs: [mark-deploy-pending, build-and-push, deploy-vps]
+    if: ${{ always() && needs.deploy-vps.outputs.skipped != 'true' && (needs.build-and-push.result != 'success' || needs.deploy-vps.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Post deploy/vps GitHub commit status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_RESULT: ${{ needs.build-and-push.result }}
+          DEPLOY_RESULT: ${{ needs.deploy-vps.result }}
+        run: |
+          set -euo pipefail
+          if [ "${BUILD_RESULT}" = "success" ] && [ "${DEPLOY_RESULT}" = "success" ]; then
+            STATE="success"
+            DESC="Live on Option B VPS (${COMMIT_SHA:0:7})"
+          elif [ "${BUILD_RESULT}" != "success" ]; then
+            STATE="failure"
+            DESC="VPS image build ${BUILD_RESULT} for ${COMMIT_SHA:0:7}"
+          else
+            STATE="failure"
+            DESC="VPS rolling deploy ${DEPLOY_RESULT} for ${COMMIT_SHA:0:7}"
+          fi
+          gh api -X POST "repos/${REPO}/statuses/${COMMIT_SHA}" \
+            -f state="${STATE}" \
+            -f context="deploy/vps" \
+            -f description="${DESC}" \
+            -f target_url="https://github.com/${REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null

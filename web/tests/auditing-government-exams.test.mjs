@@ -1,157 +1,45 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import React from 'react';
+import {
+  assertRenderedA11y,
+  loadWebModules,
+  renderHtml,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p9-web-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-const visualsOut = path.join(tmpDir, 'AuditingGovernmentExamsVisualiser.mjs');
-const helpersOut = path.join(tmpDir, 'p9Helpers.mjs');
-const clientOut = path.join(tmpDir, 'client.mjs');
-const tagsOut = path.join(tmpDir, 'tags.mjs');
-const webmcpOut = path.join(tmpDir, 'webmcp.mjs');
-const cardOut = path.join(tmpDir, 'FindingCard.mjs');
-const drawerOut = path.join(tmpDir, 'FindingDrawer.mjs');
-
-const uiStubPlugin = {
-  name: 'stub-ui-deps',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'ui-stub',
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, () => ({
-      contents: `
-        const noop = () => null;
-        export const jsx = (type, props) => ({ type, props });
-        export const jsxs = (type, props) => ({ type, props });
-        export const Fragment = 'Fragment';
-        export const createContext = (def) => ({ Provider: noop, _default: def });
-        export const useContext = () => noop;
-        export const useEffect = noop;
-        export const useCallback = (fn) => fn;
-        export const useMemo = (fn) => fn();
-        export const useRef = (v) => ({ current: v });
-        export const useState = (v) => [v, noop];
-        export const AlertTriangle = noop;
-        export const BarChart3 = noop;
-        export const CalendarDays = noop;
-        export const Check = noop;
-        export const CheckCircle2 = noop;
-        export const CircleDashed = noop;
-        export const Copy = noop;
-        export const Download = noop;
-        export const ExternalLink = noop;
-        export const FileText = noop;
-        export const Globe = noop;
-        export const History = noop;
-        export const Layers = noop;
-        export const Lock = noop;
-        export const MinusCircle = noop;
-        export const RotateCcw = noop;
-        export const Scale = noop;
-        export const Search = noop;
-        export const ShieldAlert = noop;
-        export const ShieldCheck = noop;
-        export const ThumbsDown = noop;
-        export const ThumbsUp = noop;
-        export const X = noop;
-        export const XCircle = noop;
-        export default {};
-      `,
-      loader: 'js',
-    }));
-  },
-};
-
-await Promise.all([
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/utils.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: utilsOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/visuals/AuditingGovernmentExamsVisualiser.tsx')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    jsx: 'automatic',
-    outfile: visualsOut,
-    plugins: [uiStubPlugin],
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/visuals/p9Helpers.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: helpersOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/api/client.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: clientOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/tags.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: tagsOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/lib/webmcp.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: webmcpOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/FindingCard.tsx')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    jsx: 'automatic',
-    outfile: cardOut,
-    plugins: [uiStubPlugin],
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/FindingDrawer.tsx')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    jsx: 'automatic',
-    outfile: drawerOut,
-    plugins: [uiStubPlugin],
-  }),
+const mods = await loadWebModules([
+  'src/utils.ts',
+  'src/router.tsx',
+  'src/components/Toast.tsx',
+  'src/components/visuals/p9Helpers.ts',
+  'src/components/visuals/AuditingGovernmentExamsVisualiser.tsx',
+  'src/components/ProjectVisuals.tsx',
+  'src/api/client.ts',
+  'src/lib/tags.ts',
+  'src/lib/webmcp.ts',
+  'src/components/FindingCard.tsx',
+  'src/components/FindingDrawer.tsx',
 ]);
 
-const utilsMod = await import(pathToFileURL(utilsOut).href);
-const { loadWebModule } = await import('./helpers/renderHarness.mjs');
+const utilsMod = mods['src/utils.ts'];
+const { RouterProvider } = mods['src/router.tsx'];
+const { ToastProvider } = mods['src/components/Toast.tsx'];
 const visualsMod = {
-  ...(await import(pathToFileURL(helpersOut).href)),
-  ...(await import(pathToFileURL(visualsOut).href)),
-  ...(await loadWebModule('src/components/ProjectVisuals.tsx')),
+  ...mods['src/components/visuals/p9Helpers.ts'],
+  ...mods['src/components/visuals/AuditingGovernmentExamsVisualiser.tsx'],
+  ...mods['src/components/ProjectVisuals.tsx'],
 };
-const clientMod = await import(pathToFileURL(clientOut).href);
-const tagsMod = await import(pathToFileURL(tagsOut).href);
-const webmcpMod = await import(pathToFileURL(webmcpOut).href);
-const cardMod = await import(pathToFileURL(cardOut).href);
-const drawerMod = await import(pathToFileURL(drawerOut).href);
+const clientMod = mods['src/api/client.ts'];
+const tagsMod = mods['src/lib/tags.ts'];
+const webmcpMod = mods['src/lib/webmcp.ts'];
+const cardMod = mods['src/components/FindingCard.tsx'];
+const drawerMod = mods['src/components/FindingDrawer.tsx'];
 
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const wrapProviders = (el) =>
+  React.createElement(RouterProvider, null, React.createElement(ToastProvider, null, el));
 
 test('P9 project metadata helpers resolve slug, code, work type, pillar, WebMCP, and official Indian exam agency URLs', () => {
   assert.equal(utilsMod.projectCodeFor({ slug: 'auditing-government-exams' }), 'P9');
@@ -463,17 +351,31 @@ test('P9 FindingCard and FindingDrawer headline metrics avoid misleading ₹0 an
     { value: 'Withheld', prominent: false },
   );
 
-  // FindingCard and FindingDrawer render without runtime error for P9
-  assert.doesNotThrow(() => {
-    cardMod.FindingCard({ finding: ugcNetFinding, onSelect: () => {} });
-    cardMod.FindingCard({ finding: ugcNetFinding, onSelect: () => {}, compact: true });
-    drawerMod.FindingDrawer({ findingId: null, onClose: () => {} });
-  });
+  // FindingCard and FindingDrawer render cleanly with real React 19 & pass ARIA checks for P9
+  const fullCardHtml = renderHtml(
+    wrapProviders(React.createElement(cardMod.FindingCard, { finding: ugcNetFinding, onSelect: () => {} })),
+  );
+  assert.ok(fullCardHtml.includes('UGC-NET'));
+  assertRenderedA11y(fullCardHtml, 'FindingCard P9 full');
+
+  const compactCardHtml = renderHtml(
+    wrapProviders(
+      React.createElement(cardMod.FindingCard, { finding: ugcNetFinding, onSelect: () => {}, compact: true }),
+    ),
+  );
+  assertRenderedA11y(compactCardHtml, 'FindingCard P9 compact');
+
+  const closedDrawerHtml = renderHtml(
+    wrapProviders(React.createElement(drawerMod.FindingDrawer, { findingId: null, onClose: () => {} })),
+  );
+  assert.ok(!closedDrawerHtml.includes('role="dialog"'), 'Closed FindingDrawer must not render dialog');
+  assertRenderedA11y(closedDrawerHtml, 'FindingDrawer closed');
 });
 
 test('AuditingGovernmentExamsVisualiser helpers normalize headline, 7 disruptions, tiers, years, sorting, pluralization, corpus fallback status, and multi-axis filters', () => {
   assert.equal(typeof visualsMod.AuditingGovernmentExamsVisualiser, 'function');
-  assert.ok(visualsMod.P9_DEFAULT_HOOK.includes('1,000'));
+  assert.ok(!visualsMod.P9_DEFAULT_HOOK.includes('1,000'), 'VF-H03: P9_DEFAULT_HOOK must not hardcode stale 1,000');
+  assert.match(visualsMod.p9FormatDefaultHook(885), /Out of 885 Indian government exams/);
 
   // Headline normalization from explicit headline_counts
   const headline = visualsMod.p9NormalizeHeadline({
@@ -988,24 +890,37 @@ test('AuditingGovernmentExamsVisualiser renders without runtime errors for full,
     },
   };
 
-  assert.doesNotThrow(() => {
-    visualsMod.AuditingGovernmentExamsVisualiser({
+  const fullHtml = renderHtml(
+    React.createElement(visualsMod.AuditingGovernmentExamsVisualiser, {
       mission: baseMission,
       visualSummary: fullSummary,
       onSelectFinding: () => {},
       onFilterTasks: () => {},
-    });
-    visualsMod.ProjectResultsVisualizer({
+    }),
+  );
+  assert.ok(fullHtml.includes('UGC-NET'));
+  assertRenderedA11y(fullHtml, 'AuditingGovernmentExamsVisualiser full');
+
+  const routedHtml = renderHtml(
+    React.createElement(visualsMod.ProjectResultsVisualizer, {
       mission: baseMission,
       visualSummary: fullSummary,
       onSelectFinding: () => {},
       onFilterTasks: () => {},
-    });
-    visualsMod.AuditingGovernmentExamsVisualiser({
+    }),
+  );
+  assert.ok(routedHtml.length > 0);
+
+  const emptySummaryHtml = renderHtml(
+    React.createElement(visualsMod.AuditingGovernmentExamsVisualiser, {
       mission: baseMission,
       visualSummary: undefined,
-    });
-    visualsMod.AuditingGovernmentExamsVisualiser({
+    }),
+  );
+  assertRenderedA11y(emptySummaryHtml, 'AuditingGovernmentExamsVisualiser undefined');
+
+  const corpusFallbackHtml = renderHtml(
+    React.createElement(visualsMod.AuditingGovernmentExamsVisualiser, {
       mission: baseMission,
       visualSummary: {
         methodology_code: 'P9',
@@ -1020,6 +935,7 @@ test('AuditingGovernmentExamsVisualiser renders without runtime errors for full,
           leads: [],
         },
       },
-    });
-  });
+    }),
+  );
+  assertRenderedA11y(corpusFallbackHtml, 'AuditingGovernmentExamsVisualiser corpus_fallback');
 });

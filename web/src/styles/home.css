@@ -1,0 +1,885 @@
+/* AI Watchdogs India — homepage.
+   Reads top to bottom as: what this is, what it has found, how a finding is checked,
+   what is being audited, who is auditing, how to join, how the project audits itself. */
+
+.hp {
+  min-width: 0;
+}
+
+/* -------------------------------------------------------------------------
+   Hero
+   ------------------------------------------------------------------------- */
+.hp-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.22fr) minmax(340px, 0.78fr);
+  align-items: end;
+  gap: clamp(32px, 5vw, 92px);
+  padding: clamp(36px, 5.2vw, 84px) calc(var(--gutter) + var(--safe-right)) clamp(44px, 5.4vw, 80px)
+    calc(var(--gutter) + var(--safe-left));
+}
+
+.hp-hero-main {
+  min-width: 0;
+}
+
+.hp-hero-kicker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 clamp(18px, 2vw, 26px);
+}
+
+.hp-hero-kicker::before {
+  content: '';
+  width: 30px;
+  height: 2px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+.hp-hero-title {
+  font-size: var(--t-hero);
+  line-height: 0.97;
+  letter-spacing: -0.026em;
+  max-width: 11.5ch;
+}
+
+/* The claim that matters, run over with a highlighter. */
+.hp-hero-mark {
+  white-space: nowrap;
+  background-image: linear-gradient(var(--flag-saffron), var(--flag-saffron));
+  background-repeat: no-repeat;
+  background-size: 100% 0.19em;
+  background-position: 0 69%;
+}
+
+:root[data-theme="dark"] .hp-hero-mark {
+  background-image: linear-gradient(#B8620F, #B8620F);
+}
+
+.hp-hero-lead {
+  margin: clamp(22px, 2.4vw, 32px) 0 0;
+  max-width: 58ch;
+  font-size: var(--t-lead);
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+
+.hp-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: clamp(24px, 2.6vw, 34px);
+}
+
+.hp-hero-join {
+  margin-top: clamp(30px, 3.4vw, 46px);
+  padding-top: 18px;
+  border-top: 1px solid var(--rule-strong);
+  max-width: 640px;
+}
+
+.hp-hero-join-label {
+  margin: 0 0 10px;
+}
+
+/* The record sheet: every state a finding can be in, with its count. */
+.hp-record {
+  min-width: 0;
+  background: var(--sheet);
+  border: 1.5px solid var(--line);
+  box-shadow: 7px 7px 0 var(--line);
+}
+
+.hp-record-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 12px 18px 11px;
+  border-bottom: 1.5px solid var(--line);
+}
+
+.hp-record-title {
+  margin: 0;
+  color: var(--ink);
+}
+
+.hp-record-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-2);
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  line-height: 1.2;
+  text-decoration: none;
+}
+
+.hp-record-live:hover {
+  color: var(--saffron-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.hp-record-lead {
+  display: block;
+  padding: 22px 18px 20px;
+  border-bottom: 1.5px solid var(--line);
+  color: var(--ink);
+  text-decoration: none;
+  transition: background-color 0.12s ease;
+}
+
+.hp-record-lead:hover {
+  background: var(--green-wash);
+}
+
+.hp-record-num {
+  display: block;
+  font-size: clamp(3.5rem, 2rem + 4.8vw, 5.9rem);
+  line-height: 0.9;
+  letter-spacing: -0.03em;
+}
+
+.hp-record-num .skeleton {
+  font-size: 0.8em;
+}
+
+.hp-record-lead-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+  margin-top: 14px;
+  color: var(--ink-2);
+  font-size: 0.9688rem;
+  line-height: 1.35;
+}
+
+.hp-record-rows {
+  margin: 0;
+}
+
+.hp-record-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px 9px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.hp-record-row dt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  min-width: 0;
+}
+
+.hp-record-note {
+  color: var(--ink-3);
+  font-size: 0.9063rem;
+  line-height: 1.3;
+}
+
+.hp-record-row dd {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: 1.5rem;
+  line-height: 1;
+  letter-spacing: -0.015em;
+  padding-top: 3px;
+}
+
+.hp-record-foot {
+  margin: 0;
+  padding: 12px 18px 14px;
+  color: var(--ink-3);
+  font-size: 0.9063rem;
+  line-height: 1.4;
+}
+
+/* -------------------------------------------------------------------------
+   Figures band
+   ------------------------------------------------------------------------- */
+.hp-figures {
+  border-top: 2px solid var(--line);
+  border-bottom: 2px solid var(--line);
+  background: var(--sheet);
+  padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
+}
+
+.hp-figures-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+}
+
+.hp-figure {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+  padding: clamp(20px, 2.4vw, 30px) clamp(14px, 1.8vw, 28px) clamp(16px, 2vw, 24px);
+  border-left: 1px solid var(--rule);
+}
+
+.hp-figure:first-child {
+  border-left: 0;
+  padding-left: 0;
+}
+
+.hp-figure dd {
+  margin: 0;
+}
+
+.hp-figure dd a {
+  color: inherit;
+  text-decoration: none;
+  transition: color 0.12s ease;
+}
+
+.hp-figure dd a:hover {
+  color: var(--saffron-ink);
+}
+
+/* -------------------------------------------------------------------------
+   01 Findings wire
+   ------------------------------------------------------------------------- */
+.hp-wire-row {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr) minmax(140px, 210px);
+  align-items: start;
+  gap: 8px clamp(18px, 2.6vw, 40px);
+  padding: clamp(18px, 2vw, 26px) 0;
+}
+
+.hp-wire-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 5px;
+}
+
+.hp-wire-body {
+  min-width: 0;
+}
+
+.hp-wire-title {
+  font-size: clamp(1.25rem, 1.08rem + 0.72vw, 1.7rem);
+  line-height: 1.14;
+  letter-spacing: -0.012em;
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+.hp-wire-title button {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.16em;
+  transition: color 0.12s ease, text-decoration-color 0.12s ease;
+}
+
+.hp-wire-title button:hover {
+  color: var(--saffron-ink);
+  text-decoration-color: currentColor;
+}
+
+.hp-wire-brief {
+  margin: 9px 0 0;
+  max-width: 74ch;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.hp-wire-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  padding-top: 7px;
+  text-align: right;
+}
+
+.hp-wire-entity {
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.9688rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+/* -------------------------------------------------------------------------
+   02 Method
+   ------------------------------------------------------------------------- */
+.hp-method {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1.5px solid var(--line);
+  border-bottom: 1.5px solid var(--line);
+}
+
+.hp-method-step {
+  min-width: 0;
+  padding: clamp(18px, 2vw, 26px) clamp(16px, 2vw, 28px) clamp(22px, 2.4vw, 32px);
+  border-left: 1px solid var(--rule);
+}
+
+.hp-method-step:first-child {
+  border-left: 0;
+  padding-left: 0;
+}
+
+.hp-method-num {
+  display: block;
+  font-size: clamp(2.8rem, 2rem + 2.4vw, 4.2rem);
+  color: var(--ink);
+}
+
+.hp-method-step:last-child .hp-method-num {
+  color: var(--flag-green-deep);
+}
+
+.hp-method-title {
+  margin-top: 14px;
+  font-family: var(--font-sans);
+  font-size: 1.1875rem;
+  font-weight: 650;
+  line-height: 1.22;
+  letter-spacing: -0.004em;
+}
+
+.hp-method-body {
+  margin: 8px 0 0;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.hp-method-foot {
+  margin: 16px 0 0;
+  max-width: 96ch;
+  color: var(--ink-3);
+  font-size: 0.9063rem;
+  line-height: 1.5;
+}
+
+/* -------------------------------------------------------------------------
+   03 Projects ledger: two columns, newest first, the row rule is the meter.
+   ------------------------------------------------------------------------- */
+.hp-projects {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--hp-rows, 10), auto);
+  column-gap: clamp(28px, 4vw, 72px);
+  border-top: 1.5px solid var(--line);
+}
+
+.hp-projects .timeline-item {
+  position: relative;
+  padding: 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.hp-projects .timeline-item::before {
+  display: none;
+}
+
+.hp-project-link {
+  display: grid;
+  grid-template-columns: 50px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 14px;
+  padding: 13px 0 12px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.hp-project-code {
+  justify-self: start;
+  align-self: center;
+}
+
+.hp-project-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 1.0625rem;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: color 0.12s ease;
+}
+
+.hp-project-link:hover .hp-project-title {
+  color: var(--saffron-ink);
+}
+
+.hp-project-count {
+  white-space: nowrap;
+}
+
+.hp-project-meter {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 3px;
+  pointer-events: none;
+}
+
+.hp-project-meter span {
+  display: block;
+  height: 100%;
+  background: var(--flag-saffron);
+}
+
+.hp-project--done .hp-project-meter span {
+  background: var(--flag-green);
+}
+
+.hp-project--open .hp-project-code {
+  border-style: dashed;
+}
+
+/* -------------------------------------------------------------------------
+   04 Live swarm
+   ------------------------------------------------------------------------- */
+.hp-live-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
+}
+
+/* -------------------------------------------------------------------------
+   05 Leaderboard
+   ------------------------------------------------------------------------- */
+.hp-board-index {
+  margin: 0 0 14px;
+  padding-top: 16px;
+  border-top: 2px solid var(--line);
+}
+
+.hp-board .leaderboard.lb-peq {
+  border: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/* -------------------------------------------------------------------------
+   06 Join
+   ------------------------------------------------------------------------- */
+.hp-join-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
+  align-items: start;
+  gap: clamp(28px, 4vw, 64px);
+}
+
+.hp-join-video {
+  min-width: 0;
+}
+
+.hp-join .join-video-player {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  box-shadow: 7px 7px 0 var(--line);
+}
+
+.video-transcript {
+  margin-top: 20px;
+  padding: 10px 14px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: transparent;
+  font-size: 0.9375rem;
+}
+
+.hp-join-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1.5px solid var(--line);
+}
+
+.hp-join-step {
+  padding: 16px 0 18px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.hp-join-step-num {
+  display: block;
+  color: var(--saffron-ink);
+}
+
+.hp-join-step-title {
+  margin-top: 6px;
+  font-family: var(--font-sans);
+  font-size: 1.1875rem;
+  font-weight: 650;
+  line-height: 1.22;
+}
+
+.hp-join-step-body {
+  margin: 6px 0 0;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.hp-join-step--action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 24px;
+  padding-top: 22px;
+  border-bottom: 0;
+}
+
+/* -------------------------------------------------------------------------
+   07 In the open
+   ------------------------------------------------------------------------- */
+.hp-open-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  align-items: start;
+  gap: clamp(28px, 4vw, 64px);
+}
+
+/* The changelog card, redrawn as a ledger. */
+.hp-open .timeline-card {
+  aspect-ratio: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  background-image: none;
+}
+
+.hp-open .timeline-card-head {
+  margin: 0;
+  padding: 0 0 12px;
+  border-bottom: 1.5px solid var(--line);
+}
+
+.hp-open .timeline-card-head h2 {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+  line-height: 1.3;
+  color: var(--ink-3);
+}
+
+.hp-open .timeline-card-open {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-tag);
+}
+
+@media (max-width: 760px) {
+  .hp-open .timeline-card-open {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+.hp-open .timeline-card .timeline {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+}
+
+.hp-open .timeline-card .timeline-item {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 2px 18px;
+  padding: 12px 0 11px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.hp-open .timeline-item::before,
+.hp-open .timeline-dot {
+  display: none;
+}
+
+.hp-open .timeline-meta {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  line-height: 1.4;
+  color: var(--ink-3);
+}
+
+.hp-open .timeline-card .timeline-title {
+  margin: 0;
+  font-size: 1.0313rem;
+  line-height: 1.35;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.hp-open-cards {
+  display: flex;
+  flex-direction: column;
+  border-top: 1.5px solid var(--line);
+}
+
+.hp-open-card {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 20px;
+  padding: 18px 0 20px;
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.hp-open-card-kicker {
+  grid-column: 1;
+}
+
+.hp-open-card-title {
+  grid-column: 1;
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-size: clamp(1.4rem, 1.2rem + 0.8vw, 1.9rem);
+  line-height: 1.08;
+  letter-spacing: -0.014em;
+  transition: color 0.12s ease;
+}
+
+.hp-open-card-body {
+  grid-column: 1;
+  max-width: 52ch;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.45;
+}
+
+.hp-open-card-go {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  align-self: center;
+  display: inline-grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  transition: background-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
+}
+
+.hp-open-card:hover .hp-open-card-title {
+  color: var(--saffron-ink);
+}
+
+.hp-open-card:hover .hp-open-card-go {
+  background: var(--ink);
+  color: var(--paper);
+  transform: translateX(3px);
+}
+
+/* -------------------------------------------------------------------------
+   Responsive
+   ------------------------------------------------------------------------- */
+@media (max-width: 1080px) {
+  .hp-hero {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .hp-hero-title {
+    max-width: 14ch;
+  }
+
+  .hp-record {
+    max-width: 620px;
+  }
+
+  .hp-figures-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .hp-figure:nth-child(4) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .hp-figure:nth-child(n + 4) {
+    border-top: 1px solid var(--rule);
+  }
+
+  .hp-method {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hp-method-step:nth-child(3) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .hp-method-step:nth-child(n + 3) {
+    border-top: 1px solid var(--rule);
+  }
+
+  .hp-join-grid,
+  .hp-open-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .hp-wire-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .hp-wire-state {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding-top: 0;
+  }
+
+  .hp-wire-meta {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 14px;
+    padding-top: 0;
+    text-align: left;
+  }
+
+  .hp-projects {
+    grid-auto-flow: row;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  /* One column: the ten newest are enough; the rest are a tap away. */
+  .hp-projects .timeline-item:nth-child(n + 11) {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .hp-hero-actions .btn {
+    flex: 1 1 100%;
+  }
+
+  .hp-record {
+    box-shadow: 5px 5px 0 var(--line);
+  }
+
+  .hp-figures-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hp-figure,
+  .hp-figure:nth-child(4) {
+    border-left: 1px solid var(--rule);
+    padding-left: clamp(14px, 1.8vw, 28px);
+  }
+
+  .hp-figure:nth-child(odd) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .hp-figure:nth-child(n + 3) {
+    border-top: 1px solid var(--rule);
+  }
+
+  .hp-figure:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .hp-method {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hp-method-step,
+  .hp-method-step:nth-child(3) {
+    display: grid;
+    grid-template-columns: 54px minmax(0, 1fr);
+    column-gap: 6px;
+    border-left: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  .hp-method-step + .hp-method-step {
+    border-top: 1px solid var(--rule);
+  }
+
+  .hp-method-num {
+    grid-row: 1 / span 2;
+    font-size: 2.6rem;
+  }
+
+  .hp-method-title {
+    margin-top: 4px;
+  }
+
+  .hp-method-body {
+    grid-column: 2;
+  }
+
+  .hp-project-link {
+    grid-template-columns: 50px minmax(0, 1fr);
+  }
+
+  .hp-project-title {
+    white-space: normal;
+  }
+
+  .hp-project-count {
+    grid-column: 2;
+    white-space: normal;
+  }
+
+  .hp-join .join-video-player {
+    box-shadow: 5px 5px 0 var(--line);
+  }
+
+  .hp-open .timeline-card .timeline-item {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hp-open-card-go {
+    width: 38px;
+    height: 38px;
+  }
+}

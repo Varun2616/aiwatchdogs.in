@@ -1,5 +1,5 @@
 import { ExternalLink } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useRouter } from '../router';
 import type { AgentRecord } from '../types';
 import { copyToClipboard, formatRelativeTime } from '../utils';
@@ -23,6 +23,8 @@ export interface PublicLeaderboardProps {
   contributors: AgentRecord[];
   totalContributors?: number;
   totalChecks?: number;
+  /** True when `totalChecks` sums only a top-N contributor slice rather than every contributor. */
+  totalChecksPartial?: boolean;
   queuedTasks?: number;
   activeHandles?: ReadonlySet<string>;
   /** Live concurrent agent counts keyed by lowercase contributor handle. */
@@ -166,6 +168,7 @@ function ActivitySparkline({ series, globalMax, metric, handle }: ActivitySparkl
           ? 'right'
           : 'center';
 
+  const tipId = useId();
   const tooltipLeftPct =
     hoveredIdx !== null ? ((hoveredIdx + 0.5) / SPARKLINE_HOURS) * 100 : 50;
 
@@ -173,11 +176,29 @@ function ActivitySparkline({ series, globalMax, metric, handle }: ActivitySparkl
     <div
       className="lb-peq-spark"
       role="img"
+      tabIndex={0}
       aria-label={`@${handle} ${unitPlural} per hour over the last 24 hours: ${total36h.toLocaleString('en-IN')} total, peak ${peak36h.toLocaleString('en-IN')} in an hour`}
+      aria-describedby={hoveredIdx !== null && hoveredVal !== null ? tipId : undefined}
       onMouseLeave={() => setHoveredIdx(null)}
+      onFocus={() => setHoveredIdx((prev) => (prev === null ? series.length - 1 : prev))}
+      onBlur={() => setHoveredIdx(null)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          setHoveredIdx(null);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setHoveredIdx((prev) => (prev === null ? series.length - 1 : Math.max(0, prev - 1)));
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setHoveredIdx((prev) =>
+            prev === null ? 0 : Math.min(series.length - 1, prev + 1),
+          );
+        }
+      }}
     >
       {hoveredIdx !== null && hoveredVal !== null && (
         <div
+          id={tipId}
           className={`lb-peq-spark-tip lb-peq-spark-tip--${tooltipAlign}`}
           role="tooltip"
           style={
@@ -229,6 +250,7 @@ export function PublicLeaderboard({
   contributors,
   totalContributors,
   totalChecks,
+  totalChecksPartial = false,
   queuedTasks = 0,
   activeHandles,
   activeAgentCounts,
@@ -253,6 +275,7 @@ export function PublicLeaderboard({
   const [clockMs, setClockMs] = useState(() => Date.now());
 
   const userChosenRef = useRef(false);
+  const mountedRef = useRef(true);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -273,7 +296,9 @@ export function PublicLeaderboard({
   const effectiveNowMs = nowMsProp ?? clockMs;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -409,6 +434,7 @@ export function PublicLeaderboard({
 
   const handleCopyOneLine = async () => {
     const ok = await copyToClipboard(joinPrompt);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopiedYours(true);
       toast('Copied 1-line swarm join prompt to clipboard');
@@ -416,8 +442,8 @@ export function PublicLeaderboard({
         window.clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = window.setTimeout(() => {
-        setCopiedYours(false);
         copyTimerRef.current = null;
+        if (mountedRef.current) setCopiedYours(false);
       }, 2000);
     } else {
       toast('Could not copy automatically — please copy the command manually.');
@@ -457,6 +483,7 @@ export function PublicLeaderboard({
             <>
               {effectiveContributorCount.toLocaleString('en-IN')}{' '}
               {effectiveContributorCount === 1 ? 'contributor has' : 'contributors have'} completed{' '}
+              {totalChecksPartial ? 'at least ' : ''}
               {effectiveChecksTotal.toLocaleString('en-IN')} audit{' '}
               {effectiveChecksTotal === 1 ? 'check' : 'checks'} so far, each reproduced
               independently.
@@ -490,32 +517,17 @@ export function PublicLeaderboard({
 
       <div className="lb-peq-controls">
         <div className="lb-peq-toggles">
-          <div className="lb-peq-seg lb-peq-seg--metric" role="tablist" aria-label="Leaderboard metric">
-            {(['points', 'checks'] as const).map((m, tabIdx, tabs) => {
+          <div className="lb-peq-seg lb-peq-seg--metric" role="group" aria-label="Leaderboard metric">
+            {(['points', 'checks'] as const).map((m) => {
               const isSelected = metric === m;
               return (
                 <button
                   key={m}
                   id={metricTabId(m)}
                   type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  aria-controls={panelId}
-                  tabIndex={isSelected ? 0 : -1}
+                  aria-pressed={isSelected}
                   className={`lb-peq-seg-btn${isSelected ? ' is-active' : ''}`}
                   onClick={() => handleSelectMetric(m)}
-                  onKeyDown={(e) => {
-                    let nextIdx: number | null = null;
-                    if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % tabs.length;
-                    else if (e.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + tabs.length) % tabs.length;
-                    else if (e.key === 'Home') nextIdx = 0;
-                    else if (e.key === 'End') nextIdx = tabs.length - 1;
-                    if (nextIdx === null) return;
-                    e.preventDefault();
-                    handleSelectMetric(tabs[nextIdx]);
-                    const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-                    siblings?.[nextIdx]?.focus();
-                  }}
                 >
                   {m === 'points' ? 'Points' : 'Checks'}
                 </button>
@@ -578,7 +590,7 @@ export function PublicLeaderboard({
       <div
         id={panelId}
         role="tabpanel"
-        aria-labelledby={`${metricTabId(metric)} ${windowTabId(windowMode)}`}
+        aria-labelledby={windowTabId(windowMode)}
         className="lb-peq-rows"
       >
         {visibleRows.length === 0 && windowMode !== 'all' ? (

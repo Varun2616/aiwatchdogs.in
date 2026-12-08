@@ -147,6 +147,7 @@ fn write_test_project(dir: &std::path::Path, slug: &str, retrieval_url: &str) {
 
 #[tokio::test]
 async fn aw001_well_known_discovery_and_v1_live_separate_working_vs_waiting_without_null_breaks() {
+    let _env = EnvGuard::lock();
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");

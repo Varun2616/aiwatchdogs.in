@@ -32,10 +32,11 @@ use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
+use aiwatchdogs_core::models::LoadedDataset;
 
 use crate::config::{
-    is_eloop_error, open_file_read_nofollow_nonblock, strip_trailing_path_separators,
-    validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL,
+    ensure_private_dir_chain, is_eloop_error, open_file_read_nofollow_nonblock,
+    strip_trailing_path_separators, validate_hub_url_opts, AgentConfig, DEFAULT_HUB_URL,
 };
 use crate::providers::{rule_engine_provider, RULE_ENGINE_MODEL, RULE_ENGINE_PROVIDER};
 use crate::runner::{
@@ -119,47 +120,47 @@ pub fn read_bounded_json_object(
         .ok_or_else(|| format!("{label} must contain a top-level JSON object."))
 }
 
-/// Atomically write JSON to `target_path` with `mode` permissions, refusing symlinks on target or parent.
+/// Atomically write JSON to `target_path` with `mode` permissions, refusing symlinks on target,
+/// parent, or ancestor directories and ensuring newly created parent directories use `0700`.
 pub fn atomic_write_json_no_follow(
     target_path: &Path,
     data: &Value,
     mode: u32,
 ) -> Result<PathBuf, String> {
-    if let Ok(meta) = fs::symlink_metadata(target_path) {
+    let raw_str = target_path.to_string_lossy();
+    if raw_str.ends_with('/') || raw_str.ends_with('\\') {
+        return Err(format!(
+            "Output path must not end with a directory separator: {}",
+            target_path.display()
+        ));
+    }
+    let clean_target = strip_trailing_path_separators(target_path);
+    if let Ok(meta) = fs::symlink_metadata(&clean_target) {
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "Refusing to overwrite symlink output path: {}",
-                target_path.display()
+                clean_target.display()
             ));
         }
         if meta.is_dir() {
             return Err(format!(
                 "Output path is a directory: {}",
-                target_path.display()
+                clean_target.display()
             ));
         }
     }
 
-    let parent = target_path
+    let parent = clean_target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    if let Ok(pmeta) = fs::symlink_metadata(parent) {
-        if pmeta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to write into symlink parent directory: {}",
-                parent.display()
-            ));
-        }
-    } else {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Could not create parent directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
+    let verified_parent = ensure_private_dir_chain(parent, true).map_err(|e| {
+        format!(
+            "Unsafe or unavailable parent directory {}: {e}",
+            parent.display()
+        )
+    })?;
 
     let encoded = serde_json::to_string_pretty(data)
         .map_err(|e| format!("Failed serializing JSON output: {e}"))?;
@@ -167,7 +168,7 @@ pub fn atomic_write_json_no_follow(
     let mut tmp = TempfileBuilder::new()
         .prefix(".aiw-out-")
         .suffix(".tmp")
-        .tempfile_in(parent)
+        .tempfile_in(&verified_parent)
         .map_err(|e| format!("Failed creating temporary output file: {e}"))?;
 
     #[cfg(unix)]
@@ -187,23 +188,29 @@ pub fn atomic_write_json_no_follow(
         .map_err(|e| format!("Failed writing temporary output file: {e}"))?;
 
     // Re-check target is not a symlink right before atomic rename.
-    if let Ok(meta) = fs::symlink_metadata(target_path) {
+    if let Ok(meta) = fs::symlink_metadata(&clean_target) {
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "Refusing to overwrite symlink output path: {}",
-                target_path.display()
+                clean_target.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "Output path is a directory: {}",
+                clean_target.display()
             ));
         }
     }
 
-    tmp.persist(target_path).map_err(|e| {
+    tmp.persist(&clean_target).map_err(|e| {
         format!(
             "Failed renaming output file to {}: {}",
-            target_path.display(),
+            clean_target.display(),
             e.error
         )
     })?;
-    Ok(target_path.to_path_buf())
+    Ok(clean_target)
 }
 
 fn write_private_new_file(path: &Path, bytes: &[u8]) -> Result<(), ConnectorError> {
@@ -386,6 +393,29 @@ pub fn scrub_local_path_pairs_in_value(val: Value, replacements: &[(String, Stri
     }
 }
 
+fn sanitize_protocol_release_notes(
+    reason: &str,
+    notes: &str,
+    local_replacements: &[(String, String)],
+) -> String {
+    // VB2-AWD-L22: Scrub local filesystem path prefixes BEFORE `sanitize_whisper` truncation so
+    // paths straddling `MAX_WHISPER_CHARS` cannot evade prefix matching and URL replacements never
+    // expand the final note past `MAX_WHISPER_CHARS`.
+    let path_scrubbed = if !local_replacements.is_empty() {
+        scrub_local_path_pairs_in_value(Value::String(notes.to_string()), local_replacements)
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        notes.to_string()
+    };
+    sanitize_whisper(
+        Some(&path_scrubbed),
+        &format!("Released by deterministic executor ({reason})."),
+        MAX_WHISPER_CHARS,
+    )
+}
+
 /// Recursively scrub local worker filesystem path prefixes inside submitted protocol artifacts.
 pub fn scrub_local_paths_in_value(
     val: Value,
@@ -440,8 +470,13 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let eff_hub = validate_hub_url_opts(raw_hub, args.allow_insecure_http)
         .map_err(ProtocolExecError::InvalidArgs)?;
 
-    let envelope = read_bounded_json_object(&args.unit_path, MAX_PROTOCOL_UNIT_BYTES, "unit JSON")
-        .map_err(ProtocolExecError::InvalidArgs)?;
+    let unit_path_for_read = args.unit_path.clone();
+    let envelope = tokio::task::spawn_blocking(move || {
+        read_bounded_json_object(&unit_path_for_read, MAX_PROTOCOL_UNIT_BYTES, "unit JSON")
+    })
+    .await
+    .map_err(|e| ProtocolExecError::Io(format!("Unit JSON reader task panicked: {e}")))?
+    .map_err(ProtocolExecError::InvalidArgs)?;
 
     let lease_obj = envelope
         .get("lease")
@@ -559,8 +594,14 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                 "Interactive AI swarm task ({method_code}) requires a coding agent via `crowdsourcecompute claim --bundle-dir` or `aiwatchdogs swarm-claim`."
             ),
         });
-        atomic_write_json_no_follow(&args.output_path, &out_doc, 0o600)
-            .map_err(ProtocolExecError::Io)?;
+        let out_path_clone = args.output_path.clone();
+        let out_doc_clone = out_doc.clone();
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json_no_follow(&out_path_clone, &out_doc_clone, 0o600)
+        })
+        .await
+        .map_err(|e| ProtocolExecError::Io(format!("Output writer task panicked: {e}")))?
+        .map_err(ProtocolExecError::Io)?;
         return Ok(out_doc);
     }
 
@@ -664,22 +705,65 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
 
             Box::pin(async move {
                 // Always try verified staged files inside $CSC_INPUTS_DIR first (strictly sandboxed!)
-                if let Some(ref in_dir) = inputs_dir {
-                    let clean_in_dir = strip_trailing_path_separators(in_dir);
-                    let dir_sym = fs::symlink_metadata(&clean_in_dir);
-                    if let Ok(ref m) = dir_sym {
-                        if m.file_type().is_symlink() {
-                            return Err(ConnectorError::AccessDenied(format!(
-                                "Refusing symlink inputs directory: {}",
-                                in_dir.display()
-                            )));
+                if let Some(in_dir) = inputs_dir {
+                    let clean_in_dir = strip_trailing_path_separators(&in_dir);
+                    // Populate staged-dir scrub prefixes immediately so even early staged-input
+                    // validation errors never leak `$CSC_INPUTS_DIR` into release notes.
+                    {
+                        let mut early_pairs: Vec<(String, String)> = Vec::new();
+                        for raw_prefix in [
+                            in_dir.to_string_lossy().to_string(),
+                            clean_in_dir.to_string_lossy().to_string(),
+                        ] {
+                            if !raw_prefix.is_empty()
+                                && !early_pairs.iter().any(|(ep, _)| ep == &raw_prefix)
+                            {
+                                early_pairs.push((raw_prefix, "[staged-inputs]".to_string()));
+                            }
                         }
+                        early_pairs.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+                        *staged_replacements.lock() = early_pairs;
                     }
-                    if dir_sym.map(|m| m.is_dir()).unwrap_or(false) {
-                        #[cfg(unix)]
-                        {
-                            let dir_fd = crate::config::open_dir_read_nofollow(&clean_in_dir)
-                                .map_err(|e| {
+
+                    enum StagedLoadResult {
+                        NotUsed,
+                        LoadedDirect(LoadedDataset),
+                        Materialized {
+                            _stage_guard: tempfile::TempDir,
+                            mat_primary: PathBuf,
+                            load_opts: LoadDatasetOptions,
+                            dedup: Vec<(String, String)>,
+                            canonical_ref: Option<String>,
+                            canonical_sec_url: Option<String>,
+                            used_staged_secondary: bool,
+                        },
+                    }
+
+                    let payload_for_stage = payload.clone();
+                    let expected_sha_for_stage = expected_sha.clone();
+                    let sec_expected_sha_for_stage = sec_expected_sha.clone();
+                    let as_of_for_stage = as_of_date.clone();
+                    let eff_method_for_stage = eff_method.clone();
+                    let staged_repl_for_stage = Arc::clone(&staged_replacements);
+
+                    let staged_outcome = tokio::task::spawn_blocking(
+                        move || -> Result<StagedLoadResult, ConnectorError> {
+                            let dir_sym = fs::symlink_metadata(&clean_in_dir);
+                            if let Ok(ref m) = dir_sym {
+                                if m.file_type().is_symlink() {
+                                    return Err(ConnectorError::AccessDenied(format!(
+                                        "Refusing symlink inputs directory: {}",
+                                        in_dir.display()
+                                    )));
+                                }
+                            }
+                            if !dir_sym.map(|m| m.is_dir()).unwrap_or(false) {
+                                return Ok(StagedLoadResult::NotUsed);
+                            }
+                            #[cfg(unix)]
+                            {
+                                let dir_fd = crate::config::open_dir_read_nofollow(&clean_in_dir)
+                                    .map_err(|e| {
                                     if is_eloop_error(&e) {
                                         ConnectorError::AccessDenied(format!(
                                             "Refusing symlink inputs directory: {}",
@@ -689,266 +773,278 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         ConnectorError::Io(e)
                                     }
                                 })?;
-                            let fd_meta = dir_fd.metadata().map_err(ConnectorError::Io)?;
-                            if !fd_meta.is_dir() {
-                                return Err(ConnectorError::AccessDenied(format!(
-                                    "Inputs path must be a directory: {}",
-                                    in_dir.display()
-                                )));
+                                let fd_meta = dir_fd.metadata().map_err(ConnectorError::Io)?;
+                                if !fd_meta.is_dir() {
+                                    return Err(ConnectorError::AccessDenied(format!(
+                                        "Inputs path must be a directory: {}",
+                                        in_dir.display()
+                                    )));
+                                }
                             }
-                        }
-                        if let Some(ref exp_sha) = expected_sha {
+                            let Some(ref exp_sha) = expected_sha_for_stage else {
+                                return Ok(StagedLoadResult::NotUsed);
+                            };
                             let base_inputs =
                                 fs::canonicalize(&clean_in_dir).map_err(ConnectorError::Io)?;
-                            if let Some((resolved_primary, primary_bytes)) =
-                                read_verified_staged_file(&base_inputs, "primary-source", exp_sha)?
                             {
-                                let mut local_ctx = build_protocol_loader_context(
-                                    &payload,
-                                    &eff_method,
-                                    as_of_date.as_deref(),
-                                    allow_finding_fallback,
-                                );
-                                let exp_norm = exp_sha.trim().to_ascii_lowercase();
-                                local_ctx.insert(
-                                    "expected_sha256".to_string(),
-                                    Value::String(exp_norm.clone()),
-                                );
+                                let mut slot = staged_repl_for_stage.lock();
+                                let base_str = base_inputs.to_string_lossy().to_string();
+                                if !base_str.is_empty()
+                                    && !slot.iter().any(|(ep, _)| ep == &base_str)
+                                {
+                                    slot.push((base_str, "[staged-inputs]".to_string()));
+                                    slot.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+                                }
+                            }
+                            let Some((resolved_primary, primary_bytes)) =
+                                read_verified_staged_file(&base_inputs, "primary-source", exp_sha)?
+                            else {
+                                return Ok(StagedLoadResult::NotUsed);
+                            };
 
-                                // Preserve canonical public URL hint so extensionless staged primary-source
-                                // sniffs CSV/XLSX/JSON/PDF and preserves OCDS state jurisdictions.
-                                let canonical_ref =
-                                    extract_target_ref(&payload, false, allow_finding_fallback);
-                                if let Some(ref cref) = canonical_ref {
-                                    if is_http_url(cref) {
-                                        local_ctx
-                                            .entry("source_url".to_string())
-                                            .or_insert_with(|| Value::String(cref.clone()));
-                                        local_ctx
-                                            .entry("retrieval_url".to_string())
-                                            .or_insert_with(|| Value::String(cref.clone()));
-                                        local_ctx
-                                            .entry("dataset_url".to_string())
-                                            .or_insert_with(|| Value::String(cref.clone()));
+                            let mut local_ctx = build_protocol_loader_context(
+                                &payload_for_stage,
+                                &eff_method_for_stage,
+                                as_of_for_stage.as_deref(),
+                                allow_finding_fallback,
+                            );
+                            let exp_norm = exp_sha.trim().to_ascii_lowercase();
+                            local_ctx.insert(
+                                "expected_sha256".to_string(),
+                                Value::String(exp_norm.clone()),
+                            );
+
+                            // Preserve canonical public URL hint so extensionless staged primary-source
+                            // sniffs CSV/XLSX/JSON/PDF and preserves OCDS state jurisdictions.
+                            let canonical_ref = extract_target_ref(
+                                &payload_for_stage,
+                                false,
+                                allow_finding_fallback,
+                            );
+                            if let Some(ref cref) = canonical_ref {
+                                if is_http_url(cref) {
+                                    local_ctx
+                                        .entry("source_url".to_string())
+                                        .or_insert_with(|| Value::String(cref.clone()));
+                                    local_ctx
+                                        .entry("retrieval_url".to_string())
+                                        .or_insert_with(|| Value::String(cref.clone()));
+                                    local_ctx
+                                        .entry("dataset_url".to_string())
+                                        .or_insert_with(|| Value::String(cref.clone()));
+                                }
+                            }
+
+                            // Strip forbidden keys and any non-HTTP secondary URLs before local load!
+                            for forbidden in [
+                                "secondary_path",
+                                "use_cache",
+                                "allow_local_files",
+                                "secondary_records",
+                            ] {
+                                local_ctx.remove(forbidden);
+                            }
+                            for sec_key in ["secondary_url", "secondary_dataset_url"] {
+                                if let Some(raw_sec) = local_ctx.get(sec_key) {
+                                    let ok = raw_sec.as_str().map(is_http_url).unwrap_or(false);
+                                    if !ok {
+                                        local_ctx.remove(sec_key);
                                     }
                                 }
+                            }
 
-                                // Strip forbidden keys and any non-HTTP secondary URLs before local load!
-                                for forbidden in [
-                                    "secondary_path",
-                                    "use_cache",
-                                    "allow_local_files",
-                                    "secondary_records",
-                                ] {
-                                    local_ctx.remove(forbidden);
-                                }
-                                for sec_key in ["secondary_url", "secondary_dataset_url"] {
-                                    if let Some(raw_sec) = local_ctx.get(sec_key) {
-                                        let ok = raw_sec.as_str().map(is_http_url).unwrap_or(false);
-                                        if !ok {
-                                            local_ctx.remove(sec_key);
-                                        }
-                                    }
-                                }
+                            let canonical_sec_url = extract_secondary_url(
+                                &payload_for_stage,
+                                false,
+                                allow_finding_fallback,
+                            );
+                            let primary_repl = canonical_ref
+                                .as_deref()
+                                .filter(|u| is_http_url(u))
+                                .unwrap_or("[staged-source]")
+                                .to_string();
+                            let secondary_repl = canonical_sec_url
+                                .as_deref()
+                                .filter(|u| is_http_url(u))
+                                .unwrap_or("[staged-secondary-source]")
+                                .to_string();
+                            let mut staged_pairs: Vec<(String, String)> = vec![
+                                (
+                                    resolved_primary.to_string_lossy().to_string(),
+                                    primary_repl.clone(),
+                                ),
+                                (
+                                    clean_in_dir
+                                        .join("primary-source")
+                                        .to_string_lossy()
+                                        .to_string(),
+                                    primary_repl.clone(),
+                                ),
+                                (
+                                    in_dir.join("primary-source").to_string_lossy().to_string(),
+                                    primary_repl.clone(),
+                                ),
+                            ];
+                            let mut used_staged_secondary = false;
+                            let mut staged_secondary_data: Option<(PathBuf, Vec<u8>)> = None;
+                            let mut opts_sec_url = local_ctx
+                                .get("secondary_url")
+                                .or_else(|| local_ctx.get("secondary_dataset_url"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
 
-                                let canonical_sec_url =
-                                    extract_secondary_url(&payload, false, allow_finding_fallback);
-                                let primary_repl = canonical_ref
-                                    .as_deref()
-                                    .filter(|u| is_http_url(u))
-                                    .unwrap_or("[staged-source]")
-                                    .to_string();
-                                let secondary_repl = canonical_sec_url
-                                    .as_deref()
-                                    .filter(|u| is_http_url(u))
-                                    .unwrap_or("[staged-secondary-source]")
-                                    .to_string();
-                                let mut staged_pairs: Vec<(String, String)> = vec![
-                                    (
-                                        resolved_primary.to_string_lossy().to_string(),
-                                        primary_repl.clone(),
-                                    ),
-                                    (
+                            if let Some(ref sec_sha) = sec_expected_sha_for_stage {
+                                if let Some((resolved_sec, sec_bytes)) = read_verified_staged_file(
+                                    &base_inputs,
+                                    "secondary-source",
+                                    sec_sha,
+                                )? {
+                                    local_ctx.remove("secondary_url");
+                                    local_ctx.remove("secondary_dataset_url");
+                                    let sec_norm = sec_sha.trim().to_ascii_lowercase();
+                                    local_ctx.insert(
+                                        "secondary_expected_sha256".to_string(),
+                                        Value::String(sec_norm.clone()),
+                                    );
+                                    local_ctx.insert(
+                                        "secondary_sha256".to_string(),
+                                        Value::String(sec_norm),
+                                    );
+                                    used_staged_secondary = true;
+                                    staged_pairs.push((
+                                        resolved_sec.to_string_lossy().to_string(),
+                                        secondary_repl.clone(),
+                                    ));
+                                    staged_pairs.push((
                                         clean_in_dir
-                                            .join("primary-source")
+                                            .join("secondary-source")
                                             .to_string_lossy()
                                             .to_string(),
-                                        primary_repl.clone(),
-                                    ),
-                                    (
-                                        in_dir.join("primary-source").to_string_lossy().to_string(),
-                                        primary_repl.clone(),
-                                    ),
-                                ];
-                                let mut used_staged_secondary = false;
-                                let mut staged_secondary_data: Option<(PathBuf, Vec<u8>)> = None;
-                                let mut opts_sec_url = local_ctx
-                                    .get("secondary_url")
-                                    .or_else(|| local_ctx.get("secondary_dataset_url"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-
-                                if let Some(ref sec_sha) = sec_expected_sha {
-                                    if let Some((resolved_sec, sec_bytes)) =
-                                        read_verified_staged_file(
-                                            &base_inputs,
-                                            "secondary-source",
-                                            sec_sha,
-                                        )?
-                                    {
-                                        local_ctx.remove("secondary_url");
-                                        local_ctx.remove("secondary_dataset_url");
-                                        let sec_norm = sec_sha.trim().to_ascii_lowercase();
-                                        local_ctx.insert(
-                                            "secondary_expected_sha256".to_string(),
-                                            Value::String(sec_norm.clone()),
-                                        );
-                                        local_ctx.insert(
-                                            "secondary_sha256".to_string(),
-                                            Value::String(sec_norm),
-                                        );
-                                        used_staged_secondary = true;
-                                        staged_pairs.push((
-                                            resolved_sec.to_string_lossy().to_string(),
-                                            secondary_repl.clone(),
-                                        ));
-                                        staged_pairs.push((
-                                            clean_in_dir
-                                                .join("secondary-source")
-                                                .to_string_lossy()
-                                                .to_string(),
-                                            secondary_repl.clone(),
-                                        ));
-                                        staged_pairs.push((
-                                            in_dir
-                                                .join("secondary-source")
-                                                .to_string_lossy()
-                                                .to_string(),
-                                            secondary_repl.clone(),
-                                        ));
-                                        staged_secondary_data = Some((resolved_sec, sec_bytes));
-                                    }
+                                        secondary_repl.clone(),
+                                    ));
+                                    staged_pairs.push((
+                                        in_dir
+                                            .join("secondary-source")
+                                            .to_string_lossy()
+                                            .to_string(),
+                                        secondary_repl.clone(),
+                                    ));
+                                    staged_secondary_data = Some((resolved_sec, sec_bytes));
                                 }
+                            }
 
-                                staged_pairs.push((
-                                    base_inputs.to_string_lossy().to_string(),
-                                    "[staged-inputs]".to_string(),
-                                ));
-                                staged_pairs.push((
-                                    clean_in_dir.to_string_lossy().to_string(),
-                                    "[staged-inputs]".to_string(),
-                                ));
-                                staged_pairs.push((
-                                    in_dir.to_string_lossy().to_string(),
-                                    "[staged-inputs]".to_string(),
-                                ));
+                            staged_pairs.push((
+                                base_inputs.to_string_lossy().to_string(),
+                                "[staged-inputs]".to_string(),
+                            ));
+                            staged_pairs.push((
+                                clean_in_dir.to_string_lossy().to_string(),
+                                "[staged-inputs]".to_string(),
+                            ));
+                            staged_pairs.push((
+                                in_dir.to_string_lossy().to_string(),
+                                "[staged-inputs]".to_string(),
+                            ));
 
-                                let fmt = payload
-                                    .get("format")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| {
-                                        payload
-                                            .get("file_format")
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                    })
-                                    .map(ToString::to_string);
+                            let fmt = payload_for_stage
+                                .get("format")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    payload_for_stage
+                                        .get("file_format")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .map(ToString::to_string);
 
-                                let needs_secondary =
-                                    opts_sec_url.is_some() || staged_secondary_data.is_some();
+                            let needs_secondary =
+                                opts_sec_url.is_some() || staged_secondary_data.is_some();
 
-                                // Finding #44: Never re-open anything inside $CSC_INPUTS_DIR!
-                                // When no secondary dataset is involved, load directly from verified bytes.
-                                // When a secondary dataset is involved, materialize verified bytes into a
-                                // fresh process-private 0700 TempDir and include it in `staged_pairs`.
-                                let (_private_stage_guard, mat_primary_opt, allowed_dir_opt) =
-                                    if needs_secondary {
-                                        let stage_dir = TempfileBuilder::new()
-                                            .prefix("aiw-staged-")
-                                            .tempdir()
-                                            .map_err(ConnectorError::Io)?;
-                                        #[cfg(unix)]
-                                        {
-                                            crate::config::ensure_private_dir(
-                                                stage_dir.path(),
-                                                true,
-                                            )
-                                            .map_err(
-                                                |e| ConnectorError::AccessDenied(e.to_string()),
-                                            )?;
-                                        }
-                                        let stage_root = fs::canonicalize(stage_dir.path())
-                                            .map_err(ConnectorError::Io)?;
-                                        let mat_primary = stage_root.join("primary-source");
-                                        write_private_new_file(&mat_primary, &primary_bytes)?;
-                                        staged_pairs.push((
-                                            mat_primary.to_string_lossy().to_string(),
-                                            primary_repl.clone(),
-                                        ));
-                                        staged_pairs.push((
-                                            stage_dir
-                                                .path()
-                                                .join("primary-source")
-                                                .to_string_lossy()
-                                                .to_string(),
-                                            primary_repl,
-                                        ));
-                                        if let Some((_rsec, sec_bytes)) = staged_secondary_data {
-                                            let mat_sec = stage_root.join("secondary-source");
-                                            write_private_new_file(&mat_sec, &sec_bytes)?;
-                                            opts_sec_url =
-                                                Some(mat_sec.to_string_lossy().to_string());
-                                            staged_pairs.push((
-                                                mat_sec.to_string_lossy().to_string(),
-                                                secondary_repl.clone(),
-                                            ));
-                                            staged_pairs.push((
-                                                stage_dir
-                                                    .path()
-                                                    .join("secondary-source")
-                                                    .to_string_lossy()
-                                                    .to_string(),
-                                                secondary_repl,
-                                            ));
-                                        }
-                                        staged_pairs.push((
-                                            stage_root.to_string_lossy().to_string(),
-                                            "[staged-inputs]".to_string(),
-                                        ));
-                                        staged_pairs.push((
-                                            stage_dir.path().to_string_lossy().to_string(),
-                                            "[staged-inputs]".to_string(),
-                                        ));
-                                        (Some(stage_dir), Some(mat_primary), Some(stage_root))
-                                    } else {
-                                        (None, None, None)
-                                    };
-
-                                // Sort longest prefixes first so full primary/secondary file paths are
-                                // rewritten to their respective canonical URLs before directory prefixes.
+                            let materialize_dedup = |pairs: Vec<(String, String)>| {
                                 let mut dedup: Vec<(String, String)> = Vec::new();
-                                for (p, r) in staged_pairs {
+                                for (p, r) in pairs {
                                     if !p.is_empty() && !dedup.iter().any(|(ep, _)| ep == &p) {
                                         dedup.push((p, r));
                                     }
                                 }
                                 dedup.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
-                                *staged_replacements.lock() = dedup.clone();
+                                *staged_repl_for_stage.lock() = dedup.clone();
+                                dedup
+                            };
 
+                            // Finding #44 & VB-H51: Never re-open anything inside $CSC_INPUTS_DIR,
+                            // offload heavy file/parse work off Tokio workers, and drop `primary_bytes`
+                            // immediately after materializing `mat_primary` so peak RAM never doubles.
+                            if needs_secondary {
+                                let stage_dir = TempfileBuilder::new()
+                                    .prefix("aiw-staged-")
+                                    .tempdir()
+                                    .map_err(ConnectorError::Io)?;
+                                #[cfg(unix)]
+                                {
+                                    crate::config::ensure_private_dir(stage_dir.path(), true)
+                                        .map_err(|e| ConnectorError::AccessDenied(e.to_string()))?;
+                                }
+                                let stage_root = fs::canonicalize(stage_dir.path())
+                                    .map_err(ConnectorError::Io)?;
+                                let mat_primary = stage_root.join("primary-source");
+                                write_private_new_file(&mat_primary, &primary_bytes)?;
+                                drop(primary_bytes);
+
+                                staged_pairs.push((
+                                    mat_primary.to_string_lossy().to_string(),
+                                    primary_repl.clone(),
+                                ));
+                                staged_pairs.push((
+                                    stage_dir
+                                        .path()
+                                        .join("primary-source")
+                                        .to_string_lossy()
+                                        .to_string(),
+                                    primary_repl,
+                                ));
+                                if let Some((_rsec, sec_bytes)) = staged_secondary_data {
+                                    let mat_sec = stage_root.join("secondary-source");
+                                    write_private_new_file(&mat_sec, &sec_bytes)?;
+                                    drop(sec_bytes);
+                                    opts_sec_url = Some(mat_sec.to_string_lossy().to_string());
+                                    staged_pairs.push((
+                                        mat_sec.to_string_lossy().to_string(),
+                                        secondary_repl.clone(),
+                                    ));
+                                    staged_pairs.push((
+                                        stage_dir
+                                            .path()
+                                            .join("secondary-source")
+                                            .to_string_lossy()
+                                            .to_string(),
+                                        secondary_repl,
+                                    ));
+                                }
+                                staged_pairs.push((
+                                    stage_root.to_string_lossy().to_string(),
+                                    "[staged-inputs]".to_string(),
+                                ));
+                                staged_pairs.push((
+                                    stage_dir.path().to_string_lossy().to_string(),
+                                    "[staged-inputs]".to_string(),
+                                ));
+
+                                let dedup = materialize_dedup(staged_pairs);
                                 let load_opts = LoadDatasetOptions {
                                     expected_sha256: Some(exp_norm),
                                     secondary_url: opts_sec_url,
-                                    secondary_expected_sha256: sec_expected_sha
+                                    secondary_expected_sha256: sec_expected_sha_for_stage
                                         .as_deref()
                                         .map(|s| s.trim().to_ascii_lowercase())
                                         .filter(|s| !s.is_empty()),
-                                    allow_local_files: mat_primary_opt.is_some(),
-                                    allowed_local_dir: allowed_dir_opt,
+                                    allow_local_files: true,
+                                    allowed_local_dir: Some(stage_root),
                                     use_cache: false,
                                     source_url_hint: canonical_ref
                                         .as_ref()
@@ -960,89 +1056,85 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                     require_https: true,
                                     ..LoadDatasetOptions::default()
                                 };
-
-                                let mut ds = if let Some(ref mat_primary) = mat_primary_opt {
-                                    load_dataset(&mat_primary.to_string_lossy(), &load_opts).await?
-                                } else {
-                                    load_dataset_from_bytes(
-                                        &primary_bytes,
-                                        &resolved_primary.to_string_lossy(),
-                                        "",
-                                        &load_opts,
-                                    )?
+                                Ok(StagedLoadResult::Materialized {
+                                    _stage_guard: stage_dir,
+                                    mat_primary,
+                                    load_opts,
+                                    dedup,
+                                    canonical_ref,
+                                    canonical_sec_url,
+                                    used_staged_secondary,
+                                })
+                            } else {
+                                let dedup = materialize_dedup(staged_pairs);
+                                let load_opts = LoadDatasetOptions {
+                                    expected_sha256: Some(exp_norm),
+                                    secondary_url: None,
+                                    secondary_expected_sha256: sec_expected_sha_for_stage
+                                        .as_deref()
+                                        .map(|s| s.trim().to_ascii_lowercase())
+                                        .filter(|s| !s.is_empty()),
+                                    allow_local_files: false,
+                                    allowed_local_dir: None,
+                                    use_cache: false,
+                                    source_url_hint: canonical_ref
+                                        .as_ref()
+                                        .filter(|u| is_http_url(u))
+                                        .cloned(),
+                                    context: local_ctx,
+                                    file_format: fmt,
+                                    allow_private_urls: false,
+                                    require_https: true,
+                                    ..LoadDatasetOptions::default()
                                 };
+                                let mut ds = load_dataset_from_bytes(
+                                    &primary_bytes,
+                                    &resolved_primary.to_string_lossy(),
+                                    "",
+                                    &load_opts,
+                                )?;
+                                drop(primary_bytes);
 
-                                // Rewrite local staged paths back to canonical public URLs immediately.
-                                if let Some(ref cref) = canonical_ref {
-                                    if is_http_url(cref) {
-                                        ds.source_ref = cref.clone();
-                                        if ds
-                                            .retrieval_url
-                                            .as_deref()
-                                            .map(|u| !is_http_url(u))
-                                            .unwrap_or(true)
-                                        {
-                                            ds.retrieval_url = Some(cref.clone());
-                                        }
-                                        if ds
-                                            .provenance
-                                            .get("source_ref")
-                                            .and_then(Value::as_str)
-                                            .map(|u| !is_http_url(u))
-                                            .unwrap_or(true)
-                                        {
-                                            ds.provenance.insert(
-                                                "source_ref".to_string(),
-                                                Value::String(cref.clone()),
-                                            );
-                                        }
-                                        if ds
-                                            .provenance
-                                            .get("retrieval_url")
-                                            .and_then(Value::as_str)
-                                            .map(|u| !is_http_url(u))
-                                            .unwrap_or(true)
-                                        {
-                                            ds.provenance.insert(
-                                                "retrieval_url".to_string(),
-                                                Value::String(cref.clone()),
-                                            );
-                                        }
-                                        if let Some(ref loc) = ds.source_locator {
-                                            if dedup.iter().any(|(p, _)| loc.contains(p.as_str())) {
-                                                let scrubbed = scrub_local_path_pairs_in_value(
-                                                    Value::String(loc.clone()),
-                                                    &dedup,
-                                                );
-                                                if let Some(s) = scrubbed.as_str() {
-                                                    ds.source_locator = Some(s.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if used_staged_secondary {
-                                    if let Some(ref sec_cref) = canonical_sec_url {
-                                        if is_http_url(sec_cref) {
-                                            if let Some(sec_prov) = ds
-                                                .secondary_provenance
-                                                .as_mut()
-                                                .and_then(Value::as_object_mut)
-                                            {
-                                                sec_prov.insert(
-                                                    "source_ref".to_string(),
-                                                    Value::String(sec_cref.clone()),
-                                                );
-                                                sec_prov.insert(
-                                                    "retrieval_url".to_string(),
-                                                    Value::String(sec_cref.clone()),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                return Ok(ds);
+                                rewrite_staged_dataset_urls(
+                                    &mut ds,
+                                    canonical_ref.as_deref(),
+                                    canonical_sec_url.as_deref(),
+                                    used_staged_secondary,
+                                    &dedup,
+                                );
+                                Ok(StagedLoadResult::LoadedDirect(ds))
                             }
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        ConnectorError::Io(std::io::Error::other(format!(
+                            "Staged dataset loader task failed: {e}"
+                        )))
+                    })??;
+
+                    match staged_outcome {
+                        StagedLoadResult::NotUsed => {}
+                        StagedLoadResult::LoadedDirect(ds) => return Ok(ds),
+                        StagedLoadResult::Materialized {
+                            _stage_guard,
+                            mat_primary,
+                            load_opts,
+                            dedup,
+                            canonical_ref,
+                            canonical_sec_url,
+                            used_staged_secondary,
+                        } => {
+                            let mut ds =
+                                load_dataset(&mat_primary.to_string_lossy(), &load_opts).await?;
+                            rewrite_staged_dataset_urls(
+                                &mut ds,
+                                canonical_ref.as_deref(),
+                                canonical_sec_url.as_deref(),
+                                used_staged_secondary,
+                                &dedup,
+                            );
+                            return Ok(ds);
                         }
                     }
                 }
@@ -1168,19 +1260,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             Value::Object(out)
         }
         Some(ProtocolCapture::Release { reason, notes }) => {
-            let safe_notes = sanitize_whisper(
-                Some(&notes),
-                &format!("Released by deterministic executor ({reason})."),
-                MAX_WHISPER_CHARS,
-            );
-            let scrubbed_notes = if !local_replacements.is_empty() {
-                scrub_local_path_pairs_in_value(Value::String(safe_notes), &local_replacements)
-                    .as_str()
-                    .unwrap_or("Released by deterministic executor.")
-                    .to_string()
-            } else {
-                safe_notes
-            };
+            let scrubbed_notes =
+                sanitize_protocol_release_notes(&reason, &notes, &local_replacements);
             json!({
                 "release_reason": map_protocol_release_reason(&reason),
                 "notes": scrubbed_notes,
@@ -1192,9 +1273,86 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         }),
     };
 
-    atomic_write_json_no_follow(&args.output_path, &out_doc, 0o600)
-        .map_err(ProtocolExecError::Io)?;
+    let out_path_final = args.output_path.clone();
+    let out_doc_final = out_doc.clone();
+    tokio::task::spawn_blocking(move || {
+        atomic_write_json_no_follow(&out_path_final, &out_doc_final, 0o600)
+    })
+    .await
+    .map_err(|e| ProtocolExecError::Io(format!("Output writer task panicked: {e}")))?
+    .map_err(ProtocolExecError::Io)?;
     Ok(out_doc)
+}
+
+fn rewrite_staged_dataset_urls(
+    ds: &mut LoadedDataset,
+    canonical_ref: Option<&str>,
+    canonical_sec_url: Option<&str>,
+    used_staged_secondary: bool,
+    dedup: &[(String, String)],
+) {
+    if let Some(cref) = canonical_ref {
+        if is_http_url(cref) {
+            ds.source_ref = cref.to_string();
+            if ds
+                .retrieval_url
+                .as_deref()
+                .map(|u| !is_http_url(u))
+                .unwrap_or(true)
+            {
+                ds.retrieval_url = Some(cref.to_string());
+            }
+            if ds
+                .provenance
+                .get("source_ref")
+                .and_then(Value::as_str)
+                .map(|u| !is_http_url(u))
+                .unwrap_or(true)
+            {
+                ds.provenance
+                    .insert("source_ref".to_string(), Value::String(cref.to_string()));
+            }
+            if ds
+                .provenance
+                .get("retrieval_url")
+                .and_then(Value::as_str)
+                .map(|u| !is_http_url(u))
+                .unwrap_or(true)
+            {
+                ds.provenance
+                    .insert("retrieval_url".to_string(), Value::String(cref.to_string()));
+            }
+            if let Some(ref loc) = ds.source_locator {
+                if dedup.iter().any(|(p, _)| loc.contains(p.as_str())) {
+                    let scrubbed =
+                        scrub_local_path_pairs_in_value(Value::String(loc.clone()), dedup);
+                    if let Some(s) = scrubbed.as_str() {
+                        ds.source_locator = Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if used_staged_secondary {
+        if let Some(sec_cref) = canonical_sec_url {
+            if is_http_url(sec_cref) {
+                if let Some(sec_prov) = ds
+                    .secondary_provenance
+                    .as_mut()
+                    .and_then(Value::as_object_mut)
+                {
+                    sec_prov.insert(
+                        "source_ref".to_string(),
+                        Value::String(sec_cref.to_string()),
+                    );
+                    sec_prov.insert(
+                        "retrieval_url".to_string(),
+                        Value::String(sec_cref.to_string()),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1685,6 +1843,44 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
         assert!(
             !serialized.contains(&inputs.to_string_lossy().to_string()),
             "CSC_INPUTS_DIR path must be scrubbed from output: {serialized}"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_l22_release_notes_scrub_local_paths_before_whisper_truncation() {
+        // 1. Local path straddling char 480 must be scrubbed cleanly instead of leaking a truncated prefix
+        let local_prefix = "/tmp/aiw-staged-secret-dir/inputs/primary-source.pdf";
+        let repl_url = "https://data.gov.in/official/very/long/canonical/path/document-2025.pdf";
+        let pad = "x".repeat(MAX_WHISPER_CHARS - 20);
+        let raw_straddle = format!("{pad} failed reading {local_prefix}");
+        let out_straddle = sanitize_protocol_release_notes(
+            "parse_error",
+            &raw_straddle,
+            &[(local_prefix.to_string(), repl_url.to_string())],
+        );
+        assert!(
+            !out_straddle.contains("aiw-staged-secret-dir"),
+            "VB2-AWD-L22 leaked truncated local path: {out_straddle}"
+        );
+        assert!(
+            out_straddle.chars().count() <= MAX_WHISPER_CHARS,
+            "VB2-AWD-L22 exceeded MAX_WHISPER_CHARS ({}): {out_straddle}",
+            out_straddle.chars().count()
+        );
+
+        // 2. Expanding a short local path to a long canonical URL must stay <= MAX_WHISPER_CHARS
+        let short_local = "/tmp/a";
+        let raw_expand = format!("{} {short_local}", "y".repeat(MAX_WHISPER_CHARS - 10));
+        let out_expand = sanitize_protocol_release_notes(
+            "parse_error",
+            &raw_expand,
+            &[(short_local.to_string(), repl_url.to_string())],
+        );
+        assert!(!out_expand.contains(short_local));
+        assert!(
+            out_expand.chars().count() <= MAX_WHISPER_CHARS,
+            "VB2-AWD-L22 expanded past MAX_WHISPER_CHARS ({}): {out_expand}",
+            out_expand.chars().count()
         );
     }
 }

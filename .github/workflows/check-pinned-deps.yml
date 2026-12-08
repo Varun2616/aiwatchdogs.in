@@ -1,15 +1,16 @@
 name: Check Pinned Upstream Dependencies
 
 # Dependabot Cargo cannot bump immutable git commit `rev = "..."` pins in Cargo.toml
-# (or installer pins in templates.rs). This weekly check tracks upstream
-# aiwatchdogsindia/crowdsourcecompute HEAD, latest release tag, and rusqlite upgrade readiness.
+# or installer commit pins in `crates/aiwatchdogs-hub/src/templates.rs`.
+# This weekly check tracks upstream `aiwatchdogsindia/crowdsourcecompute` HEAD,
+# latest release tag, and `PINNED_AIWATCHDOGS_GIT_REV` lag against `main`.
 on:
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
     inputs:
       fail_on_drift:
-        description: "Fail the workflow if pinned crowdsourcecompute rev lags upstream main"
+        description: "Fail the workflow if pinned crowdsourcecompute rev or PINNED_AIWATCHDOGS_GIT_REV lags main"
         required: false
         type: boolean
         default: false
@@ -23,19 +24,20 @@ concurrency:
 
 jobs:
   check-crowdsourcecompute-pin:
-    name: Check Pinned crowdsourcecompute Git SHA & rusqlite Upgrade Readiness
+    name: Check Pinned crowdsourcecompute & Installer Git SHA Drift
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Compare pinned crowdsourcecompute commits against upstream
+      - name: Compare pinned crowdsourcecompute and installer commits against main
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           FAIL_ON_DRIFT: ${{ inputs.fail_on_drift || 'false' }}
         run: |
           set -euo pipefail
@@ -46,6 +48,7 @@ jobs:
           import subprocess
           import sys
 
+          repo = os.environ["REPO"].strip()
           cargo_toml = open("Cargo.toml", encoding="utf-8").read()
           m_cargo = re.search(
               r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"',
@@ -59,6 +62,15 @@ jobs:
           templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
           m_tpl = re.search(r'CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})"', templates_rs)
           tpl_rev = m_tpl.group(1) if m_tpl else None
+
+          m_awd_pin = re.search(
+              r'PINNED_AIWATCHDOGS_GIT_REV:\s*&str\s*=\s*"([0-9a-f]{40})"',
+              templates_rs,
+          )
+          if not m_awd_pin:
+              print("ERROR: could not find 40-char PINNED_AIWATCHDOGS_GIT_REV in templates.rs", file=sys.stderr)
+              sys.exit(1)
+          pinned_awd_rev = m_awd_pin.group(1)
 
           def gh_api(endpoint):
               out = subprocess.check_output(["gh", "api", endpoint], text=True)
@@ -76,65 +88,36 @@ jobs:
           except subprocess.CalledProcessError:
               pass
 
-          upstream_cargo = subprocess.check_output(
-              [
-                  "gh",
-                  "api",
-                  "-H",
-                  "Accept: application/vnd.github.raw+json",
-                  "repos/aiwatchdogsindia/crowdsourcecompute/contents/Cargo.toml",
-              ],
-              text=True,
-          )
-          cargo_lock = open("Cargo.lock", encoding="utf-8").read()
-          m_locked_rusqlite = re.search(
-              r'\[\[package\]\]\s+name = "rusqlite"\s+version = "([^"]+)"',
-              cargo_lock,
-          )
-          locked_rusqlite = m_locked_rusqlite.group(1) if m_locked_rusqlite else "unknown"
-          m_locked_sqlite_sys = re.search(
-              r'\[\[package\]\]\s+name = "libsqlite3-sys"\s+version = "([^"]+)"',
-              cargo_lock,
-          )
-          locked_sqlite_sys = m_locked_sqlite_sys.group(1) if m_locked_sqlite_sys else "unknown"
+          repo_main_commit = gh_api(f"repos/{repo}/commits/main")
+          repo_main_sha = repo_main_commit["sha"]
+          awd_pin_lag = None
+          awd_pin_status = "unknown"
+          if pinned_awd_rev == repo_main_sha:
+              awd_pin_lag = 0
+              awd_pin_status = "identical"
+          else:
+              try:
+                  cmp_awd = gh_api(f"repos/{repo}/compare/{pinned_awd_rev}...{repo_main_sha}")
+                  awd_pin_status = str(cmp_awd.get("status") or "unknown")
+                  awd_pin_lag = int(cmp_awd.get("ahead_by") or 0)
+              except subprocess.CalledProcessError:
+                  awd_pin_status = "compare_failed"
 
-          m_rusqlite = re.search(
-              r'(?m)^\s*rusqlite\s*=\s*(?:"([^"]+)"|\{[^}]*version\s*=\s*"([^"]+)")',
-              upstream_cargo,
-          )
-          upstream_rusqlite = (m_rusqlite.group(1) or m_rusqlite.group(2)) if m_rusqlite else "unknown"
+          csc_drift = cargo_rev != upstream_sha
+          awd_pin_drift = pinned_awd_rev != repo_main_sha
 
-          def parse_ver_tuple(spec):
-              m_v = re.search(r'(\d+)\.(\d+)', spec or "")
-              return (int(m_v.group(1)), int(m_v.group(2))) if m_v else None
-
-          upstream_rusqlite_ver = parse_ver_tuple(upstream_rusqlite)
-          locked_sqlite_sys_ver = parse_ver_tuple(locked_sqlite_sys)
-          local_needs_sqlite_upgrade = locked_sqlite_sys_ver is None or locked_sqlite_sys_ver < (0, 39)
-          rusqlite_unblocked = (
-              local_needs_sqlite_upgrade
-              and upstream_rusqlite_ver is not None
-              and upstream_rusqlite_ver >= (0, 41)
-          )
-
-          drift = cargo_rev != upstream_sha
           summary_lines = [
-              "### Pinned Upstream Dependency Check (`crowdsourcecompute`)",
+              "### Pinned Upstream Dependency & Installer Pin Check",
               "",
-              f"- `Cargo.toml` pinned `rev`: `{cargo_rev}`",
+              f"- `Cargo.toml` pinned `crowdsourcecompute` rev: `{cargo_rev}`",
               f"- `templates.rs` `CSC_INSTALL_COMMIT`: `{tpl_rev or 'not found'}`",
-              f"- Upstream `main` HEAD: `{upstream_sha}` ({upstream_date}) — {upstream_msg}",
+              f"- Upstream `crowdsourcecompute` `main` HEAD: `{upstream_sha}` ({upstream_date}) — {upstream_msg}",
               f"- Upstream latest release tag: `{latest_tag}`",
-              f"- Locked local `rusqlite` / `libsqlite3-sys`: `{locked_rusqlite}` / `{locked_sqlite_sys}`",
-              f"- Upstream `rusqlite` requirement: `{upstream_rusqlite}`",
+              f"- `templates.rs` `PINNED_AIWATCHDOGS_GIT_REV`: `{pinned_awd_rev}`",
+              f"- Local `{repo}` `main` HEAD: `{repo_main_sha}` (status=`{awd_pin_status}`, lag=`{awd_pin_lag}` commit(s))",
           ]
-          if rusqlite_unblocked:
-              summary_lines.append("")
-              summary_lines.append(
-                  f"> **Advisory fix available:** Upstream `crowdsourcecompute` uses `rusqlite {upstream_rusqlite}` (>= 0.41); bump `Cargo.toml`/`Cargo.lock` and remove `RUSTSEC-2026-0459` from `.cargo/audit.toml` and `ci.yml`."
-              )
-              print(f"::warning::Upstream crowdsourcecompute uses rusqlite {upstream_rusqlite}; RUSTSEC-2026-0459 can now be resolved")
-          if drift:
+
+          if csc_drift:
               summary_lines.append("")
               summary_lines.append(
                   f"> **Update available:** `Cargo.toml` pin `{cargo_rev[:12]}` lags upstream `main` `{upstream_sha[:12]}`."
@@ -142,7 +125,21 @@ jobs:
               print(f"::warning::crowdsourcecompute pin {cargo_rev[:12]} lags upstream main {upstream_sha[:12]}")
           else:
               summary_lines.append("")
-              summary_lines.append("`Cargo.toml` pin matches upstream `main` HEAD.")
+              summary_lines.append("`Cargo.toml` pin matches upstream `crowdsourcecompute` `main` HEAD.")
+
+          if awd_pin_drift:
+              lag_note = f" ({awd_pin_lag} commit(s) behind)" if awd_pin_lag is not None else ""
+              summary_lines.append("")
+              summary_lines.append(
+                  f"> **Installer pin lag:** `PINNED_AIWATCHDOGS_GIT_REV` (`{pinned_awd_rev[:12]}`) differs from `{repo}` `main` (`{repo_main_sha[:12]}`){lag_note}. "
+                  "Note: Option B VPS deploys inject `AIWATCHDOGS_PINNED_GIT_REV` via `.env.release`; update the fallback constant in `templates.rs` periodically."
+              )
+              print(
+                  f"::warning::PINNED_AIWATCHDOGS_GIT_REV {pinned_awd_rev[:12]} lags {repo} main {repo_main_sha[:12]}{lag_note}"
+              )
+          else:
+              summary_lines.append("")
+              summary_lines.append("`PINNED_AIWATCHDOGS_GIT_REV` matches `main` HEAD.")
 
           if tpl_rev and tpl_rev != cargo_rev:
               summary_lines.append(
@@ -156,6 +153,6 @@ jobs:
               with open(step_summary, "a", encoding="utf-8") as fh:
                   fh.write(summary_text)
 
-          if drift and os.environ.get("FAIL_ON_DRIFT", "").lower() == "true":
+          if (csc_drift or awd_pin_drift) and os.environ.get("FAIL_ON_DRIFT", "").lower() == "true":
               sys.exit(1)
           PY

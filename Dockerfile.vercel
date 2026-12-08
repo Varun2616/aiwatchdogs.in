@@ -1,8 +1,14 @@
 # Vercel Container Runtime image for AI Watchdogs India (100% Native Rust Hub + React/Vite SPA)
+# Hub-only image (omits `aiwatchdogs` CLI); `poppler-utils` is opt-in via `--build-arg INSTALL_POPPLER=1` (default `0`).
 # Stage 1: Build the React + TypeScript + Vite dashboard
 FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS web-builder
 
 WORKDIR /app/web
+
+ARG VITE_GA_MEASUREMENT_ID=""
+ARG VITE_MEDIA_BASE_URL=""
+ENV VITE_GA_MEASUREMENT_ID=${VITE_GA_MEASUREMENT_ID} \
+    VITE_MEDIA_BASE_URL=${VITE_MEDIA_BASE_URL}
 
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -10,17 +16,21 @@ RUN npm ci
 COPY web/index.html web/vite.config.ts web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json ./
 COPY web/src/ ./src/
 COPY web/public/ ./public/
-RUN npm run build
+RUN npm run build \
+    && if [ -n "${VITE_MEDIA_BASE_URL}" ]; then rm -f /app/web/dist/media/*.mp4; fi
 
 # Stage 2: Build native Rust release binary (aiwatchdogs-hub) with cached dependencies
 FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
 
 WORKDIR /app
 
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates/aiwatchdogs-core/Cargo.toml crates/aiwatchdogs-core/Cargo.toml
 COPY crates/aiwatchdogs-connectors/Cargo.toml crates/aiwatchdogs-connectors/Cargo.toml
 COPY crates/aiwatchdogs-projects/Cargo.toml crates/aiwatchdogs-projects/Cargo.toml
+COPY crates/aiwatchdogs-verifiers/Cargo.toml crates/aiwatchdogs-verifiers/Cargo.toml
 COPY crates/aiwatchdogs-engines/Cargo.toml crates/aiwatchdogs-engines/Cargo.toml
 COPY crates/aiwatchdogs-hub/Cargo.toml crates/aiwatchdogs-hub/Cargo.toml
 COPY crates/aiwatchdogs-cli/Cargo.toml crates/aiwatchdogs-cli/Cargo.toml
@@ -29,12 +39,14 @@ RUN mkdir -p \
         crates/aiwatchdogs-core/src \
         crates/aiwatchdogs-connectors/src \
         crates/aiwatchdogs-projects/src \
+        crates/aiwatchdogs-verifiers/src \
         crates/aiwatchdogs-engines/src \
         crates/aiwatchdogs-hub/src \
         crates/aiwatchdogs-cli/src \
     && : > crates/aiwatchdogs-core/src/lib.rs \
     && : > crates/aiwatchdogs-connectors/src/lib.rs \
     && : > crates/aiwatchdogs-projects/src/lib.rs \
+    && : > crates/aiwatchdogs-verifiers/src/lib.rs \
     && : > crates/aiwatchdogs-engines/src/lib.rs \
     && : > crates/aiwatchdogs-hub/src/lib.rs \
     && : > crates/aiwatchdogs-cli/src/lib.rs \
@@ -43,16 +55,21 @@ RUN mkdir -p \
     && cargo build --release --locked --bin aiwatchdogs-hub \
     && cargo clean --release \
         -p aiwatchdogs-core \
-        -p aiwatchdogs-connectors \
         -p aiwatchdogs-projects \
-        -p aiwatchdogs-engines \
+        -p aiwatchdogs-verifiers \
         -p aiwatchdogs-hub \
-        -p aiwatchdogs-cli \
-    && rm -rf crates/*/src
+    && rm -rf \
+        crates/aiwatchdogs-core/src \
+        crates/aiwatchdogs-projects/src \
+        crates/aiwatchdogs-verifiers/src \
+        crates/aiwatchdogs-hub/src
 
-COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
-COPY web/public/enlist.txt ./web/public/enlist.txt
-COPY crates/ ./crates/
+# Copy ONLY crates compiled into `aiwatchdogs-hub` so CLI/engine/connector/web edits never
+# invalidate the Hub Rust build cache.
+COPY crates/aiwatchdogs-core/src/ ./crates/aiwatchdogs-core/src/
+COPY crates/aiwatchdogs-projects/src/ ./crates/aiwatchdogs-projects/src/
+COPY crates/aiwatchdogs-verifiers/src/ ./crates/aiwatchdogs-verifiers/src/
+COPY crates/aiwatchdogs-hub/src/ ./crates/aiwatchdogs-hub/src/
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub \
     && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
@@ -60,7 +77,8 @@ RUN find crates -name '*.rs' -exec touch {} + \
 # Stage 3: Minimal non-root, zero-Python runtime listening on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
-ARG INSTALL_POPPLER=1
+# `poppler-utils` is CLI-only (`pdftotext`) and opt-in here (`INSTALL_POPPLER=1`); default `0` keeps the Hub image slim.
+ARG INSTALL_POPPLER=0
 
 RUN apt-get update \
     && PACKAGES="ca-certificates curl libcap2-bin" \
@@ -79,22 +97,26 @@ ENV AIWATCHDOGS_ENV=production \
     RUST_LOG=info,aiwatchdogs_hub=info,sqlx=warn
 
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
-COPY --chown=root:root projects/ /app/projects/
-COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
-COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 
-# Run as unprivileged non-root user while preserving ability to bind default PORT=80 on Vercel
-# Container Runtime (and honoring any $PORT override). /tmp remains writable for ephemeral cache.
-RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
+# Run as unprivileged non-root user (UID/GID 1000) while preserving ability to bind default PORT=80
+# on Vercel Container Runtime (and honoring any $PORT override). /tmp remains writable for ephemeral cache.
+RUN groupadd --gid 1000 aiwatchdogs \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin aiwatchdogs \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/aiwatchdogs-hub \
     && apt-get purge -y --auto-remove libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=root:root projects/ /app/projects/
+RUN /usr/local/bin/aiwatchdogs-hub --projects-dir /app/projects --write-catalog-index
+COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
+COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
+COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 
 USER aiwatchdogs
 
 EXPOSE 80
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${PORT:-80}/health" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${PORT:-80}/health?live=1" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
 CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

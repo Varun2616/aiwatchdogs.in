@@ -188,7 +188,13 @@ pub fn clean_val(value: Option<&Value>) -> String {
     }
 }
 
-/// Cut at a word boundary and end with an ellipsis when `text` exceeds `limit` Unicode chars.
+fn redaction_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[REDACTED_[A-Z_]+\]").expect("valid redaction_token_re"))
+}
+
+/// Cut at a word boundary and end with an ellipsis when `text` exceeds `limit` Unicode chars,
+/// never bisecting `[REDACTED_*]` tokens.
 pub fn clip(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
@@ -198,9 +204,24 @@ pub fn clip(text: &str, limit: usize) -> String {
         return cleaned;
     }
     if limit == 1 {
-        return take_chars(&cleaned, 1).to_string();
+        let candidate = take_chars(&cleaned, 1);
+        if redaction_token_re()
+            .find_iter(&cleaned)
+            .any(|m| m.start() < candidate.len() && m.end() > candidate.len())
+        {
+            return String::new();
+        }
+        return candidate.to_string();
     }
     let mut cut = take_chars(&cleaned, limit - 1);
+    // Avoid bisecting a `[REDACTED_*]` token: if the cut lands strictly inside a redaction token,
+    // back up to right before the token starts.
+    for m in redaction_token_re().find_iter(&cleaned) {
+        if m.start() < cut.len() && cut.len() < m.end() {
+            cut = &cleaned[..m.start()];
+            break;
+        }
+    }
     if let Some(space_byte) = cut.rfind(' ') {
         let space_chars = char_len(&cut[..space_byte]);
         if (space_chars as f64) >= (limit as f64) * 0.6 {
@@ -208,7 +229,11 @@ pub fn clip(text: &str, limit: usize) -> String {
         }
     }
     let trimmed = cut.trim_end_matches([' ', ',', ';', ':', '-', '—', '(']);
-    format!("{trimmed}…")
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}…")
+    }
 }
 
 /// Return the `anomaly_metrics` object from a finding JSON value, if present.
@@ -249,14 +274,19 @@ pub fn fmt_num_f64(n: f64, digits: usize) -> String {
     }
 }
 
-/// Apply Indian digit grouping (`223142` -> `2,23,142`) to an ASCII digit string.
+/// Apply Indian digit grouping (`223142` -> `2,23,142`) to an ASCII digit string
+/// (preserving any leading `-` sign and safely returning non-ASCII / non-digit inputs unchanged).
 pub fn indian_group(whole: &str) -> String {
-    if whole.len() <= 3 {
+    let (sign, digits) = match whole.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", whole),
+    };
+    if !digits.is_ascii() || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() <= 3 {
         return whole.to_string();
     }
-    let split = whole.len() - 3;
-    let mut head = &whole[..split];
-    let tail = &whole[split..];
+    let split = digits.len() - 3;
+    let mut head = &digits[..split];
+    let tail = &digits[split..];
     let mut groups: Vec<&str> = Vec::new();
     while head.len() > 2 {
         let cut = head.len() - 2;
@@ -268,7 +298,7 @@ pub fn indian_group(whole: &str) -> String {
     }
     groups.reverse();
     groups.push(tail);
-    groups.join(",")
+    format!("{sign}{}", groups.join(","))
 }
 
 /// Format a JSON value with Indian digit grouping.

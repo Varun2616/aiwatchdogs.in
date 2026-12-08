@@ -14,7 +14,7 @@
   "documents_count": 1002,
   "states_and_uts_covered": 29,
   "courts_covered": 48,
-  "prisons_named": 267,
+  "prisons_named": 119,
   "full_4_stage_tasks": 13,
   "contempt_tasks": 90,
   "verified_release_tasks": 429,
@@ -650,48 +650,96 @@
     {
       "prison_name": "Central Prison, Puzhal",
       "state_ut": "Tamil Nadu",
-      "tasks": 60,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Prison, Coimbatore",
-      "state_ut": "Tamil Nadu",
-      "tasks": 28,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Prison, Salem",
-      "state_ut": "Tamil Nadu",
-      "tasks": 18,
+      "tasks": 76,
       "total_overrun_days": 0
     },
     {
       "prison_name": "Central Jail, Kot Bhalwal",
       "state_ut": "Jammu and Kashmir",
+      "tasks": 46,
+      "total_overrun_days": 21
+    },
+    {
+      "prison_name": "Central Prison, Coimbatore",
+      "state_ut": "Tamil Nadu",
+      "tasks": 35,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Prison, Salem",
+      "state_ut": "Tamil Nadu",
+      "tasks": 23,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "District Jail, Kathua",
+      "state_ut": "Jammu and Kashmir",
+      "tasks": 18,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Jail, Raipur",
+      "state_ut": "Chhattisgarh",
       "tasks": 17,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Jail, Sajiwa",
-      "state_ut": "Manipur",
-      "tasks": 12,
+      "prison_name": "Central Prison, Parappana Agrahara, Bengaluru",
+      "state_ut": "Karnataka",
+      "tasks": 17,
       "total_overrun_days": 0
     },
     {
       "prison_name": "Central Prison, Cuddalore",
       "state_ut": "Tamil Nadu",
-      "tasks": 12,
+      "tasks": 16,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Prison, Vellore",
-      "state_ut": "Tamil Nadu",
-      "tasks": 11,
+      "prison_name": "District Jail, Udhampur",
+      "state_ut": "Jammu and Kashmir",
+      "tasks": 16,
       "total_overrun_days": 0
     },
     {
       "prison_name": "Central Jail, Durg",
       "state_ut": "Chhattisgarh",
+      "tasks": 15,
+      "total_overrun_days": 2676
+    },
+    {
+      "prison_name": "Central Jail, Sajiwa",
+      "state_ut": "Manipur",
+      "tasks": 15,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Jail, Bilaspur",
+      "state_ut": "Chhattisgarh",
+      "tasks": 14,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Prison, Vellore",
+      "state_ut": "Tamil Nadu",
+      "tasks": 13,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Prison, Tiruchirappalli",
+      "state_ut": "Tamil Nadu",
+      "tasks": 12,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Prison, Rongyek",
+      "state_ut": "Sikkim",
+      "tasks": 11,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Jail, Colvale",
+      "state_ut": "Goa",
       "tasks": 10,
       "total_overrun_days": 0
     },
@@ -702,32 +750,14 @@
       "total_overrun_days": 0
     },
     {
-      "prison_name": "District Jail, Udhampur",
-      "state_ut": "Jammu and Kashmir",
-      "tasks": 10,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "District Jail, Kathua",
-      "state_ut": "Jammu and Kashmir",
-      "tasks": 9,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail Bilaspur",
+      "prison_name": "Central Jail, Ambikapur",
       "state_ut": "Chhattisgarh",
       "tasks": 7,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Jail Raipur",
-      "state_ut": "Chhattisgarh",
-      "tasks": 7,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail, Bilaspur",
-      "state_ut": "Chhattisgarh",
+      "prison_name": "Central Jail, Dimapur",
+      "state_ut": "Nagaland",
       "tasks": 7,
       "total_overrun_days": 0
     },
@@ -738,27 +768,15 @@
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Prison, Puzhal Chennai",
-      "state_ut": "Tamil Nadu",
+      "prison_name": "Central Jail, Srinagar",
+      "state_ut": "Jammu and Kashmir",
       "tasks": 7,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Jail Ambikapur",
-      "state_ut": "Chhattisgarh",
-      "tasks": 6,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail Kot Bhalwal",
+      "prison_name": "District Jail, Amphalla",
       "state_ut": "Jammu and Kashmir",
-      "tasks": 6,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail, Colvale",
-      "state_ut": "Goa",
-      "tasks": 6,
+      "tasks": 7,
       "total_overrun_days": 0
     },
     {
@@ -768,63 +786,45 @@
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Jail, Raipur",
-      "state_ut": "Chhattisgarh",
+      "prison_name": "Central Prison, Kannur",
+      "state_ut": "Kerala",
       "tasks": 6,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "Central Prison Puzhal",
-      "state_ut": "Tamil Nadu",
-      "tasks": 6,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Prison, Rongyek",
-      "state_ut": "Sikkim",
-      "tasks": 6,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "CENTRAL PRISON, BENGALURU",
-      "state_ut": "Karnataka",
-      "tasks": 4,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail, Kotbhalwal",
-      "state_ut": "Jammu and Kashmir",
-      "tasks": 4,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Jail, Kote Bhalwal",
-      "state_ut": "Jammu and Kashmir",
-      "tasks": 4,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Prison, Rongyek and to the Jail Authority fo",
-      "state_ut": "Sikkim",
-      "tasks": 4,
-      "total_overrun_days": 0
-    },
-    {
-      "prison_name": "Central Prison, Tiruchirapalli",
-      "state_ut": "Tamil Nadu",
-      "tasks": 4,
+      "prison_name": "Central Prison, Viyyur",
+      "state_ut": "Kerala",
+      "tasks": 5,
       "total_overrun_days": 0
     },
     {
       "prison_name": "District Jail, Jammu",
       "state_ut": "Jammu and Kashmir",
+      "tasks": 5,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "District Jail, Poonch",
+      "state_ut": "Jammu and Kashmir",
+      "tasks": 5,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Birsa Munda Central Jail, Hotwar, Ranchi",
+      "state_ut": "Jharkhand",
       "tasks": 4,
       "total_overrun_days": 0
     },
     {
-      "prison_name": "CENTRAL JAIL, KANNUR",
-      "state_ut": "Kerala",
-      "tasks": 3,
+      "prison_name": "Central Prison, Chanchalguda",
+      "state_ut": "Telangana",
+      "tasks": 4,
+      "total_overrun_days": 0
+    },
+    {
+      "prison_name": "Central Prison, Chennai",
+      "state_ut": "Tamil Nadu",
+      "tasks": 4,
       "total_overrun_days": 0
     }
   ],

@@ -39,43 +39,39 @@ impl DeskService {
             None => None,
         };
 
-        let read = self.db.read().await;
-        let row = read
-            .query_opt(
-                "SELECT * FROM findings WHERE id = ?",
-                &[DbValue::from(finding_id)],
-            )
-            .await?
-            .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
-        let status_low = row.get_str("status").to_ascii_lowercase();
-        let ed_low = row.get_str("editorial_status").to_ascii_lowercase();
-        if row.get_bool("quarantined")
-            || status_low == "quarantined"
-            || matches!(
-                ed_low.as_str(),
-                "under_review" | "retracted" | "quarantined"
-            )
-            || matches!(
-                status_low.as_str(),
-                "under_review"
-                    | "under_editorial_review"
-                    | "retracted"
-                    | "retracted_false_positive"
-                    | "disputed"
-            )
-        {
-            return Err(HubError::conflict(format!(
-                "RTI draft generation is on editorial hold for finding '{finding_id}' (status='{status_low}', editorial_status='{ed_low}')."
-            )));
-        }
+        // VB-H21: Scope `DbRead` strictly BEFORE any CPU work or write transaction so we never
+        // hold two DB pool connections concurrently or risk PG pool self-deadlock.
+        let (row, status_low, existing_draft) = {
+            let read = self.db.read().await;
+            let row = read
+                .query_opt(
+                    "SELECT * FROM findings WHERE id = ?",
+                    &[DbValue::from(finding_id)],
+                )
+                .await?
+                .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
+            let status_low = row.get_str("status").to_ascii_lowercase();
+            let ed_low = row.get_str("editorial_status").to_ascii_lowercase();
+            if row.get_bool("quarantined")
+                || status_low == "quarantined"
+                || EDITORIAL_HOLD_STATUSES.contains(&ed_low.as_str())
+                || is_graveyard_finding_status(&status_low)
+            {
+                return Err(HubError::conflict(format!(
+                    "RTI draft generation is on editorial hold for finding '{finding_id}' (status='{status_low}', editorial_status='{ed_low}')."
+                )));
+            }
 
-        // Check existing persisted draft for editorial_hold / quarantine (e.g., corrected findings awaiting regenerated figures).
-        let existing_draft = read
-            .query_opt(
-                "SELECT * FROM rti_drafts WHERE finding_id = ? LIMIT 1",
-                &[DbValue::from(finding_id)],
-            )
-            .await?;
+            // Check existing persisted draft for editorial_hold / quarantine (e.g., corrected findings awaiting regenerated figures).
+            let existing_draft = read
+                .query_opt(
+                    "SELECT * FROM rti_drafts WHERE finding_id = ? LIMIT 1",
+                    &[DbValue::from(finding_id)],
+                )
+                .await?;
+            (row, status_low, existing_draft)
+        };
+
         if let Some(ref existing) = existing_draft {
             let ex_st = existing.get_str("status").to_ascii_lowercase();
             if matches!(ex_st.as_str(), "editorial_hold" | "quarantined") {
@@ -91,13 +87,23 @@ impl DeskService {
             }
         }
 
-        let is_verified = matches!(status_low.as_str(), "verified" | "rti_filed" | "corrected");
+        let is_verified = is_verified_finding_status(&status_low);
         // Any custom addressee override MUST stay a private non-persisted preview!
         let has_override = clean_override.is_some();
         let want_preview = has_override
             || preview.unwrap_or(!is_verified)
             || !is_verified
             || self.db.is_read_only();
+
+        // VB-H21: Return existing non-held persisted drafts directly from the read phase without
+        // opening a write transaction or bumping `db.write_generation()` / flushing `ReadCache`.
+        if !want_preview {
+            if let Some(ex) = existing_draft {
+                return Ok(json!({
+                    "rti_draft": Self::serialize_rti_row(&ex, false, true),
+                }));
+            }
+        }
 
         if want_preview {
             let title = row.get_str("title");
@@ -164,9 +170,9 @@ impl DeskService {
             }));
         }
 
-        // F060: Lock finding + read/generate/insert RTI draft atomically inside tx with FOR UPDATE
-        // so concurrent figure corrections cannot overwrite or read superseded numbers.
-        let mut tx = self.db.tx().await?;
+        // F060 + VB-H21: Lock finding + read/generate/insert RTI draft atomically inside `tx_no_bump()`
+        // and bump `ReadCache` via `tx.mark_mutated()` ONLY when a new draft row is actually inserted.
+        let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_row = tx
             .query_opt(
@@ -178,11 +184,8 @@ impl DeskService {
         let fresh_st = fresh_row.get_str("status").to_ascii_lowercase();
         let fresh_ed = fresh_row.get_str("editorial_status").to_ascii_lowercase();
         if fresh_row.get_bool("quarantined")
-            || !matches!(fresh_st.as_str(), "verified" | "rti_filed" | "corrected")
-            || matches!(
-                fresh_ed.as_str(),
-                "under_review" | "retracted" | "quarantined"
-            )
+            || !is_verified_finding_status(&fresh_st)
+            || EDITORIAL_HOLD_STATUSES.contains(&fresh_ed.as_str())
         {
             return Err(HubError::conflict(format!(
                 "RTI draft persistence blocked for finding '{finding_id}' (status='{fresh_st}', editorial_status='{fresh_ed}')."
@@ -232,35 +235,39 @@ impl DeskService {
         let now = utc_now_iso();
 
         let rti_id = format!("rti-{}", rand_hex(6));
-        tx.execute(
-            "INSERT INTO rti_drafts (\
-                id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
-                jurisdiction_level, state_name, filing_channel, fee_note, central_portal_warning, \
-                statutory_sections_json, subject, body_text, word_count, requested_records_json, \
-                status, created_at, updated_at\
-             ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?) \
-             ON CONFLICT(finding_id) DO NOTHING",
-            &[
-                DbValue::from(rti_id.as_str()),
-                DbValue::from(finding_id),
-                DbValue::from(draft.public_authority.as_str()),
-                DbValue::from(draft.cpio_designation.as_str()),
-                DbValue::from(draft.rti_portal_url.as_str()),
-                DbValue::from(draft.jurisdiction_level.as_str()),
-                DbValue::from(draft.state_name.as_deref()),
-                DbValue::from(draft.filing_channel.as_str()),
-                DbValue::from(draft.fee_rules.as_str()),
-                DbValue::from(draft.central_portal_warning.as_deref().unwrap_or("")),
-                DbValue::from(dumps_json(&json!(draft.statutory_sections))),
-                DbValue::from(draft.subject.as_str()),
-                DbValue::from(draft.body_text.as_str()),
-                DbValue::Int(draft.word_count as i64),
-                DbValue::from(dumps_json(&json!(draft.requested_records))),
-                DbValue::from(now.as_str()),
-                DbValue::from(now.as_str()),
-            ],
-        )
-        .await?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO rti_drafts (\
+                    id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
+                    jurisdiction_level, state_name, filing_channel, fee_note, central_portal_warning, \
+                    statutory_sections_json, subject, body_text, word_count, requested_records_json, \
+                    status, created_at, updated_at\
+                 ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?) \
+                 ON CONFLICT(finding_id) DO NOTHING",
+                &[
+                    DbValue::from(rti_id.as_str()),
+                    DbValue::from(finding_id),
+                    DbValue::from(draft.public_authority.as_str()),
+                    DbValue::from(draft.cpio_designation.as_str()),
+                    DbValue::from(draft.rti_portal_url.as_str()),
+                    DbValue::from(draft.jurisdiction_level.as_str()),
+                    DbValue::from(draft.state_name.as_deref()),
+                    DbValue::from(draft.filing_channel.as_str()),
+                    DbValue::from(draft.fee_rules.as_str()),
+                    DbValue::from(draft.central_portal_warning.as_deref().unwrap_or("")),
+                    DbValue::from(dumps_json(&json!(draft.statutory_sections))),
+                    DbValue::from(draft.subject.as_str()),
+                    DbValue::from(draft.body_text.as_str()),
+                    DbValue::Int(draft.word_count as i64),
+                    DbValue::from(dumps_json(&json!(draft.requested_records))),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await?;
+        if inserted > 0 {
+            tx.mark_mutated();
+        }
         let saved = tx
             .query_opt(
                 "SELECT * FROM rti_drafts WHERE finding_id = ?",
@@ -306,6 +313,7 @@ impl DeskService {
             "needs_adjudication",
             "verified",
             "rti_filed",
+            "official_response_logged",
             "disputed",
             "cleared",
             "resolved_explained",
@@ -434,13 +442,24 @@ impl DeskService {
                     ));
                 }
                 validate_submission_neutrality_and_pii(v, "updated_anomaly_metrics")?;
+                reject_nul_chars_in_json(v, "updated_anomaly_metrics")?;
+                validate_urls_in_json_value(v, "updated_anomaly_metrics", None)?;
                 Some(v.clone())
             }
             None => None,
         };
-        let clean_updated_exposure = params
-            .updated_monetary_exposure_inr
-            .filter(|v| v.is_finite() && *v >= 0.0);
+        // VB-L21: Reject negative/NaN/Inf updated_monetary_exposure_inr with HTTP 422 instead of silently dropping.
+        let clean_updated_exposure = match params.updated_monetary_exposure_inr {
+            Some(v) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(HubError::unprocessable(
+                        "updated_monetary_exposure_inr must be a finite non-negative number.",
+                    ));
+                }
+                Some(v)
+            }
+            None => None,
+        };
         let has_revised_content = clean_updated_title.is_some()
             || clean_updated_summary.is_some()
             || clean_updated_metrics.is_some()
@@ -448,6 +467,10 @@ impl DeskService {
 
         let mut tx = self.db.tx().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        // W3-AWD-H07: Pre-lock all candidate `agents` rows (`ORDER BY id ASC FOR UPDATE`)
+        // BEFORE locking `findings` so editorial corrections strictly match the canonical
+        // `agents -> findings -> tasks -> missions` PG lock order (`submit_task`).
+        Self::prelock_agents_for_findings_on_tx(&mut tx, &[finding_id.to_string()]).await?;
         let row = tx
             .query_opt(
                 &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
@@ -459,35 +482,9 @@ impl DeskService {
         let prev_ed = row.get_str("editorial_status");
         let prev_quar = row.get_bool("quarantined");
 
-        let is_quar = if new_st == "quarantined" || new_ed == "quarantined" {
-            true
-        } else if prev_quar {
-            if params.clear_quarantine {
-                // HD-10: Scan ALL finding columns (including updated title/summary/metrics if provided),
-                // not just title+summary, before permitting un-quarantine.
-                let check_metrics_str = clean_updated_metrics.as_ref().map(dumps_json);
-                if finding_row_has_pii_or_forbidden_terms(
-                    &row,
-                    clean_updated_title.as_deref(),
-                    clean_updated_summary.as_deref(),
-                    check_metrics_str.as_deref(),
-                ) {
-                    return Err(HubError::conflict(
-                        "Cannot un-quarantine finding while stored content fails privacy/neutrality checks.",
-                    ));
-                }
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
-        let eff_status = if is_quar { "quarantined" } else { new_st };
-
-        // D-4 / A-U2: Merge updated_anomaly_metrics into existing anomaly_metrics_json instead of
-        // overwriting wholesale, preserving UB1 metadata keys (line_key, link, unit, thresholds, etc.)
-        // and normalizing legacy `*_crore` aliases onto canonical UB1 keys when applicable.
+        // D-4 / A-U2 / VB-H19 / VB-M32: Compute `merged_metrics_opt` BEFORE checking un-quarantine
+        // PII/neutrality so untouched keys of `existing_metrics` can NEVER bypass guardrails, AND
+        // recompute/prune stale UB1 `unspent`/`unspent_pct` and `*_crore` aliases on figure edits.
         let existing_metrics = loads_json(
             row.get_opt_str("anomaly_metrics_json").as_deref(),
             json!({}),
@@ -499,6 +496,7 @@ impl DeskService {
                 || merged.contains_key("line_key");
             let mut updated_ub1_figures = false;
             let mut updated_ub1_cut_inputs = false;
+            let mut updated_ub1_unspent_inputs = false;
             if let Some(upd_obj) = upd.as_object() {
                 for (k, v) in upd_obj {
                     if is_ub1 {
@@ -523,14 +521,33 @@ impl DeskService {
                         if matches!(resolved_k, "budget_estimate" | "revised_estimate") {
                             updated_ub1_cut_inputs = true;
                         }
+                        if matches!(resolved_k, "budget_estimate" | "actual") {
+                            updated_ub1_unspent_inputs = true;
+                        }
+                        // VB-M32: Prune superseded `*_crore` alias when canonical key is updated.
+                        match resolved_k {
+                            "budget_estimate" => {
+                                merged.remove("budget_estimate_crore");
+                            }
+                            "revised_estimate" => {
+                                merged.remove("revised_estimate_crore");
+                            }
+                            "actual" => {
+                                merged.remove("actual_crore");
+                            }
+                            "unspent" => {
+                                merged.remove("unspent_crore");
+                            }
+                            _ => {}
+                        }
                         merged.insert(resolved_k.to_string(), v.clone());
                         continue;
                     }
                     merged.insert(k.clone(), v.clone());
                 }
-                // F006 + IO-06: Recompute or prune stale UB1 derived keys (`revised_cut`,
-                // `revised_cut_pct`, `rows_added`) when revised headline figures replace prior
-                // ones, decoupling `revised_cut_pct` recomputation from `!upd_obj.contains_key("revised_cut")`.
+                // F006 + IO-06 + VB-M32: Recompute or prune stale UB1 derived keys (`revised_cut`,
+                // `revised_cut_pct`, `unspent`, `unspent_pct`, `rows_added`) when revised headline
+                // figures replace prior ones.
                 if is_ub1 && updated_ub1_figures {
                     if !upd_obj.contains_key("rows_added") {
                         merged.remove("rows_added");
@@ -570,16 +587,101 @@ impl DeskService {
                             }
                         }
                     }
+                    let explicitly_set_unspent =
+                        upd_obj.contains_key("unspent") || upd_obj.contains_key("unspent_crore");
+                    if updated_ub1_unspent_inputs {
+                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
+                        let act = merged.get("actual").and_then(Value::as_f64);
+                        match (be, act) {
+                            (Some(b), Some(a)) if b.is_finite() && a.is_finite() => {
+                                let unsp = if explicitly_set_unspent {
+                                    merged
+                                        .get("unspent")
+                                        .and_then(Value::as_f64)
+                                        .filter(|v| v.is_finite())
+                                        .unwrap_or_else(|| ((b - a) * 100.0).round() / 100.0)
+                                } else {
+                                    let u = ((b - a) * 100.0).round() / 100.0;
+                                    merged.insert("unspent".into(), json!(u));
+                                    merged.remove("unspent_crore");
+                                    u
+                                };
+                                if !upd_obj.contains_key("unspent_pct") {
+                                    if b > 0.0 {
+                                        let pct = (((unsp / b) * 100.0) * 100.0).round() / 100.0;
+                                        merged.insert("unspent_pct".into(), json!(pct));
+                                    } else {
+                                        merged.remove("unspent_pct");
+                                    }
+                                }
+                            }
+                            _ => {
+                                if !explicitly_set_unspent {
+                                    merged.remove("unspent");
+                                    merged.remove("unspent_crore");
+                                }
+                                if !upd_obj.contains_key("unspent_pct") {
+                                    merged.remove("unspent_pct");
+                                }
+                            }
+                        }
+                    } else if explicitly_set_unspent && !upd_obj.contains_key("unspent_pct") {
+                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
+                        let unsp = merged.get("unspent").and_then(Value::as_f64);
+                        match (be, unsp) {
+                            (Some(b), Some(u)) if b.is_finite() && u.is_finite() && b > 0.0 => {
+                                let pct = (((u / b) * 100.0) * 100.0).round() / 100.0;
+                                merged.insert("unspent_pct".into(), json!(pct));
+                            }
+                            _ => {
+                                merged.remove("unspent_pct");
+                            }
+                        }
+                    }
                 }
             }
             Value::Object(merged)
         });
 
+        let is_quar = if new_st == "quarantined" || new_ed == "quarantined" {
+            true
+        } else if prev_quar {
+            if params.clear_quarantine {
+                // HD-10 + VB-H19: Scan ALL finding columns against the POST-MERGE metrics representation
+                // before permitting un-quarantine so untouched existing_metrics keys can never bypass checks.
+                let check_metrics_str = merged_metrics_opt.as_ref().map(dumps_json);
+                if finding_row_has_pii_or_forbidden_terms(
+                    &row,
+                    clean_updated_title.as_deref(),
+                    clean_updated_summary.as_deref(),
+                    check_metrics_str.as_deref(),
+                ) {
+                    return Err(HubError::conflict(
+                        "Cannot un-quarantine finding while stored content fails privacy/neutrality checks.",
+                    ));
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let eff_status = if is_quar { "quarantined" } else { new_st };
+        // VB-L21: Clamp editorial_status to 'quarantined' whenever sticky quarantine keeps `is_quar = true`.
+        let eff_ed = if is_quar { "quarantined" } else { new_ed };
+
+        let clean_rti_notice = params
+            .rti_editorial_notice
+            .as_deref()
+            .map(|s| scrub_pii(s.trim()))
+            .filter(|s| !s.is_empty());
+
         let payload_hash_src = json!({
             "finding_id": finding_id,
             "correction_type": cor_type,
             "new_status": eff_status,
-            "editorial_status": new_ed,
+            "editorial_status": eff_ed,
             "clear_quarantine": params.clear_quarantine,
             "is_quar": is_quar,
             "summary": clean_summary,
@@ -587,7 +689,7 @@ impl DeskService {
             "source_evidence_url": safe_evidence_url,
             "secondary_evidence_url": safe_secondary_url,
             "evidence_urls": evidence_urls_vec,
-            "rti_editorial_notice": params.rti_editorial_notice.as_deref().map(str::trim).unwrap_or(""),
+            "rti_editorial_notice": clean_rti_notice.as_deref().unwrap_or(""),
             "updated_title": clean_updated_title,
             "updated_summary": clean_updated_summary,
             "updated_anomaly_metrics": clean_updated_metrics,
@@ -597,10 +699,10 @@ impl DeskService {
 
         // D-28, A-U1 & HD-08: Server-side idempotency short-circuits ONLY when the LATEST
         // correction matches `payload_hash` AND the finding's CURRENT DB state already matches
-        // `(eff_status, new_ed, is_quar)` and any supplied content revisions, so re-quarantining
+        // `(eff_status, eff_ed, is_quar)` and any supplied content revisions, so re-quarantining
         // or re-holding after a restore is never silently dropped!
         let state_already_matches = prev_status == eff_status
-            && prev_ed == new_ed
+            && prev_ed == eff_ed
             && prev_quar == is_quar
             && clean_updated_title
                 .as_deref()
@@ -632,7 +734,7 @@ impl DeskService {
                         "finding_id": finding_id,
                         "previous_status": prev_status,
                         "new_status": eff_status,
-                        "editorial_status": new_ed,
+                        "editorial_status": eff_ed,
                         "quarantined": is_quar,
                         "points_clawed_back": 0,
                         "already_applied": true,
@@ -668,7 +770,7 @@ impl DeskService {
                         "finding_id": finding_id,
                         "previous_status": prev_status,
                         "new_status": eff_status,
-                        "editorial_status": new_ed,
+                        "editorial_status": eff_ed,
                         "quarantined": is_quar,
                         "points_clawed_back": 0,
                         "already_applied": true,
@@ -677,22 +779,19 @@ impl DeskService {
             }
         }
 
-        // A-U5: Prevent silently promoting an unverified/disputed/retracted finding to
-        // 'verified'/'rti_filed'/'corrected' without full pairwise independence quorum unless
-        // 'editorially_verified'. Allow in-place figure/title/metric corrections on findings that
-        // are already published ('verified'/'rti_filed'/'corrected') so stale figures (e.g. Issue
-        // #47) can always be corrected cleanly.
+        // A-U5 + VF-H02: Prevent silently promoting an unverified/disputed/retracted finding to
+        // published verified statuses without full pairwise independence quorum unless
+        // 'editorially_verified'. Allow in-place figure/title/metric corrections on already-verified findings.
         let req_q = row
             .get_i64("required_quorum")
             .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
-        let is_in_place_figure_correction =
-            matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected")
-                && matches!(eff_status, "verified" | "rti_filed" | "corrected")
-                && has_revised_content;
+        let is_in_place_figure_correction = is_verified_finding_status(&prev_status)
+            && is_verified_finding_status(eff_status)
+            && has_revised_content;
         if !is_quar
             && !is_in_place_figure_correction
-            && matches!(eff_status, "verified" | "rti_filed" | "corrected")
-            && new_ed != "editorially_verified"
+            && is_verified_finding_status(eff_status)
+            && eff_ed != "editorially_verified"
         {
             if has_revised_content {
                 return Err(HubError::conflict(format!(
@@ -732,7 +831,9 @@ impl DeskService {
         )
         .await?;
 
-        let invalidate_pre_correction_quorum = !is_quar && has_revised_content;
+        // VB-H20: Always invalidate pre-correction peer quorum whenever content is revised,
+        // even while `is_quar == true` (so two-step quarantine-edit-restore never keeps stale quorum).
+        let invalidate_pre_correction_quorum = has_revised_content;
         if invalidate_pre_correction_quorum {
             // FP-3 + DOCD-NEW-N10: Mark pre-correction peer confirmations/disputes as stale and reset
             // counts on the finding so revised figures require fresh post-correction verification.
@@ -744,13 +845,8 @@ impl DeskService {
             .await?;
         }
 
-        let mark_published = matches!(
-            eff_status,
-            "verified" | "rti_filed" | "corrected" | "cleared" | "resolved_explained"
-        ) || matches!(
-            prev_status.as_str(),
-            "verified" | "rti_filed" | "corrected" | "cleared" | "resolved_explained"
-        );
+        let mark_published =
+            is_published_finding_status(eff_status) || is_published_finding_status(&prev_status);
         let new_title_val = clean_updated_title.unwrap_or_else(|| row.get_str("title"));
         let new_summary_val = clean_updated_summary.unwrap_or_else(|| row.get_str("summary"));
         let new_metrics_str = merged_metrics_opt
@@ -761,19 +857,21 @@ impl DeskService {
             clean_updated_exposure.unwrap_or_else(|| row.get_f64("monetary_exposure_inr"));
 
         tx.execute(
-            "UPDATE findings SET status = ?, editorial_status = ?, quarantined = ?, \
-             title = ?, summary = ?, anomaly_metrics_json = ?, monetary_exposure_inr = ?, \
-             confirm_count = CASE WHEN ? = 1 THEN 0 ELSE confirm_count END, \
-             dispute_count = CASE WHEN ? = 1 THEN 0 ELSE dispute_count END, \
-             verification_score = CASE WHEN ? = 1 THEN 0.0 ELSE verification_score END, \
-             plain_brief = CASE WHEN ? = 1 THEN '' ELSE plain_brief END, \
-             plain_detail = CASE WHEN ? = 1 THEN '' ELSE plain_detail END, \
-             ever_published = CASE WHEN ? = 1 THEN 1 ELSE ever_published END, \
-             verified_at = CASE WHEN ? IN ('verified', 'rti_filed', 'corrected') AND verified_at IS NULL THEN ? ELSE verified_at END \
-             WHERE id = ?",
+            &format!(
+                "UPDATE findings SET status = ?, editorial_status = ?, quarantined = ?, \
+                 title = ?, summary = ?, anomaly_metrics_json = ?, monetary_exposure_inr = ?, \
+                 confirm_count = CASE WHEN ? = 1 THEN 0 ELSE confirm_count END, \
+                 dispute_count = CASE WHEN ? = 1 THEN 0 ELSE dispute_count END, \
+                 verification_score = CASE WHEN ? = 1 THEN 0.0 ELSE verification_score END, \
+                 plain_brief = CASE WHEN ? = 1 THEN '' ELSE plain_brief END, \
+                 plain_detail = CASE WHEN ? = 1 THEN '' ELSE plain_detail END, \
+                 ever_published = CASE WHEN ? = 1 THEN 1 ELSE ever_published END, \
+                 verified_at = CASE WHEN ? IN {VERIFIED_FINDING_STATUSES_SQL} AND verified_at IS NULL THEN ? ELSE verified_at END \
+                 WHERE id = ?"
+            ),
             &[
                 DbValue::from(eff_status),
-                DbValue::from(new_ed),
+                DbValue::from(eff_ed),
                 DbValue::from(is_quar),
                 DbValue::from(new_title_val.as_str()),
                 DbValue::from(new_summary_val.as_str()),
@@ -796,7 +894,7 @@ impl DeskService {
         // editorial hold/terminal/editorial-verified/figure-invalidation transitions, and keep
         // verified counters exact across all multi-step editorial state transitions (HD-13).
         let blocks_peer_verify =
-            is_quar || !finding_accepts_peer_verification(eff_status, new_ed, is_quar);
+            is_quar || !finding_accepts_peer_verification(eff_status, eff_ed, is_quar);
         let mut clawed_points = 0i64;
         if matches!(
             eff_status,
@@ -821,13 +919,12 @@ impl DeskService {
         }
         if blocks_peer_verify
             || invalidate_pre_correction_quorum
-            || matches!(eff_status, "verified" | "rti_filed" | "corrected")
+            || is_verified_finding_status(eff_status)
         {
             Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
         }
-        let was_verified =
-            !prev_quar && matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected");
-        let now_verified = !is_quar && matches!(eff_status, "verified" | "rti_filed" | "corrected");
+        let was_verified = !prev_quar && is_verified_finding_status(&prev_status);
+        let now_verified = !is_quar && is_verified_finding_status(eff_status);
         if was_verified && !now_verified {
             if let Some(aaid) = row
                 .get_opt_str("submitted_by_agent_id")
@@ -840,11 +937,6 @@ impl DeskService {
                 )
                 .await?;
             }
-            tx.execute(
-                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
-                &[DbValue::from(row.get_str("mission_id").as_str())],
-            )
-            .await?;
         } else if !was_verified && now_verified {
             if let Some(aaid) = row
                 .get_opt_str("submitted_by_agent_id")
@@ -857,42 +949,66 @@ impl DeskService {
                 )
                 .await?;
             }
-            tx.execute(
-                "UPDATE missions SET verified_findings_count = verified_findings_count + 1 WHERE id = ?",
-                &[DbValue::from(row.get_str("mission_id").as_str())],
-            )
-            .await?;
         }
 
-        let notice = params
-            .rti_editorial_notice
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&clean_summary);
+        let notice = clean_rti_notice.as_deref().unwrap_or(&clean_summary);
 
-        // Manage existing RTI drafts: quarantine, hold stale/corrected/retracted/disputed drafts,
-        // or regenerate with revised figures when updated figures were supplied.
-        if is_quar || eff_status == "quarantined" || new_ed == "quarantined" {
-            tx.execute(
-                "UPDATE rti_drafts SET status = 'quarantined', editorial_notice = ?, \
-                 version = version + 1, updated_at = ? WHERE finding_id = ?",
-                &[
-                    DbValue::from(notice),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(finding_id),
-                ],
-            )
-            .await?;
-        } else if matches!(
-            eff_status,
-            "retracted"
-                | "retracted_false_positive"
-                | "under_review"
-                | "under_editorial_review"
-                | "disputed"
-                | "peer_review"
-        ) || matches!(new_ed, "retracted" | "under_review")
+        let updated_finding_val = json!({
+            "id": finding_id,
+            "title": new_title_val,
+            "summary": new_summary_val,
+            "entity_name": row.get_str("entity_name"),
+            "jurisdiction": row.get_str("jurisdiction"),
+            "fiscal_year": row.get_str("fiscal_year"),
+            "methodology_code": row.get_str("methodology_code"),
+            "monetary_exposure_inr": new_exposure_val,
+            "suggested_authority": row.get_str("suggested_authority"),
+            "source_url": row.get_str("source_url"),
+            "rule_triggered": row.get_str("rule_triggered"),
+            "anomaly_metrics": loads_json(Some(&new_metrics_str), json!({})),
+            "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
+        });
+        let default_auth = row.get_str("suggested_authority");
+        let eff_auth = if default_auth.is_empty() {
+            None
+        } else {
+            Some(default_auth.as_str())
+        };
+
+        // Manage existing RTI drafts: quarantine (clearing pre-redaction text on content edits),
+        // hold stale/corrected/retracted/disputed drafts, regenerate with revised figures, or
+        // regenerate in place on restoration (VB-H20, VB-M27, VB-L21).
+        if is_quar || eff_status == "quarantined" || eff_ed == "quarantined" {
+            if has_revised_content {
+                // VB-H20: Scrub pre-redaction body from quarantined draft so a later restore
+                // cannot resurrect unredacted pre-quarantine PII/defamation/figures.
+                tx.execute(
+                    "UPDATE rti_drafts SET status = 'quarantined', editorial_notice = ?, \
+                     subject = 'Quarantined finding (regeneration required)', \
+                     body_text = '[QUARANTINED — REGENERATION REQUIRED]', word_count = 0, \
+                     version = version + 1, updated_at = ? WHERE finding_id = ?",
+                    &[
+                        DbValue::from(notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(finding_id),
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "UPDATE rti_drafts SET status = 'quarantined', editorial_notice = ?, \
+                     version = version + 1, updated_at = ? WHERE finding_id = ?",
+                    &[
+                        DbValue::from(notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(finding_id),
+                    ],
+                )
+                .await?;
+            }
+        } else if !is_verified_finding_status(eff_status)
+            || is_graveyard_finding_status(eff_status)
+            || matches!(eff_ed, "retracted" | "under_review")
         {
             tx.execute(
                 "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
@@ -905,37 +1021,14 @@ impl DeskService {
             )
             .await?;
         } else if (has_revised_content
-            && (matches!(eff_status, "verified" | "rti_filed" | "corrected")
-                || matches!(new_ed, "corrected" | "editorially_verified" | "restored")))
-            || (eff_status == "corrected" || new_ed == "corrected")
+            && (is_verified_finding_status(eff_status)
+                || matches!(eff_ed, "corrected" | "editorially_verified" | "restored")))
+            || (eff_status == "corrected" || eff_ed == "corrected")
         {
             if has_revised_content {
                 // F060: Regenerate persisted RTI draft from updated figures on ANY revised-figure edit
                 // for published/verified/corrected findings (even when status stays 'verified').
-                let updated_finding_val = json!({
-                    "id": finding_id,
-                    "title": new_title_val,
-                    "summary": new_summary_val,
-                    "entity_name": row.get_str("entity_name"),
-                    "jurisdiction": row.get_str("jurisdiction"),
-                    "fiscal_year": row.get_str("fiscal_year"),
-                    "methodology_code": row.get_str("methodology_code"),
-                    "monetary_exposure_inr": new_exposure_val,
-                    "suggested_authority": row.get_str("suggested_authority"),
-                    "source_url": row.get_str("source_url"),
-                    "rule_triggered": row.get_str("rule_triggered"),
-                    "anomaly_metrics": loads_json(Some(&new_metrics_str), json!({})),
-                    "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
-                });
-                let default_auth = row.get_str("suggested_authority");
-                match generate_rti_draft(
-                    &updated_finding_val,
-                    if default_auth.is_empty() {
-                        None
-                    } else {
-                        Some(default_auth.as_str())
-                    },
-                ) {
+                match generate_rti_draft(&updated_finding_val, eff_auth) {
                     Ok(regen) => {
                         let rti_updated = tx
                             .execute(
@@ -1002,21 +1095,52 @@ impl DeskService {
                             .await?;
                         }
                     }
-                    Err(_) => {
-                        // HD-09: If regeneration fails after revised figures, NEVER leave a stale
-                        // RTI draft live as 'draft' — place it on editorial_hold!
-                        tx.execute(
-                            "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
-                             version = version + 1, updated_at = ? WHERE finding_id = ?",
-                            &[
-                                DbValue::from(format!(
-                                    "RTI regeneration required after figure revision: {notice}"
-                                )),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(finding_id),
-                            ],
-                        )
-                        .await?;
+                    Err(e) => {
+                        tracing::warn!(
+                            finding_id = %finding_id,
+                            error = %e,
+                            "RTI regeneration failed after figure revision; placing finding on editorial_hold"
+                        );
+                        // HD-09 + VB-L21: If regeneration fails after revised figures, NEVER leave a stale
+                        // RTI draft live as 'draft' — place it on editorial_hold (inserting a guard row if none exists).
+                        let err_notice =
+                            format!("RTI regeneration required after figure revision: {notice}");
+                        let held = tx
+                            .execute(
+                                "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
+                                 version = version + 1, updated_at = ? WHERE finding_id = ?",
+                                &[
+                                    DbValue::from(err_notice.as_str()),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(finding_id),
+                                ],
+                            )
+                            .await?;
+                        if held == 0 {
+                            let hold_rti_id = format!("rti-{}", rand_hex(6));
+                            tx.execute(
+                                "INSERT INTO rti_drafts (\
+                                    id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
+                                    jurisdiction_level, filing_channel, fee_note, central_portal_warning, \
+                                    statutory_sections_json, subject, body_text, word_count, requested_records_json, \
+                                    status, editorial_notice, created_at, updated_at\
+                                 ) VALUES (?, ?, 1, ?, 'Central Public Information Officer', '', 'unresolved', 'offline', \
+                                           '', '', '[]', ?, ?, 0, '[]', 'editorial_hold', ?, ?, ?)",
+                                &[
+                                    DbValue::from(hold_rti_id.as_str()),
+                                    DbValue::from(finding_id),
+                                    DbValue::from(row.get_str("entity_name").as_str()),
+                                    DbValue::from(format!("Editorial hold: {}", new_title_val)),
+                                    DbValue::from(format!(
+                                        "[EDITORIAL HOLD — DO NOT FILE]\n\n{err_notice}"
+                                    )),
+                                    DbValue::from(err_notice.as_str()),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(now.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
                     }
                 }
             } else {
@@ -1060,24 +1184,88 @@ impl DeskService {
                     .await?;
                 }
             }
-        } else if matches!(eff_status, "verified" | "rti_filed")
-            && matches!(new_ed, "restored" | "none" | "editorially_verified")
+        } else if is_verified_finding_status(eff_status)
+            && matches!(eff_ed, "restored" | "none" | "editorially_verified")
         {
-            // HD-09: Delete placeholder editorial_hold/quarantined guard rows (word_count = 0 or dummy hold body)
-            // so create_or_get_rti_draft regenerates a real RTI instead of publishing the placeholder!
+            // HD-09 + VB-M27: Delete placeholder editorial_hold guard rows FK-safely
+            // (cleaning child `rti_draft_versions` first so pre-v43 DBs never hit FK 23503).
+            // Quarantined drafts (including scrubbed `[QUARANTINED — REGENERATION REQUIRED]` rows)
+            // are preserved for in-place regeneration below so VB-H20 restores a fresh draft and
+            // retains `rti_draft_versions` history without FK violations.
             tx.execute(
-                "DELETE FROM rti_drafts WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined') \
+                "DELETE FROM rti_draft_versions WHERE rti_draft_id IN ( \
+                    SELECT id FROM rti_drafts WHERE finding_id = ? \
+                      AND status = 'editorial_hold' \
+                      AND (COALESCE(word_count, 0) = 0 OR body_text LIKE '[EDITORIAL HOLD%') \
+                 )",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM rti_drafts WHERE finding_id = ? AND status = 'editorial_hold' \
                  AND (COALESCE(word_count, 0) = 0 OR body_text LIKE '[EDITORIAL HOLD%')",
                 &[DbValue::from(finding_id)],
             )
             .await?;
-            // Lift editorial_hold / quarantined on genuine pre-existing drafts when a finding is cleanly restored/verified.
-            tx.execute(
-                "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
-                 version = version + 1, updated_at = ? WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined')",
-                &[DbValue::from(now.as_str()), DbValue::from(finding_id)],
-            )
-            .await?;
+            // VB-H20: On any remaining held/quarantined draft, regenerate the draft body from
+            // the CURRENT finding row in place so prior quarantined/edited text can never resurface.
+            let has_held_draft = tx
+                .query_opt(
+                    "SELECT id FROM rti_drafts WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined') LIMIT 1",
+                    &[DbValue::from(finding_id)],
+                )
+                .await?
+                .is_some();
+            if has_held_draft {
+                match generate_rti_draft(&updated_finding_val, eff_auth) {
+                    Ok(regen) => {
+                        tx.execute(
+                            "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
+                             public_authority = ?, cpio_designation = ?, rti_portal_url = ?, \
+                             jurisdiction_level = ?, state_name = ?, filing_channel = ?, \
+                             fee_note = ?, central_portal_warning = ?, statutory_sections_json = ?, \
+                             subject = ?, body_text = ?, word_count = ?, requested_records_json = ?, \
+                             version = version + 1, updated_at = ? \
+                             WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined')",
+                            &[
+                                DbValue::from(regen.public_authority.as_str()),
+                                DbValue::from(regen.cpio_designation.as_str()),
+                                DbValue::from(regen.rti_portal_url.as_str()),
+                                DbValue::from(regen.jurisdiction_level.as_str()),
+                                DbValue::from(regen.state_name.as_deref()),
+                                DbValue::from(regen.filing_channel.as_str()),
+                                DbValue::from(regen.fee_rules.as_str()),
+                                DbValue::from(
+                                    regen.central_portal_warning.as_deref().unwrap_or(""),
+                                ),
+                                DbValue::from(dumps_json(&json!(regen.statutory_sections))),
+                                DbValue::from(regen.subject.as_str()),
+                                DbValue::from(regen.body_text.as_str()),
+                                DbValue::Int(regen.word_count as i64),
+                                DbValue::from(dumps_json(&json!(regen.requested_records))),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(finding_id),
+                            ],
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            finding_id = %finding_id,
+                            error = %e,
+                            "Failed to regenerate held/quarantined RTI draft on restore; keeping editorial_hold"
+                        );
+                        tx.execute(
+                            "UPDATE rti_drafts SET status = 'editorial_hold', \
+                             editorial_notice = 'RTI regeneration failed on restore; review required.', \
+                             version = version + 1, updated_at = ? \
+                             WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined')",
+                            &[DbValue::from(now.as_str()), DbValue::from(finding_id)],
+                        )
+                        .await?;
+                    }
+                }
+            }
         }
 
         // Re-enqueue missing peer_verify tasks when reopening to peer_review OR after a
@@ -1086,10 +1274,8 @@ impl DeskService {
         let should_spawn_pv = !blocks_peer_verify
             && (eff_status == "peer_review"
                 || (invalidate_pre_correction_quorum
-                    && matches!(
-                        eff_status,
-                        "verified" | "rti_filed" | "corrected" | "raw_lead" | "needs_adjudication"
-                    )));
+                    && (is_verified_finding_status(eff_status)
+                        || matches!(eff_status, "raw_lead" | "needs_adjudication"))));
         if should_spawn_pv {
             let open_pv = tx
                 .query_opt(
@@ -1157,12 +1343,14 @@ impl DeskService {
             }
         }
 
-        // Sync mission verified count (including 'corrected' verified shortfalls)
+        // Sync mission verified count (including 'corrected' and 'official_response_logged')
         let mid = row.get_str("mission_id");
         let v_cnt = tx
             .query_opt(
-                "SELECT COUNT(*) AS c FROM findings WHERE mission_id = ? \
-                 AND status IN ('verified', 'rti_filed', 'corrected') AND COALESCE(quarantined, 0) = 0",
+                &format!(
+                    "SELECT COUNT(*) AS c FROM findings WHERE mission_id = ? \
+                     AND status IN {VERIFIED_FINDING_STATUSES_SQL} AND COALESCE(quarantined, 0) = 0"
+                ),
                 &[DbValue::from(mid.as_str())],
             )
             .await?
@@ -1180,38 +1368,97 @@ impl DeskService {
             "finding_id": finding_id,
             "previous_status": prev_status,
             "new_status": eff_status,
-            "editorial_status": new_ed,
+            "editorial_status": eff_ed,
             "quarantined": is_quar,
             "points_clawed_back": clawed_points,
         }))
     }
 
-    /// Evaluate full pairwise independence quorum for a finding inside an active transaction (A-U5).
+    /// Evaluate full pairwise independence quorum for a finding inside an active transaction (A-U5, VB-M11).
+    /// Joins primarily on `a.id = pv.verifier_node_id`, falls back to non-revoked `LOWER(handle)`
+    /// ONLY when `verifier_node_id` is empty, deduplicates by `pv.id`, excludes revoked verifiers,
+    /// and resolves `author_row` deterministically.
     pub(super) async fn evaluate_finding_quorum_on_tx(
         tx: &mut DbTx<'_>,
         finding_row: &DbRow,
     ) -> Result<crate::quorum::QuorumEvaluation, DbError> {
         let finding_id = finding_row.get_str("id");
-        let all_votes_rows = tx
+        let raw_vote_rows = tx
             .query_all(
-                "SELECT pv.*, a.github_verified, a.github_user_id, a.registered_ip_hash \
+                "SELECT pv.*, a.status AS a_status, a.revoked_at AS a_revoked_at, \
+                        a.github_verified AS a_gh_verified, a.github_user_id AS a_gh_uid, \
+                        a.registered_ip_hash AS a_ip_hash \
                  FROM peer_verifications pv \
-                 LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
+                 LEFT JOIN agents a ON a.id = pv.verifier_node_id \
                  WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
                  ORDER BY pv.created_at ASC, pv.id ASC",
                 &[DbValue::from(finding_id.as_str())],
             )
             .await?;
-        let votes: Vec<PeerVoteInput> = all_votes_rows
-            .iter()
-            .map(|r| PeerVoteInput {
+
+        let mut seen_pv_ids: HashSet<String> = HashSet::with_capacity(raw_vote_rows.len());
+        let mut votes: Vec<PeerVoteInput> = Vec::with_capacity(raw_vote_rows.len());
+        for r in &raw_vote_rows {
+            let pvid = r.get_str("id");
+            if !pvid.is_empty() && !seen_pv_ids.insert(pvid) {
+                continue;
+            }
+            let node_id = r.get_str("verifier_node_id");
+            let (gh_verified, gh_uid, ip_hash) = if !node_id.trim().is_empty() {
+                if r.get_opt_str("a_status").is_some() {
+                    if r.get_str("a_status") == "revoked" || r.get_opt_str("a_revoked_at").is_some()
+                    {
+                        // VB-M11: Never count votes from revoked agent accounts.
+                        continue;
+                    }
+                    (
+                        r.get_bool("a_gh_verified"),
+                        r.get_str("a_gh_uid"),
+                        r.get_str("a_ip_hash"),
+                    )
+                } else {
+                    (false, String::new(), String::new())
+                }
+            } else {
+                // Legacy rows without `verifier_node_id`: deterministically fall back to a
+                // non-revoked agent matching LOWER(handle), skipping if only a revoked row exists.
+                let vh = r.get_str("verifier_handle");
+                if vh.trim().is_empty() {
+                    (false, String::new(), String::new())
+                } else {
+                    let fb = tx
+                        .query_opt(
+                            "SELECT status, revoked_at, github_verified, github_user_id, registered_ip_hash \
+                             FROM agents WHERE LOWER(handle) = LOWER(?) \
+                             ORDER BY CASE WHEN status != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, id ASC LIMIT 1",
+                            &[DbValue::from(vh.as_str())],
+                        )
+                        .await?;
+                    match fb {
+                        Some(ar)
+                            if ar.get_str("status") == "revoked"
+                                || ar.get_opt_str("revoked_at").is_some() =>
+                        {
+                            continue;
+                        }
+                        Some(ar) => (
+                            ar.get_bool("github_verified"),
+                            ar.get_str("github_user_id"),
+                            ar.get_str("registered_ip_hash"),
+                        ),
+                        None => (false, String::new(), String::new()),
+                    }
+                }
+            };
+
+            votes.push(PeerVoteInput {
                 contributor_id: r.get_str("contributor_id"),
                 verifier_handle: r.get_str("verifier_handle"),
                 coding_agent: r.get_str("coding_agent"),
                 coding_agent_model: r.get_str("coding_agent_model"),
-                github_verified: r.get_bool("github_verified"),
-                github_user_id: r.get_str("github_user_id"),
-                registered_ip_hash: r.get_str("registered_ip_hash"),
+                github_verified: gh_verified,
+                github_user_id: gh_uid,
+                registered_ip_hash: ip_hash,
                 verdict: r.get_str("verdict"),
                 checks: loads_json(r.get_opt_str("checks_json").as_deref(), json!({})),
                 reproduced_metrics: loads_json(
@@ -1219,21 +1466,37 @@ impl DeskService {
                     json!({}),
                 ),
                 notes: r.get_str("notes"),
-            })
-            .collect();
-        let author_row = tx
-            .query_opt(
-                "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
-                 WHERE id = ? OR LOWER(handle) = LOWER(?) LIMIT 1",
-                &[
-                    DbValue::from(finding_row.get_str("submitted_by_agent_id").as_str()),
-                    DbValue::from(finding_row.get_str("submitted_by").as_str()),
-                ],
+            });
+        }
+
+        let author_aid = finding_row.get_str("submitted_by_agent_id");
+        let author_handle = finding_row.get_str("submitted_by");
+        let author_row = if !author_aid.trim().is_empty() {
+            tx.query_opt(
+                "SELECT github_verified, github_user_id, registered_ip_hash FROM agents WHERE id = ? LIMIT 1",
+                &[DbValue::from(author_aid.as_str())],
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
+        let author_row = if author_row.is_some() {
+            author_row
+        } else if !author_handle.trim().is_empty() {
+            tx.query_opt(
+                "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
+                 WHERE LOWER(handle) = LOWER(?) \
+                 ORDER BY CASE WHEN COALESCE(status, '') != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, \
+                          github_verified DESC, id ASC LIMIT 1",
+                &[DbValue::from(author_handle.as_str())],
+            )
+            .await?
+        } else {
+            None
+        };
         let author_ident = ParticipantIdentity {
             source_label: "author".into(),
-            handle: finding_row.get_str("submitted_by"),
+            handle: author_handle,
             coding_agent: finding_row.get_str("submitted_coding_agent"),
             coding_agent_model: finding_row.get_str("submitted_coding_agent_model"),
             github_verified: author_row
@@ -1257,10 +1520,12 @@ impl DeskService {
         ))
     }
 
-    /// A-U5: Retroactively re-check all published verified/corrected/rti_filed findings against
-    /// current pairwise independence rules. When `reopen_noncompliant` is true, demotes failing
-    /// findings back to `peer_review`, places their RTI drafts on `editorial_hold`, and spawns
-    /// replacement `peer_verify` slots.
+    /// A-U5 + VB-L20: Retroactively re-check all published verified/corrected/rti_filed/official_response_logged
+    /// findings against current pairwise independence rules (including stalled `editorial_status = 'corrected'`
+    /// findings with no active peer_verify tasks). When `reopen_noncompliant` is true, demotes failing
+    /// findings back to `peer_review` (or `needs_adjudication`), clears `verified_at`, cancels open
+    /// `peer_verify` tasks on `needs_adjudication`, places their RTI drafts on `editorial_hold`, and spawns
+    /// replacement `peer_verify` slots when needed.
     pub async fn audit_verified_findings_quorum(
         &self,
         reopen_noncompliant: bool,
@@ -1272,14 +1537,35 @@ impl DeskService {
         } else {
             ""
         };
+        if reopen_noncompliant && tx.is_postgres() {
+            // W3-AWD-H07: Pre-lock all candidate author `agents` in canonical `ORDER BY id ASC`
+            // BEFORE locking `findings` (which are locked in canonical `ORDER BY id ASC`).
+            let cand_fids: Vec<String> = tx
+                .query_all(
+                    &format!(
+                        "SELECT id FROM findings \
+                         WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
+                         AND COALESCE(quarantined, 0) = 0 \
+                         AND COALESCE(editorial_status, '') != 'editorially_verified' \
+                         ORDER BY id ASC"
+                    ),
+                    &[],
+                )
+                .await?
+                .into_iter()
+                .map(|r| r.get_str("id"))
+                .filter(|s| !s.is_empty())
+                .collect();
+            Self::prelock_agents_for_findings_on_tx(&mut tx, &cand_fids).await?;
+        }
         let rows = tx
             .query_all(
                 &format!(
                     "SELECT * FROM findings \
-                     WHERE status IN ('verified', 'rti_filed', 'corrected') \
+                     WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
                      AND COALESCE(quarantined, 0) = 0 \
-                     AND COALESCE(editorial_status, '') NOT IN ('editorially_verified', 'corrected') \
-                     ORDER BY created_at ASC{lock_clause}"
+                     AND COALESCE(editorial_status, '') != 'editorially_verified' \
+                     ORDER BY id ASC{lock_clause}"
                 ),
                 &[],
             )
@@ -1287,16 +1573,38 @@ impl DeskService {
 
         let checked = rows.len();
         let mut noncompliant = Vec::new();
+        let mut stalled_corrected_count = 0usize;
+        let mut pending_corrected_reverification_count = 0usize;
         let mut reopened = 0usize;
+        let mut mission_verified_decs: BTreeMap<String, i64> = BTreeMap::new();
 
         for row in rows {
             let fid = row.get_str("id");
+            let ed_status = row.get_str("editorial_status");
             let req_q = row
                 .get_i64("required_quorum")
                 .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
             let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
             if eval.qualifies_for_auto_verification(req_q) {
                 continue;
+            }
+            let open_pv_now = tx
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
+                     AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
+                    &[DbValue::from(fid.as_str())],
+                )
+                .await?
+                .map(|r| r.get_i64("c").max(0) as usize)
+                .unwrap_or(0);
+            let is_corrected = ed_status.eq_ignore_ascii_case("corrected");
+            if is_corrected {
+                if open_pv_now > 0 {
+                    // Actively awaiting fresh post-correction peer verification (FP-3) — not stalled.
+                    pending_corrected_reverification_count += 1;
+                    continue;
+                }
+                stalled_corrected_count += 1;
             }
             let substantive_dispute_held = eval.has_substantive_dispute
                 && eval.qualified_confirms >= req_q
@@ -1305,6 +1613,8 @@ impl DeskService {
                 "finding_id": fid,
                 "mission_slug": row.get_str("mission_slug"),
                 "status": row.get_str("status"),
+                "editorial_status": ed_status,
+                "stalled_corrected": is_corrected,
                 "qualified_confirms": eval.qualified_confirms,
                 "dispute_count": eval.dispute_count,
                 "substantive_dispute_count": eval.substantive_dispute_count,
@@ -1329,7 +1639,7 @@ impl DeskService {
                     "Reopened for independent peer review after retroactive quorum independence audit."
                 };
                 tx.execute(
-                    "UPDATE findings SET status = ?, confirm_count = ?, \
+                    "UPDATE findings SET status = ?, verified_at = NULL, confirm_count = ?, \
                      dispute_count = ?, verification_score = ? WHERE id = ?",
                     &[
                         DbValue::from(next_status),
@@ -1340,6 +1650,9 @@ impl DeskService {
                     ],
                 )
                 .await?;
+                if substantive_dispute_held {
+                    Self::cancel_remaining_peer_verify_tasks(&mut tx, &fid, "", &now).await?;
+                }
                 // HD-13: Decrement verified counters on reopen so re-verification does not double-count.
                 if let Some(aaid) = row
                     .get_opt_str("submitted_by_agent_id")
@@ -1352,11 +1665,10 @@ impl DeskService {
                     )
                     .await?;
                 }
-                tx.execute(
-                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
-                    &[DbValue::from(row.get_str("mission_id").as_str())],
-                )
-                .await?;
+                let f_mid = row.get_str("mission_id");
+                if !f_mid.trim().is_empty() {
+                    *mission_verified_decs.entry(f_mid).or_insert(0) += 1;
+                }
                 tx.execute(
                     "UPDATE rti_drafts SET status = 'editorial_hold', \
                      editorial_notice = ?, \
@@ -1371,19 +1683,10 @@ impl DeskService {
                 let deficit = if substantive_dispute_held {
                     0
                 } else {
-                    let open_pv = tx
-                        .query_opt(
-                            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
-                             AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
-                            &[DbValue::from(fid.as_str())],
-                        )
-                        .await?
-                        .map(|r| r.get_i64("c").max(0) as usize)
-                        .unwrap_or(0);
                     let target = req_q.max(eval.dispute_count.saturating_mul(3));
                     target
                         .saturating_sub(eval.qualified_confirms)
-                        .saturating_sub(open_pv)
+                        .saturating_sub(open_pv_now)
                 };
                 if deficit > 0 {
                     // HD-13: Preserve parent task payload (expected_sha256, secondary_expected_sha256),
@@ -1437,12 +1740,168 @@ impl DeskService {
                 reopened += 1;
             }
         }
+        // W3-AWD-H07: Apply deferred `missions` counter updates in sorted `id ASC` order strictly
+        // AFTER all `agents -> findings -> tasks` mutations complete.
+        for (mid, dec) in mission_verified_decs {
+            tx.execute(
+                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > ? THEN verified_findings_count - ? ELSE 0 END WHERE id = ?",
+                &[
+                    DbValue::Int(dec),
+                    DbValue::Int(dec),
+                    DbValue::from(mid.as_str()),
+                ],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(json!({
             "checked": checked,
             "noncompliant_count": noncompliant.len(),
+            "stalled_corrected_count": stalled_corrected_count,
+            "pending_corrected_reverification_count": pending_corrected_reverification_count,
             "reopened": reopened,
             "noncompliant": noncompliant,
         }))
+    }
+
+    /// Pre-lock all candidate `agents` rows (author, peer verifiers, score-event recipients, and
+    /// active peer_verify lease holders) for a set of findings in canonical `ORDER BY id ASC FOR UPDATE`
+    /// order BEFORE locking `findings` (`W3-AWD-H07`).
+    pub(super) async fn prelock_agents_for_findings_on_tx(
+        tx: &mut DbTx<'_>,
+        finding_ids: &[String],
+    ) -> Result<(), DbError> {
+        if !tx.is_postgres() || finding_ids.is_empty() {
+            return Ok(());
+        }
+        let mut agent_ids: Vec<String> = Vec::new();
+        let mut fallback_handles: Vec<String> = Vec::new();
+        for chunk in finding_ids.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+
+            for fr in tx
+                .query_all(
+                    &format!(
+                        "SELECT submitted_by_agent_id, submitted_by FROM findings WHERE id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = fr.get_str("submitted_by_agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = fr.get_str("submitted_by");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for sr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT agent_id, agent_handle FROM score_events WHERE ref_id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = sr.get_str("agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = sr.get_str("agent_handle");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for sr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT se.agent_id, se.agent_handle \
+                         FROM score_events se \
+                         JOIN peer_verifications pv ON pv.id = se.ref_id \
+                         WHERE se.event_type = 'peer_verification' AND pv.finding_id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = sr.get_str("agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = sr.get_str("agent_handle");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for pvr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT verifier_node_id FROM peer_verifications \
+                         WHERE finding_id IN ({ph}) AND COALESCE(TRIM(verifier_node_id), '') != ''"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = pvr.get_str("verifier_node_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+            for tr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT claimed_by_agent_id FROM tasks \
+                         WHERE target_finding_id IN ({ph}) AND status = 'claimed' \
+                           AND COALESCE(TRIM(claimed_by_agent_id), '') != ''"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = tr.get_str("claimed_by_agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+        }
+        fallback_handles.sort();
+        fallback_handles.dedup();
+        for chunk in fallback_handles.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+            for ar in tx
+                .query_all(
+                    &format!("SELECT id FROM agents WHERE LOWER(handle) IN ({ph})"),
+                    &params,
+                )
+                .await?
+            {
+                let aid = ar.get_str("id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+        }
+        agent_ids.sort();
+        agent_ids.dedup();
+        for chunk in agent_ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+            let _ = tx
+                .query_all(
+                    &format!("SELECT id FROM agents WHERE id IN ({ph}) ORDER BY id ASC FOR UPDATE"),
+                    &params,
+                )
+                .await?;
+        }
+        Ok(())
     }
 }

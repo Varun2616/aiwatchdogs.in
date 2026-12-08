@@ -100,8 +100,21 @@ fn ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+").expect("valid ws_re"))
 }
 
+const MAX_RAW_NFKC_INPUT_CHARS: usize = 2048;
+
+fn bounded_nfkc(raw: &str) -> String {
+    let mut end = raw.len();
+    for (count, (idx, _)) in raw.char_indices().enumerate() {
+        if count >= MAX_RAW_NFKC_INPUT_CHARS {
+            end = idx;
+            break;
+        }
+    }
+    raw[..end].nfkc().collect()
+}
+
 fn canonical_key(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let folded: String = stripped
         .chars()
@@ -145,7 +158,7 @@ fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> Stri
 fn email_preserving_strip_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[^A-Za-z0-9._\-\s/@+%\[\]]+").expect("valid email_preserving_strip_re")
+        Regex::new(r"[^A-Za-z0-9._\-\s@+%]+").expect("valid email_preserving_strip_re")
     })
 }
 
@@ -167,7 +180,10 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
     if cur.contains('@') {
         let email_pre = strip_preserving_redactions(&cur, email_preserving_strip_re());
         if email_pre != cur {
-            cur = scrub_pii(&email_pre);
+            let resc = scrub_pii(&email_pre);
+            if resc != email_pre {
+                cur = resc;
+            }
         }
     }
     cur = clean_preserving_redactions(&cur, underscores_to_hyphens);
@@ -188,7 +204,7 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
 /// Runs `scrub_pii` both before and after punctuation stripping (including an `@`-preserving
 /// pass) so obfuscated emails, phones, Aadhaar, and PANs can never reassemble after stripping.
 pub fn normalize_coding_agent(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
@@ -205,16 +221,27 @@ pub fn normalize_coding_agent(raw: &str) -> String {
         return canon.to_string();
     }
 
-    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, false);
-    if !redaction_token_re().is_match(&cleaned) {
-        cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
-    } else {
-        cleaned = cleaned.trim().to_string();
+    let mut out = trimmed.clone();
+    for _ in 0..16 {
+        let mut cleaned = scrub_and_clean_preserving_redactions(&out, false);
+        if !redaction_token_re().is_match(&cleaned) {
+            cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
+        } else {
+            cleaned = cleaned.trim().to_string();
+        }
+        let mut next = truncate_preserving_redaction_tokens(&cleaned, 40);
+        if !redaction_token_re().is_match(&next) {
+            next = next.trim_matches([' ', '-', '_', '.']).to_string();
+        } else {
+            next = next.trim().to_string();
+        }
+        if next == out {
+            break;
+        }
+        out = next;
     }
-
-    let mut out = truncate_preserving_redaction_tokens(&cleaned, 40);
-    if !redaction_token_re().is_match(&out) {
-        out = out.trim_matches([' ', '-', '_', '.']).to_string();
+    if crate::safety::contains_pii(&out) {
+        return String::new();
     }
 
     let post_key = canonical_key(&out);
@@ -230,7 +257,7 @@ pub fn normalize_coding_agent(raw: &str) -> String {
 /// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed before
 /// and after character stripping, short (`<= 60` chars), and strictly idempotent.
 pub fn normalize_coding_agent_model(raw: &str) -> String {
-    let nfkc: String = raw.nfkc().collect();
+    let nfkc = bounded_nfkc(raw);
     let stripped = strip_invisible(&nfkc);
     let trimmed: String = stripped.trim().chars().take(256).collect();
     if trimmed.is_empty() {
@@ -244,16 +271,27 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
         return String::new();
     }
 
-    let mut cleaned = scrub_and_clean_preserving_redactions(&trimmed, true);
-    if !redaction_token_re().is_match(&cleaned) {
-        cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
-    } else {
-        cleaned = cleaned.trim().to_string();
+    let mut out = trimmed.clone();
+    for _ in 0..16 {
+        let mut cleaned = scrub_and_clean_preserving_redactions(&out, true);
+        if !redaction_token_re().is_match(&cleaned) {
+            cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
+        } else {
+            cleaned = cleaned.trim().to_string();
+        }
+        let mut next = truncate_preserving_redaction_tokens(&cleaned, 60);
+        if !redaction_token_re().is_match(&next) {
+            next = next.trim_matches([' ', '-', '.']).to_string();
+        } else {
+            next = next.trim().to_string();
+        }
+        if next == out {
+            break;
+        }
+        out = next;
     }
-
-    let mut out = truncate_preserving_redaction_tokens(&cleaned, 60);
-    if !redaction_token_re().is_match(&out) {
-        out = out.trim_matches([' ', '-', '.']).to_string();
+    if crate::safety::contains_pii(&out) {
+        return String::new();
     }
 
     let post_key = canonical_key(&out);
@@ -639,5 +677,58 @@ mod tests {
             detect_coding_agent_model_with_lookup(Some("Cl\u{0430}ude Code"), "", claude_env),
             "claude-sonnet-4"
         );
+    }
+
+    #[test]
+    fn stack01_vb_h30_bracket_and_slash_obfuscated_emails_scrubbed_and_bounded_nfkc() {
+        for raw in ["rahul.sharma[@]gmail.com", "rahul.sharma/@/gmail.com"] {
+            let a = normalize_coding_agent(raw);
+            let m = normalize_coding_agent_model(raw);
+            for (kind, out) in [("agent", &a), ("model", &m)] {
+                assert!(
+                    out.contains("[REDACTED_EMAIL]"),
+                    "VB-H30 {kind} leaked email on {raw:?} -> {out:?}"
+                );
+                assert!(!out.contains("gmail"), "{out:?}");
+            }
+        }
+        // Huge input must complete cleanly and stay bounded
+        let huge = format!("{}CustomAgent", " ".repeat(100_000));
+        let _ = normalize_coding_agent(&huge);
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h15_post_truncation_pii_scrubbed_and_idempotent() {
+        for raw in [
+            "my-custom-agent-v1-build-refx-98765432101",
+            "my-agent-prefix-padded-to-30x-ABCDE1234FX",
+            "my-agent-prefix-padded-to-28x-2345678901249",
+        ] {
+            let a = normalize_coding_agent(raw);
+            assert!(
+                !crate::safety::contains_pii(&a),
+                "VB2-AWD-H15 normalize_coding_agent leaked PII: {raw:?} -> {a:?}"
+            );
+            assert!(a.chars().count() <= 40, "exceeded 40 chars: {a:?}");
+            assert_eq!(normalize_coding_agent(&a), a, "agent not idempotent: {a:?}");
+        }
+
+        for raw in [
+            "my-custom-model-v1-build-reference-pad-padding-xx-98765432101",
+            "my-custom-model-v1-build-reference-pad-padding-xx-ABCDE1234FX",
+            "my-custom-model-v1-build-reference-pad-padding-x-2345678901249",
+        ] {
+            let m = normalize_coding_agent_model(raw);
+            assert!(
+                !crate::safety::contains_pii(&m),
+                "VB2-AWD-H15 normalize_coding_agent_model leaked PII: {raw:?} -> {m:?}"
+            );
+            assert!(m.chars().count() <= 60, "exceeded 60 chars: {m:?}");
+            assert_eq!(
+                normalize_coding_agent_model(&m),
+                m,
+                "model not idempotent: {m:?}"
+            );
+        }
     }
 }
