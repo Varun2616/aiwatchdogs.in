@@ -3778,10 +3778,20 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
     let last = *parts.last()?;
     let prev = parts[parts.len() - 2];
 
+    // Check two-word Indian compound fiscal scale suffixes (`_lakh_crore`, `_thousand_crore`,
+    // `_hundred_crore`, `_hundred_lakh`) BEFORE single-token matching (`W3-AWD-H10`).
+    let compound_mult = if is_compound_scale_pair(prev, last) {
+        let compound = format!("{prev} {last}");
+        try_unit_to_inr_multiplier(&compound)
+    } else {
+        None
+    };
+
     // Numeric threshold qualifiers (e.g. `cases_paid_10_lakh`, `cases_paid_less_than_10_lakh`,
-    // `tenders_above_5_crore`) describe a monetary bucket on a count metric, NOT an INR unit!
-    // Preserve calendar years (`budget_2024_crore`) and fiscal-year pairs (`be_2025_26_crore`,
-    // `actuals_2023_24_cr`, `allocation_2023_24_lakhs`) as dates, not threshold buckets.
+    // `tenders_above_5_crore`, `bucket_5_lakh_crore`) describe a monetary bucket on a count metric,
+    // NOT an INR unit! Preserve calendar years (`budget_2024_crore`, `budget_2024_lakh_crore`) and
+    // fiscal-year pairs (`be_2025_26_crore`, `actuals_2023_24_cr`, `allocation_2023_24_lakhs`,
+    // `be_2025_26_lakh_crore`) as dates, not threshold buckets.
     let is_numeric_tok = |t: &str| {
         t.bytes().any(|b| b.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.')
     };
@@ -3795,10 +3805,18 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
             && short_yr.len() == 2
             && short_yr.bytes().all(|b| b.is_ascii_digit())
     };
-    let prev_is_year_or_fy =
-        is_year_tok(prev) || (parts.len() >= 3 && is_fy_suffix_pair(parts[parts.len() - 3], prev));
-    if is_numeric_tok(prev) && !prev_is_year_or_fy {
-        return None;
+    let scale_start = if compound_mult.is_some() {
+        parts.len() - 2
+    } else {
+        parts.len() - 1
+    };
+    if scale_start >= 1 {
+        let before_scale = parts[scale_start - 1];
+        let before_is_year_or_fy = is_year_tok(before_scale)
+            || (scale_start >= 2 && is_fy_suffix_pair(parts[scale_start - 2], before_scale));
+        if is_numeric_tok(before_scale) && !before_is_year_or_fy {
+            return None;
+        }
     }
     const COUNT_PREFIXES: &[&str] = &[
         "cases",
@@ -3818,7 +3836,7 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
     if parts
         .first()
         .is_some_and(|first| COUNT_PREFIXES.contains(first))
-        && (1..parts.len() - 1).any(|idx| {
+        && (1..scale_start).any(|idx| {
             let t = parts[idx];
             let is_yr = is_year_tok(t) || (idx >= 2 && is_fy_suffix_pair(parts[idx - 1], t));
             (is_numeric_tok(t) && !is_yr)
@@ -3829,6 +3847,10 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
         })
     {
         return None;
+    }
+
+    if let Some(mult) = compound_mult {
+        return Some(mult);
     }
 
     if matches!(last, "bn" | "billion" | "billions") {
@@ -8068,6 +8090,130 @@ mod tests {
             !verify_generalized_reading_agreement(&q_r1_num_inject, &q_r2_clean, &json!({}))
                 .accepted,
             "VB2-AWD-H21 must reject uncorroborated numeric injection in verbatim_quote"
+        );
+    }
+
+    #[test]
+    fn wave3_w3_awd_h10_col_name_inr_multiplier_compound_indian_scales() {
+        // Direct compound Indian fiscal scale multipliers in column / metric keys
+        assert_eq!(
+            col_name_inr_multiplier("shortfall_lakh_crore"),
+            Some(1_000_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("total_expenditure_lakh_crores"),
+            Some(1_000_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("outlay_lakh_cr"),
+            Some(1_000_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("debt_thousand_crore"),
+            Some(10_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("grant_hundred_crore"),
+            Some(1_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("grant_hundred_lakh"),
+            Some(10_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("be_2025_26_lakh_crore"),
+            Some(1_000_000_000_000.0)
+        );
+        assert_eq!(
+            col_name_inr_multiplier("budget_2024_thousand_crore"),
+            Some(10_000_000_000.0)
+        );
+        // Count / numeric threshold buckets before compound scales still return None
+        assert_eq!(col_name_inr_multiplier("cases_above_5_lakh_crore"), None);
+        assert_eq!(col_name_inr_multiplier("bucket_5_lakh_crore"), None);
+
+        // 100,000x inflation bypass blocked: shortfall_lakh_crore=5.0 against Rs 5 crore row
+        let crore_reading = json!({
+            "reading_task_id": "r-crore",
+            "document_sha256": SHA_A,
+            "source_url": "https://finmin.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "State Works Dept",
+                "label": "Bridge Outlay",
+                "amount_printed": 5.0,
+                "unit": "crore",
+                "amount_inr": 50_000_000.0,
+                "verbatim_quote": "State Works Dept Bridge Outlay Rs. 5 crore"
+            }]
+        });
+        let inflated_x1 = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "State Works Dept Rs 5 crore bridge outlay observation",
+                "summary": "State Works Dept recorded Rs 5 crore bridge outlay.",
+                "severity": "medium",
+                "entity_name": "State Works Dept",
+                "monetary_exposure_inr": 50_000_000.0,
+                "anomaly_metrics": {"amount_inr": 50_000_000.0, "shortfall_lakh_crore": 5.0},
+                "benign_explanations": [
+                    "Pending contractor bill verification.",
+                    "Delayed treasury release."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-crore",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "State Works Dept Bridge Outlay Rs. 5 crore"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&inflated_x1, &[crore_reading], &json!({})).accepted,
+            "W3-AWD-H10 must reject shortfall_lakh_crore=5.0 against Rs 5 crore Stage 2 row"
+        );
+
+        // Genuine Union Budget Stage 2 column `outlay_lakh_crore: 5.0` grounds 5e12 INR properly
+        let trillion_reading = json!({
+            "reading_task_id": "r-tril-col",
+            "document_sha256": SHA_A,
+            "source_url": "https://indiabudget.gov.in/afs.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Union Treasury",
+                "label": "Total Expenditure",
+                "outlay_lakh_crore": 5.0,
+                "amount_inr": 5_000_000_000_000.0,
+                "verbatim_quote": "Union Treasury Total Expenditure Rs. 5 lakh crore"
+            }]
+        });
+        let valid_trillion_x1 = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Union Treasury Rs 5 lakh crore outlay observation",
+                "summary": "Union Treasury reports Rs 5 lakh crore total expenditure in published AFS.",
+                "severity": "medium",
+                "entity_name": "Union Treasury",
+                "monetary_exposure_inr": 5_000_000_000_000.0,
+                "anomaly_metrics": {"amount_inr": 5_000_000_000_000.0, "total_expenditure_lakh_crore": 5.0},
+                "benign_explanations": [
+                    "Multi-ministry consolidated outlay.",
+                    "Revised estimates adjusted mid-year."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-tril-col",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Union Treasury Total Expenditure Rs. 5 lakh crore"
+                }]
+            }]
+        });
+        let res_tril =
+            verify_cross_check_submission(&valid_trillion_x1, &[trillion_reading], &json!({}));
+        assert!(
+            res_tril.accepted,
+            "W3-AWD-H10 genuine total_expenditure_lakh_crore=5.0 must pass: {:?}",
+            res_tril.errors
         );
     }
 }

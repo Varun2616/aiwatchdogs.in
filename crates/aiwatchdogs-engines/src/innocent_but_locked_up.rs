@@ -31,8 +31,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason, record_is_secondary, slice_scrubbed_char_window,
-    truncate_scrubbed_then_neutralize,
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -2829,6 +2829,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
+    let raw_retrieval_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ))
+    .unwrap_or_default();
+    let raw_secondary_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ))
+    .unwrap_or_default();
     let retrieval_url = {
         let u = safe_https_url(ctx.get("retrieval_url"));
         if u.is_empty() {
@@ -2845,8 +2855,34 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             u
         }
     };
-    let has_secondary = !secondary_records.is_empty()
-        || (!secondary_url.is_empty() && secondary_url != retrieval_url);
+    let spec_secondary_role_configured =
+        value_as_nonempty_str(spec.get("secondary_role")).is_some();
+    let has_secondary_digest_or_path = first_non_blank_value(
+        ctx,
+        &[
+            "secondary_expected_sha256",
+            "secondary_sha256",
+            "secondary_observed_sha256",
+            "observed_secondary_sha256",
+            "secondary_path",
+        ],
+    )
+    .is_some();
+    let has_secondary_config = (!raw_secondary_url.is_empty()
+        && raw_secondary_url != raw_retrieval_url)
+        || spec_secondary_role_configured
+        || has_secondary_digest_or_path;
+    let has_secondary = !secondary_records.is_empty() || has_secondary_config;
+    if has_secondary_config && secondary_records.is_empty() {
+        return Ok(make_unevaluable(
+            meta,
+            "secondary_document_unloaded",
+            format!(
+                "P10 unevaluable ({case_key}): configured secondary document failed to load (0 secondary records)."
+            ),
+            &case_key,
+        ));
+    }
 
     let order_page_hint = positive_u32_strict(selector.get("order_page"));
     let contempt_page_hint = positive_u32_strict(selector.get("contempt_page"));
@@ -5387,12 +5423,20 @@ mod tests {
         );
         ctx_prov.insert("secondary_url".into(), json!("javascript:alert(1)"));
         ctx_prov.insert("expected_sha256".into(), json!(sha));
-        let recs_prov = vec![make_rec(
-            "primary",
-            "District Jail Ghaziabad record confirms continued detention of prisoner in custody.",
-            None,
-            None,
-        )];
+        let recs_prov = vec![
+            make_rec(
+                "primary",
+                "Court release order for District Jail Ghaziabad detention record of prisoner in custody.",
+                None,
+                None,
+            ),
+            make_rec(
+                "secondary",
+                "District Jail Ghaziabad contempt record confirms continued detention of prisoner in custody.",
+                None,
+                None,
+            ),
+        ];
         let out_prov = run_p10(&recs_prov, &ctx_prov).expect("p10 ei15+ei19");
         assert_eq!(out_prov.leads.len(), 1);
         let lead = &out_prov.leads[0];
@@ -5412,6 +5456,8 @@ mod tests {
             "unverified overrun_window must not leak"
         );
         for cit in &lead.citations {
+            let u = cit.source_url.as_deref().unwrap_or("");
+            assert!(!u.contains("javascript:"));
             if cit.source_sha256.is_some() {
                 assert_eq!(
                     cit.source_url.as_deref(),
@@ -5419,6 +5465,15 @@ mod tests {
                 );
             }
         }
+        // Configured secondary_url (even rejected javascript:) with 0 secondary records fails closed.
+        let out_prov_unloaded =
+            run_p10(&recs_prov[..1], &ctx_prov).expect("p10 ei15 unloaded secondary");
+        assert!(out_prov_unloaded.leads.is_empty());
+        assert_eq!(out_prov_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            out_prov_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
     }
 
     #[test]
@@ -6059,5 +6114,144 @@ mod tests {
             norm_text: String::new(),
         }];
         assert!(!verify_compensation_inr_in_segments(500_000.0, &bond_segs2));
+    }
+
+    #[test]
+    fn w3_m09_p10_fails_closed_when_configured_secondary_unloaded() {
+        let primary_only_flagged = vec![make_rec(
+            "primary",
+            "Supreme Court order Crl.A. 1234/2025 released forthwith at Ghaziabad; contempt order noted continued detention.",
+            None,
+            None,
+        )];
+        let primary_only_timely = vec![make_rec(
+            "primary",
+            "Supreme Court order Crl.A. 1234/2025 released forthwith at Ghaziabad; District Jail Ghaziabad verified timely release on same day.",
+            None,
+            None,
+        )];
+
+        let mut timely_spec = base_spec("timely_release_or_compliant");
+        timely_spec.insert("overrun_days".into(), json!(0));
+        timely_spec.insert("release_date".into(), json!("2025-05-27"));
+        timely_spec.insert("overrun_window".into(), Value::Null);
+        timely_spec.insert("stage_2_continued_detention_verified".into(), json!(false));
+        timely_spec.insert("stage_3_contempt_verified".into(), json!(false));
+        timely_spec.insert("compensation_inr".into(), Value::Null);
+        timely_spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Ghaziabad", "released forthwith"]),
+        );
+        timely_spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["timely release", "Ghaziabad"]),
+        );
+
+        // Sanity check: without secondary config, timely_spec clears cleanly.
+        let mut ctx_timely_ok = Map::new();
+        ctx_timely_ok.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(timely_spec.clone()),
+        );
+        let out_timely_ok =
+            run_p10(&primary_only_timely, &ctx_timely_ok).expect("p10 timely baseline");
+        assert_eq!(out_timely_ok.cleared_count, 1);
+        assert_eq!(out_timely_ok.unevaluable_count, 0);
+
+        // 1. secondary_expected_sha256 without secondary records fails closed (never clears).
+        let mut ctx_sha = Map::new();
+        ctx_sha.insert("innocent_but_locked_up".into(), Value::Object(timely_spec));
+        ctx_sha.insert("secondary_expected_sha256".into(), json!("c".repeat(64)));
+        let out_sha = run_p10(&primary_only_timely, &ctx_sha).expect("p10 sec sha unloaded");
+        assert!(out_sha.leads.is_empty());
+        assert_eq!(out_sha.cleared_count, 0);
+        assert_eq!(out_sha.unevaluable_count, 1);
+        assert_eq!(
+            out_sha.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 2. spec["secondary_role"] without secondary records fails closed.
+        let mut spec_role = base_spec("bail_or_release_order_contempt");
+        spec_role.insert("secondary_role".into(), json!("contempt_order_document"));
+        spec_role.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Ghaziabad", "released forthwith"]),
+        );
+        spec_role.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["contempt order", "continued detention"]),
+        );
+        let mut ctx_role = Map::new();
+        ctx_role.insert("innocent_but_locked_up".into(), Value::Object(spec_role));
+        let out_role = run_p10(&primary_only_flagged, &ctx_role).expect("p10 sec role unloaded");
+        assert!(out_role.leads.is_empty());
+        assert_eq!(out_role.cleared_count, 0);
+        assert_eq!(out_role.unevaluable_count, 1);
+        assert_eq!(
+            out_role.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 3. Rejected non-HTTPS secondary_url without secondary records fails closed.
+        let mut spec_http = base_spec("bail_or_release_order_contempt");
+        spec_http.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Ghaziabad", "released forthwith"]),
+        );
+        spec_http.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["contempt order", "continued detention"]),
+        );
+        let mut ctx_http = Map::new();
+        ctx_http.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_http.clone()),
+        );
+        ctx_http.insert(
+            "retrieval_url".into(),
+            json!("https://sci.gov.in/order.pdf"),
+        );
+        ctx_http.insert(
+            "secondary_url".into(),
+            json!("http://sci.gov.in/insecure-contempt.pdf"),
+        );
+        let out_http = run_p10(&primary_only_flagged, &ctx_http).expect("p10 sec http unloaded");
+        assert!(out_http.leads.is_empty());
+        assert_eq!(out_http.unevaluable_count, 1);
+        assert_eq!(
+            out_http.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 4. secondary_path without secondary records fails closed in direct run_p10.
+        let mut ctx_path = Map::new();
+        ctx_path.insert(
+            "innocent_but_locked_up".into(),
+            Value::Object(spec_http.clone()),
+        );
+        ctx_path.insert("secondary_path".into(), json!("/tmp/missing-sec-p10.pdf"));
+        let out_path = run_p10(&primary_only_flagged, &ctx_path).expect("p10 sec path unloaded");
+        assert!(out_path.leads.is_empty());
+        assert_eq!(out_path.unevaluable_count, 1);
+        assert_eq!(
+            out_path.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 5. Same URL for secondary_url and retrieval_url with no other secondary config still works.
+        let mut ctx_same = Map::new();
+        ctx_same.insert("innocent_but_locked_up".into(), Value::Object(spec_http));
+        ctx_same.insert(
+            "retrieval_url".into(),
+            json!("https://sci.gov.in/single-order.pdf"),
+        );
+        ctx_same.insert(
+            "secondary_url".into(),
+            json!("https://sci.gov.in/single-order.pdf"),
+        );
+        let out_same = run_p10(&primary_only_flagged, &ctx_same).expect("p10 same url");
+        assert_eq!(out_same.leads.len(), 1);
+        assert_eq!(out_same.unevaluable_count, 0);
     }
 }

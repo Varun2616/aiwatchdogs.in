@@ -1570,7 +1570,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
             continue;
         }
-        cleared_count += cancelled_unawarded_count;
+        cleared_count += non_competitive_count + cancelled_unawarded_count;
         unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
 
         let typed_single: Vec<(f64, String)> = single_bid_rows
@@ -1579,7 +1579,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .collect();
         let exposure_inr: f64 = typed_single.iter().map(|(v, _)| *v).sum();
         if !exposure_inr.is_finite() {
-            unevaluable_count += single_bid_rows.len();
+            unevaluable_count += single_bid_rows.len() + multi_bid_count;
             unevaluable_buyer_groups += 1;
             continue;
         }
@@ -4885,5 +4885,129 @@ mod tests {
         assert_eq!(run_m2(&[], &bad_ctx).unwrap().unevaluable_count, 1);
         assert_eq!(run_m3(&[], &bad_ctx).unwrap().unevaluable_count, 1);
         assert_eq!(run_m4(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn w3_m10_m1_record_conservation_on_flagged_and_overflow_groups() {
+        // 1. Flagged buyer group with non-competitive, cancelled, unknown-bid, zero-bid,
+        //    unknown-method, and missing-buyer rows must conserve every record exactly.
+        let flagged_mix = vec![
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_000_000.0, "vendor_name": "V1"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_200_000.0, "vendor_name": "V2"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_500_000.0, "vendor_name": "V3"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 4, "award_value_inr": 2_000_000.0, "vendor_name": "V4"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 500_000.0, "vendor_name": "V5"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 600_000.0, "vendor_name": "V6"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "tender_status": "cancelled", "award_value_inr": 900_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "award_value_inr": 800_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 0, "award_value_inr": 700_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "mystery_mode", "bid_count": 1, "award_value_inr": 400_000.0}),
+            ),
+            rec(
+                json!({"procurement_method": "open", "bid_count": 2, "award_value_inr": 300_000.0}),
+            ),
+        ];
+        let out_flag = run_m1(&flagged_mix, &Context::new()).expect("m1 flagged mix");
+        assert_eq!(out_flag.leads.len(), 1);
+        let evaluable_tenders = out_flag.leads[0].anomaly_metrics["competitive_tenders"]
+            .as_u64()
+            .expect("competitive_tenders") as usize;
+        assert_eq!(evaluable_tenders, 4);
+        assert_eq!(
+            out_flag.cleared_count, 3,
+            "2 non-competitive + 1 cancelled must be counted in cleared_count"
+        );
+        assert_eq!(
+            out_flag.unevaluable_count, 4,
+            "1 unknown-bid + 1 zero-bid + 1 unknown-method + 1 missing-buyer must be unevaluable"
+        );
+        assert_eq!(
+            evaluable_tenders + out_flag.cleared_count + out_flag.unevaluable_count,
+            flagged_mix.len(),
+            "exact record conservation on flagged group"
+        );
+
+        // 2. Exposure-overflow buyer group with multi-bid, non-competitive, cancelled, and
+        //    unknown-bid rows must conserve every record (including multi_bid_count).
+        let overflow_mix = vec![
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V1"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V2"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V3"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500_000.0, "vendor_name": "V4"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 5, "award_value_inr": 750_000.0, "vendor_name": "V5"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 250_000.0, "vendor_name": "V6"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 250_000.0, "vendor_name": "V7"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "tender_status": "cancelled", "award_value_inr": 300_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "award_value_inr": 200_000.0}),
+            ),
+        ];
+        let out_ov = run_m1(&overflow_mix, &Context::new()).expect("m1 overflow mix");
+        assert!(out_ov.leads.is_empty());
+        assert_eq!(out_ov.cleared_count, 3);
+        assert_eq!(out_ov.unevaluable_count, 6);
+        assert_eq!(
+            out_ov.cleared_count + out_ov.unevaluable_count,
+            overflow_mix.len(),
+            "exact record conservation on exposure-overflow group"
+        );
+
+        // 3. Pure competitive exposure-overflow group fails strictly closed with 0 cleared.
+        let pure_ov = vec![
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 3, "award_value_inr": 100_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 4, "award_value_inr": 100_000.0}),
+            ),
+        ];
+        let out_pure_ov = run_m1(&pure_ov, &Context::new()).expect("m1 pure overflow");
+        assert!(out_pure_ov.leads.is_empty());
+        assert_eq!(out_pure_ov.cleared_count, 0);
+        assert_eq!(out_pure_ov.unevaluable_count, pure_ov.len());
     }
 }

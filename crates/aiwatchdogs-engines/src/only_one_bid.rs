@@ -1238,7 +1238,11 @@ fn extract_award_entries_and_suppliers(
 
     let explicit_total_inr = parse_float_opt(rec.get("total_award_value_inr"));
     let resolved_award_inr: Option<f64> = if has_inr_award_val {
-        Some(round_dp(inr_award_sum, 2))
+        if inr_award_sum.is_finite() {
+            Some(round_dp(inr_award_sum, 2))
+        } else {
+            Some(f64::INFINITY)
+        }
     } else if awards_filtered {
         None
     } else if explicit_total_inr.is_some() && !non_inr_seen {
@@ -1826,13 +1830,24 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
                 *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
             }
             match (primary.award_value_inr, secondary.award_value_inr) {
-                (Some(pa), Some(sa)) => Some(round_dp(pa + sa, 2)),
+                (Some(pa), Some(sa)) => {
+                    let sum = pa + sa;
+                    if sum.is_finite() {
+                        Some(round_dp(sum, 2))
+                    } else {
+                        Some(f64::INFINITY)
+                    }
+                }
                 (Some(pa), None) => Some(pa),
                 (None, Some(sa)) => Some(sa),
                 (None, None) => None,
             }
         } else {
-            primary.award_value_inr.or(secondary.award_value_inr)
+            match (primary.award_value_inr, secondary.award_value_inr) {
+                (Some(pa), _) if !pa.is_finite() => Some(f64::INFINITY),
+                (_, Some(sa)) if !sa.is_finite() => Some(f64::INFINITY),
+                (p, s) => p.or(s),
+            }
         }
     } else {
         let av = if secondary_supersedes_primary_val {
@@ -2672,16 +2687,28 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         })
         .collect();
     let authority_awarded_tenders = awarded_authority_rows.len();
+    let row_has_non_finite_award = |r: &ExtractedRow| -> bool {
+        r.value_inr.is_some_and(|v| !v.is_finite())
+            || r.award_value_inr.is_some_and(|v| !v.is_finite())
+            || r.supplier_values_inr.values().any(|v| !v.is_finite())
+    };
+    let has_non_finite_authority_row = awarded_authority_rows
+        .iter()
+        .any(|r| row_has_non_finite_award(r));
     let valued_award_rows: Vec<&ExtractedRow> = awarded_authority_rows
         .iter()
         .copied()
         .filter(|r| r.value_inr.is_some_and(|v| v.is_finite() && v > 0.0))
         .collect();
     let authority_valued_awards = valued_award_rows.len();
-    let authority_total_value_inr: f64 = valued_award_rows
-        .iter()
-        .map(|r| r.value_inr.unwrap_or(0.0))
-        .sum();
+    let authority_total_value_inr: f64 = if has_non_finite_authority_row {
+        f64::INFINITY
+    } else {
+        valued_award_rows
+            .iter()
+            .map(|r| r.value_inr.unwrap_or(0.0))
+            .sum()
+    };
 
     let winner_cohort_for_key = |wkey: &str| -> (Vec<&ExtractedRow>, usize, usize, f64) {
         if wkey.is_empty() {
@@ -2706,6 +2733,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let raw_total: f64 = wrows
             .iter()
             .map(|r| {
+                if row_has_non_finite_award(r) {
+                    return f64::INFINITY;
+                }
                 let Some(row_v) = r.value_inr.filter(|&v| v.is_finite() && v > 0.0) else {
                     return 0.0;
                 };
@@ -2778,7 +2808,14 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let (winner_rows, winner_total_wins, winner_single_bid_wins, winner_cohort_total_inr) =
         winner_cohort_for_key(&target_winner_key);
 
-    if !authority_total_value_inr.is_finite() || !winner_cohort_total_inr.is_finite() {
+    let target_has_non_finite_award = row_has_non_finite_award(target);
+    let winner_row_has_non_finite_award = winner_rows.iter().any(|r| row_has_non_finite_award(r));
+    if target_has_non_finite_award
+        || has_non_finite_authority_row
+        || winner_row_has_non_finite_award
+        || !authority_total_value_inr.is_finite()
+        || !winner_cohort_total_inr.is_finite()
+    {
         let mut meta = Map::new();
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("reason".into(), json!("non_finite_award_total"));
@@ -5318,5 +5355,157 @@ mod tests {
         let cleaned = clean_str(&long_pii, 235);
         assert!(!cleaned.contains("2345 6789"));
         assert!(!cleaned.ends_with("[REDACTED"));
+    }
+
+    #[test]
+    fn w3_m08_p7_multi_award_and_merged_shard_overflows_fail_closed() {
+        // 1. Single-bidder open tender with two active INR awards of 1e308 each must NOT collapse
+        //    to Some(0.0) and clear as cleared_de_minimis.
+        let multi_award_inf = vec![rec(json!({
+            "tender_id": "MA-INF-1",
+            "buyer_name": "PWD",
+            "procurement_method": "open",
+            "bid_count": 1,
+            "awards": [
+                {"id": "A1", "status": "active", "value": {"amount": 1e308, "currency": "INR"}, "suppliers": [{"name": "Overflow Co"}]},
+                {"id": "A2", "status": "active", "value": {"amount": 1e308, "currency": "INR"}, "suppliers": [{"name": "Overflow Co"}]}
+            ]
+        }))];
+        let ctx_ma = base_ctx(json!({
+            "case_key": "ma-inf",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "MA-INF-1"}
+        }));
+        let out_ma = run_p7(&multi_award_inf, &ctx_ma).expect("p7 multi-award inf");
+        assert!(out_ma.leads.is_empty());
+        assert_eq!(out_ma.cleared_count, 0);
+        assert_eq!(out_ma.unevaluable_count, 1);
+        assert_eq!(out_ma.engine_meta["verdict"], json!("unevaluable"));
+        assert_eq!(
+            out_ma.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
+
+        // 2. Single-bidder multi-award overflow WITHOUT supplier name must still fail closed.
+        let multi_award_no_sup = vec![rec(json!({
+            "tender_id": "MA-INF-NOSUP",
+            "buyer_name": "PWD",
+            "procurement_method": "open",
+            "bid_count": 1,
+            "awards": [
+                {"id": "A1", "status": "active", "value": {"amount": 1e308, "currency": "INR"}},
+                {"id": "A2", "status": "active", "value": {"amount": 1e308, "currency": "INR"}}
+            ]
+        }))];
+        let ctx_nosup = base_ctx(json!({
+            "case_key": "ma-inf-nosup",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "MA-INF-NOSUP"}
+        }));
+        let out_nosup = run_p7(&multi_award_no_sup, &ctx_nosup).expect("p7 no-sup inf");
+        assert!(out_nosup.leads.is_empty());
+        assert_eq!(out_nosup.cleared_count, 0);
+        assert_eq!(out_nosup.unevaluable_count, 1);
+        assert_eq!(
+            out_nosup.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
+
+        // 3. Merged-shard distinct lots overflowing f64 must NOT collapse via round_dp to Some(0.0).
+        let merged_shard_inf = vec![
+            rec(json!({
+                "document": "primary",
+                "tender_id": "SHARD-INF-1",
+                "lot_id": "LOT-1",
+                "buyer_name": "PWD",
+                "vendor_name": "Shard Vendor",
+                "procurement_method": "open",
+                "bid_count": 1,
+                "award_value_inr": 1e308
+            })),
+            rec(json!({
+                "document": "primary",
+                "tender_id": "SHARD-INF-1",
+                "lot_id": "LOT-2",
+                "buyer_name": "PWD",
+                "vendor_name": "Shard Vendor",
+                "procurement_method": "open",
+                "bid_count": 1,
+                "award_value_inr": 1e308
+            })),
+        ];
+        let ctx_shard = base_ctx(json!({
+            "case_key": "shard-inf",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "SHARD-INF-1"}
+        }));
+        let out_shard = run_p7(&merged_shard_inf, &ctx_shard).expect("p7 shard inf");
+        assert!(out_shard.leads.is_empty());
+        assert_eq!(out_shard.cleared_count, 0);
+        assert_eq!(out_shard.unevaluable_count, 1);
+        assert_eq!(
+            out_shard.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
+
+        // 4. Non-finite supplier_values_inr sum (with finite award total) must fail closed.
+        let sup_inf_recs = vec![rec(json!({
+            "tender_id": "SUP-INF-1",
+            "buyer_name": "PWD",
+            "procurement_method": "open",
+            "bid_count": 1,
+            "awards": [
+                {"id": "A1", "status": "active", "value": {"amount": 100_000.0, "currency": "INR"}, "suppliers": [{"name": "Overflow Co", "value_inr": 1e308}]},
+                {"id": "A2", "status": "active", "value": {"amount": 100_000.0, "currency": "INR"}, "suppliers": [{"name": "Overflow Co", "value_inr": 1e308}]}
+            ]
+        }))];
+        let ctx_sup = base_ctx(json!({
+            "case_key": "sup-inf",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "SUP-INF-1"}
+        }));
+        let out_sup = run_p7(&sup_inf_recs, &ctx_sup).expect("p7 sup inf");
+        assert!(out_sup.leads.is_empty());
+        assert_eq!(out_sup.cleared_count, 0);
+        assert_eq!(out_sup.unevaluable_count, 1);
+        assert_eq!(
+            out_sup.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
+
+        // 5. Sibling authority row with multi-award overflow must fail closed rather than be skipped.
+        let sibling_inf_recs = vec![
+            rec(json!({
+                "tender_id": "SMALL-TARGET",
+                "buyer_name": "PWD",
+                "vendor_name": "Small Co",
+                "procurement_method": "open",
+                "bid_count": 1,
+                "award_value_inr": 100_000.0
+            })),
+            rec(json!({
+                "tender_id": "SIB-INF",
+                "buyer_name": "PWD",
+                "procurement_method": "open",
+                "bid_count": 2,
+                "awards": [
+                    {"id": "A1", "status": "active", "value": {"amount": 1e308, "currency": "INR"}, "suppliers": [{"name": "Giant Co"}]},
+                    {"id": "A2", "status": "active", "value": {"amount": 1e308, "currency": "INR"}, "suppliers": [{"name": "Giant Co"}]}
+                ]
+            })),
+        ];
+        let ctx_sib = base_ctx(json!({
+            "case_key": "sib-inf",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "SMALL-TARGET"}
+        }));
+        let out_sib = run_p7(&sibling_inf_recs, &ctx_sib).expect("p7 sib inf");
+        assert!(out_sib.leads.is_empty());
+        assert_eq!(out_sib.cleared_count, 0);
+        assert_eq!(out_sib.unevaluable_count, 1);
+        assert_eq!(
+            out_sib.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
     }
 }

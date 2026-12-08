@@ -274,6 +274,16 @@ struct ProcessGroupGuard {
     pgid: Option<u32>,
 }
 
+#[cfg(any(unix, test))]
+fn kill_group_args_for_platform(pgid: u32, omit_double_dash: bool) -> Vec<String> {
+    let target = format!("-{pgid}");
+    if omit_double_dash {
+        vec!["-KILL".to_string(), target]
+    } else {
+        vec!["-KILL".to_string(), "--".to_string(), target]
+    }
+}
+
 impl ProcessGroupGuard {
     fn new(pgid: u32) -> Self {
         Self { pgid: Some(pgid) }
@@ -286,9 +296,19 @@ impl ProcessGroupGuard {
     fn kill_group(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
-            let target = format!("-{pgid}");
+            // W3-AWD-M12: macOS and BSD `/bin/kill` do not accept `--` after `-KILL`
+            // (failing with `illegal process id: --`), whereas Linux/GNU accepts `--`.
+            let omit_double_dash = cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ));
+            let args = kill_group_args_for_platform(pgid, omit_double_dash);
             let _ = Command::new("kill")
-                .args(["-KILL", "--", &target])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -930,5 +950,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave3_w3_awd_m12_kill_group_args_bsd_macos_vs_linux() {
+        assert_eq!(
+            kill_group_args_for_platform(4242, true),
+            vec!["-KILL".to_string(), "-4242".to_string()],
+            "W3-AWD-M12 macOS/BSD /bin/kill must omit `--`"
+        );
+        assert_eq!(
+            kill_group_args_for_platform(4242, false),
+            vec!["-KILL".to_string(), "--".to_string(), "-4242".to_string()],
+            "W3-AWD-M12 Linux/GNU /bin/kill retains `--`"
+        );
     }
 }
