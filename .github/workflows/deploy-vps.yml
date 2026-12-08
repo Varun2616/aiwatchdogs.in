@@ -234,6 +234,8 @@ jobs:
             -p "${VPS_PORT}"
             -o BatchMode=yes
             -o ConnectTimeout=15
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=20
             -o StrictHostKeyChecking=yes
             -o "UserKnownHostsFile=${SSH_DIR}/known_hosts"
           )
@@ -311,7 +313,7 @@ jobs:
           cleanup_docker_auth
           unset DOCKER_CONFIG
 
-          docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait
+          docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait --wait-timeout 480
 
           # Single-file bind mounts (`./ops/Caddyfile.*`, `./ops/litestream.yml`) stay pinned to
           # unlinked inodes after `git checkout` replaces a file — and a prior failed deploy leaves

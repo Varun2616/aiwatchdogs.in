@@ -120,7 +120,7 @@ USER aiwatchdogs
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=5s --start-period=300s --retries=6 \
     CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${AIWATCHDOGS_PORT:-8000}/health?live=1" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
 CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]
