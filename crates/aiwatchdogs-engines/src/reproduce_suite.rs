@@ -1596,7 +1596,7 @@ mod tests {
         let r2 = run_reproduce_suite(&pdir).expect("reproduce suite deterministic repeat");
 
         assert_eq!(r1.engines_executed, 19);
-        assert_eq!(r1.active_projects, 30);
+        assert_eq!(r1.active_projects, 31);
         assert!(
             r1.bundles_verified >= 1,
             "expected pinned R1 reading bundles to be verified"
