@@ -483,6 +483,9 @@ async fn vb_h13_m23_vf_h01_vf_h03_visuals_security_p9_dedup_and_stratification()
         tx.commit().await.unwrap();
     }
 
+    state
+        .read_cache
+        .invalidate("/api/projects/auditing-government-exams/summary", "");
     let (st_b, _, summary_b) =
         get_json(&app, "/api/projects/auditing-government-exams/summary").await;
     assert_eq!(st_b, StatusCode::OK, "p9 summary B failed: {summary_b}");
@@ -1988,6 +1991,9 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state
+        .read_cache
+        .invalidate("/api/missions/{slug}", "c01-p1-mission");
     let (st_m2, _, m2) = get_json(&app, "/api/missions/c01-p1-mission").await;
     assert_eq!(st_m2, StatusCode::OK);
     assert_eq!(
@@ -2008,6 +2014,9 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state
+        .read_cache
+        .invalidate("/api/missions/{slug}", "c01-p1-mission");
     let (_, _, m3) = get_json(&app, "/api/missions/c01-p1-mission").await;
     assert_eq!(
         m3["visual_summary"]["budget_audit"]["verified_count"],
@@ -2023,6 +2032,9 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state
+        .read_cache
+        .invalidate("/api/missions/{slug}", "c01-p1-mission");
     let (_, _, m4) = get_json(&app, "/api/missions/c01-p1-mission").await;
     assert_eq!(
         m4["visual_summary"]["budget_audit"]["verified_count"],

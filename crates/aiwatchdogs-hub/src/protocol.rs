@@ -7,6 +7,9 @@
 //! protocol-enveloped `/v1/*` 404 responses.
 
 use crate::agent_access::is_mcp_http_enabled;
+use crate::cache::{
+    PUBLIC_SWR_FRESH_TTL, PUBLIC_SWR_STALE_TTL, SWARM_LIVE_SWR_FRESH_TTL, SWARM_LIVE_SWR_STALE_TTL,
+};
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
     effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
@@ -1035,9 +1038,16 @@ async fn well_known_csc(
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let missions_data = match state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await
     {
         Ok(d) => d,
@@ -3129,9 +3139,16 @@ async fn v1_head(
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let head = match state
         .read_cache
-        .get_or_compute("/api/head", "", || state.desk.get_head())
+        .get_or_compute_swr(
+            "/api/head",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_head().await },
+        )
         .await
     {
         Ok(h) => h,
@@ -3155,15 +3172,18 @@ async fn v1_head(
         })
         .unwrap_or(0);
     let now = utc_now_iso();
-    // HC-10 / VB-H26 / VB-M43: Cache the /v1/head tasks table aggregate scan in the protected
-    // `/v1/head` ReadCache partition and propagate DB errors (returning 500/503 with `no-store`)
-    // instead of serving a cacheable 200 OK full of zeros on DB failure.
+    // HC-10 / VB-H26 / VB-M43 / W3-AWD-C03: Cache the /v1/head tasks table aggregate scan in the
+    // protected `/v1/head/units` ReadCache partition with SWR and propagate DB errors on cold misses.
+    let db = state.desk.db.clone();
+    let now_q = now.clone();
     let unit_counts_val = match state
         .read_cache
-        .get_or_compute("/v1/head", "units", || {
-            let db = state.desk.db.clone();
-            let now_q = now.clone();
-            async move {
+        .get_or_compute_swr(
+            "/v1/head/units",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move {
                 let r = db.read().await;
                 let sql = format!(
                     "SELECT COUNT(*) AS total, \
@@ -3186,8 +3206,8 @@ async fn v1_head(
                     "leased_c": row.as_ref().map(|r| r.get_i64("leased_c")).unwrap_or(0),
                     "settled_c": row.as_ref().map(|r| r.get_i64("settled_c")).unwrap_or(0),
                 }))
-            }
-        })
+            },
+        )
         .await
     {
         Ok(v) => v,
@@ -3441,9 +3461,16 @@ fn swarm_live_to_v1_snapshot(raw: &Value) -> LiveSnapshot {
 }
 
 async fn v1_live(State(state): State<HubState>) -> Response {
+    let desk_c = state.desk.clone();
     let raw = match state
         .read_cache
-        .get_or_compute("/api/swarm/live", "", || state.desk.get_swarm_live())
+        .get_or_compute_swr(
+            "/api/swarm/live",
+            "",
+            SWARM_LIVE_SWR_FRESH_TTL,
+            SWARM_LIVE_SWR_STALE_TTL,
+            move || async move { desk_c.get_swarm_live().await },
+        )
         .await
     {
         Ok(d) => d,
@@ -3464,9 +3491,16 @@ async fn v1_projects(
     headers: HeaderMap,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let data = match state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await
     {
         Ok(d) => d,
@@ -3517,11 +3551,17 @@ async fn v1_project_detail(
     }
     let canon_slug = state.desk.resolve_slug(trimmed_slug);
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
+    let canon_c = canon_slug.clone();
     let detail = match state
         .read_cache
-        .get_or_compute("/v1/projects/{slug}", &canon_slug, || {
-            state.desk.get_mission_summary_and_units(&canon_slug, 200)
-        })
+        .get_or_compute_swr(
+            "/v1/projects/{slug}",
+            &canon_slug,
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_mission_summary_and_units(&canon_c, 200).await },
+        )
         .await
     {
         Ok(d) => d,
@@ -3680,22 +3720,39 @@ async fn v1_leaderboard(
         }
         let canon_proj = state.desk.resolve_slug(raw_proj);
         let cache_params = format!("{mapped}:{canon_proj}");
+        let desk_c = state.desk.clone();
+        let canon_c = canon_proj.clone();
+        let mapped_c = mapped.to_string();
         match state
             .read_cache
-            .get_or_compute("/v1/leaderboard/project", &cache_params, || {
-                state.desk.get_project_leaderboard(&canon_proj, mapped, 200)
-            })
+            .get_or_compute_swr(
+                "/v1/leaderboard/project",
+                &cache_params,
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                move || async move {
+                    desk_c
+                        .get_project_leaderboard(&canon_c, &mapped_c, 200)
+                        .await
+                },
+            )
             .await
         {
             Ok(d) => d,
             Err(e) => return protocol_error_response(e),
         }
     } else {
+        let desk_c = state.desk.clone();
+        let mapped_c = mapped.to_string();
         match state
             .read_cache
-            .get_or_compute("/v1/leaderboard", mapped, || {
-                state.desk.list_contributors(mapped)
-            })
+            .get_or_compute_swr(
+                "/v1/leaderboard",
+                mapped,
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                move || async move { desk_c.list_contributors(&mapped_c).await },
+            )
             .await
         {
             Ok(d) => d,

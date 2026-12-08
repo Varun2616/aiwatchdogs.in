@@ -309,7 +309,7 @@
 
 .drawer-p7-value-num {
   font-size: 19px;
-  font-weight: 500;
+  font-weight: var(--display-weight);
   color: var(--ink);
   margin-top: 3px;
 }
@@ -464,6 +464,12 @@
   color: var(--ep-verified-fg);
   background: var(--ep-verified-bg);
   border-color: var(--ep-verified-bd);
+}
+
+.p8-tier-chip--multi-state {
+  color: var(--ep-review-fg);
+  background: var(--ep-review-bg);
+  border-color: var(--ep-review-bd);
 }
 
 /* P8 FindingCard Promise-vs-Walk-Back documentary strip */
@@ -729,7 +735,13 @@
   font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
+  max-width: 100%;
   border: 1px solid var(--rule);
+}
+
+.p9-reason {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .p9-disrupt--cancelled-after {
@@ -1345,5 +1357,14 @@
   .p10-timeline,
   .fc-p10-stages {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .p9-disrupt,
+  .p9-reason,
+  .p9-sat-chip,
+  .p9-anchor-chip {
+    white-space: normal;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 }

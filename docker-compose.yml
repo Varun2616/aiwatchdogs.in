@@ -103,10 +103,10 @@ services:
       - aiwatchdogs_data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
-      interval: 30s
+      interval: 10s
       timeout: 5s
-      start_period: 60s
-      retries: 3
+      start_period: 300s
+      retries: 6
 
   # One-shot volume permission initializer so Caddy runs strictly non-root (UID 1000) with zero capabilities.
   caddy-init:

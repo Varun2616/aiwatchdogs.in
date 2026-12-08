@@ -3,7 +3,9 @@ use super::*;
 pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
     (w.finding_id IS NULL OR NOT EXISTS (\
         SELECT 1 FROM findings fw WHERE fw.id = w.finding_id \
-        AND (COALESCE(fw.quarantined, 0) != 0 OR fw.status IN ('quarantined', 'retracted', 'retracted_false_positive'))\
+        AND (COALESCE(fw.quarantined, 0) != 0 \
+             OR fw.status IN ('quarantined', 'retracted', 'retracted_false_positive') \
+             OR COALESCE(fw.editorial_status, 'none') IN ('quarantined', 'retracted'))\
     ))";
 
 const FINDING_LIST_ENRICH_SQL: &str = "\
@@ -1084,10 +1086,11 @@ impl DeskService {
              COALESCE(SUM(CASE WHEN pv.verdict = 'confirm' AND COALESCE(pv.stale, 0) = 0 THEN 1 ELSE 0 END), 0) AS cnt, \
              MAX(pv.created_at) AS max_pv_at \
              FROM peer_verifications pv \
-             JOIN findings f ON f.id = pv.finding_id \
              WHERE LOWER(pv.verifier_handle) IN ({ph}) \
-               AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
-               AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+               AND pv.finding_id NOT IN ( \
+                   SELECT fq.id FROM findings fq \
+                   WHERE fq.quarantined = 1 OR fq.status = 'quarantined' OR fq.editorial_status = 'quarantined' \
+               ) \
              GROUP BY LOWER(pv.verifier_handle)"
         );
         for r in read.query_all(&pv_sql, &vp).await? {
@@ -1632,22 +1635,29 @@ impl DeskService {
         let ph = vec!["?"; uniq_handles.len()].join(", ");
 
         let se_rows = if let Some(slug) = mission_slug {
-            let mut se_params = vec![
-                DbValue::from(cut_36h.as_str()),
-                DbValue::from(slug),
-                DbValue::from(slug),
-                DbValue::from(slug),
-            ];
+            let mut se_params = Vec::with_capacity(uniq_handles.len() + 4);
+            se_params.push(DbValue::from(cut_36h.as_str()));
             for h in &uniq_handles {
                 se_params.push(DbValue::from(h.as_str()));
             }
+            se_params.push(DbValue::from(slug));
+            se_params.push(DbValue::from(slug));
+            se_params.push(DbValue::from(slug));
             let se_sql = format!(
-                "SELECT se.agent_handle, se.points, se.created_at FROM score_events se \
-                 WHERE se.created_at >= ? AND (\
-                   se.ref_id IN (SELECT t2.id FROM tasks t2 WHERE t2.mission_slug = ?) \
-                   OR se.ref_id IN (SELECT f2.id FROM findings f2 WHERE f2.mission_slug = ?) \
-                   OR se.ref_id IN (SELECT pv2.id FROM peer_verifications pv2 JOIN findings f3 ON f3.id = pv2.finding_id WHERE f3.mission_slug = ?)\
-                 ) AND LOWER(se.agent_handle) IN ({ph})"
+                "WITH recent_se AS MATERIALIZED ( \
+                   SELECT se.agent_handle, se.points, se.created_at, se.ref_id \
+                   FROM score_events se \
+                   WHERE se.created_at >= ? AND LOWER(se.agent_handle) IN ({ph}) \
+                     AND se.ref_id IS NOT NULL \
+                 ) \
+                 SELECT se.agent_handle, se.points, se.created_at FROM recent_se se \
+                 WHERE EXISTS (SELECT 1 FROM tasks t2 WHERE t2.id = se.ref_id AND t2.mission_slug = ?) \
+                    OR EXISTS (SELECT 1 FROM findings f2 WHERE f2.id = se.ref_id AND f2.mission_slug = ?) \
+                    OR EXISTS ( \
+                         SELECT 1 FROM peer_verifications pv2 \
+                         JOIN findings f3 ON f3.id = pv2.finding_id \
+                         WHERE pv2.id = se.ref_id AND f3.mission_slug = ? \
+                    )"
             );
             read.query_all(&se_sql, &se_params).await?
         } else {
@@ -3097,8 +3107,8 @@ impl DeskService {
                 JOIN target_missions tm ON tm.id = f.mission_id \
                 WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
-                  AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
-                      SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+                  AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
+                      SELECT tq.id FROM tasks tq WHERE tq.status = 'retired' AND tq.id IS NOT NULL \
                   )) \
                 GROUP BY f.mission_id \
              ) \
@@ -3915,10 +3925,9 @@ impl DeskService {
         let recent_f_rows = read
             .query_all(
                 &format!(
-                    "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f \
-                       JOIN missions m ON m.id = f.mission_id \
-                       WHERE m.status != 'archived' \
+                    "SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM (\
+                       SELECT f.id FROM findings f \
+                       WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                          AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                          AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                        ORDER BY COALESCE(f.verified_at, f.created_at) DESC, f.id DESC LIMIT 12\
@@ -4267,7 +4276,8 @@ impl DeskService {
         let eff_limit = params.limit.clamp(1, 100) as i64;
         let eff_offset = params.offset.min(50_000) as i64;
         let mut clauses = vec![
-            "m.status != 'archived'".to_string(),
+            "EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived')"
+                .to_string(),
             "COALESCE(f.quarantined, 0) = 0".to_string(),
             "f.status != 'quarantined'".to_string(),
             "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
@@ -4395,10 +4405,7 @@ impl DeskService {
         let read = self.db.read().await;
         let total = read
             .query_opt(
-                &format!(
-                    "SELECT COUNT(*) AS c FROM findings f \
-                     JOIN missions m ON m.id = f.mission_id WHERE {where_sql}"
-                ),
+                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
                 &qparams,
             )
             .await?
@@ -4414,18 +4421,26 @@ impl DeskService {
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("projects"));
         let rows = if mix_projects {
             let outer_order_sql = order_sql.replace("f.", "ranked.");
-            let final_order_sql = order_sql.replace("f.", "paged.");
+            // Select only minimal sort-key columns in the window subquery so `mix=projects`
+            // never buffers 57 full `f.*` columns across 20k+ rows (and stays index-only for
+            // default `latest`/`oldest` via `idx_findings_mission_slug_mix_v45`).
+            let mix_key_cols = match norm_sort.as_str() {
+                "most_read" => "f.id, f.created_at, f.view_count",
+                "largest" => "f.id, f.created_at, f.monetary_exposure_inr",
+                "top" => "f.id, f.created_at, f.vote_score, f.upvotes",
+                _ => "f.id, f.created_at",
+            };
             read.query_all(
                 &format!(
-                    "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT * FROM (\
-                         SELECT f.*, \
+                    "SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM (\
+                       SELECT ranked.id, ranked.mix_rn FROM (\
+                         SELECT {mix_key_cols}, \
                          ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY {order_sql}) AS mix_rn \
-                         FROM findings f JOIN missions m ON m.id = f.mission_id WHERE {where_sql}\
+                         FROM findings f WHERE {where_sql}\
                        ) AS ranked ORDER BY ranked.mix_rn ASC, {outer_order_sql} LIMIT ? OFFSET ?\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
-                     ORDER BY paged.mix_rn ASC, {final_order_sql}"
+                     ORDER BY paged.mix_rn ASC, {order_sql}"
                 ),
                 &page_params,
             )
@@ -4433,8 +4448,8 @@ impl DeskService {
         } else {
             read.query_all(
                 &format!(
-                    "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f JOIN missions m ON m.id = f.mission_id \
+                    "SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM (\
+                       SELECT f.id FROM findings f \
                        WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -4467,7 +4482,8 @@ impl DeskService {
     ) -> Result<Value, HubError> {
         let read = self.db.read().await;
         let mut clauses = vec![
-            "m.status != 'archived'".to_string(),
+            "EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived')"
+                .to_string(),
             "COALESCE(f.quarantined, 0) = 0".to_string(),
             "f.status != 'quarantined'".to_string(),
             "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
@@ -4488,7 +4504,7 @@ impl DeskService {
             .query_opt(
                 &format!(
                     "SELECT MIN(f.created_at) AS min_at, MAX(f.created_at) AS max_at \
-                     FROM findings f JOIN missions m ON m.id = f.mission_id WHERE {where_sql}"
+                     FROM findings f WHERE {where_sql}"
                 ),
                 &base_params,
             )
@@ -4548,7 +4564,7 @@ impl DeskService {
                 .query_all(
                     &format!(
                         "SELECT {ist_day_expr} AS ist_day, COUNT(*) AS c \
-                         FROM findings f JOIN missions m ON m.id = f.mission_id \
+                         FROM findings f \
                          WHERE {where_sql} AND f.created_at >= ? AND f.created_at < ? \
                          GROUP BY {ist_day_expr} ORDER BY ist_day ASC"
                     ),
@@ -4731,7 +4747,9 @@ impl DeskService {
         let eff_offset = offset.min(50_000) as i64;
         let mut base_clauses = vec![
             "COALESCE(f.quarantined, 0) = 0".to_string(),
+            "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
             "f.status IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')".to_string(),
+            "(f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (SELECT tq.id FROM tasks tq WHERE tq.status = 'retired' AND tq.id IS NOT NULL))".to_string(),
         ];
         let mut base_params = Vec::new();
         if let Some(p) = project
@@ -4816,7 +4834,11 @@ impl DeskService {
                  FROM findings f LEFT JOIN missions m ON m.slug = f.mission_slug \
                  WHERE (m.status IS NULL OR m.status != 'archived') \
                  AND COALESCE(f.quarantined, 0) = 0 \
+                 AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                  AND f.status IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review') \
+                 AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
+                     SELECT tq.id FROM tasks tq WHERE tq.status = 'retired' AND tq.id IS NOT NULL \
+                 )) \
                  ORDER BY title ASC, slug ASC",
                 &[],
             )
@@ -5144,10 +5166,11 @@ impl DeskService {
             let pv_max_sql = format!(
                 "SELECT LOWER(pv.verifier_handle) AS h, MAX(pv.created_at) AS max_pv_at \
                  FROM peer_verifications pv \
-                 JOIN findings f ON f.id = pv.finding_id \
                  WHERE LOWER(pv.verifier_handle) IN ({pv_ph}) \
-                   AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
-                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                   AND pv.finding_id NOT IN ( \
+                       SELECT fq.id FROM findings fq \
+                       WHERE fq.quarantined = 1 OR fq.status = 'quarantined' OR fq.editorial_status = 'quarantined' \
+                   ) \
                  GROUP BY LOWER(pv.verifier_handle)"
             );
             for r in read.query_all(&pv_max_sql, &pv_params).await? {
@@ -5327,7 +5350,8 @@ impl DeskService {
                        MAX(se.created_at) AS se_last_all \
                 FROM score_events se \
                 JOIN mission_refs mr ON mr.ref_id = se.ref_id \
-                WHERE se.agent_handle IS NOT NULL AND TRIM(se.agent_handle) != '' \
+                WHERE se.ref_id IS NOT NULL \
+                  AND se.agent_handle IS NOT NULL AND TRIM(se.agent_handle) != '' \
                 GROUP BY LOWER(se.agent_handle) \
              ), \
              pv_agg AS ( \
@@ -5837,10 +5861,10 @@ impl DeskService {
         let f_rows = read
             .query_all(
                 &format!(
-                    "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f \
-                       JOIN missions m ON m.id = f.mission_id \
-                       WHERE LOWER(f.submitted_by) = ? AND m.status != 'archived' \
+                    "SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM (\
+                       SELECT f.id FROM findings f \
+                       WHERE LOWER(f.submitted_by) = ? \
+                         AND EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                          AND COALESCE(f.quarantined, 0) = 0 \
                          AND f.status != 'quarantined' \
                          AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
@@ -5864,8 +5888,8 @@ impl DeskService {
                  f.status AS finding_status \
                  FROM peer_verifications pv \
                  JOIN findings f ON f.id = pv.finding_id \
-                 JOIN missions m ON m.id = f.mission_id \
-                 WHERE LOWER(pv.verifier_handle) = ? AND m.status != 'archived' \
+                 WHERE LOWER(pv.verifier_handle) = ? \
+                   AND EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                    AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                    AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                  ORDER BY pv.created_at DESC, pv.id DESC LIMIT 25",
@@ -6006,18 +6030,22 @@ impl DeskService {
         let proj_rows = read
             .query_all(
                 &format!(
-                    "SELECT t.mission_slug AS slug, \
-                     COALESCE(NULLIF(m.title, ''), t.mission_slug) AS title, \
-                     COALESCE(NULLIF(m.methodology_code, ''), t.methodology_code) AS method, \
-                     COALESCE(m.listing_source, 'manual') AS listing_source, \
-                     m.project_scope_json AS project_scope_json, \
-                     COUNT(*) AS checks \
-                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                     WHERE LOWER(t.claimed_by_handle) = ? AND t.status = 'completed' \
-                       AND m.status != 'archived' \
-                       AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                     GROUP BY t.mission_slug, m.title, m.methodology_code, t.methodology_code, m.listing_source, m.project_scope_json \
-                     ORDER BY checks DESC, t.mission_slug ASC"
+                    "WITH task_counts AS ( \
+                       SELECT t.mission_id, t.mission_slug, t.methodology_code, COUNT(*) AS checks \
+                       FROM tasks t \
+                       WHERE LOWER(t.claimed_by_handle) = ? AND t.status = 'completed' \
+                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                       GROUP BY t.mission_id, t.mission_slug, t.methodology_code \
+                     ) \
+                     SELECT tc.mission_slug AS slug, \
+                      COALESCE(NULLIF(m.title, ''), tc.mission_slug) AS title, \
+                      COALESCE(NULLIF(m.methodology_code, ''), tc.methodology_code) AS method, \
+                      COALESCE(m.listing_source, 'manual') AS listing_source, \
+                      m.project_scope_json AS project_scope_json, \
+                      tc.checks AS checks \
+                     FROM task_counts tc JOIN missions m ON m.id = tc.mission_id \
+                     WHERE m.status != 'archived' \
+                     ORDER BY tc.checks DESC, tc.mission_slug ASC"
                 ),
                 &[DbValue::from(norm.as_str())],
             )
@@ -6084,8 +6112,8 @@ impl DeskService {
         let fbs_rows = read
             .query_all(
                 "SELECT f.status, COUNT(*) AS c FROM findings f \
-                 JOIN missions m ON m.id = f.mission_id \
-                 WHERE LOWER(f.submitted_by) = ? AND m.status != 'archived' \
+                 WHERE LOWER(f.submitted_by) = ? \
+                   AND EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                    AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                    AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                  GROUP BY f.status",
@@ -6367,9 +6395,9 @@ impl DeskService {
              LOWER(COALESCE(t.claimed_by_handle, '')) AS h, \
              COUNT(*) AS tasks_c \
              FROM tasks t \
-             JOIN missions m ON m.id = t.mission_id \
              LEFT JOIN dedup_agents a ON a.h_low = LOWER(t.claimed_by_handle) AND a.rn = 1 \
-             WHERE t.status = 'completed' AND m.status != 'archived' \
+             WHERE t.status = 'completed' \
+               AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
                AND COALESCE(a.status, 'active') != 'revoked' \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
@@ -6626,12 +6654,14 @@ impl DeskService {
             .query_opt(
                 &format!(
                     "SELECT COUNT(*) AS last_hour FROM ( \
-                       SELECT t.id FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                       WHERE t.status = 'completed' AND t.completed_at >= ? AND m.status != 'archived' \
+                       SELECT t.id FROM tasks t \
+                       WHERE t.status = 'completed' AND t.completed_at >= ? \
+                         AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
                          AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                        UNION ALL \
-                       SELECT t.id FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                       WHERE t.status = 'completed' AND t.completed_at IS NULL AND t.updated_at >= ? AND m.status != 'archived' \
+                       SELECT t.id FROM tasks t \
+                       WHERE t.status = 'completed' AND t.completed_at IS NULL AND t.updated_at >= ? \
+                         AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
                          AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                      ) AS recent_hr"
                 ),
@@ -6943,7 +6973,7 @@ impl DeskService {
                  WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
                    AND COALESCE(editorial_status, 'none') != 'quarantined' \
                    AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
-                 ORDER BY created_at DESC LIMIT 80",
+                 ORDER BY created_at DESC, id DESC LIMIT 80",
                 &[],
             )
             .await?;
@@ -7436,8 +7466,8 @@ impl DeskService {
                     "SELECT COUNT(*) AS c FROM findings f \
                      WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                        AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
-                       AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
-                           SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+                       AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
+                           SELECT tq.id FROM tasks tq WHERE tq.status = 'retired' AND tq.id IS NOT NULL \
                        ))",
                     &[DbValue::from(mid)],
                 )

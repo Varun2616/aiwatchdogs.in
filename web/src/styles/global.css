@@ -596,6 +596,29 @@ code.font-mono {
   font-weight: 400;
 }
 
+/* Demo / sample records (LEGAL_AND_ETHICS.md Sec 6): unmistakable amber dashed badge */
+.badge-demo-sample {
+  color: var(--in-work-ink);
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.finding-demo-notice {
+  padding: 6px 10px;
+  border-radius: var(--r-6);
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.finding-demo-notice strong {
+  color: var(--in-work-ink);
+}
+
 .tag-mono {
   display: inline-flex;
   align-items: center;
@@ -2240,6 +2263,18 @@ code.font-mono {
   border-left: 3px solid var(--red);
   border-radius: var(--r-6);
   padding: 14px 16px;
+}
+
+.dossier-demo-notice {
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  border-left: 3px solid var(--in-work-ink);
+  border-radius: var(--r-6);
+  padding: 14px 16px;
+}
+
+.dossier-demo-notice .dossier-notice-head {
+  color: var(--in-work-ink);
 }
 
 .dossier-corrections {

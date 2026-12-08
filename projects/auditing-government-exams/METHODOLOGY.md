@@ -18,14 +18,14 @@ Audit **885 SHA-256-pinned Indian government examination conduct records** acros
 ## 3-Year Audit Scorecard (`885` Exams · Nov 2023 – Nov 2026 · All 28 States + 8 UTs + Union)
 - **Did Not Happen Flawlessly:** `623` (`70.4%`)
 - **Happened Flawlessly (Cleared Benchmark):** `262` (`29.6%`)
-- **Cohort-Deduplicated Documented Affected Candidates:** `24,00,597` (`2,400,597`) — deduplicated by `cohort_dedup_key` (fallback `exam_slug:exam_year`) taking `max(affected_candidates_count)` per exam cohort so overlapping notices for the same cycle (UGC-NET June 2024, SSC SI DP/CAPF 2024, SSC CGLE 2025 Tier-I) are never double-counted, and leaving unstated district counts (e.g., Uttar Dinajpur on `p9-state-west-bengal-neet-ug-wb-uttar-dinajpur-0267`, where LS USQ 2666 prints only West Bengal's statewide `1,16,104` total) as `null`
+- **Cohort-Deduplicated Documented Affected Candidates:** `24,00,597` (`2,400,597`) — deduplicated by `cohort_dedup_key` (fallback `exam_slug:exam_year`) taking `max(affected_candidates_count)` per exam cohort so overlapping notices for the same cycle (UGC-NET June 2024, SSC SI DP/CAPF 2024, SSC CGLE 2025 Tier-I) are never double-counted, and leaving unstated district counts (e.g., Uttar Dinajpur on `p9-state-west-bengal-neet-ug-wb-uttar-dinajpur-0267`, where LS USQ 2666 prints only West Bengal's statewide `1,16,104` total) as `null`. Across `by_disruption_type`, each multi-disruption cohort is attributed once to its highest-severity disruption category (`cancelled_after_conduct > cancelled_before_conduct > postponed > rescheduled > delayed > partial_reexam_or_glitch`, attributing `ugc-net:2024-june`'s deduplicated `1,121,225` cohort to `cancelled_after_conduct`) so category candidate totals sum strictly to `2,400,597` (`1,318,601` + `29,000` + `972,937` + `80,059`).
 - **Disruption Breakdown:**
   - `cancelled_after_conduct` (Took Exam, Then Cancelled): `10`
   - `postponed`: `32`
   - `rescheduled`: `85`
-  - `delayed`: `398`
+  - `delayed`: `399`
   - `cancelled_before_conduct`: `36`
-  - `partial_reexam_or_glitch` (Technical Glitch / Partial Re-Exam): `62`
+  - `partial_reexam_or_glitch` (Technical Glitch / Partial Re-Exam): `61`
   - `flawless_conduct` (Conducted Flawlessly — Cleared): `262`
 - **Jurisdiction Tier Split:** Union of India: `344` · States (28/28): `493` · Union Territories (8/8): `48`
 - **Year-over-Year Coverage (2023–2026):**

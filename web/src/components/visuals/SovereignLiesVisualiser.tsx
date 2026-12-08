@@ -36,6 +36,7 @@ import {
   P8_DEFAULT_HOOK,
   P8_INITIAL_JURISDICTIONS,
   P8_INITIAL_SCHEMES,
+  p8IsMultiState,
   p8TierLabel,
   p8MechanismLabel,
   p8CategoryLabel,
@@ -84,7 +85,10 @@ export function SovereignLiesVisualiser({
   const jurisdictions = safeArr<VisualSovereignLiesJurisdiction>(p8?.jurisdictions);
   const statesAndUtsCovered =
     p8?.states_and_uts_covered ??
-    jurisdictions.filter((j) => safeStr(j.jurisdiction_level).toLowerCase() !== 'union').length;
+    jurisdictions.filter((j) => {
+      const lvl = safeStr(j.jurisdiction_level).toLowerCase();
+      return lvl !== 'union' && !p8IsMultiState(lvl, j.jurisdiction);
+    }).length;
   const sgbTasksCount = p8?.sgb_tasks_count ?? 0;
   const clearedEmbedded = p8?.cleared_control_tasks_embedded ?? 0;
   const leads = p8?.leads ?? 0;
@@ -732,20 +736,27 @@ export function SovereignLiesVisualiser({
                           j.state_or_ut,
                           j.jurisdiction_level,
                         );
+                        const isMultiState = p8IsMultiState(j.jurisdiction_level, j.jurisdiction);
                         const lvl = inferP8Tier(j.jurisdiction_level, j.jurisdiction) || 'union';
                         const total = Math.max(0, j.tasks);
                         const done = Math.max(0, j.done ?? 0);
                         const donePct = calcPct(done, total);
                         const isSelected = selectedJurisdiction === j.jurisdiction;
                         const queueToken = p8JurisdictionFilterQuery(j.jurisdiction, j.state_or_ut);
-                        const tierClass =
-                          lvl === 'state'
+                        const tierClass = isMultiState
+                          ? 'p8-tier-chip--multi-state'
+                          : lvl === 'state'
                             ? 'p8-tier-chip--state'
                             : lvl === 'ut'
                               ? 'p8-tier-chip--ut'
                               : 'p8-tier-chip--union';
-                        const tierBadgeLabel =
-                          lvl === 'state' ? 'State' : lvl === 'ut' ? 'UT' : 'Union';
+                        const tierBadgeLabel = isMultiState
+                          ? 'Multi-State'
+                          : lvl === 'state'
+                            ? 'State'
+                            : lvl === 'ut'
+                              ? 'UT'
+                              : 'Union';
                         const segClass =
                           lvl === 'state'
                             ? 'pv-p8-seg--state'
@@ -816,7 +827,7 @@ export function SovereignLiesVisualiser({
                               </span>
                             </td>
                             <td className="num pv-ub-years-below" data-label="Queue">
-                              {onFilterTasks ? (
+                              {onFilterTasks && queueToken ? (
                                 <button
                                   type="button"
                                   className="pv-ub-link"
@@ -974,17 +985,18 @@ export function SovereignLiesVisualiser({
                       const mech = formatWalkbackMechanism(s.walkback_mechanism);
                       const imp = formatRetroactiveImpact(s.retroactive_impact);
                       const cat = formatSchemeCategory(s.scheme_category);
+                      const isMultiState = p8IsMultiState(s.jurisdiction_level, s.jurisdiction);
                       const jur = formatJurisdictionLabel(
                         s.jurisdiction,
                         s.state_or_ut,
                         s.jurisdiction_level,
                       );
-                      const filterQ = p8SchemeFilterQuery(s.scheme_name);
+                      const filterQ = p8SchemeFilterQuery(s.scheme_name, s.jurisdiction_level);
 
                       return (
                         <tr key={`${s.scheme_slug}-${s.jurisdiction}`}>
                           <td className="pv-ub-line pv-p8-scheme-col">
-                            {onFilterTasks ? (
+                            {onFilterTasks && filterQ ? (
                               <button
                                 type="button"
                                 className="pv-ub-link"
@@ -996,7 +1008,16 @@ export function SovereignLiesVisualiser({
                               <span>{s.scheme_name}</span>
                             )}
                             <span className="pv-ub-sub">
-                              {jur}
+                              {isMultiState ? (
+                                <span
+                                  className="p8-tier-chip p8-tier-chip--multi-state"
+                                  style={{ fontSize: 10.5, padding: '0 6px' }}
+                                >
+                                  {jur}
+                                </span>
+                              ) : (
+                                jur
+                              )}
                               {s.is_sgb_anchor ? (
                                 <>
                                   {' · '}
