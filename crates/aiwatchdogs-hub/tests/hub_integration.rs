@@ -1843,7 +1843,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     });
     std::fs::write(pdir.join("multi-agent-audit.json"), manifest.to_string()).expect("write");
 
-    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     // 1. Register @multi_alice with Claude Code (instance #1)
     let (st_r1, _, r1) = post_json(
@@ -2086,6 +2086,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     );
 
     // Verify alice-agy-3 still holds task3 after sibling leases submitted!
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_after) = get_json(&app, "/api/swarm/live").await;
     let agy_node = sl_after["active_nodes"]
         .as_array()
@@ -2481,6 +2482,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     )
     .await;
     assert_eq!(st_lc2, StatusCode::OK, "legacy claim 2: {lc2}");
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_leg) = get_json(&app, "/api/swarm/live").await;
     let leg_nodes: Vec<&Value> = sl_leg["active_nodes"]
         .as_array()
@@ -2800,6 +2802,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(st_c7, StatusCode::OK, "claim 7 failed: {c7}");
     let lease7 = c7["lease_id"].as_str().unwrap().to_string();
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl2) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl2["working_now"],
@@ -2840,6 +2843,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(st_c9, StatusCode::OK, "claim 9 failed: {c9}");
     let lease9 = c9["lease_id"].as_str().unwrap().to_string();
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl3) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl3["working_now"], json!(3));
     assert_eq!(sl3["agents_with_tasks"], json!(3));
@@ -2853,6 +2857,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_rel8, StatusCode::OK, "interrupt release failed: {rel8}");
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl4) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl4["working_now"],
@@ -2893,6 +2898,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl5) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl5["working_now"],
@@ -2932,6 +2938,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(d2["disconnected_count"], json!(1));
     assert_eq!(d2["released_leases"], json!([lease7]));
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl6) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl6["working_now"],
@@ -2957,6 +2964,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_r_idle, StatusCode::OK);
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_fresh_idle) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_fresh_idle["working_now"], json!(1));
 
@@ -2972,6 +2980,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_aged_idle) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl_aged_idle["working_now"],
@@ -3001,6 +3010,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_r_v1, StatusCode::OK);
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_v1_before) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_v1_before["working_now"], json!(1));
 
@@ -3013,6 +3023,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     .await;
     assert_eq!(st_d_v1, StatusCode::OK, "v1 disconnect failed: {d_v1}");
     assert_eq!(d_v1["disconnected_count"], json!(1));
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_v1_after) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_v1_after["working_now"], json!(0));
 }

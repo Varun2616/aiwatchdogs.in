@@ -6,11 +6,15 @@ use crate::agent_access::{
     build_link_header, estimate_markdown_tokens, handle_mcp_post, is_mcp_http_enabled,
     markdown_response, markdown_response_with_cdn_policy, prefers_markdown,
     query_requests_markdown, render_back_md, render_brief_md, render_changelog_md,
-    render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
-    render_how_it_works_md, render_index_md, render_leaderboard_md, render_live_md,
-    render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
+    render_contributor_md_cached, render_finding_detail_md_cached, render_findings_md,
+    render_graveyard_md, render_how_it_works_md, render_index_md, render_leaderboard_md,
+    render_live_md, render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
     render_project_detail_md, render_projects_md, render_releases_md, resolve_spa_markdown_path,
     MCP_MAX_BATCH_SIZE,
+};
+use crate::cache::{
+    DETAIL_SWR_FRESH_TTL, DETAIL_SWR_STALE_TTL, LIVE_SWR_FRESH_TTL, LIVE_SWR_STALE_TTL,
+    PUBLIC_SWR_FRESH_TTL, PUBLIC_SWR_STALE_TTL, SWARM_LIVE_SWR_FRESH_TTL, SWARM_LIVE_SWR_STALE_TTL,
 };
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
@@ -1196,9 +1200,16 @@ async fn join_txt(
     headers: HeaderMap,
 ) -> Response {
     let base = state.resolve_public_url_with_peer(&headers, peer);
+    let desk_c = state.desk.clone();
     let missions_val = state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await
         .ok();
     let active_projects: Vec<Value> = missions_val
@@ -1364,9 +1375,16 @@ async fn api_record_finding_vote(
 // ===========================================================================
 
 async fn api_head(State(state): State<HubState>) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/head", "", || state.desk.get_head())
+        .get_or_compute_swr(
+            "/api/head",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_head().await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
@@ -1382,8 +1400,16 @@ struct ApiEventsQuery {
 
 async fn api_events(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<ApiEventsQuery>,
 ) -> Result<Response, HubError> {
+    // W3-AWD-H08: Rate-limit uncached `/api/events` reads per IP (matching `/v1/events`).
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("api_events:{rate_ip}"), 120, 60, 1)?;
     let val = state
         .broker
         .list_events_page(
@@ -1586,9 +1612,16 @@ async fn v1_events_stream(
 }
 
 async fn api_missions(State(state): State<HubState>) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
@@ -1605,8 +1638,10 @@ struct MissionDetailQuery {
 
 async fn api_mission_detail(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(slug): Path<String>,
     Query(q): Query<MissionDetailQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, HubError> {
     let clean_slug = slug.trim();
     if clean_slug.is_empty()
@@ -1628,11 +1663,17 @@ async fn api_mission_detail(
     let is_standard_page_limits = matches!(fl, None | Some(25 | 50 | 100))
         && matches!(tl, None | Some(25 | 50 | 100 | 200 | 500 | 1000));
     let val = if is_default_page {
+        let desk_c = state.desk.clone();
+        let slug_c = canon_slug.clone();
         state
             .read_cache
-            .get_or_compute("/api/missions/{slug}", &canon_slug, || {
-                state.desk.get_mission_detail(&canon_slug, None, 0, None, 0)
-            })
+            .get_or_compute_swr(
+                "/api/missions/{slug}",
+                &canon_slug,
+                DETAIL_SWR_FRESH_TTL,
+                DETAIL_SWR_STALE_TTL,
+                move || async move { desk_c.get_mission_detail(&slug_c, None, 0, None, 0).await },
+            )
             .await?
     } else if is_standard_page_limits
         && fo <= 1000
@@ -1648,6 +1689,12 @@ async fn api_mission_detail(
             })
             .await?
     } else {
+        // W3-AWD-H08: Enforce per-IP rate limit on cache-bypassing non-standard pagination.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("mission_detail_uncached:{rate_ip}"), 30, 60, 1)?;
         state
             .desk
             .get_mission_detail(&canon_slug, fl, fo, tl, to)
@@ -1854,13 +1901,20 @@ async fn api_mission_static_data_file(
 }
 
 async fn api_sovereign_lies_summary(State(state): State<HubState>) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/projects/sovereign-lies/summary", "", || {
-            state
-                .desk
-                .get_project_summary(SOVEREIGN_LIES_PROJECT_SLUG, "sovereign_lies")
-        })
+        .get_or_compute_swr(
+            "/api/projects/sovereign-lies/summary",
+            "",
+            DETAIL_SWR_FRESH_TTL,
+            DETAIL_SWR_STALE_TTL,
+            move || async move {
+                desk_c
+                    .get_project_summary(SOVEREIGN_LIES_PROJECT_SLUG, "sovereign_lies")
+                    .await
+            },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
@@ -1868,16 +1922,21 @@ async fn api_sovereign_lies_summary(State(state): State<HubState>) -> Result<Res
 async fn api_auditing_government_exams_summary(
     State(state): State<HubState>,
 ) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute(
+        .get_or_compute_swr(
             "/api/projects/auditing-government-exams/summary",
             "",
-            || {
-                state.desk.get_project_summary(
-                    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
-                    "auditing_government_exams",
-                )
+            DETAIL_SWR_FRESH_TTL,
+            DETAIL_SWR_STALE_TTL,
+            move || async move {
+                desk_c
+                    .get_project_summary(
+                        AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+                        "auditing_government_exams",
+                    )
+                    .await
             },
         )
         .await?;
@@ -1887,14 +1946,23 @@ async fn api_auditing_government_exams_summary(
 async fn api_innocent_but_locked_up_summary(
     State(state): State<HubState>,
 ) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/projects/innocent-but-locked-up/summary", "", || {
-            state.desk.get_project_summary(
-                INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
-                "innocent_but_locked_up",
-            )
-        })
+        .get_or_compute_swr(
+            "/api/projects/innocent-but-locked-up/summary",
+            "",
+            DETAIL_SWR_FRESH_TTL,
+            DETAIL_SWR_STALE_TTL,
+            move || async move {
+                desk_c
+                    .get_project_summary(
+                        INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
+                        "innocent_but_locked_up",
+                    )
+                    .await
+            },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
@@ -1933,13 +2001,18 @@ async fn api_project_leaderboard(
     let canon_slug = state.desk.resolve_slug(&slug);
     let val = if is_cacheable_query_token(Some(&slug), 96) {
         let key = format!("{canon_slug}:{eff_win}:{lim}");
+        let desk_c = state.desk.clone();
+        let slug_c = canon_slug.clone();
+        let win_c = eff_win.to_string();
         state
             .read_cache
-            .get_or_compute("/api/missions/:slug/leaderboard", &key, || {
-                state
-                    .desk
-                    .get_project_leaderboard(&canon_slug, eff_win, lim)
-            })
+            .get_or_compute_swr(
+                "/api/missions/:slug/leaderboard",
+                &key,
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                move || async move { desk_c.get_project_leaderboard(&slug_c, &win_c, lim).await },
+            )
             .await?
     } else {
         state
@@ -1969,7 +2042,9 @@ struct FindingsQuery {
 
 async fn api_findings(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Query(q): Query<FindingsQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, HubError> {
     if let Some(ref day) = q.date {
         if !date_re().is_match(day) || chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
@@ -1982,6 +2057,13 @@ async fn api_findings(
         if s.chars().count() > 120 {
             return Err(HubError::unprocessable(
                 "search must be at most 120 characters.",
+            ));
+        }
+        // W3-AWD-H08: Enforce 2-char minimum search length (matching `/api/missions/{slug}/tasks` VB-H24).
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() < 2 {
+            return Err(HubError::unprocessable(
+                "Search query 'search' must be at least 2 characters when provided.",
             ));
         }
     }
@@ -2046,6 +2128,12 @@ async fn api_findings(
         && is_cacheable_token(&params.sort, 16)
         && params.offset <= 2000;
     let val = if !cacheable_query {
+        // W3-AWD-H08: Enforce per-IP rate limit on cache-bypassing search / deep-offset scans.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("findings_uncached:{rate_ip}"), 60, 60, 1)?;
         state.desk.list_findings(&params).await?
     } else {
         let key = format!(
@@ -2277,17 +2365,31 @@ async fn api_graph(State(state): State<HubState>) -> Result<Response, HubError> 
 }
 
 async fn api_live(State(state): State<HubState>) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/live", "", || state.desk.get_live())
+        .get_or_compute_swr(
+            "/api/live",
+            "",
+            LIVE_SWR_FRESH_TTL,
+            LIVE_SWR_STALE_TTL,
+            move || async move { desk_c.get_live().await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, LIVE_SWARM_CACHE))
 }
 
 async fn api_swarm_live(State(state): State<HubState>) -> Result<Response, HubError> {
+    let desk_c = state.desk.clone();
     let val = state
         .read_cache
-        .get_or_compute("/api/swarm/live", "", || state.desk.get_swarm_live())
+        .get_or_compute_swr(
+            "/api/swarm/live",
+            "",
+            SWARM_LIVE_SWR_FRESH_TTL,
+            SWARM_LIVE_SWR_STALE_TTL,
+            move || async move { desk_c.get_swarm_live().await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, LIVE_SWARM_CACHE))
 }
@@ -2311,11 +2413,17 @@ async fn api_contributors(
             ))
         }
     };
+    let desk_c = state.desk.clone();
+    let win_c = win.to_string();
     let val = state
         .read_cache
-        .get_or_compute("/api/contributors", win, || {
-            state.desk.list_contributors(win)
-        })
+        .get_or_compute_swr(
+            "/api/contributors",
+            win,
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_contributors(&win_c).await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
@@ -4707,7 +4815,14 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     if let Some(rest) = norm_path.strip_prefix("findings/") {
         if let Some(fid) = rest.strip_suffix(".md") {
             if !fid.is_empty() && fid.len() <= 128 && !fid.contains('/') {
-                return match render_finding_detail_md(&state.desk, &base, fid).await {
+                return match render_finding_detail_md_cached(
+                    &state.desk,
+                    &state.read_cache,
+                    &base,
+                    fid,
+                )
+                .await
+                {
                     Ok(md) => markdown_response(md, &format!("/findings/{fid}.md")),
                     Err(e) => e.into_response(),
                 };
@@ -4717,7 +4832,14 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     if let Some(rest) = norm_path.strip_prefix("a/") {
         if let Some(handle) = rest.strip_suffix(".md") {
             if !handle.is_empty() && handle.len() <= 128 && !handle.contains('/') {
-                return match render_contributor_md(&state.desk, &base, handle).await {
+                return match render_contributor_md_cached(
+                    &state.desk,
+                    &state.read_cache,
+                    &base,
+                    handle,
+                )
+                .await
+                {
                     Ok(md) => markdown_response(md, &format!("/a/{handle}.md")),
                     Err(e) => e.into_response(),
                 };
