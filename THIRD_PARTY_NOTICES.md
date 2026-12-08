@@ -10,7 +10,7 @@ third-party open-source software and font assets listed below.
 
 | Ecosystem | Locked Packages | Primary Licenses | Source of Truth |
 |---|---:|---|---|
-| **Rust (`Cargo.lock`)** | 364 external crates (+ 6 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
+| **Rust (`Cargo.lock`)** | 364 external crates (+ 7 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
 | **Web / npm (`web/package-lock.json`)** | 78 packages (3 direct runtime, 6 direct dev) | MIT, MPL-2.0, Apache-2.0, ISC, BSD-3-Clause | [`web/package-lock.json`](./web/package-lock.json) |
 | **Bundled Web Fonts (`web/public/fonts/`)** | 6 `.woff2` font files (3 families) | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL-*.txt`](./web/public/fonts/) |
 
@@ -245,7 +245,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
-| `crowdsourcecompute` | `2.0.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
+| `crowdsourcecompute` | `2.9.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
@@ -374,7 +374,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `phf_generator` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/pkg-config-rs |
 | `polyval` | `0.6.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
@@ -420,7 +420,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `serde_path_to_error` | `0.1.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/path-to-error |
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
 | `servo_arc` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |

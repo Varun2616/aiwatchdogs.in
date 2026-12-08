@@ -707,7 +707,7 @@ export function LiveSwarmPage({
                   <td>
                     <span className="tag-mono">{a.role || a.mode || 'auto'}</span>
                   </td>
-                  <td className="num">{a.tasks_completed}</td>
+                  <td className="num">{a.tasks_completed.toLocaleString('en-IN')}</td>
                   <td className="num" style={{ fontWeight: 600 }}>
                     {a.score.toLocaleString('en-IN')}
                   </td>
@@ -728,7 +728,7 @@ export function LiveSwarmPage({
           </table>
         </div>
 
-        <div className="lsv-mobile-list" aria-label="Swarm fleet nodes">
+        <div className="lsv-mobile-list" role="region" aria-label="Swarm fleet nodes">
           {agents.map((a, idx) => {
             const rowKey = `mob-fleet-${nodeKey(a)}-${idx}`;
             const effectiveHb = resolveAgentHeartbeat(a, a.last_heartbeat);
@@ -887,7 +887,7 @@ export function LiveSwarmPage({
           </table>
         </div>
 
-        <div className="lsv-mobile-list" aria-label="Recent peer verification verdicts">
+        <div className="lsv-mobile-list" role="region" aria-label="Recent peer verification verdicts">
           {verifications.map((v, i) => {
             const verdictTag = getVerdictTag(v.verdict);
             return (

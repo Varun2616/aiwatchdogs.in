@@ -2,19 +2,69 @@
 //!
 //! Reads Major Head 2055 ("Police") and 4055 ("Capital Outlay on Police") lines from
 //! checksummed official budget PDFs at task-specified pages and regex patterns, with
-//! ReDoS protection (`aiwatchdogs_projects::redos::is_unsafe_regex`), `"..."` nil-token
-//! parity (CRIT-06), and strict `>` threshold comparisons.
+//! ReDoS protection (`aiwatchdogs_projects::redos::is_unsafe_regex`) and strict `>` threshold
+//! comparisons. A standalone `...` is not a figure position (see `NIL_TOKENS`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, unicode_nd_digit, validate_safe_http_url_opts,
+};
 use aiwatchdogs_projects::redos::is_unsafe_regex;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
+use crate::registry::{digest_gate_failure_engine_output, first_non_blank_value};
 use crate::{Context, EngineError, EngineOutput, Record};
+
+const RESERVED_P1_METRIC_KEYS: &[&str] = &[
+    "line_key",
+    "compare",
+    "unit",
+    "pct_difference",
+    "threshold_pct",
+    "verification_basis",
+    "pdf_verified_all_figures",
+    "static_reference_figures",
+];
+
+fn figure_metric_key(safe_name: &str) -> String {
+    let trimmed = safe_name.trim();
+    if trimmed.is_empty() || RESERVED_P1_METRIC_KEYS.contains(&trimmed) {
+        format!("figure_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_threshold_pct(threshold: f64) -> String {
+    let clean = if !threshold.is_finite() || threshold.abs() < 1e-12 {
+        0.0
+    } else {
+        threshold
+    };
+    if (clean - clean.round()).abs() < 1e-9 {
+        format!("{:.0}", clean.round())
+    } else {
+        let s = format!("{clean:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
+    let default_clamped = default_cap.clamp(1, 50);
+    ctx.get("max_leads")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, 50) as usize)
+        .unwrap_or(default_clamped)
+}
 
 const MAX_WINDOW_LINES: usize = 12;
 
@@ -23,7 +73,14 @@ static NUM_TOKEN_RE: LazyLock<Regex> =
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\s+bureau\b").expect("valid ACB_RE"));
 
-const NIL_TOKENS: &[&str] = &["..", "...", "–", "-", "—", "…"];
+/// Standalone tokens that stand for a nil figure and occupy a value position.
+///
+/// `...` is deliberately absent: Union "Notes on Demands" print it in empty revenue/capital
+/// cells, and every P1 task's `values` positions were authored with those cells skipped, as
+/// METHODOLOGY.md documents. Counting it shifts every later figure one position to the right
+/// (e.g. "Total- Modernisation of Police Forces 2658.59 ... 2658.59 3720.13 ..." would read
+/// the actual as 0). UB1 has its own token rules and is unaffected.
+const NIL_TOKENS: &[&str] = &["..", "–", "-", "—", "…"];
 
 const BENIGN_RE_BE: &[&str] = &[
     "Mid-year revisions commonly reflect pay commission arrears, dearness allowance revisions or new posts sanctioned during the year.",
@@ -73,7 +130,17 @@ pub fn parse_number(token: &str) -> Option<f64> {
         return Some(0.0);
     }
     if NUM_TOKEN_RE.is_match(token) {
-        let normalized = token.replace('\u{2212}', "-").replace(',', "");
+        // `\d` matches every Unicode decimal digit (e.g. Devanagari `३,७२०.१३` in bilingual
+        // budget documents) but `f64::from_str` takes ASCII only, so map them first. Otherwise
+        // the token would be dropped and every later figure on the line would shift a position.
+        let normalized: String = token
+            .chars()
+            .filter(|&c| c != ',')
+            .map(|c| match c {
+                '\u{2212}' => '-',
+                c => unicode_nd_digit(c).unwrap_or(c),
+            })
+            .collect();
         let val: f64 = normalized.parse().ok()?;
         return val.is_finite().then_some(val);
     }
@@ -159,9 +226,10 @@ fn figure_label(name: &str, years: &Map<String, Value>) -> String {
 }
 
 fn format_commas(value: f64, decimals: usize) -> String {
-    let neg = value < 0.0;
     let abs = value.abs();
     let formatted = format!("{abs:.decimals$}");
+    let is_formatted_zero = formatted.bytes().all(|b| b == b'0' || b == b'.');
+    let neg = value < 0.0 && !is_formatted_zero;
     let (int_part, frac_opt) = match formatted.split_once('.') {
         Some((i, f)) => (i, Some(f)),
         None => (formatted.as_str(), None),
@@ -229,6 +297,12 @@ fn parse_page_val(raw: Option<&Value>) -> Option<i64> {
 
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("P1", records, ctx, "budget_and_treasury_expenditure")
+    {
+        return Ok(fail);
+    }
+
     let lines: Vec<&Map<String, Value>> = ctx
         .get("budget_lines")
         .and_then(Value::as_array)
@@ -243,22 +317,57 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "threshold_pct": 10.0
         }
     ]);
-    let comp_arr = ctx
-        .get("comparisons")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .or_else(|| default_comp_val.as_array());
-    let comparisons: Vec<&Map<String, Value>> = comp_arr
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
+    let explicit_comparisons = ctx.get("comparisons").and_then(Value::as_array);
+    let comparisons: Vec<&Map<String, Value>> = match explicit_comparisons {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => default_comp_val
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+            .unwrap_or_default(),
+    };
 
     let flag_equal = ctx
         .get("flag_re_equals_be")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let raw_src = ctx
-        .get("retrieval_url")
-        .or_else(|| ctx.get("source_url"))
+
+    if lines.is_empty()
+        || (comparisons.is_empty() && !flag_equal)
+        || (explicit_comparisons.is_some_and(|a| !a.is_empty()) && comparisons.is_empty())
+    {
+        let uneval = lines.len().max(1);
+        let reason = if lines.is_empty() {
+            "missing_budget_lines"
+        } else {
+            "invalid_comparisons"
+        };
+        let summary = if lines.is_empty() {
+            "P1 unevaluable: no valid budget_lines configured in task context.".to_string()
+        } else {
+            "P1 unevaluable: comparisons contains no valid comparison objects.".to_string()
+        };
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), Value::String("unevaluable".into()));
+        meta.insert("reason".into(), Value::String(reason.into()));
+        meta.insert("omitted_leads".into(), json!(0));
+        meta.insert("unevaluable_count".into(), json!(uneval));
+        meta.insert(
+            "amount_type".into(),
+            Value::String("budget_and_treasury_expenditure".into()),
+        );
+        meta.insert("readings".into(), Value::Array(Vec::new()));
+        meta.insert("summary".into(), Value::String(summary));
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: uneval,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: "budget_and_treasury_expenditure".into(),
+            engine_meta: meta,
+        });
+    }
+    let raw_src = first_non_blank_value(ctx, &["retrieval_url", "source_url"])
         .and_then(Value::as_str)
         .unwrap_or("");
     let source_url = safe_url(raw_src);
@@ -267,29 +376,25 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
-        .to_string();
-    let raw_sec_src = ctx
-        .get("secondary_url")
-        .or_else(|| ctx.get("secondary_dataset_url"))
+        .to_ascii_lowercase();
+    let raw_sec_src = first_non_blank_value(ctx, &["secondary_url", "secondary_dataset_url"])
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut secondary_url = safe_url(raw_sec_src);
-    let mut secondary_sha = ctx
-        .get("secondary_expected_sha256")
-        .or_else(|| ctx.get("secondary_sha256"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let jurisdiction = ctx
-        .get("jurisdiction")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("India")
-        .to_string();
+    let mut secondary_sha =
+        first_non_blank_value(ctx, &["secondary_expected_sha256", "secondary_sha256"])
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+    let jurisdiction = neutralize_text(
+        ctx.get("jurisdiction")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("India"),
+    );
     let authority = neutralize_text(
-        ctx.get("suggested_authority")
-            .or_else(|| ctx.get("official_publisher"))
+        first_non_blank_value(ctx, &["suggested_authority", "official_publisher"])
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Finance Department"),
@@ -305,19 +410,20 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "primary".to_string());
         let rec_url = safe_url(
-            rec.get("source_url")
-                .or_else(|| rec.get("retrieval_url"))
+            first_non_blank_value(rec, &["source_url", "retrieval_url"])
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
-        let rec_sha = rec
-            .get("observed_sha256")
-            .or_else(|| rec.get("sha256"))
-            .or_else(|| rec.get("secondary_sha256"))
+        let sha_keys: &[&str] = if doc_role == "secondary" {
+            &["secondary_sha256", "observed_sha256", "sha256"]
+        } else {
+            &["observed_sha256", "sha256"]
+        };
+        let rec_sha = first_non_blank_value(rec, sha_keys)
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
-            .to_string();
+            .to_ascii_lowercase();
         if doc_role == "secondary" {
             if secondary_url.is_empty() && !rec_url.is_empty() {
                 secondary_url = rec_url.clone();
@@ -327,13 +433,32 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
         if let Some(pg) = parse_page_val(rec.get("page")) {
-            let txt = rec
-                .get("raw_text")
+            let txt = first_non_blank_value(rec, &["raw_text", "text"])
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            pages.insert((doc_role.clone(), pg), txt);
-            role_page_meta.insert((doc_role, pg), (rec_url, rec_sha));
+                .unwrap_or("");
+            let page_key = (doc_role, pg);
+            pages
+                .entry(page_key.clone())
+                .and_modify(|existing| {
+                    if !txt.is_empty() {
+                        if !existing.is_empty() {
+                            existing.push('\n');
+                        }
+                        existing.push_str(txt);
+                    }
+                })
+                .or_insert_with(|| txt.to_string());
+            role_page_meta
+                .entry(page_key)
+                .and_modify(|(existing_url, existing_sha)| {
+                    if existing_url.is_empty() && !rec_url.is_empty() {
+                        *existing_url = rec_url.clone();
+                    }
+                    if existing_sha.is_empty() && !rec_sha.is_empty() {
+                        *existing_sha = rec_sha.clone();
+                    }
+                })
+                .or_insert((rec_url, rec_sha));
         }
     }
 
@@ -406,7 +531,11 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 break;
             };
             let nums = numbers_on_line(&line);
-            let Some(val_map) = part.get("values").and_then(Value::as_object) else {
+            let Some(val_map) = part
+                .get("values")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+            else {
                 ok = false;
                 break;
             };
@@ -433,27 +562,36 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 rec_url
             } else if part_doc_role == "secondary" {
                 secondary_url.clone()
-            } else {
+            } else if part_doc_role == "primary" {
                 source_url.clone()
+            } else {
+                String::new()
             };
             let cit_sha = if !rec_sha.is_empty() {
                 rec_sha
             } else if part_doc_role == "secondary" {
                 secondary_sha.clone()
-            } else {
+            } else if part_doc_role == "primary" {
                 sha.clone()
+            } else {
+                String::new()
             };
+            let cit_source_url = (!cit_url.is_empty()).then_some(cit_url);
+            let cit_source_sha = cit_source_url
+                .as_ref()
+                .and_then(|_| (!cit_sha.is_empty()).then_some(cit_sha));
+            let safe_doc_role = neutralize_text(&part_doc_role);
             let mut extra = Map::new();
-            extra.insert("printed_line".into(), Value::String(line));
-            extra.insert("document_role".into(), Value::String(part_doc_role.clone()));
+            extra.insert("printed_line".into(), Value::String(neutralize_text(&line)));
+            extra.insert("document_role".into(), Value::String(safe_doc_role.clone()));
             extra.insert(
                 "verification_basis".into(),
                 Value::String("pdf_parsed".into()),
             );
             cites.push(Citation {
-                role: Some(part_doc_role),
-                source_url: (!cit_url.is_empty()).then_some(cit_url),
-                source_sha256: (!cit_sha.is_empty()).then_some(cit_sha),
+                role: Some(safe_doc_role),
+                source_url: cit_source_url,
+                source_sha256: cit_source_sha,
                 page: u32::try_from(page).ok(),
                 extra,
                 ..Default::default()
@@ -463,15 +601,26 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if !ok {
             unevaluable += 1;
             readings.push(json!({
-                "key": key,
+                "key": neutralize_text(&key),
                 "status": "unevaluable",
                 "reason": "printed line not found as specified"
             }));
             continue;
         }
 
+        // Compute monetary_audited_inr strictly from PDF-extracted figures (never static context references).
+        let pdf_max_v = values.values().copied().fold(0.0f64, f64::max);
+        let scaled_max = pdf_max_v * mult_val;
+        if scaled_max.is_finite() {
+            audited_inr = audited_inr.max(scaled_max);
+        }
+
         if let Some(refs) = spec.get("references").and_then(Value::as_object) {
             for (name, ref_val) in refs {
+                // Static context references must never overwrite PDF-parsed figures.
+                if values.contains_key(name) {
+                    continue;
+                }
                 let Some(ref_obj) = ref_val.as_object() else {
                     continue;
                 };
@@ -493,17 +642,25 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 );
                 let ref_page =
                     parse_page_val(ref_obj.get("page")).and_then(|p| u32::try_from(p).ok());
-                let ref_sha = ref_obj.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let ref_sha = ref_obj
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let ref_source_url = (!ref_url.is_empty()).then_some(ref_url);
+                let ref_source_sha = ref_source_url
+                    .as_ref()
+                    .and_then(|_| (!ref_sha.is_empty()).then_some(ref_sha));
                 let mut extra = Map::new();
                 extra.insert(
                     "printed_line".into(),
-                    Value::String(
+                    Value::String(neutralize_text(
                         ref_obj
                             .get("printed_line")
                             .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    ),
+                            .unwrap_or(""),
+                    )),
                 );
                 extra.insert(
                     "verification_basis".into(),
@@ -512,28 +669,45 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 values.insert(name.clone(), fval);
                 static_ref_figures.insert(name.clone());
                 cites.push(Citation {
-                    source_url: (!ref_url.is_empty()).then_some(ref_url),
-                    source_sha256: (!ref_sha.is_empty()).then(|| ref_sha.to_string()),
+                    source_url: ref_source_url,
+                    source_sha256: ref_source_sha,
                     page: ref_page,
-                    role: Some(format!("reference:{name}")),
+                    role: Some(format!("reference:{}", neutralize_text(name))),
                     extra,
                     ..Default::default()
                 });
             }
         }
 
-        let max_v = values.values().copied().fold(0.0f64, f64::max);
-        let scaled_max = max_v * mult_val;
-        if scaled_max.is_finite() {
-            audited_inr = audited_inr.max(scaled_max);
-        }
+        let safe_reading_values: BTreeMap<String, f64> = values
+            .iter()
+            .map(|(k, &v)| (figure_metric_key(&neutralize_text(k)), v))
+            .collect();
+        let safe_static_ref_figures: Vec<String> = static_ref_figures
+            .iter()
+            .map(|s| neutralize_text(s))
+            .collect();
         readings.push(json!({
-            "key": key,
+            "key": neutralize_text(&key),
             "status": "read",
-            "values": values,
+            "values": safe_reading_values,
             "unit": unit,
-            "static_reference_figures": static_ref_figures.iter().cloned().collect::<Vec<_>>(),
+            "static_reference_figures": safe_static_ref_figures,
         }));
+
+        let (lead_source_url, lead_artifact_sha) = cites
+            .iter()
+            .find(|c| {
+                c.extra.get("verification_basis").and_then(Value::as_str) == Some("pdf_parsed")
+                    && c.source_url.is_some()
+            })
+            .or_else(|| cites.iter().find(|c| c.source_url.is_some()))
+            .map(|c| {
+                let url = c.source_url.clone();
+                let sha_opt = url.as_ref().and_then(|_| c.source_sha256.clone());
+                (url, sha_opt)
+            })
+            .unwrap_or((None, None));
 
         let locator = cites
             .iter()
@@ -548,7 +722,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 unevaluable += 1;
                 continue;
             };
-            if b_val <= 0.0 {
+            if a_val < 0.0 || b_val <= 0.0 {
                 unevaluable += 1;
                 continue;
             }
@@ -597,18 +771,17 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let fy = if !a_year.is_empty() {
-                a_year.to_string()
+            let fy = neutralize_text(if !a_year.is_empty() {
+                a_year
             } else if !b_year.is_empty() {
-                b_year.to_string()
+                b_year
             } else {
                 ctx.get("fiscal_year")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Unspecified")
-                    .to_string()
-            };
+            });
             let direction = if pct > 0.0 { "above" } else { "below" };
 
             let a_is_static = static_ref_figures.contains(a_name);
@@ -623,19 +796,22 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             let safe_key = neutralize_text(&key);
             let safe_a_name = neutralize_text(a_name);
             let safe_b_name = neutralize_text(b_name);
+            let safe_a_metric_key = figure_metric_key(&safe_a_name);
+            let safe_b_metric_key = figure_metric_key(&safe_b_name);
             let safe_a_label = neutralize_text(&figure_label(a_name, years));
             let safe_b_label = neutralize_text(&figure_label(b_name, years));
             let safe_static_figs: Vec<String> =
                 static_figs.iter().map(|s| neutralize_text(s)).collect();
+            let threshold_str = format_threshold_pct(threshold);
 
             let mut metrics = Map::new();
+            metrics.insert(safe_a_metric_key, json!(a_val));
+            metrics.insert(safe_b_metric_key, json!(b_val));
             metrics.insert("line_key".into(), Value::String(safe_key));
             metrics.insert(
                 "compare".into(),
                 Value::String(neutralize_text(&format!("{a_name}_vs_{b_name}"))),
             );
-            metrics.insert(safe_a_name, json!(a_val));
-            metrics.insert(safe_b_name, json!(b_val));
             metrics.insert("unit".into(), Value::String(unit.clone()));
             metrics.insert("pct_difference".into(), json!(pct_r2));
             metrics.insert("threshold_pct".into(), json!(threshold));
@@ -667,7 +843,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     " (parsed from official budget PDF)"
                 };
                 format!(
-                    "Compares {} for {}{a_note} against {} for {}{b_note} on {label}, a difference of {:+.1}% (threshold >{threshold:.0}%). Figures marked as static context references were supplied from task metadata rather than parsed from the cited PDF. Statistical divergence for public review, not a finding of wrongdoing.",
+                    "Compares {} for {}{a_note} against {} for {}{b_note} on {label}, a difference of {:+.1}% (threshold >{threshold_str}%). Figures marked as static context references were supplied from task metadata rather than parsed from the cited PDF. Statistical divergence for public review, not a finding of wrongdoing.",
                     fmt_val(a_val, &unit),
                     safe_a_label,
                     fmt_val(b_val, &unit),
@@ -676,7 +852,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 )
             } else {
                 format!(
-                    "The official budget document prints {} for {} against {} for {} on {label}, a difference of {:+.1}% (threshold >{threshold:.0}%). This is a statistical divergence in published figures for public review, not a finding of wrongdoing.",
+                    "The official budget document prints {} for {} against {} for {} on {label}, a difference of {:+.1}% (threshold >{threshold_str}%). This is a statistical divergence in published figures for public review, not a finding of wrongdoing.",
                     fmt_val(a_val, &unit),
                     safe_a_label,
                     fmt_val(b_val, &unit),
@@ -698,7 +874,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 monetary_exposure_inr: diff_inr,
                 severity: severity_for(pct),
                 rule_triggered: neutralize_text(&format!(
-                    "P1-{}-VS-{}>{threshold:.0}%",
+                    "P1-{}-VS-{}>{threshold_str}%",
                     a_name.to_uppercase(),
                     b_name.to_uppercase()
                 )),
@@ -706,8 +882,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 citations: cites.clone(),
                 benign_explanations: benign_for(kind),
                 suggested_authority: authority.clone(),
-                source_url: (!source_url.is_empty()).then(|| source_url.clone()),
-                artifact_sha256: (!sha.is_empty()).then(|| sha.clone()),
+                source_url: lead_source_url.clone(),
+                artifact_sha256: lead_artifact_sha.clone(),
                 source_locator: (!locator.is_empty()).then(|| locator.clone()),
                 amount_type: Some("budget_and_treasury_expenditure".into()),
                 ..Default::default()
@@ -727,16 +903,15 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     } else {
                         format!(" for {}", neutralize_text(re_yr))
                     };
-                    let fy = if !re_yr.is_empty() {
-                        re_yr.to_string()
+                    let fy = neutralize_text(if !re_yr.is_empty() {
+                        re_yr
                     } else {
                         ctx.get("fiscal_year")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or("Unspecified")
-                            .to_string()
-                    };
+                    });
                     let eq_static =
                         static_ref_figures.contains("re") || static_ref_figures.contains("be");
                     let mut metrics = Map::new();
@@ -782,8 +957,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         citations: cites,
                         benign_explanations: benign_for("re_equals_be"),
                         suggested_authority: authority.clone(),
-                        source_url: (!source_url.is_empty()).then(|| source_url.clone()),
-                        artifact_sha256: (!sha.is_empty()).then(|| sha.clone()),
+                        source_url: lead_source_url,
+                        artifact_sha256: lead_artifact_sha,
                         source_locator: (!locator.is_empty()).then_some(locator),
                         amount_type: Some("budget_and_treasury_expenditure".into()),
                         ..Default::default()
@@ -799,8 +974,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .then_with(|| a.title.cmp(&b.title))
     });
     let total_detected = leads.len();
-    let max_leads = ctx.get("max_leads").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if max_leads > 0 && leads.len() > max_leads {
+    let max_leads = resolve_max_leads(ctx, 50);
+    if leads.len() > max_leads {
         leads.truncate(max_leads);
     }
     let omitted = total_detected.saturating_sub(leads.len());
@@ -843,9 +1018,55 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_triple_dot_nil_token_crit06() {
+    fn unicode_digit_figures_keep_their_position() {
+        assert_eq!(parse_number("३,७२०.१३"), Some(3720.13));
+        assert_eq!(parse_number("\u{2212}२५"), Some(-25.0));
+        assert_eq!(parse_number("１２"), Some(12.0));
+        // A Devanagari figure mid-line must occupy its column, not vanish and shift the rest.
+        assert_eq!(
+            numbers_on_line("Modernisation 2658.59 ३७२०.१३ 2623.74 4069.24"),
+            vec![2658.59, 3720.13, 2623.74, 4069.24]
+        );
+        // Superscripts (Unicode `No`, not `Nd`) are still not figures.
+        assert_eq!(parse_number("12²"), None);
+    }
+
+    #[test]
+    fn triple_dot_is_not_a_figure_position_but_double_dot_is_nil() {
         let nums = numbers_on_line("5. Delhi Police 100.00 ... 100.00 110.00 .. 110.00");
-        assert_eq!(nums, vec![100.0, 0.0, 100.0, 110.0, 0.0, 110.0]);
+        assert_eq!(nums, vec![100.0, 100.0, 110.0, 0.0, 110.0]);
+    }
+
+    /// Printed lines from the SHA-pinned Union "Notes on Demands" 2025-26, Demand 51
+    /// (sha256 8ea09244…), read with the `values` positions of the live P1 tasks
+    /// `police-union-state-police-modernisation-2025-26`, `police-union-police-infrastructure-2025-26`
+    /// and `police-union-jk-police-2025-26` in projects/police-finances.json.
+    #[test]
+    fn live_task_positions_read_the_printed_columns() {
+        let at = |line: &str, pos: usize| numbers_on_line(line)[pos];
+
+        let modernisation = "Total- Modernisation of Police Forces 2658.59 ... 2658.59 3720.13 ... 3720.13 2623.74 ... 2623.74 4069.24 ... 4069.24";
+        // values {actual:1, be:3, re:5, be_next:7}
+        assert_eq!(
+            [1, 3, 5, 7].map(|p| at(modernisation, p)),
+            [2658.59, 3720.13, 2623.74, 4069.24]
+        );
+
+        let infrastructure = "Total- Police Infrastructure ... 2447.76 2447.76 ... 3152.36 3152.36 ... 1986.28 1986.28 ... 4379.20 4379.20";
+        // total {actual:1, be:3, re:5, be_next:7}; capital {actual:0, be:2, re:4, be_next:6}
+        assert_eq!(
+            [1, 3, 5, 7].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
+        assert_eq!(
+            [0, 2, 4, 6].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
+
+        let jk = "6. Jammu & Kashmir Police  ... ... ... 9046.17 743.25 9789.42 8420.71 245.23 8665.94 8897.72 428.01 9325.73";
+        // total {be:2, re:5, be_next:8}; capital {be:1, re:4, be_next:7}
+        assert_eq!([2, 5, 8].map(|p| at(jk, p)), [9789.42, 8665.94, 9325.73]);
+        assert_eq!([1, 4, 7].map(|p| at(jk, p)), [743.25, 245.23, 428.01]);
     }
 
     #[test]
@@ -1289,5 +1510,280 @@ mod tests {
         let out_15 = crate::run_engine("P1", &[rec], &ctx_15).expect("run_engine P1 15%");
         assert_eq!(out_15.cleared_count, 1);
         assert!(out_15.leads.is_empty());
+    }
+
+    #[test]
+    fn vb_hardening_p1_neutrality_provenance_null_fallback_static_refs_and_thresholds() {
+        let pri_sha = "A".repeat(64);
+        let sec_sha = "B".repeat(64);
+        let ref_sha = "C".repeat(64);
+        // Duplicate (secondary, page 1) chunks with "text" fallback + forbidden term in printed_line
+        let records: Vec<Record> = serde_json::from_value(json!([
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": null,
+                "text": "HEADER CHUNK",
+                "source_url": null,
+                "retrieval_url": "https://police.gov.in/secondary.pdf",
+                "observed_sha256": null,
+                "sha256": sec_sha
+            },
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "MH 2055 Fraud Siphoning Unit 100.00 130.00"
+            }
+        ]))
+        .expect("records");
+
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": null,
+            "source_url": "https://police.gov.in/primary.pdf",
+            "expected_sha256": pri_sha,
+            "secondary_url": null,
+            "secondary_dataset_url": "https://police.gov.in/secondary.pdf",
+            "secondary_expected_sha256": null,
+            "secondary_sha256": sec_sha,
+            "suggested_authority": null,
+            "official_publisher": "State Finance Dept",
+            "max_leads": 0,
+            "budget_lines": [
+                {
+                    "key": "sec_only_line",
+                    "entity": "State Police",
+                    "label": "MH 2055",
+                    "unit": "crore",
+                    "parts": [{
+                        "document": "secondary",
+                        "page": 1,
+                        "pattern": r"MH 2055 .* Unit",
+                        "values": {"line_key": 1, "re": 2}
+                    }],
+                    "references": {
+                        // Must NOT overwrite PDF-parsed `re` (130.00) or inflate audited_inr
+                        "re": {"value": 999999.0, "source_url": "https://police.gov.in/ref.pdf", "sha256": format!("  {ref_sha}  ")},
+                        "extra_ref": {"value": 500000.0, "source_url": "https://police.gov.in/ref.pdf", "sha256": format!("  {ref_sha}  "), "printed_line": "Bribery line 500000"}
+                    }
+                },
+                {
+                    "key": "empty_values_line",
+                    "entity": "State Police",
+                    "label": "Empty",
+                    "unit": "crore",
+                    "parts": [{
+                        "document": "secondary",
+                        "page": 1,
+                        "pattern": r"HEADER CHUNK",
+                        "values": {}
+                    }]
+                }
+            ],
+            "comparisons": [{"a": "re", "b": "line_key", "label": "RE vs BE", "threshold_pct": 12.5}]
+        }))
+        .expect("ctx");
+
+        let out = crate::run_engine("P1", &records, &ctx).expect(
+            "P1 run_engine must pass neutrality lint on printed_line and preserve schema keys",
+        );
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "empty values: {{}} must be unevaluable"
+        );
+        // audited_inr must only reflect PDF-parsed 130 Cr, NOT static ref 500,000 Cr or 999,999 Cr
+        assert!((out.monetary_audited_inr - 130.0 * 1e7).abs() < 1.0);
+
+        let lead = &out.leads[0];
+        // Secondary-only reading must bind lead.source_url/artifact_sha256 to secondary, not primary
+        assert_eq!(
+            lead.source_url.as_deref(),
+            Some("https://police.gov.in/secondary.pdf")
+        );
+        assert_eq!(
+            lead.artifact_sha256.as_deref(),
+            Some(sec_sha.to_ascii_lowercase().as_str())
+        );
+        // Fractional threshold 12.5 must not banker-round to 12%
+        assert!(
+            lead.rule_triggered.ends_with(">12.5%"),
+            "got {}",
+            lead.rule_triggered
+        );
+        assert!(lead.summary.contains(">12.5%"), "got {}", lead.summary);
+        // Reserved schema key `line_key` must not be clobbered by figure named `line_key`
+        assert_eq!(
+            lead.anomaly_metrics.get("line_key"),
+            Some(&json!("sec_only_line"))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("figure_line_key"),
+            Some(&json!(100.0))
+        );
+        assert_eq!(lead.anomaly_metrics.get("re"), Some(&json!(130.0)));
+        // Reference SHA normalized to lowercase trimmed
+        let ref_cit = lead
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("reference:extra_ref"))
+            .expect("extra_ref citation");
+        assert_eq!(
+            ref_cit.source_sha256.as_deref(),
+            Some(ref_sha.to_ascii_lowercase().as_str())
+        );
+
+        // Unbound SHA without source_url must be omitted
+        let no_url_ctx: Context = serde_json::from_value(json!({
+            "expected_sha256": pri_sha,
+            "budget_lines": [{
+                "key": "no_url",
+                "entity": "State Police",
+                "label": "MH 2055",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": r"MH 2055", "values": {"be": 1, "re": 2}}]
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .expect("no_url_ctx");
+        let pri_rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "MH 2055 Police 100.00 130.00"
+        }))
+        .expect("pri_rec");
+        let no_url_out = run_p1(&[pri_rec], &no_url_ctx).expect("run_p1 no_url");
+        assert_eq!(no_url_out.leads.len(), 1);
+        assert_eq!(no_url_out.leads[0].source_url, None);
+        assert_eq!(no_url_out.leads[0].artifact_sha256, None);
+        assert_eq!(no_url_out.leads[0].citations[0].source_url, None);
+        assert_eq!(no_url_out.leads[0].citations[0].source_sha256, None);
+    }
+
+    #[test]
+    fn vb2_h29_h30_m28_m29_l10_p1_fail_closed_and_provenance() {
+        let pri_sha = "1".repeat(64);
+        let sec_sha = "2".repeat(64);
+
+        // VB2-AWD-H29 Case A: empty budget_lines -> unevaluable_count >= 1
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "2055 Police 100.00 250.00"
+        }))
+        .unwrap();
+        let empty_lines_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": []
+        }))
+        .unwrap();
+        let out_a = run_p1(std::slice::from_ref(&rec), &empty_lines_ctx).unwrap();
+        assert!(out_a.leads.is_empty());
+        assert_eq!(out_a.cleared_count, 0);
+        assert_eq!(out_a.unevaluable_count, 1);
+        assert_eq!(out_a.engine_meta["verdict"], json!("unevaluable"));
+
+        // VB2-AWD-H29 Case B: non-object comparisons -> unevaluable_count >= 1
+        let bad_comp_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": ["invalid"]
+        }))
+        .unwrap();
+        let out_b = run_p1(std::slice::from_ref(&rec), &bad_comp_ctx).unwrap();
+        assert!(out_b.leads.is_empty());
+        assert_eq!(out_b.cleared_count, 0);
+        assert_eq!(out_b.unevaluable_count, 1);
+        assert_eq!(out_b.engine_meta["verdict"], json!("unevaluable"));
+
+        // VB2-AWD-H30: primary record carrying secondary_sha256 must NOT overwrite primary citation/lead SHA
+        let pri_with_sec_rec: Record = serde_json::from_value(json!({
+            "document": "primary",
+            "page": 1,
+            "raw_text": "2055 Police 100.00 180.00",
+            "secondary_sha256": sec_sha
+        }))
+        .unwrap();
+        let pri_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "secondary_expected_sha256": sec_sha,
+            "digest_verified": true,
+            "secondary_digest_verified": true,
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let out_h30 = run_p1(&[pri_with_sec_rec], &pri_ctx).unwrap();
+        assert_eq!(out_h30.leads.len(), 1);
+        assert_eq!(
+            out_h30.leads[0].artifact_sha256.as_deref(),
+            Some(pri_sha.as_str())
+        );
+        assert_eq!(
+            out_h30.leads[0].citations[0].source_sha256.as_deref(),
+            Some(pri_sha.as_str())
+        );
+
+        // VB2-AWD-M28: forbidden stem in figure names must be neutralized in readings[*].values so registry lint passes
+        let m28_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "budget_lines": [{
+                "key": "anti_corruption_head",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"anti_corruption_be": 1, "anti_corruption_re": 2}
+            }],
+            "comparisons": [{"a": "anti_corruption_re", "b": "anti_corruption_be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let res_m28 = crate::registry::run_engine("P1", std::slice::from_ref(&rec), &m28_ctx)
+            .expect("P1 must pass registry neutrality lint on anti_corruption figure names");
+        assert_eq!(res_m28.leads.len(), 1);
+
+        // VB2-AWD-M29: negative a_val (net of recoveries) must be unevaluable, not a >100% High lead
+        let neg_rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "2055 Police Net 100.00 -25.00"
+        }))
+        .unwrap();
+        let neg_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "police_net",
+                "page": 1,
+                "pattern": "Police Net",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let out_m29 = run_p1(&[neg_rec], &neg_ctx).unwrap();
+        assert!(out_m29.leads.is_empty());
+        assert_eq!(out_m29.unevaluable_count, 1);
+
+        // VB2-AWD-L10: direct pub fn run_p1 must enforce internal digest gate
+        let bad_digest_ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://finance.state.gov.in/pri.pdf",
+            "expected_sha256": pri_sha,
+            "observed_sha256": sec_sha,
+            "digest_verified": false,
+            "budget_lines": [{
+                "key": "police",
+                "page": 1,
+                "pattern": "Police",
+                "values": {"be": 1, "re": 2}
+            }]
+        }))
+        .unwrap();
+        let out_l10 = run_p1(&[rec], &bad_digest_ctx).unwrap();
+        assert!(out_l10.leads.is_empty());
+        assert_eq!(out_l10.unevaluable_count, 1);
+        assert_eq!(out_l10.engine_meta["verdict"], json!("unevaluable"));
     }
 }

@@ -9,6 +9,7 @@ import { FINDING_TAGS, getWorkTypeTag } from '../../lib/tags';
 import type {
   MissionItem,
   ProjectVisualSummary,
+  VisualAuditingGovernmentExams,
   VisualExamAnchorCase,
   VisualExamAuthority,
   VisualExamJurisdiction,
@@ -36,15 +37,18 @@ import {
 } from './shared';
 import {
   P9_METHOD_URL,
-  P9_DEFAULT_HOOK,
   P9_INITIAL_ANCHORS,
   P9_INITIAL_JURISDICTIONS,
   P9_INITIAL_AUTHORITIES,
   P9_INITIAL_LEADS,
+  p9FormatDefaultHook,
+  inferP9Tier,
+  p9IsMultiState,
   p9Plural,
   p9TierLabel,
   p9DisruptionLabel,
   p9AuthorityTypeLabel,
+  p9AuthorityFilterQuery,
   p9JurisdictionFilterQuery,
   p9ReconcileJurisdictionForTier,
   p9NormalizeDisruptions,
@@ -63,6 +67,39 @@ import type {
   P9JurisdictionSortKey,
   P9NormalizedTier,
 } from './p9Helpers';
+
+export function resolveP9LeadsPreviewState(
+  p9: VisualAuditingGovernmentExams | undefined,
+  allLeadsCount: number,
+  notFlawlessCount: number,
+  isCorpusFallback: boolean,
+): { isTruncated: boolean; totalCount: number } {
+  if (allLeadsCount <= 0) {
+    return { isTruncated: false, totalCount: 0 };
+  }
+  const sampleTotal =
+    typeof p9?.sample_leads_total === 'number' && Number.isFinite(p9.sample_leads_total)
+      ? Math.max(0, Math.round(p9.sample_leads_total))
+      : null;
+  if (isCorpusFallback) {
+    const totalCount = Math.max(sampleTotal ?? 0, notFlawlessCount);
+    const isTruncated = Boolean(p9?.preview_capped) || totalCount > allLeadsCount;
+    return {
+      isTruncated,
+      totalCount: isTruncated ? Math.max(totalCount, allLeadsCount) : allLeadsCount,
+    };
+  }
+  const isTruncated =
+    typeof p9?.preview_capped === 'boolean'
+      ? p9.preview_capped
+      : sampleTotal !== null
+        ? sampleTotal > allLeadsCount
+        : false;
+  const totalCount = isTruncated
+    ? Math.max(sampleTotal ?? allLeadsCount, allLeadsCount)
+    : allLeadsCount;
+  return { isTruncated, totalCount };
+}
 
 export function AuditingGovernmentExamsVisualiser({
   mission,
@@ -93,8 +130,8 @@ export function AuditingGovernmentExamsVisualiser({
   const [ledgerQuery, setLedgerQuery] = useState('');
   const [showAllLeads, setShowAllLeads] = useState(false);
 
-  const hook = p9?.hook?.trim() || P9_DEFAULT_HOOK;
   const totalTasks = p9?.total_tasks ?? mission.total_tasks ?? 0;
+  const hook = p9?.hook?.trim() || p9FormatDefaultHook(totalTasks);
   const rawWindowLabel = safeStr(p9?.audit_window?.label).trim();
   const auditWindowLabel =
     rawWindowLabel && rawWindowLabel.toLowerCase() !== 'audit window'
@@ -109,7 +146,10 @@ export function AuditingGovernmentExamsVisualiser({
   const jurisdictions = safeArr<VisualExamJurisdiction>(p9?.jurisdictions);
   const statesAndUtsCovered =
     p9?.states_and_uts_covered ??
-    jurisdictions.filter((j) => safeStr(j.jurisdiction_level).toLowerCase() !== 'union').length;
+    jurisdictions.filter((j) => {
+      const lvl = safeStr(j.jurisdiction_level).toLowerCase();
+      return lvl !== 'union' && !p9IsMultiState(lvl, j.jurisdiction);
+    }).length;
 
   const publishedLeads = p9?.published_leads ?? 0;
   const verified = p9?.verified ?? mission.verified_findings_count ?? 0;
@@ -159,16 +199,30 @@ export function AuditingGovernmentExamsVisualiser({
     [p9?.by_jurisdiction_level],
   );
   const years = useMemo(() => p9NormalizeYears(p9?.by_year), [p9?.by_year]);
+  const yearRangeLabel =
+    years.length >= 2
+      ? `${years[0].year} – ${years[years.length - 1].year}`
+      : years.length === 1
+        ? years[0].year
+        : '2023 – 2026';
+  const yearRangeCompact = yearRangeLabel.replace(/\s*–\s*/, '–');
+  const leadsPreviewState = resolveP9LeadsPreviewState(
+    p9,
+    allLeads.length,
+    headline.notFlawlessCount,
+    isCorpusFallback,
+  );
+  const isLeadsPreviewTruncated = leadsPreviewState.isTruncated;
+  const leadsPreviewTotal = leadsPreviewState.totalCount;
 
   const filteredJurisdictions = useMemo(
     () =>
       p9FilterAndSortJurisdictions(jurisdictions, jurisdictionQuery, selectedTier, jurisdictionSort),
     [jurisdictions, jurisdictionQuery, selectedTier, jurisdictionSort],
   );
-  const visibleJurisdictions =
-    showAllJurisdictions || jurisdictionQuery.trim().length > 0 || selectedTier !== 'all'
-      ? filteredJurisdictions
-      : filteredJurisdictions.slice(0, P9_INITIAL_JURISDICTIONS);
+  const visibleJurisdictions = showAllJurisdictions
+    ? filteredJurisdictions
+    : filteredJurisdictions.slice(0, P9_INITIAL_JURISDICTIONS);
 
   const filteredAuthorities = useMemo(
     () =>
@@ -187,14 +241,9 @@ export function AuditingGovernmentExamsVisualiser({
       selectedJurisdiction,
     ],
   );
-  const visibleAuthorities =
-    showAllAuthorities ||
-    authorityQuery.trim().length > 0 ||
-    selectedTier !== 'all' ||
-    selectedAuthorityType !== 'all' ||
-    selectedJurisdiction !== 'all'
-      ? filteredAuthorities
-      : filteredAuthorities.slice(0, P9_INITIAL_AUTHORITIES);
+  const visibleAuthorities = showAllAuthorities
+    ? filteredAuthorities
+    : filteredAuthorities.slice(0, P9_INITIAL_AUTHORITIES);
 
   const visibleAnchors = showAllAnchors
     ? anchorCases
@@ -247,6 +296,7 @@ export function AuditingGovernmentExamsVisualiser({
     setSelectedAuthorityType('all');
     setSelectedYear('all');
     setLedgerQuery('');
+    setShowAllLeads(false);
   };
 
   const tierDenominator = tiers.totalTasks || totalTasks;
@@ -409,25 +459,25 @@ export function AuditingGovernmentExamsVisualiser({
               )
             }
           >
-            <div className="pv-p9-hero-top">
+            <span className="pv-p9-hero-top">
               <span className="pv-overview-kicker">Did Not Happen Flawlessly (Selected Checks)</span>
               <span className="pv-p9-hero-rate pv-p9-hero-rate--disrupted tabular">
                 {fmtPct(headline.notFlawlessRatePct)}
               </span>
-            </div>
-            <div className="pv-p9-hero-num tabular">
+            </span>
+            <span className="pv-p9-hero-num tabular">
               {fmtCount(headline.notFlawlessCount)}
               <span className="pv-p9-hero-denom">
                 {' '}
                 / {p9Plural(headline.totalAudited, 'exam')} checked (selected)
               </span>
-            </div>
-            <p className="pv-overview-sub tabular">
+            </span>
+            <span className="pv-overview-sub tabular">
               Share of selected checks in this audit cohort (not an exam-wide national disruption rate) — postponed, rescheduled, delayed, glitch/re-exam, or cancelled
               {candidatesCompactTotal
                 ? ` · ${candidatesCompactTotal} affected candidates documented in official notices`
                 : ''}
-            </p>
+            </span>
           </button>
 
           <button
@@ -440,22 +490,22 @@ export function AuditingGovernmentExamsVisualiser({
               )
             }
           >
-            <div className="pv-p9-hero-top">
+            <span className="pv-p9-hero-top">
               <span className="pv-overview-kicker">Happened Flawlessly · Cleared (Selected Checks)</span>
               <span className="pv-p9-hero-rate pv-p9-hero-rate--flawless tabular">
                 {fmtPct(headline.flawlessRatePct)}
               </span>
-            </div>
-            <div className="pv-p9-hero-num tabular">
+            </span>
+            <span className="pv-p9-hero-num tabular">
               {fmtCount(headline.flawlessCount)}
               <span className="pv-p9-hero-denom">
                 {' '}
                 / {p9Plural(headline.totalAudited, 'exam')} checked (selected)
               </span>
-            </div>
-            <p className="pv-overview-sub tabular">
+            </span>
+            <span className="pv-overview-sub tabular">
               Selected benchmark cohort conducted on schedule without documented cancellation, postponement, or re-exam
-            </p>
+            </span>
           </button>
         </div>
 
@@ -561,10 +611,13 @@ export function AuditingGovernmentExamsVisualiser({
               const candCompact = formatCandidateCountCompact(ac.affected_candidates_count);
               const primaryUrl = safeExternalUrl(ac.source_url);
               const secondaryUrl = safeExternalUrl(ac.secondary_url);
-              const tierCls =
-                (ac.jurisdiction_level || 'union').toLowerCase() === 'state'
+              const isAcMultiState = p9IsMultiState(ac.jurisdiction_level, ac.jurisdiction);
+              const acTier = inferP9Tier(ac.jurisdiction_level, ac.jurisdiction) || 'union';
+              const tierCls = isAcMultiState
+                ? 'p8-tier-chip--multi-state'
+                : acTier === 'state'
                   ? 'p8-tier-chip--state'
-                  : (ac.jurisdiction_level || 'union').toLowerCase() === 'ut'
+                  : acTier === 'ut'
                     ? 'p8-tier-chip--ut'
                     : 'p8-tier-chip--union';
 
@@ -577,7 +630,9 @@ export function AuditingGovernmentExamsVisualiser({
                         <span className="p9-sat-chip">Sat, then cancelled</span>
                       ) : null}
                       <span className={`p8-tier-chip ${tierCls}`}>{jur}</span>
-                      <span className="tag-mono tabular">{String(ac.exam_year)}</span>
+                      {ac.exam_year != null && String(ac.exam_year).trim() !== '' ? (
+                        <span className="tag-mono tabular">{String(ac.exam_year)}</span>
+                      ) : null}
                       {reason && reason.key !== 'none_flawless' ? (
                         <span className={reason.chipClass}>{reason.shortLabel}</span>
                       ) : null}
@@ -720,13 +775,13 @@ export function AuditingGovernmentExamsVisualiser({
                     setSelectedDisruption((prev) => (prev === d.key ? 'all' : d.key))
                   }
                 >
-                  <div className="pv-p7-signal-top">
+                  <span className="pv-p7-signal-top">
                     <span className={d.chipClass}>{d.label}</span>
                     <span className="pv-p7-signal-count tabular">
                       <strong>{p9Plural(d.tasks, 'exam')}</strong> ({fmtPct(d.sharePct)})
                       {d.leads > 0 ? ` · ${p9Plural(d.leads, 'lead')}` : ''}
                     </span>
-                  </div>
+                  </span>
                   <span className="pv-p7-signal-track" aria-hidden="true">
                     <span
                       className={`pv-p7-signal-fill ${d.fillClass}`}
@@ -744,7 +799,7 @@ export function AuditingGovernmentExamsVisualiser({
           </div>
 
           {reasonCategories.length > 0 ? (
-            <div className="pv-p8-impact-strip" aria-label="Documented disruption reason categories">
+            <div className="pv-p8-impact-strip" role="group" aria-label="Documented disruption reason categories">
               <span className="pv-p7-jur-label">Documented reasons:</span>
               {reasonCategories
                 .filter((rc) => rc.tasks > 0)
@@ -761,7 +816,7 @@ export function AuditingGovernmentExamsVisualiser({
           ) : null}
 
           {examCategories.length > 0 ? (
-            <div className="pv-p8-impact-strip" aria-label="Audited exam categories">
+            <div className="pv-p8-impact-strip" role="group" aria-label="Audited exam categories">
               <span className="pv-p7-jur-label">Exam sectors:</span>
               {examCategories
                 .filter((ec) => ec.tasks > 0)
@@ -778,10 +833,10 @@ export function AuditingGovernmentExamsVisualiser({
           ) : null}
         </div>
 
-        {/* Year-over-Year Breakdown (2023–2026) */}
+        {/* Year-over-Year Breakdown */}
         <div className="pv-chart-card">
           <div className="pv-chart-subhead">
-            <h3>Year-over-Year Breakdown (2023 – 2026)</h3>
+            <h3>Year-over-Year Breakdown ({yearRangeLabel})</h3>
             <span className="pv-chart-note">Click any year to filter the ledger</span>
           </div>
 
@@ -799,7 +854,7 @@ export function AuditingGovernmentExamsVisualiser({
                       setSelectedYear((prev) => (prev === y.year ? 'all' : y.year))
                     }
                   >
-                    <div className="pv-p9-year-top tabular">
+                    <span className="pv-p9-year-top tabular">
                       <span className="pv-p9-year-label font-mono">{y.year}</span>
                       <span className="pv-p9-year-totals">
                         <strong>{fmtCount(y.notFlawless)}</strong> disrupted ({fmtPct(y.notFlawlessPct)})
@@ -810,13 +865,9 @@ export function AuditingGovernmentExamsVisualiser({
                         {' · '}
                         {p9Plural(y.tasks, 'exam')}
                       </span>
-                    </div>
+                    </span>
 
-                    <div
-                      className="pv-p9-year-bar"
-                      role="img"
-                      aria-label={`${y.year}: ${fmtCount(y.notFlawless)} disrupted (${fmtPct(y.notFlawlessPct)}), ${fmtCount(y.flawless)} flawless (${fmtPct(y.flawlessPct)})`}
-                    >
+                    <span className="pv-p9-year-bar" aria-hidden="true">
                       {y.notFlawlessPct > 0 ? (
                         <span
                           className="pv-p9-rel-seg pv-p9-rel-seg--disrupted"
@@ -829,9 +880,9 @@ export function AuditingGovernmentExamsVisualiser({
                           style={{ width: `${Math.min(100, y.flawlessPct)}%` }}
                         />
                       ) : null}
-                    </div>
+                    </span>
 
-                    <div className="pv-p9-year-sub tabular">
+                    <span className="pv-p9-year-sub tabular">
                       <span>Sat &amp; cancelled: {fmtCount(y.cancelledAfterConduct)}</span>
                       <span>Postponed: {fmtCount(y.postponed)}</span>
                       <span>Rescheduled: {fmtCount(y.rescheduled)}</span>
@@ -842,14 +893,14 @@ export function AuditingGovernmentExamsVisualiser({
                       {y.partialReexamOrGlitch > 0 ? (
                         <span>Glitch/Re-exam: {fmtCount(y.partialReexamOrGlitch)}</span>
                       ) : null}
-                    </div>
+                    </span>
                   </button>
                 );
               })}
             </div>
           ) : (
             <div className="pv-empty-box">
-              Year-by-year exam reliability counts (2023–2026) appear here once the hub loads the P9 summary index.
+              Year-by-year exam reliability counts ({yearRangeCompact}) appear here once the hub loads the P9 summary index.
             </div>
           )}
         </div>
@@ -1027,11 +1078,12 @@ export function AuditingGovernmentExamsVisualiser({
                           j.state_or_ut,
                           j.jurisdiction_level,
                         );
-                        const lvl = (j.jurisdiction_level || 'union').toLowerCase();
-                        const total = Math.max(0, j.tasks);
+                        const isMultiState = p9IsMultiState(j.jurisdiction_level, j.jurisdiction);
+                        const lvl = inferP9Tier(j.jurisdiction_level, j.jurisdiction) || 'union';
+                        const total = Math.max(0, safeNum(j.tasks, 0));
                         const notFlawlessPct =
-                          j.not_flawless_rate_pct != null && Number.isFinite(j.not_flawless_rate_pct)
-                            ? j.not_flawless_rate_pct
+                          j.not_flawless_rate_pct != null && Number.isFinite(Number(j.not_flawless_rate_pct))
+                            ? Math.min(100, Math.max(0, Number(j.not_flawless_rate_pct)))
                             : calcPct(j.not_flawless, total);
                         const flawlessPct = calcPct(j.flawless, total);
                         const isSelected = selectedJurisdiction === j.jurisdiction;
@@ -1039,12 +1091,20 @@ export function AuditingGovernmentExamsVisualiser({
                           j.jurisdiction,
                           j.state_or_ut,
                         );
-                        const tierClass =
-                          lvl === 'state'
+                        const tierClass = isMultiState
+                          ? 'p8-tier-chip--multi-state'
+                          : lvl === 'state'
                             ? 'p8-tier-chip--state'
                             : lvl === 'ut'
                               ? 'p8-tier-chip--ut'
                               : 'p8-tier-chip--union';
+                        const tierBadgeLabel = isMultiState
+                          ? 'Multi-State'
+                          : lvl === 'state'
+                            ? 'State'
+                            : lvl === 'ut'
+                              ? 'UT'
+                              : 'Union';
 
                         return (
                           <tr
@@ -1054,6 +1114,7 @@ export function AuditingGovernmentExamsVisualiser({
                             onClick={(e) => {
                               const target = e.target as HTMLElement | null;
                               if (target?.closest('a, button')) return;
+                              if (window.getSelection?.()?.toString()) return;
                               setSelectedJurisdiction((prev) =>
                                 prev === j.jurisdiction ? 'all' : j.jurisdiction,
                               );
@@ -1077,7 +1138,7 @@ export function AuditingGovernmentExamsVisualiser({
                                   className={`p8-tier-chip ${tierClass}`}
                                   style={{ fontSize: 10.5, padding: '0 6px' }}
                                 >
-                                  {lvl === 'union' ? 'Union' : lvl === 'ut' ? 'UT' : 'State'}
+                                  {tierBadgeLabel}
                                 </span>
                                 {' · '}
                                 {p9Plural(total, 'exam')}
@@ -1131,11 +1192,13 @@ export function AuditingGovernmentExamsVisualiser({
                                   .join(' · ') ||
                                   (j.not_flawless === 0
                                     ? 'No disruptions'
-                                    : 'Post-exam cancellation')}
+                                    : j.cancelled_after_conduct > 0
+                                      ? 'Post-exam cancellation'
+                                      : 'Other disruption')}
                               </span>
                             </td>
                             <td className="num pv-ub-years-below" data-label="Queue">
-                              {onFilterTasks ? (
+                              {onFilterTasks && queueToken ? (
                                 <button
                                   type="button"
                                   className="pv-ub-link"
@@ -1160,9 +1223,7 @@ export function AuditingGovernmentExamsVisualiser({
                 </div>
               )}
 
-              {jurisdictionQuery.trim().length === 0 &&
-              selectedTier === 'all' &&
-              filteredJurisdictions.length > P9_INITIAL_JURISDICTIONS ? (
+              {filteredJurisdictions.length > P9_INITIAL_JURISDICTIONS ? (
                 <div className="pv-list-more">
                   <button
                     type="button"
@@ -1350,11 +1411,13 @@ export function AuditingGovernmentExamsVisualiser({
                   </thead>
                   <tbody>
                     {visibleAuthorities.map((a) => {
+                      const isMultiState = p9IsMultiState(a.jurisdiction_level, a.jurisdiction);
                       const jur = formatJurisdictionLabel(
                         a.jurisdiction,
                         null,
                         a.jurisdiction_level,
                       );
+                      const filterQ = p9AuthorityFilterQuery(a.authority, a.jurisdiction_level);
                       const atMeta = formatExamAuthorityType(a.authority_type);
                       const rate =
                         a.not_flawless_rate_pct != null && Number.isFinite(a.not_flawless_rate_pct)
@@ -1363,11 +1426,11 @@ export function AuditingGovernmentExamsVisualiser({
                       return (
                         <tr key={`${a.authority_key}-${a.jurisdiction}`}>
                           <td className="pv-ub-line pv-p8-scheme-col">
-                            {onFilterTasks ? (
+                            {onFilterTasks && filterQ ? (
                               <button
                                 type="button"
                                 className="pv-ub-link"
-                                onClick={() => onFilterTasks(a.authority)}
+                                onClick={() => onFilterTasks(filterQ)}
                               >
                                 {a.authority}
                               </button>
@@ -1383,7 +1446,16 @@ export function AuditingGovernmentExamsVisualiser({
                             ) : null}
                           </td>
                           <td data-label="Jurisdiction & type">
-                            <span>{jur}</span>
+                            {isMultiState ? (
+                              <span
+                                className="p8-tier-chip p8-tier-chip--multi-state"
+                                style={{ fontSize: 10.5, padding: '0 6px' }}
+                              >
+                                {jur}
+                              </span>
+                            ) : (
+                              <span>{jur}</span>
+                            )}
                             <span className="pv-ub-sub">{atMeta.shortLabel}</span>
                           </td>
                           <td className="num tabular" data-label="Disrupted / Total">
@@ -1442,11 +1514,7 @@ export function AuditingGovernmentExamsVisualiser({
               </div>
             )}
 
-            {authorityQuery.trim().length === 0 &&
-            selectedTier === 'all' &&
-            selectedAuthorityType === 'all' &&
-            selectedJurisdiction === 'all' &&
-            filteredAuthorities.length > P9_INITIAL_AUTHORITIES ? (
+            {filteredAuthorities.length > P9_INITIAL_AUTHORITIES ? (
               <div className="pv-list-more">
                 <button
                   type="button"
@@ -1472,11 +1540,15 @@ export function AuditingGovernmentExamsVisualiser({
         <div className="pv-chart-subhead">
           <h3>
             Exam Audit Ledger ({fmtCount(filteredLeads.length)}
-            {filteredLeads.length !== allLeads.length ? ` of ${fmtCount(allLeads.length)}` : ''})
+            {filteredLeads.length !== allLeads.length ? ` of ${fmtCount(allLeads.length)}` : ''}
+            {isLeadsPreviewTruncated
+              ? ` · ${fmtCount(allLeads.length)}-row preview of ${fmtCount(leadsPreviewTotal)} ${isCorpusFallback ? 'disrupted' : 'published'}`
+              : ''}
+            )
           </h3>
           <span className="pv-chart-note">
             {isCorpusFallback
-              ? 'Indexed corpus records (awaiting live swarm execution) — original schedule vs. conduct notice'
+              ? 'Indexed corpus preview (awaiting live swarm execution) — original schedule vs. conduct notice'
               : 'Verified and in-review exam conduct dossiers with SHA-256 provenance'}
           </span>
         </div>
@@ -1484,8 +1556,14 @@ export function AuditingGovernmentExamsVisualiser({
         {isCorpusFallback && allLeads.length > 0 ? (
           <div className="pv-p9-fallback-banner" role="status">
             <strong>Corpus preview ledger:</strong> Live volunteer submissions have not been logged
-            for these tasks yet. Showing SHA-256-pinned non-flawless exam records from the indexed
-            1,000-exam corpus so citizens can inspect schedules, notices, and sources immediately.
+            for these tasks yet. Showing{' '}
+            {isLeadsPreviewTruncated
+              ? `a ${fmtCount(allLeads.length)}-row preview out of ${fmtCount(leadsPreviewTotal)} non-flawless exam records`
+              : 'SHA-256-pinned non-flawless exam records'}{' '}
+            from the indexed{' '}
+            {totalTasks > 0 ? `${fmtCount(totalTasks)}-exam corpus` : 'audited exam corpus'} so
+            citizens can inspect schedules, notices, and sources immediately (use the task table
+            below to search all {totalTasks > 0 ? fmtCount(totalTasks) : 'indexed'} exams).
           </div>
         ) : null}
 
@@ -1526,7 +1604,7 @@ export function AuditingGovernmentExamsVisualiser({
             onChange={(e) => setSelectedYear(e.target.value)}
             aria-label="Filter ledger by exam year"
           >
-            <option value="all">All years (2023–2026)</option>
+            <option value="all">All years ({yearRangeCompact})</option>
             {(years.length > 0 ? years.map((y) => y.year) : ['2023', '2024', '2025', '2026']).map(
               (yr) => (
                 <option key={yr} value={yr}>
@@ -1604,7 +1682,7 @@ export function AuditingGovernmentExamsVisualiser({
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleLeads.map((lead) => {
+                  {visibleLeads.map((lead, idx) => {
                     const disrupt = formatExamDisruption(
                       lead.disruption_type || lead.signal_category,
                     );
@@ -1624,10 +1702,10 @@ export function AuditingGovernmentExamsVisualiser({
                     );
                     const leadUrl = safeExternalUrl(lead.source_url);
                     const leadSecUrl = safeExternalUrl(lead.secondary_url);
-                    const rowKey = lead.finding_id || lead.task_id || lead.case_key;
+                    const rowKey = lead.finding_id || lead.task_id || lead.case_key || `lead-${idx}`;
 
                     return (
-                      <tr key={String(rowKey)}>
+                      <tr key={`${String(rowKey)}-${idx}`}>
                         <td className="pv-ub-line pv-p8-lead-scheme">
                           {lead.finding_id && onSelectFinding ? (
                             <button
@@ -1669,7 +1747,13 @@ export function AuditingGovernmentExamsVisualiser({
                         </td>
                         <td className="tabular pv-ub-lead-year" data-label="Jurisdiction & timeline">
                           <span>
-                            {jur} · <span className="font-mono">{String(lead.exam_year)}</span>
+                            {jur}
+                            {lead.exam_year != null && String(lead.exam_year).trim() !== '' ? (
+                              <>
+                                {' · '}
+                                <span className="font-mono">{String(lead.exam_year)}</span>
+                              </>
+                            ) : null}
                           </span>
                           <span className="pv-ub-sub">
                             {lead.scheduled_date || '—'}
@@ -1766,7 +1850,9 @@ export function AuditingGovernmentExamsVisualiser({
             {selectedDisruption === 'flawless_conduct' && headline.flawlessCount > 0
               ? `${p9Plural(headline.flawlessCount, 'audited exam')} in the 3-year corpus passed as Conducted Flawlessly (Cleared). This ledger lists non-flawless disruption notices; reset filters above to view disruption records or browse the full task queue below.`
               : hasActiveFilters && allLeads.length > 0
-                ? 'No audited exams match your active filter combination. Reset filters above to view all records.'
+                ? isLeadsPreviewTruncated
+                  ? `No records in this ${fmtCount(allLeads.length)}-row preview slice match your active filter combination (${fmtCount(leadsPreviewTotal)} ${isCorpusFallback ? 'disrupted exams exist in the full corpus' : 'published findings exist'}). Reset filters above to view the preview rows or search the complete task queue below.`
+                  : 'No audited exams match your active filter combination. Reset filters above to view all records.'
                 : 'Audited Indian government exam records appear here once the hub loads the P9 corpus or contributor agents submit verified results.'}
           </div>
         )}

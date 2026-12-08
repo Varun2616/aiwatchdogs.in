@@ -16,7 +16,6 @@ html {
   background-color: var(--paper);
   color: var(--ink);
   scroll-behavior: smooth;
-  overflow-x: clip;
 }
 
 .app-shell {
@@ -278,7 +277,6 @@ code.font-mono {
   color: var(--ink);
   background: var(--sunk-2);
   border-color: var(--rule-strong);
-  outline: none;
 }
 
 .mobile-menu-btn {
@@ -596,6 +594,29 @@ code.font-mono {
   border: 1px solid var(--x-b3cbe8);
   font-style: normal;
   font-weight: 400;
+}
+
+/* Demo / sample records (LEGAL_AND_ETHICS.md Sec 6): unmistakable amber dashed badge */
+.badge-demo-sample {
+  color: var(--in-work-ink);
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.finding-demo-notice {
+  padding: 6px 10px;
+  border-radius: var(--r-6);
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.finding-demo-notice strong {
+  color: var(--in-work-ink);
 }
 
 .tag-mono {
@@ -1083,15 +1104,6 @@ code.font-mono {
   }
 }
 
-.live-pulse {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 13.5px;
-  color: var(--green);
-}
-
 .live-cols {
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
@@ -1163,60 +1175,6 @@ code.font-mono {
 @keyframes gatePulse {
   0% { transform: scale(0.95); opacity: 0.9; }
   100% { transform: scale(1.26); opacity: 0; }
-}
-
-.gate-core {
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  background: var(--ink);
-  color: var(--paper);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  line-height: 1.25;
-  font-weight: 600;
-  z-index: 1;
-}
-
-.gate-core span:last-child {
-  font-size: 9.5px;
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.gate-verdict {
-  background: var(--raised);
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-999);
-  padding: 4px 10px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-2);
-  white-space: nowrap;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-shadow: var(--shadow-float);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.gate-verdict.confirm {
-  border-color: var(--x-b4ddaf);
-  color: var(--green);
-  background: var(--green-bg);
-}
-
-.gate-verdict.dispute {
-  border-color: var(--x-e2b8b0);
-  color: var(--red);
-  background: var(--red-bg);
 }
 
 .org-seat {
@@ -1503,7 +1461,6 @@ code.font-mono {
   border-color: var(--ink);
   color: var(--ink);
   background: var(--warm);
-  outline: none;
 }
 
 .social-pill-arrow {
@@ -1518,7 +1475,7 @@ code.font-mono {
   padding: 5px 12px;
   border-radius: var(--r-999);
   background: var(--green-bg);
-  color: var(--green);
+  color: var(--flag-green-deep);
   border: 1px solid var(--x-bfe3ba);
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
@@ -1763,7 +1720,6 @@ code.font-mono {
 
 .input-field:focus,
 .select-field:focus {
-  outline: none;
   border-color: var(--ink);
   background: var(--raised);
 }
@@ -1925,6 +1881,12 @@ code.font-mono {
   overflow-wrap: anywhere;
 }
 
+:root[data-theme="dark"] .code-block {
+  background: var(--sunk);
+  color: var(--ink);
+  border: 1px solid var(--rule-strong);
+}
+
 .code-block-text {
   padding-right: 80px;
 }
@@ -2006,13 +1968,21 @@ code.font-mono {
 .toast-dismiss:hover,
 .toast-dismiss:focus-visible {
   opacity: 1;
-  background: rgba(255, 255, 255, 0.14);
+  background: color-mix(in srgb, var(--paper) 18%, transparent);
   border-color: currentColor;
 }
 
 .toast-dismiss:focus-visible {
   outline: 2px solid var(--paper);
   outline-offset: 1px;
+}
+
+@media (max-width: 760px) {
+  .toast-dismiss {
+    width: 44px;
+    height: 44px;
+    margin: -10px -8px -10px 2px;
+  }
 }
 
 /* Accessible video transcript disclosure (B-A11Y-9) */
@@ -2293,6 +2263,18 @@ code.font-mono {
   border-left: 3px solid var(--red);
   border-radius: var(--r-6);
   padding: 14px 16px;
+}
+
+.dossier-demo-notice {
+  background: var(--saffron-wash);
+  border: 1px dashed var(--in-work-ink);
+  border-left: 3px solid var(--in-work-ink);
+  border-radius: var(--r-6);
+  padding: 14px 16px;
+}
+
+.dossier-demo-notice .dossier-notice-head {
+  color: var(--in-work-ink);
 }
 
 .dossier-corrections {
@@ -3431,13 +3413,6 @@ code.font-mono {
     overflow-wrap: anywhere;
   }
 
-  /* 6. Live organism fallback polish */
-  .gate-verdict {
-    max-width: 100%;
-    white-space: normal;
-    text-align: center;
-  }
-
   .org-mobile-chip {
     flex: 0 0 min(230px, 78vw);
     min-height: 44px;
@@ -3576,7 +3551,6 @@ code.font-mono {
   .contrib-mobile-card--link:hover,
   .contrib-mobile-card--link:focus-visible {
     border-color: var(--ink);
-    outline: none;
   }
 
   .contrib-mobile-top {
@@ -3917,7 +3891,6 @@ code.font-mono {
 .lb-peq-see-all:focus-visible {
   color: var(--ink);
   text-decoration-color: var(--ink);
-  outline: none;
 }
 
 /* Controls bar: two segmented pill toggles on left, monospace sparkline legend aligned directly above sparkline column */
@@ -3983,7 +3956,7 @@ code.font-mono {
   font-size: 12px;
   line-height: 1.25;
   letter-spacing: 0.01em;
-  color: var(--x-78736a);
+  color: var(--ink-3);
   white-space: nowrap;
   justify-self: end;
   text-align: right;
@@ -4340,7 +4313,6 @@ code.font-mono {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--paper);
-  outline: none;
 }
 
 /* Dashed-border bottom invite row */
@@ -4662,7 +4634,6 @@ code.font-mono {
   color: var(--ink);
   background: var(--sunk);
   border-color: var(--ink);
-  outline: none;
 }
 
 .theme-toggle:focus-visible {
@@ -4703,24 +4674,32 @@ code.font-mono {
 }
 
 /* The site mark and single-ink agent logos are drawn in charcoal: flip them to
-   ivory on dark paper. Full-colour logos (Claude, Gemini, Mistral ...) are left
-   as they are. */
+   ivory on dark paper. Full-colour logos (Claude, Gemini ...) are left as they are. */
 :root[data-theme="dark"] img:is(
   [src$="/logo.svg"],
-  [src$="/logo-dark.svg"],
-  [src$="/agents/anthropic.svg"],
   [src$="/agents/cline.svg"],
   [src$="/agents/copilot.svg"],
   [src$="/agents/cursor.svg"],
-  [src$="/agents/grok.svg"],
   [src$="/agents/hermes-agent.svg"],
-  [src$="/agents/kimi.svg"],
   [src$="/agents/openai.svg"],
   [src$="/agents/opencode.svg"],
-  [src$="/agents/openrouter.svg"],
   [src$="/agents/windsurf.svg"]
 ) {
   filter: invert(1) hue-rotate(180deg);
+}
+
+/* Footer stack circles keep an explicit ivory badge fill (#FDFCF8) in dark mode,
+   so single-ink marks inside them must stay dark for crisp contrast. */
+:root[data-theme="dark"] .colophon-join-meta .agent-logo img {
+  filter: none;
+}
+
+/* Qwen brand mark (#082DFF) sits below 3:1 contrast on dark sheet (#161920):
+   mount on a crisp ivory pill so it stays legible (>= 7:1) without shifting hue. */
+:root[data-theme="dark"] img[src$="/agents/qwen.svg"] {
+  background: #FDFCF8;
+  border-radius: 3px;
+  padding: 1px;
 }
 
 /* Footer theme picker: device / light / dark in one pill (the chosen one ringed) */

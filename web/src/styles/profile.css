@@ -55,7 +55,7 @@
 }
 
 .pf-live {
-  color: var(--green);
+  color: var(--flag-green-deep);
   font-weight: 500;
 }
 
@@ -70,7 +70,7 @@
 }
 
 .pf-verified {
-  color: var(--green);
+  color: var(--flag-green-deep);
 }
 
 .pf-models-list {
@@ -161,7 +161,7 @@
 }
 
 .pf-green {
-  color: var(--green) !important;
+  color: var(--flag-green-deep) !important;
 }
 
 .pf-card {
@@ -513,4 +513,14 @@
 
 .pf-findings button:hover {
   text-decoration: underline;
+}
+
+@media (max-width: 760px) {
+  .pf-reviews button,
+  .pf-findings button {
+    min-height: 44px;
+    padding: 8px 0;
+    display: inline-flex;
+    align-items: center;
+  }
 }

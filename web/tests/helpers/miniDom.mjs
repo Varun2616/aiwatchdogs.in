@@ -3,6 +3,26 @@
  * component, hook, focus-management, and event-propagation tests in Node without external deps.
  */
 
+function parseNthFormula(expr) {
+  const clean = expr.replace(/\s+/g, '').toLowerCase();
+  if (clean === 'odd') return { a: 2, b: 1 };
+  if (clean === 'even') return { a: 2, b: 0 };
+  if (/^[+-]?\d+$/.test(clean)) return { a: 0, b: Number(clean) };
+  const m = clean.match(/^([+-]?\d*)n([+-]\d+)?$/);
+  if (!m) throw new Error(`Unsupported :nth-child() formula in MiniDOM: "${expr}"`);
+  const aRaw = m[1];
+  const a = aRaw === '' || aRaw === '+' ? 1 : aRaw === '-' ? -1 : Number(aRaw);
+  const b = m[2] ? Number(m[2]) : 0;
+  return { a, b };
+}
+
+function matchesNth(index1Based, { a, b }) {
+  if (a === 0) return index1Based === b;
+  const diff = index1Based - b;
+  if (a > 0) return diff >= 0 && diff % a === 0;
+  return diff <= 0 && diff % a === 0;
+}
+
 function parseSimpleSelector(selector) {
   const parts = [];
   let rest = selector.trim();
@@ -17,15 +37,57 @@ function parseSimpleSelector(selector) {
           if (depth === 0) break;
         }
       }
+      if (depth !== 0) {
+        throw new Error(`Unclosed :not() in MiniDOM selector: "${selector}"`);
+      }
       const inner = rest.slice(5, i);
       parts.push({ type: 'not', inner: parseSimpleSelector(inner) });
       rest = rest.slice(i + 1);
+    } else if (rest.startsWith(':nth-child(')) {
+      const end = rest.indexOf(')');
+      if (end === -1) {
+        throw new Error(`Unclosed :nth-child() in MiniDOM selector: "${selector}"`);
+      }
+      parts.push({ type: 'nth-child', formula: parseNthFormula(rest.slice(':nth-child('.length, end)) });
+      rest = rest.slice(end + 1);
     } else if (rest.startsWith(':first-of-type')) {
       parts.push({ type: 'first-of-type' });
       rest = rest.slice(':first-of-type'.length);
+    } else if (rest.startsWith(':first-child')) {
+      parts.push({ type: 'first-child' });
+      rest = rest.slice(':first-child'.length);
+    } else if (rest.startsWith(':last-child')) {
+      parts.push({ type: 'last-child' });
+      rest = rest.slice(':last-child'.length);
+    } else if (rest.startsWith(':disabled')) {
+      parts.push({ type: 'disabled' });
+      rest = rest.slice(':disabled'.length);
+    } else if (rest.startsWith(':enabled')) {
+      parts.push({ type: 'enabled' });
+      rest = rest.slice(':enabled'.length);
+    } else if (rest.startsWith(':checked')) {
+      parts.push({ type: 'checked' });
+      rest = rest.slice(':checked'.length);
+    } else if (rest.startsWith(':focus')) {
+      parts.push({ type: 'focus' });
+      rest = rest.slice(':focus'.length);
     } else if (rest.startsWith('[')) {
-      const end = rest.indexOf(']');
-      if (end === -1) break;
+      let end = -1;
+      let quote = null;
+      for (let i = 1; i < rest.length; i++) {
+        const ch = rest[i];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ']') {
+          end = i;
+          break;
+        }
+      }
+      if (end === -1) {
+        throw new Error(`Unclosed attribute selector in MiniDOM: "${selector}"`);
+      }
       const body = rest.slice(1, end);
       const eq = body.indexOf('=');
       if (eq === -1) {
@@ -33,34 +95,65 @@ function parseSimpleSelector(selector) {
       } else {
         let op = '=';
         let name = body.slice(0, eq).trim().toLowerCase();
-        if (name.endsWith('*') || name.endsWith('^') || name.endsWith('$')) {
+        if (
+          name.endsWith('*') ||
+          name.endsWith('^') ||
+          name.endsWith('$') ||
+          name.endsWith('~') ||
+          name.endsWith('|')
+        ) {
           op = `${name.slice(-1)}=`;
           name = name.slice(0, -1).trim();
         }
-        const rawVal = body.slice(eq + 1).trim();
+        let rawVal = body.slice(eq + 1).trim();
+        let ci = false;
+        if (/\s+i$/i.test(rawVal)) {
+          ci = true;
+          rawVal = rawVal.replace(/\s+i$/i, '').trim();
+        }
         const val = rawVal.replace(/^['"]|['"]$/g, '');
-        parts.push({ type: 'attr', name, op, val });
+        parts.push({ type: 'attr', name, op, val, ci });
       }
       rest = rest.slice(end + 1);
     } else if (rest.startsWith('#')) {
       const m = rest.match(/^#([A-Za-z0-9_-]+)/);
+      if (!m) throw new Error(`Invalid ID selector token in MiniDOM: "${rest}" (in "${selector}")`);
       parts.push({ type: 'id', val: m[1] });
       rest = rest.slice(m[0].length);
     } else if (rest.startsWith('.')) {
       const m = rest.match(/^\.([A-Za-z0-9_-]+)/);
+      if (!m) throw new Error(`Invalid class selector token in MiniDOM: "${rest}" (in "${selector}")`);
       parts.push({ type: 'class', val: m[1] });
       rest = rest.slice(m[0].length);
     } else if (rest.startsWith('*')) {
       parts.push({ type: 'any' });
       rest = rest.slice(1);
     } else {
-      const m = rest.match(/^([A-Za-z0-9_-]+)/);
-      if (!m) break;
+      const m = rest.match(/^([A-Za-z][A-Za-z0-9_-]*)/);
+      if (!m) {
+        throw new Error(`Unsupported selector token in MiniDOM: "${rest}" (in "${selector}")`);
+      }
       parts.push({ type: 'tag', val: m[1].toUpperCase() });
       rest = rest.slice(m[0].length);
     }
   }
   return parts;
+}
+
+function getElementIndex(el) {
+  const parent = el.parentElement;
+  if (!parent) return { index: 1, total: 1 };
+  const siblings = parent.children;
+  return { index: siblings.indexOf(el) + 1, total: siblings.length };
+}
+
+function prevElementSibling(el) {
+  let cur = el?.previousSibling ?? null;
+  while (cur) {
+    if (cur.nodeType === 1) return cur;
+    cur = cur.previousSibling;
+  }
+  return null;
 }
 
 function matchesSimple(el, parts) {
@@ -71,14 +164,36 @@ function matchesSimple(el, parts) {
     if (p.type === 'id' && el.id !== p.val) return false;
     if (p.type === 'class' && !el.classList.contains(p.val)) return false;
     if (p.type === 'attr') {
-      const actual = el.getAttribute(p.name);
-      if (actual === null) return false;
-      if (p.op === '=' && actual !== p.val) return false;
-      if (p.op === '*=' && !actual.includes(p.val)) return false;
-      if (p.op === '^=' && !actual.startsWith(p.val)) return false;
-      if (p.op === '$=' && !actual.endsWith(p.val)) return false;
+      const rawActual = el.getAttribute(p.name);
+      if (rawActual === null) return false;
+      if (p.op) {
+        const actual = p.ci ? rawActual.toLowerCase() : rawActual;
+        const val = p.ci ? p.val.toLowerCase() : p.val;
+        if (p.op === '=' && actual !== val) return false;
+        if (p.op === '*=' && !actual.includes(val)) return false;
+        if (p.op === '^=' && !actual.startsWith(val)) return false;
+        if (p.op === '$=' && !actual.endsWith(val)) return false;
+        if (p.op === '~=' && !actual.split(/\s+/).includes(val)) return false;
+        if (p.op === '|=' && actual !== val && !actual.startsWith(`${val}-`)) return false;
+      }
     }
     if (p.type === 'not' && matchesSimple(el, p.inner)) return false;
+    if (p.type === 'disabled' && !el.disabled) return false;
+    if (p.type === 'enabled' && el.disabled) return false;
+    if (p.type === 'checked' && !el.checked) return false;
+    if (p.type === 'focus' && el.ownerDocument?.activeElement !== el) return false;
+    if (p.type === 'first-child') {
+      const { index } = getElementIndex(el);
+      if (index !== 1) return false;
+    }
+    if (p.type === 'last-child') {
+      const { index, total } = getElementIndex(el);
+      if (index !== total) return false;
+    }
+    if (p.type === 'nth-child') {
+      const { index } = getElementIndex(el);
+      if (!matchesNth(index, p.formula)) return false;
+    }
     if (p.type === 'first-of-type') {
       const parent = el.parentElement;
       if (parent) {
@@ -92,6 +207,45 @@ function matchesSimple(el, parts) {
     }
   }
   return true;
+}
+
+function splitSelectorList(selector) {
+  const groups = [];
+  let buf = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let quote = null;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+      buf += ch;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      buf += ch;
+    } else if (ch === '(') {
+      parenDepth += 1;
+      buf += ch;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      buf += ch;
+    } else if (bracketDepth === 0 && parenDepth === 0 && ch === ',') {
+      if (buf.trim()) groups.push(buf.trim());
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.trim()) groups.push(buf.trim());
+  return groups;
 }
 
 function tokenizeSelectorGroup(group) {
@@ -122,9 +276,9 @@ function tokenizeSelectorGroup(group) {
     } else if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
       buf += ch;
-    } else if (bracketDepth === 0 && parenDepth === 0 && ch === '>') {
+    } else if (bracketDepth === 0 && parenDepth === 0 && (ch === '>' || ch === '+' || ch === '~')) {
       if (buf.trim()) tokens.push(buf.trim());
-      tokens.push('>');
+      tokens.push(ch);
       buf = '';
     } else if (bracketDepth === 0 && parenDepth === 0 && /\s/.test(ch)) {
       if (buf.trim()) {
@@ -140,10 +294,10 @@ function tokenizeSelectorGroup(group) {
 }
 
 function matchesSelector(el, selector) {
-  const groups = selector.split(',').map((s) => s.trim()).filter(Boolean);
+  const groups = splitSelectorList(selector);
   for (const group of groups) {
-    // Tokenize into compound selectors and combinators ('>' child or ' ' descendant),
-    // preserving whitespace inside quoted attribute selectors like [aria-label="a b"].
+    // Tokenize into compound selectors and combinators ('>', '+', '~', or ' ' descendant),
+    // preserving whitespace and commas inside quoted attribute selectors like [aria-label="a, b"].
     const rawTokens = tokenizeSelectorGroup(group);
     if (rawTokens.length === 1) {
       if (matchesSimple(el, parseSimpleSelector(rawTokens[0]))) return true;
@@ -152,8 +306,8 @@ function matchesSelector(el, selector) {
     const steps = [];
     let combinator = null;
     for (const tok of rawTokens) {
-      if (tok === '>') {
-        combinator = '>';
+      if (tok === '>' || tok === '+' || tok === '~') {
+        combinator = tok;
       } else {
         steps.push({ parts: parseSimpleSelector(tok), combinator });
         combinator = ' ';
@@ -165,6 +319,17 @@ function matchesSelector(el, selector) {
       const comb = steps[idx].combinator;
       if (comb === '>') {
         return matchFrom(node.parentElement, idx - 1);
+      }
+      if (comb === '+') {
+        return matchFrom(prevElementSibling(node), idx - 1);
+      }
+      if (comb === '~') {
+        let sib = prevElementSibling(node);
+        while (sib) {
+          if (matchFrom(sib, idx - 1)) return true;
+          sib = prevElementSibling(sib);
+        }
+        return false;
       }
       let anc = node.parentElement;
       while (anc) {
@@ -261,10 +426,23 @@ class MiniEventTarget {
   addEventListener(type, listener, options) {
     if (!listener) return;
     const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const once = typeof options === 'object' && options !== null ? Boolean(options.once) : false;
+    const signal = typeof options === 'object' && options !== null ? options.signal : undefined;
+    if (signal?.aborted) return;
     const list = this._listeners.get(type) ?? [];
     if (!list.some((item) => item.listener === listener && item.capture === capture)) {
-      list.push({ listener, capture });
+      const entry = { listener, capture, once };
+      list.push(entry);
       this._listeners.set(type, list);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener(
+          'abort',
+          () => {
+            this.removeEventListener(type, listener, capture);
+          },
+          { once: true },
+        );
+      }
     }
   }
   removeEventListener(type, listener, options) {
@@ -281,6 +459,9 @@ class MiniEventTarget {
     if (!list || list.length === 0) return;
     for (const item of [...list]) {
       if (item.capture !== capturePhase) continue;
+      if (item.once) {
+        this.removeEventListener(event.type, item.listener, item.capture);
+      }
       event.currentTarget = this;
       if (typeof item.listener === 'function') {
         item.listener.call(this, event);
@@ -602,8 +783,16 @@ export class MiniElement extends MiniNode {
   }
   get tabIndex() {
     const raw = this.getAttribute('tabindex');
-    if (raw !== null) return Number(raw);
-    if (['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(this.tagName)) return 0;
+    if (raw !== null) {
+      const parsed = Number.parseInt(raw, 10);
+      return Number.isNaN(parsed) ? -1 : parsed;
+    }
+    if (this.tagName === 'A' || this.tagName === 'AREA') {
+      return this.hasAttribute('href') ? 0 : -1;
+    }
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'IFRAME'].includes(this.tagName)) {
+      return 0;
+    }
     return -1;
   }
   set tabIndex(v) {
@@ -686,16 +875,41 @@ export class MiniElement extends MiniNode {
   }
   set innerHTML(val) {
     for (const c of [...this.childNodes]) this.removeChild(c);
-    if (val && this.ownerDocument) {
-      this.appendChild(this.ownerDocument.createTextNode(String(val)));
-    }
+    if (!val || !this.ownerDocument) return;
+    parseHtmlIntoNode(this, String(val), this.ownerDocument);
   }
   get outerHTML() {
     return serializeNode(this);
   }
+  _isFocusable() {
+    if (!this.isConnected) return false;
+    if (this === this.ownerDocument?.body) return true;
+    if (this.disabled) return false;
+    if (this.tagName === 'INPUT' && this.type.toLowerCase() === 'hidden') return false;
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (
+        cur.hidden ||
+        cur.inert ||
+        cur.style?.display === 'none' ||
+        cur.style?.visibility === 'hidden'
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    if (this.hasAttribute('tabindex')) {
+      const parsed = Number.parseInt(this.getAttribute('tabindex') ?? '', 10);
+      return !Number.isNaN(parsed);
+    }
+    if (this.tagName === 'A' || this.tagName === 'AREA') {
+      return this.hasAttribute('href');
+    }
+    return ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'IFRAME'].includes(this.tagName);
+  }
   focus() {
     const doc = this.ownerDocument;
-    if (!doc) return;
+    if (!doc || !this._isFocusable()) return;
     const prev = doc.activeElement;
     if (prev === this) return;
     if (prev && prev !== doc.body) {
@@ -770,6 +984,65 @@ export class MiniHTMLElement extends MiniElement {}
 export class MiniHTMLIFrameElement extends MiniHTMLElement {}
 export class MiniSVGElement extends MiniElement {}
 
+const HTML_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+function decodeHtmlEntities(str) {
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function parseHtmlIntoNode(parent, html, doc) {
+  const stack = [parent];
+  const tokenRe =
+    /<!--([\s\S]*?)-->|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
+  let match;
+  while ((match = tokenRe.exec(html)) !== null) {
+    const [, commentText, closeTag, openTag, attrStr, selfClose, textChunk] = match;
+    const current = stack[stack.length - 1];
+    if (commentText !== undefined) {
+      current.appendChild(doc.createComment(commentText));
+      continue;
+    }
+    if (textChunk !== undefined) {
+      current.appendChild(doc.createTextNode(decodeHtmlEntities(textChunk)));
+      continue;
+    }
+    if (closeTag) {
+      const lower = closeTag.toLowerCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].localName === lower) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    if (openTag) {
+      const lower = openTag.toLowerCase();
+      const el = doc.createElement(lower);
+      if (attrStr) {
+        const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          const name = am[1].toLowerCase();
+          const val = am[2] ?? am[3] ?? am[4] ?? '';
+          el.setAttribute(name, decodeHtmlEntities(val));
+        }
+      }
+      current.appendChild(el);
+      if (!selfClose && !HTML_VOID_TAGS.has(lower)) {
+        stack.push(el);
+      }
+    }
+  }
+}
+
 function serializeNode(node) {
   if (node.nodeType === 3) return escapeText(node.data);
   if (node.nodeType === 8) return `<!--${node.data}-->`;
@@ -832,7 +1105,8 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
   let rafId = 1;
   const rafQueue = new Map();
   let mediaDark = false;
-  const mediaListeners = new Set();
+  let mediaReducedMotion = false;
+  const mediaListeners = new Map();
 
   const url = new URL(initialUrl);
   const win = new MiniEventTarget();
@@ -845,10 +1119,26 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
     clear: () => storage.clear(),
   };
 
+  const evaluateMediaQuery = (query) => {
+    const q = String(query || '').toLowerCase();
+    if (q.includes('prefers-color-scheme: dark')) return mediaDark;
+    if (q.includes('prefers-color-scheme: light')) return !mediaDark;
+    if (q.includes('prefers-reduced-motion: reduce')) return mediaReducedMotion;
+    if (q.includes('prefers-reduced-motion: no-preference')) return !mediaReducedMotion;
+    const maxW = q.match(/max-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (maxW) return (win.innerWidth ?? 1280) <= Number(maxW[1]);
+    const minW = q.match(/min-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (minW) return (win.innerWidth ?? 1280) >= Number(minW[1]);
+    if (q.includes('dark')) return mediaDark;
+    return false;
+  };
+
   Object.assign(win, {
     window: win,
     self: win,
     document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
     location: {
       href: url.href,
       origin: url.origin,
@@ -873,13 +1163,20 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
         win.location.hash = parsed.hash;
       },
     },
-    navigator: { userAgent: 'MiniDOM/1.0', clipboard: { writeText: async () => {} } },
+    navigator: { userAgent: 'MiniDOM/1.0', onLine: true, clipboard: { writeText: async () => {} } },
     localStorage,
     matchMedia: (query) => ({
-      matches: query.includes('dark') ? mediaDark : false,
+      get matches() {
+        return evaluateMediaQuery(query);
+      },
       media: query,
-      addEventListener: (_t, fn) => mediaListeners.add(fn),
-      removeEventListener: (_t, fn) => mediaListeners.delete(fn),
+      addEventListener: (_t, fn) => {
+        if (!mediaListeners.has(query)) mediaListeners.set(query, new Set());
+        mediaListeners.get(query).add(fn);
+      },
+      removeEventListener: (_t, fn) => {
+        mediaListeners.get(query)?.delete(fn);
+      },
     }),
     getComputedStyle: (el) => {
       let visibility = 'visible';
@@ -939,7 +1236,23 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
 
   const setPrefersDark = (dark) => {
     mediaDark = Boolean(dark);
-    for (const fn of mediaListeners) fn({ matches: mediaDark });
+    for (const [query, fns] of mediaListeners.entries()) {
+      const q = String(query || '').toLowerCase();
+      if (q.includes('dark') || q.includes('light')) {
+        const matches = evaluateMediaQuery(query);
+        for (const fn of fns) fn({ matches, media: query });
+      }
+    }
+  };
+
+  const setReducedMotion = (reduced) => {
+    mediaReducedMotion = Boolean(reduced);
+    for (const [query, fns] of mediaListeners.entries()) {
+      if (String(query || '').toLowerCase().includes('reduced-motion')) {
+        const matches = evaluateMediaQuery(query);
+        for (const fn of fns) fn({ matches, media: query });
+      }
+    }
   };
 
   const prevGlobals = new Map();
@@ -999,5 +1312,13 @@ export function createMiniDom(initialUrl = 'https://aiwatchdogs.in/') {
     }
   };
 
-  return { window: win, document: doc, flushRaf, setPrefersDark, install, uninstall };
+  return {
+    window: win,
+    document: doc,
+    flushRaf,
+    setPrefersDark,
+    setReducedMotion,
+    install,
+    uninstall,
+  };
 }

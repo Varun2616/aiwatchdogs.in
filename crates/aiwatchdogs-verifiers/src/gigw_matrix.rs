@@ -11,9 +11,9 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
-use percent_encoding::percent_decode_str;
+use aiwatchdogs_projects::decode_url_path_checked;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use url::Url;
@@ -194,6 +194,7 @@ pub const RTI_SEC24_EXEMPT_BASE_DOMAINS: &[&str] = &[
 
 /// Canonical State, UT, municipal, and judiciary namespaces excluded from Union-only scope.
 pub const NON_UNION_SUFFIXES: &[&str] = &[
+    "andaman.gov.in",
     "andamannicobar.gov.in",
     "ap.gov.in",
     "arunachal.gov.in",
@@ -201,6 +202,7 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "assam.gov.in",
     "bihar.gov.in",
     "cg.gov.in",
+    "cgg.gov.in",
     "cgstate.gov.in",
     "chandigarh.gov.in",
     "chhattisgarh.gov.in",
@@ -223,6 +225,7 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "lsgkerala.gov.in",
     "ladakh.gov.in",
     "lakshadweep.gov.in",
+    "mahabhumi.gov.in",
     "maharashtra.gov.in",
     "mahaonline.gov.in",
     "manipur.gov.in",
@@ -231,6 +234,7 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "mn.gov.in",
     "mp.gov.in",
     "mponline.gov.in",
+    "mppolice.gov.in",
     "nagaland.gov.in",
     "odisha.gov.in",
     "orissa.gov.in",
@@ -255,6 +259,73 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "mcgm.gov.in",
     "bbmp.gov.in",
     "ghmc.gov.in",
+    // State, UT, and judiciary `.nic.in` namespaces
+    "and.nic.in",
+    "andaman.nic.in",
+    "ap.nic.in",
+    "arunachal.nic.in",
+    "assam.nic.in",
+    "bih.nic.in",
+    "bihar.nic.in",
+    "cg.nic.in",
+    "chd.nic.in",
+    "chandigarh.nic.in",
+    "chhattisgarh.nic.in",
+    "daman.nic.in",
+    "dd.nic.in",
+    "del.nic.in",
+    "delhi.nic.in",
+    "dnh.nic.in",
+    "goa.nic.in",
+    "guj.nic.in",
+    "gujarat.nic.in",
+    "har.nic.in",
+    "hry.nic.in",
+    "haryana.nic.in",
+    "hp.nic.in",
+    "himachal.nic.in",
+    "jhar.nic.in",
+    "jharkhand.nic.in",
+    "jk.nic.in",
+    "kar.nic.in",
+    "karnataka.nic.in",
+    "ker.nic.in",
+    "kerala.nic.in",
+    "ladakh.nic.in",
+    "lakshadweep.nic.in",
+    "mah.nic.in",
+    "maharashtra.nic.in",
+    "manipur.nic.in",
+    "meg.nic.in",
+    "meghalaya.nic.in",
+    "mizoram.nic.in",
+    "mp.nic.in",
+    "nagaland.nic.in",
+    "ori.nic.in",
+    "odisha.nic.in",
+    "orissa.nic.in",
+    "pb.nic.in",
+    "punjab.nic.in",
+    "pon.nic.in",
+    "puducherry.nic.in",
+    "raj.nic.in",
+    "rajasthan.nic.in",
+    "sikkim.nic.in",
+    "tn.nic.in",
+    "tamilnadu.nic.in",
+    "telangana.nic.in",
+    "ts.nic.in",
+    "tripura.nic.in",
+    "ua.nic.in",
+    "uk.nic.in",
+    "up.nic.in",
+    "uttarakhand.nic.in",
+    "uttarpradesh.nic.in",
+    "wb.nic.in",
+    "westbengal.nic.in",
+    "dcourts.nic.in",
+    "ecourts.nic.in",
+    "hc.nic.in",
 ];
 
 static GOV_OR_NIC_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -277,7 +348,135 @@ static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 
-static MATRIX_CACHE: OnceLock<Value> = OnceLock::new();
+static MATRIX_CACHE: RwLock<Option<Arc<Value>>> = RwLock::new(None);
+static DIRECTORY_NON_UNION_HOSTS_CACHE: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+
+fn candidate_gov_info_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(aiwatchdogs_projects::default_projects_dir().join("gov-in-public-information"));
+    dirs.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("projects")
+            .join("gov-in-public-information"),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("projects").join("gov-in-public-information"));
+    }
+    dirs
+}
+
+fn load_directory_non_union_hosts() -> Option<Arc<HashSet<String>>> {
+    if let Ok(guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.read() {
+        if let Some(ref cached) = *guard {
+            return Some(Arc::clone(cached));
+        }
+    }
+    for dir in candidate_gov_info_dirs() {
+        let scopes_path = dir.join("host-scopes.json");
+        if !scopes_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&scopes_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(union_arr) = parsed.get("union_hosts").and_then(Value::as_array) else {
+            continue;
+        };
+        let union_set: HashSet<String> = union_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|h| {
+                let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                low.strip_prefix("www.").unwrap_or(&low).to_string()
+            })
+            .filter(|h| !h.is_empty())
+            .collect();
+        let mut non_union: HashSet<String> = HashSet::new();
+        if let Some(md_arr) = parsed.get("ministry_dept_hosts").and_then(Value::as_array) {
+            for item in md_arr {
+                if let Some(h) = item.as_str() {
+                    let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let bare = low.strip_prefix("www.").unwrap_or(&low);
+                    if !bare.is_empty() && !union_set.contains(bare) {
+                        non_union.insert(bare.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_batch = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("batch-") && n.ends_with(".csv"));
+                if !is_batch || !p.is_file() {
+                    continue;
+                }
+                if let Ok(csv_raw) = std::fs::read_to_string(&p) {
+                    for line in csv_raw.lines().skip(1) {
+                        let dom = line.split(',').next().unwrap_or("").trim();
+                        if dom.is_empty() {
+                            continue;
+                        }
+                        let low = dom.trim_end_matches('.').to_ascii_lowercase();
+                        let bare = low.strip_prefix("www.").unwrap_or(&low);
+                        if !bare.is_empty() && !union_set.contains(bare) {
+                            non_union.insert(bare.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let arc = Arc::new(non_union);
+        if let Ok(mut guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.write() {
+            *guard = Some(Arc::clone(&arc));
+        }
+        return Some(arc);
+    }
+    None
+}
+
+fn is_valid_utc_timestamp(stamp: &str) -> bool {
+    if !STAMP_RE.is_match(stamp) {
+        return false;
+    }
+    let Ok(year) = stamp[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = stamp[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = stamp[8..10].parse::<u32>() else {
+        return false;
+    };
+    let Ok(hour) = stamp[11..13].parse::<u32>() else {
+        return false;
+    };
+    let Ok(minute) = stamp[14..16].parse::<u32>() else {
+        return false;
+    };
+    let Ok(second) = stamp[17..19].parse::<u32>() else {
+        return false;
+    };
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+}
 
 /// Return true if `domain` is a valid lowercase `.gov.in` or `.nic.in` hostname (<= 253 chars).
 pub fn is_valid_gov_domain(domain: &str) -> bool {
@@ -306,9 +505,13 @@ pub fn is_non_union_domain(domain: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    NON_UNION_SUFFIXES
+    if NON_UNION_SUFFIXES
         .iter()
         .any(|&base| host == base || host.ends_with(&format!(".{base}")))
+    {
+        return true;
+    }
+    load_directory_non_union_hosts().is_some_and(|hosts| hosts.contains(host))
 }
 
 /// Validate and normalize a candidate page URL belonging to `domain` (or `www.<domain>`).
@@ -346,19 +549,14 @@ pub fn page_url(base: &str, target: &str, domain: &str) -> Result<String, &'stat
     if !raw_path.is_empty() && !raw_path.is_ascii() {
         return Err("unsupported_page");
     }
-    let mut decoded = raw_path.to_string();
-    for _ in 0..3 {
-        let next = percent_decode_str(&decoded)
-            .decode_utf8_lossy()
-            .into_owned();
-        if next == decoded {
-            break;
-        }
-        decoded = next;
+    if raw_path.contains("//") {
+        return Err("unsupported_page");
     }
-    if decoded
-        .chars()
-        .any(|c| matches!(c, '@' | '\\' | '?' | '#' | '\0'))
+    let decoded = decode_url_path_checked(raw_path, 4).map_err(|_| "unsupported_page")?;
+    if decoded.contains("//")
+        || decoded
+            .chars()
+            .any(|c| matches!(c, '@' | '\\' | '?' | '#' | '\0'))
         || PATH_FORBIDDEN_RE.is_match(&decoded)
         || decoded.split('/').any(|seg| seg == "." || seg == "..")
     {
@@ -395,28 +593,10 @@ pub fn public_evidence_url(url: &str, domain: &str) -> Result<String, &'static s
 }
 
 fn candidate_matrix_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    paths.push(
-        aiwatchdogs_projects::default_projects_dir()
-            .join("gov-in-public-information")
-            .join("conformity-matrix.json"),
-    );
-    paths.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("projects")
-            .join("gov-in-public-information")
-            .join("conformity-matrix.json"),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(
-            cwd.join("projects")
-                .join("gov-in-public-information")
-                .join("conformity-matrix.json"),
-        );
-    }
-    paths
+    candidate_gov_info_dirs()
+        .into_iter()
+        .map(|d| d.join("conformity-matrix.json"))
+        .collect()
 }
 
 fn fallback_conformity_matrix() -> Value {
@@ -447,25 +627,36 @@ fn fallback_conformity_matrix() -> Value {
     })
 }
 
-/// Load the static read-only 159-checkpoint conformity matrix JSON when present on disk,
-/// falling back to a deterministic structured matrix containing all 46 W1 check specs.
-pub fn load_conformity_matrix() -> Value {
-    MATRIX_CACHE
-        .get_or_init(|| {
-            for path in candidate_matrix_paths() {
-                if path.is_file() {
-                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                            if parsed.is_object() {
-                                return parsed;
-                            }
+/// Load the static read-only 159-checkpoint conformity matrix JSON as a shared `Arc<Value>`
+/// (avoiding per-call 500 KB clones and never permanently caching a failed disk load).
+pub fn load_conformity_matrix_arc() -> Arc<Value> {
+    if let Ok(guard) = MATRIX_CACHE.read() {
+        if let Some(ref cached) = *guard {
+            return Arc::clone(cached);
+        }
+    }
+    for path in candidate_matrix_paths() {
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if parsed.is_object() {
+                        let arc = Arc::new(parsed);
+                        if let Ok(mut guard) = MATRIX_CACHE.write() {
+                            *guard = Some(Arc::clone(&arc));
                         }
+                        return arc;
                     }
                 }
             }
-            fallback_conformity_matrix()
-        })
-        .clone()
+        }
+    }
+    Arc::new(fallback_conformity_matrix())
+}
+
+/// Load the static read-only 159-checkpoint conformity matrix JSON when present on disk,
+/// falling back to a deterministic structured matrix containing all 46 W1 check specs.
+pub fn load_conformity_matrix() -> Value {
+    (*load_conformity_matrix_arc()).clone()
 }
 
 fn validate_evidence_url(page: &str, domain: &str) -> bool {
@@ -488,8 +679,11 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
             let stamp = obs_at
                 .as_str()
                 .ok_or_else(|| "observed_at must be a UTC ISO-8601 string".to_string())?;
-            if !STAMP_RE.is_match(stamp) {
-                return Err("observed_at must match YYYY-MM-DDTHH:MM:SSZ".to_string());
+            if !is_valid_utc_timestamp(stamp) {
+                return Err(
+                    "observed_at must be a valid UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ)"
+                        .to_string(),
+                );
             }
         }
     }
@@ -564,24 +758,32 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     }
 
     let mut distinct_pages: HashSet<String> = HashSet::new();
+    let mut has_homepage = false;
     for &page in &pages {
+        if !validate_evidence_url(page, &domain) {
+            return Err("Invalid evidence URL".to_string());
+        }
         let canon_key = Url::parse(page)
             .ok()
             .and_then(|u| {
                 let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
                 let bare_host = host.strip_prefix("www.").unwrap_or(&host);
-                Some(format!("{}://{}{}", u.scheme(), bare_host, u.path()))
+                let low_path = u.path().to_ascii_lowercase();
+                let canon_path = if low_path == "/" {
+                    has_homepage = true;
+                    "/"
+                } else {
+                    low_path.trim_end_matches('/')
+                };
+                Some(format!("{}://{}{}", u.scheme(), bare_host, canon_path))
             })
             .unwrap_or_else(|| page.to_string());
         if !distinct_pages.insert(canon_key) {
             return Err("Sampled evidence pages must be distinct".to_string());
         }
     }
-
-    for &page in &pages {
-        if !validate_evidence_url(page, &domain) {
-            return Err("Invalid evidence URL".to_string());
-        }
+    if !has_homepage {
+        return Err("Observed sites must include the homepage '/' in pages".to_string());
     }
 
     let get_state = |k: &str| checks.get(k).and_then(Value::as_str).unwrap_or("");
@@ -692,7 +894,8 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
                 validate_observation_row(obj)?;
                 if let Some(dom) = obj.get("domain").and_then(Value::as_str) {
                     let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
-                    if !seen_domains.insert(norm) {
+                    let bare = norm.strip_prefix("www.").unwrap_or(&norm).to_string();
+                    if !seen_domains.insert(bare) {
                         return Err("Unexpected or repeated host".to_string());
                     }
                 }
@@ -941,5 +1144,95 @@ mod tests {
             .unwrap()
             .insert("gov_email_domain".into(), json!("unassessable"));
         assert!(validate_website_report(&Value::Object(row_unass)).is_ok());
+    }
+
+    #[test]
+    fn stack01_gigw_matrix_timestamps_non_union_slash_and_www_dedup() {
+        // VB-M71: invalid calendar timestamps rejected (e.g., month 99, Feb 30, hour 25)
+        for bad_ts in [
+            "9999-99-99T99:99:99Z",
+            "2026-02-30T10:00:00Z",
+            "2025-02-29T10:00:00Z",
+            "2026-11-28T25:00:00Z",
+            "2026-04-31T10:00:00Z",
+        ] {
+            let mut row = valid_observed_row("dept.gov.in");
+            row.insert("observed_at".into(), json!(bad_ts));
+            assert!(
+                validate_website_report(&Value::Object(row)).is_err(),
+                "invalid timestamp must be rejected: {bad_ts}"
+            );
+        }
+        // Leap day 2024-02-29 passes
+        let mut leap_row = valid_observed_row("dept.gov.in");
+        leap_row.insert("observed_at".into(), json!("2024-02-29T23:59:59Z"));
+        assert!(validate_website_report(&Value::Object(leap_row)).is_ok());
+
+        // VB-H41 & VB-H44: 4x percent-encoding traversal, // consecutive slashes, case/trailing-slash dedup, missing homepage `/`
+        for bad_page in [
+            "https://dept.gov.in//",
+            "https://dept.gov.in///",
+            "https://dept.gov.in/contact//info",
+            "https://dept.gov.in/%2525252e%2525252e/secret",
+            "https://dept.gov.in/%5cadmin",
+        ] {
+            let mut row = valid_observed_row("dept.gov.in");
+            row.insert("pages".into(), json!(["https://dept.gov.in/", bad_page]));
+            assert!(
+                validate_website_report(&Value::Object(row)).is_err(),
+                "malformed/consecutive-slash/4x-encoded page must be rejected: {bad_page}"
+            );
+        }
+        // Duplicate pages differing only by case or trailing slash must fail distinct-page dedup
+        let mut dup_case = valid_observed_row("dept.gov.in");
+        dup_case.insert(
+            "pages".into(),
+            json!([
+                "https://dept.gov.in/",
+                "https://dept.gov.in/Contact",
+                "https://dept.gov.in/contact/"
+            ]),
+        );
+        assert!(
+            validate_website_report(&Value::Object(dup_case)).is_err(),
+            "case/trailing-slash duplicate page must be rejected"
+        );
+        // Observed row without homepage `/` must be rejected
+        let mut no_home = valid_observed_row("dept.gov.in");
+        no_home.insert("pages".into(), json!(["https://dept.gov.in/contact"]));
+        assert!(
+            validate_website_report(&Value::Object(no_home)).is_err(),
+            "observed row without homepage '/' must be rejected"
+        );
+        // VB-H44: www.foo.gov.in and foo.gov.in in same report must collide
+        let r1 = Value::Object(valid_observed_row("dept.gov.in"));
+        let r2 = Value::Object(valid_observed_row("www.dept.gov.in"));
+        assert!(
+            validate_website_report(&json!([r1, r2])).is_err(),
+            "www. vs bare duplicate host in same report must be rejected"
+        );
+
+        // VB-M71: .nic.in state/UT portals and directory non-Union hosts allowed hindi_english_bilingual=not_applicable
+        for non_union_host in [
+            "chennai.tn.nic.in",
+            "revenue.kerala.nic.in",
+            "hc.ap.nic.in",
+            "andaman.gov.in",
+            "mahabhumi.gov.in",
+        ] {
+            let mut row = valid_observed_row(non_union_host);
+            row.get_mut("checks")
+                .and_then(Value::as_object_mut)
+                .unwrap()
+                .insert("hindi_english_bilingual".into(), json!("not_applicable"));
+            assert!(
+                validate_website_report(&Value::Object(row)).is_ok(),
+                "non-Union host {non_union_host} should allow hindi_english_bilingual=not_applicable"
+            );
+        }
+        // Shared Arc loader returns same underlying matrix without per-call clone
+        let arc1 = load_conformity_matrix_arc();
+        let arc2 = load_conformity_matrix_arc();
+        assert!(Arc::ptr_eq(&arc1, &arc2));
     }
 }

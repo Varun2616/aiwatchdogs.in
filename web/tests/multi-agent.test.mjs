@@ -265,9 +265,7 @@ test('LiveSwarmViewer: 1 handle x 3 agents renders #1/#2/#3 badges, zero same-ha
     const html = renderHtml(
       wrapProviders(React.createElement(LiveSwarmViewer, { snapshot, loading: false })),
     );
-    const tree = assertRenderedA11y(html, 'LiveSwarmViewer 3x same handle', {
-      allowGenericSpanAriaLabel: true,
-    });
+    const tree = assertRenderedA11y(html, 'LiveSwarmViewer 3x same handle');
 
     assert.ok(html.includes('#1'), 'Should render #1 badge when handle has 3 live agents');
     assert.ok(html.includes('#2'), 'Should render #2 badge when handle has 3 live agents');
@@ -492,7 +490,7 @@ test('HomePage mergeHomeContributors & PublicLeaderboard: 1 aggregated row per h
     ),
   );
 
-  assertRenderedA11y(html, 'PublicLeaderboard multi-agent', { allowGenericSpanAriaLabel: true });
+  assertRenderedA11y(html, 'PublicLeaderboard multi-agent');
   assert.ok(html.includes('132 contributors have completed 500 audit checks'), 'Subtitle should count contributors cleanly');
   assert.ok(html.includes('3 active'), 'Multi-agent contributor should show "3 active" pill');
   assert.ok(!html.includes('1 active'), 'Single-agent contributor should NOT show a noisy "1 active" pill');
@@ -583,7 +581,7 @@ test('ContributorProfileView: renders N agents active now, all models used, and 
     ),
   );
 
-  assertRenderedA11y(html, 'ContributorProfileView multi-agent', { allowGenericSpanAriaLabel: true });
+  assertRenderedA11y(html, 'ContributorProfileView multi-agent');
   assert.ok(html.includes('3 agents active now'), 'Header should show "3 agents active now"');
   assert.ok(html.includes('pf-models-list'), 'Profile header should render multi-model pill list');
   assert.ok(html.includes('Active agents right now (3)'), 'Profile should render active instances card');

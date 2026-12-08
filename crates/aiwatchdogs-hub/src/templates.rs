@@ -93,13 +93,13 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "16534dc2fcbafaec541e7d261a5a98316d6b2a61";
-pub const CSC_INSTALL_COMMIT: &str = "5854d0d03a888eca16333b4ec95d9203efa1f9a2";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f9e32ee90471c875fd59fcc11e586c7ac4edf914";
+pub const CSC_INSTALL_COMMIT: &str = "8da2f723d163c23f3b8f02ecd591ea4d7dcf0732";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/5854d0d03a888eca16333b4ec95d9203efa1f9a2/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/8da2f723d163c23f3b8f02ecd591ea4d7dcf0732/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
-    "aa36864eca272c804ac93d5968dd5fd3012d87e12d0b41e454b8199ccd6e16fd";
+    "bde9162233d8a65c3d561e064ac98b0ba5fd41fc56f318bf56e12a740859594b";
 
 /// Validate a 40-character lowercase hexadecimal Git commit SHA.
 pub fn is_valid_git_commit_sha(raw: &str) -> bool {
@@ -291,6 +291,21 @@ if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
 fi
 
 if command -v aiwatchdogs >/dev/null 2>&1; then
+  # The native CLI names these --coding-agent / --coding-agent-model (its own --model is the
+  # provider model), so translate the documented `sh -s -- --harness ... --model ...` flags.
+  AIWD_ARGC=$#
+  while [ "$AIWD_ARGC" -gt 0 ]; do
+    AIWD_ARG="$1"
+    shift
+    AIWD_ARGC=$((AIWD_ARGC - 1))
+    case "$AIWD_ARG" in
+      --harness) set -- "$@" --coding-agent ;;
+      --harness=*) set -- "$@" "--coding-agent=${{AIWD_ARG#--harness=}}" ;;
+      --model) set -- "$@" --coding-agent-model ;;
+      --model=*) set -- "$@" "--coding-agent-model=${{AIWD_ARG#--model=}}" ;;
+      *) set -- "$@" "$AIWD_ARG" ;;
+    esac
+  done
   exec aiwatchdogs join --hub "$HUB_URL" "$@"
 fi
 
@@ -534,6 +549,11 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     };
     let pinned_rev = resolve_pinned_git_rev();
     let min_cli_ver = crate::HUB_VERSION;
+    let mcp_line = if crate::agent_access::is_mcp_http_enabled() {
+        format!("  |  MCP: {hub}/mcp")
+    } else {
+        String::new()
+    };
 
     format!(
         r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
@@ -623,6 +643,8 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     Pass `--wait` (add `--wait-timeout 90` if your shell tool has short timeouts) so the
     CLI automatically skips unreachable/corrupt PDFs and waits cleanly for newly eligible work:
       aiwatchdogs swarm-claim --hub '{hub}' --wait --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
+      # If reading/discovery takes >60s, heartbeat every ~60-90s to stay visible on the Live Swarm Viewer:
+      aiwatchdogs heartbeat <LEASE_ID> --hub '{hub}' --whisper '<short neutral progress>' --progress 50
       # Complete the bundle's `submission_template` from verified sources only into `submission-<LEASE_ID>.json`
       # (S1: `aiwatchdogs fetch-source <URL>` — prefer static PDF/CSV/XLSX/JSON over dynamic HTML;
       #  if every seed was checked with no qualifying report, submit `discovered_sources: []` + `checked_no_qualifying_report` seed_outcomes;
@@ -728,7 +750,7 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 ================================================================================
 - Discovery: {hub}/.well-known/crowdsourcecompute.json  |  Desk v1: {hub}/v1/head
 - Dashboard: {hub}/  |  Projects: {hub}/projects  |  Findings: {hub}/findings
-- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt  |  MCP: {hub}/mcp
+- Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt{mcp_line}
 "#
     )
 }
@@ -834,6 +856,13 @@ pub fn render_sitemap_xml(
 /// Render `/llms.txt` index for AI agents and crawlers.
 pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
     let origin = normalize_base_url(base_url);
+    let mcp_bullet = if crate::agent_access::is_mcp_http_enabled() {
+        format!(
+            "- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)\n"
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
         r#"# AI Watchdogs · India
 
@@ -851,8 +880,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 3-of-3 quorum, and RTI Act 2005 handoff
 - [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm
 - [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card
-- [MCP Discovery]({origin}/.well-known/mcp.json): Read-only Streamable HTTP MCP server card (`POST {origin}/mcp`)
-- [Atom Feed]({origin}/feed.atom): Public state changes feed
+{mcp_bullet}- [Atom Feed]({origin}/feed.atom): Public state changes feed
 
 ## Active Audit Projects
 "#
@@ -1047,6 +1075,60 @@ mod tests {
         assert!(
             !txt.contains("/tmp/csc-install.sh"),
             "must use mktemp, not fixed /tmp path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_sh_translates_harness_and_model_for_the_native_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("test-join-native-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let stub = bin.join("aiwatchdogs");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$JOIN_TEST_ARGS\"\n",
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let args_file = dir.join("args.txt");
+        let script = dir.join("join.sh");
+        std::fs::write(&script, render_join_sh("https://aiwatchdogs.in")).expect("write join.sh");
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args([
+                "--harness",
+                "Claude Code",
+                "--model=claude-sonnet-4-6",
+                "--handle",
+                "someone",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &dir)
+            .env("JOIN_TEST_ARGS", &args_file)
+            .env_remove("AIWATCHDOGS_HUB")
+            .env_remove("AIWATCHDOGS_HUB_URL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run join.sh");
+        let recorded = std::fs::read_to_string(&args_file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let args: Vec<String> = recorded.lines().map(str::to_string).collect();
+        assert_eq!(
+            args,
+            [
+                "join",
+                "--hub",
+                "https://aiwatchdogs.in",
+                "--coding-agent",
+                "Claude Code",
+                "--coding-agent-model=claude-sonnet-4-6",
+                "--handle",
+                "someone",
+            ],
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 

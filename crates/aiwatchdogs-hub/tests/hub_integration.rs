@@ -1355,6 +1355,12 @@ async fn graveyard_postgres_order_by_compat() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if pg_url.is_none() {
+        eprintln!(
+            "[VB-L07] graveyard_postgres_order_by_compat: TEST_POSTGRES_URL unset; \
+             skipping live PostgreSQL check and exercising SQLite compatibility path only."
+        );
+    }
     let cfg = HubConfig {
         db_path: if pg_url.is_none() {
             Some(tmp.path().join("graveyard_pg_compat.db"))
@@ -1634,12 +1640,15 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
         ],
     )
     .await;
-    assert!(
-        matches!(
-            st_n4,
-            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST
-        ),
-        "DOCD-NEW-N4: mismatched artifact_sha256 must not be bypassed: {st_n4} {body_n4}"
+    assert_eq!(
+        st_n4,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "DOCD-NEW-N4: mismatched artifact_sha256 must return 422: {st_n4} {body_n4}"
+    );
+    assert_eq!(
+        body_n4["error"],
+        json!("artifact_sha256_mismatch"),
+        "VB-I10/T-3: DOCD-NEW-N4 must return exact artifact_sha256_mismatch code: {body_n4}"
     );
 
     // DOCD-NEW-N7: /v1/desk/leases/{id}/release maps out_of_time cleanly.
@@ -1834,7 +1843,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     });
     std::fs::write(pdir.join("multi-agent-audit.json"), manifest.to_string()).expect("write");
 
-    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     // 1. Register @multi_alice with Claude Code (instance #1)
     let (st_r1, _, r1) = post_json(
@@ -2077,6 +2086,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     );
 
     // Verify alice-agy-3 still holds task3 after sibling leases submitted!
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_after) = get_json(&app, "/api/swarm/live").await;
     let agy_node = sl_after["active_nodes"]
         .as_array()
@@ -2472,6 +2482,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     )
     .await;
     assert_eq!(st_lc2, StatusCode::OK, "legacy claim 2: {lc2}");
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_leg) = get_json(&app, "/api/swarm/live").await;
     let leg_nodes: Vec<&Value> = sl_leg["active_nodes"]
         .as_array()
@@ -2791,6 +2802,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(st_c7, StatusCode::OK, "claim 7 failed: {c7}");
     let lease7 = c7["lease_id"].as_str().unwrap().to_string();
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl2) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl2["working_now"],
@@ -2831,6 +2843,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(st_c9, StatusCode::OK, "claim 9 failed: {c9}");
     let lease9 = c9["lease_id"].as_str().unwrap().to_string();
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl3) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl3["working_now"], json!(3));
     assert_eq!(sl3["agents_with_tasks"], json!(3));
@@ -2844,6 +2857,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_rel8, StatusCode::OK, "interrupt release failed: {rel8}");
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl4) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl4["working_now"],
@@ -2884,6 +2898,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl5) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl5["working_now"],
@@ -2923,6 +2938,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     assert_eq!(d2["disconnected_count"], json!(1));
     assert_eq!(d2["released_leases"], json!([lease7]));
 
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl6) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl6["working_now"],
@@ -2948,6 +2964,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_r_idle, StatusCode::OK);
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_fresh_idle) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_fresh_idle["working_now"], json!(1));
 
@@ -2963,6 +2980,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         .unwrap();
         tx.commit().await.unwrap();
     }
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_aged_idle) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(
         sl_aged_idle["working_now"],
@@ -2992,6 +3010,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     )
     .await;
     assert_eq!(st_r_v1, StatusCode::OK);
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_v1_before) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_v1_before["working_now"], json!(1));
 
@@ -3004,6 +3023,173 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
     .await;
     assert_eq!(st_d_v1, StatusCode::OK, "v1 disconnect failed: {d_v1}");
     assert_eq!(d_v1["disconnected_count"], json!(1));
+    state.read_cache.invalidate("/api/swarm/live", "");
     let (_, _, sl_v1_after) = get_json(&app, "/api/swarm/live").await;
     assert_eq!(sl_v1_after["working_now"], json!(0));
+}
+
+#[tokio::test]
+async fn live_swarm_does_not_resurrect_orphaned_lease_on_same_instance_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    let commit = "1111111111111111111111111111111111111111";
+    let tasks: Vec<Value> = (1..=3)
+        .map(|i| {
+            json!({
+                "id": format!("orphan-t-{i:02}"),
+                "title": format!("Orphan Lease Regression Task #{i}"),
+                "instructions": "Verify quarterly spending figures from published statement.",
+                "dataset_key": format!("orphan-budget-ds-{i:02}"),
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single demand CSV check",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/o{i:02}.csv"),
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "slug": "orphan-lease-regression",
+        "title": "Orphan Lease Regression Project",
+        "summary": "Verify Step 2 of load_live_worker_slots never borrows ai.last_heartbeat_at for an older unreleased lease on the same instance_id.",
+        "posted_by": {
+            "name": "AI Watchdogs India",
+            "handle": "@aiwatchdogs",
+            "url": "https://github.com/aiwatchdogsindia/aiwatchdogs.in"
+        },
+        "pillar": "budget",
+        "jurisdiction": "Union of India",
+        "authority": "Ministry of Finance",
+        "status": "active",
+        "priority": 1,
+        "methodology_code": "M5",
+        "scope": ["Check quarterly spending concentration across demands."],
+        "out_of_scope": ["Private spending"],
+        "statutory_anchors": ["GFR-2017-R62"],
+        "sources": [{
+            "name": "Union Budget",
+            "publisher": "Ministry of Finance",
+            "url": "https://www.indiabudget.gov.in/"
+        }],
+        "tasks": tasks
+    });
+    std::fs::write(
+        pdir.join("orphan-lease-regression.json"),
+        manifest.to_string(),
+    )
+    .expect("write");
+
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    let (st_reg, _, reg) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "agy_single",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Neon",
+            "instance_id": "inst-agy-single-1"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK, "register failed: {reg}");
+    let tok = reg["api_token"].as_str().expect("api_token").to_string();
+
+    // 1. Claim lease_old on inst-agy-single-1
+    let (st_c1, _, c1) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "orphan-lease-regression",
+            "instance_id": "inst-agy-single-1",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Neon"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "claim 1 failed: {c1}");
+    let lease_old = c1["lease_id"].as_str().expect("lease_old").to_string();
+    let task_old = c1["task"]["id"].as_str().expect("task_old").to_string();
+
+    // 2. Age lease_old's task timestamps by 5 minutes (while lease_expires_at remains 40m in the future),
+    //    simulating a lease whose release failed silently earlier in the session.
+    let five_min_ago = (chrono::Utc::now() - chrono::Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?, lease_started_at = ? WHERE lease_id = ?",
+            &[
+                aiwatchdogs_hub::db::DbValue::from(five_min_ago.as_str()),
+                aiwatchdogs_hub::db::DbValue::from(five_min_ago.as_str()),
+                aiwatchdogs_hub::db::DbValue::from(lease_old.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 3. Same instance_id moves on and claims lease_new (refreshing agent_instances.last_heartbeat_at = NOW
+    //    and repointing current_lease_id = lease_new).
+    let (st_c2, _, c2) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "orphan-lease-regression",
+            "instance_id": "inst-agy-single-1",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Neon"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK, "claim 2 failed: {c2}");
+    let task_new = c2["task"]["id"].as_str().expect("task_new").to_string();
+    assert_ne!(task_old, task_new);
+
+    // 4. Live Swarm Viewer MUST show ONLY ONE Antigravity slot (on task_new), NOT a ghost `#2`
+    //    synthesized as `lease-<lease_old>` borrowing inst-agy-single-1's fresh heartbeat!
+    state.read_cache.invalidate("/api/swarm/live", "");
+    let (_, _, sl) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(
+        sl["working_now"],
+        json!(1),
+        "orphaned 5-min-old lease on same instance_id must NOT be resurrected as ghost #2: {sl}"
+    );
+    assert_eq!(sl["agents_with_tasks"], json!(1));
+    let active_nodes: Vec<&Value> = sl["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["is_active"] == json!(true))
+        .collect();
+    assert_eq!(active_nodes.len(), 1, "active_nodes: {active_nodes:?}");
+    assert_eq!(active_nodes[0]["instance_id"], json!("inst-agy-single-1"));
+    assert_eq!(active_nodes[0]["current_task_id"], json!(task_new));
+
+    // 5. Releasing lease_old with technical OCR corruption notes must succeed (BNS Sec 356 exemption).
+    let (st_rel, _, rel) = post_json(
+        &app,
+        "/api/desk/release",
+        json!({
+            "lease_id": lease_old,
+            "reason": "other",
+            "notes": "Scanned Hindi PDF has corrupted ASCII OCR layer and corrupted digits."
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(
+        st_rel,
+        StatusCode::OK,
+        "technical OCR corruption note must be accepted by release: {rel}"
+    );
 }

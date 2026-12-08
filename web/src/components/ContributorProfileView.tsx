@@ -18,11 +18,21 @@ import {
 import { useToast } from './Toast';
 
 const DAY_MS = 86_400_000;
+const IST_OFFSET_MS = 5.5 * 3_600_000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const SHORT_DATE = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
 function isoDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * Current IST (`Asia/Kolkata`, +05:30) calendar day encoded as UTC midnight for day-grid math,
+ * matching Hub `get_contributor_profile` IST day bucketing (`reads.rs`).
+ */
+export function istTodayUtcMs(nowMs: number = Date.now()): number {
+  const shifted = new Date(nowMs + IST_OFFSET_MS);
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
 }
 
 interface HeatCell {
@@ -32,10 +42,10 @@ interface HeatCell {
   future: boolean;
 }
 
-/** GitHub-style grid: 53 weeks (Sunday-first columns) ending today, shaded by checks per day. */
-function buildHeatmap(activity: ContributorActivity | undefined) {
+/** GitHub-style grid: 53 weeks (Sunday-first columns) ending today (IST), shaded by checks per day. */
+export function buildHeatmap(activity: ContributorActivity | undefined, todayUtcMs: number = istTodayUtcMs()) {
   const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.checks]));
-  const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+  const today = todayUtcMs;
   const todayDow = new Date(today).getUTCDay();
   const start = today - (52 * 7 + todayDow) * DAY_MS; // the Sunday 52 weeks before this week's Sunday
   const nonZero = [...byDay.values()].filter((v) => v > 0).sort((a, b) => a - b);
@@ -66,6 +76,19 @@ function buildHeatmap(activity: ContributorActivity | undefined) {
     weeks.push(col);
   }
   return { weeks, monthLabels, total, activeDays };
+}
+
+/** Rolling 30-day points series anchored to today's IST calendar date. */
+export function buildLast30Points(
+  activity: ContributorActivity | undefined,
+  todayUtcMs: number = istTodayUtcMs(),
+): Array<{ date: string; points: number }> {
+  const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.points]));
+  return Array.from({ length: 30 }, (_, i) => {
+    const ms = todayUtcMs - (29 - i) * DAY_MS;
+    const date = isoDay(ms);
+    return { date, points: byDay.get(date) ?? 0 };
+  });
 }
 
 export function longestStreak(activity: ContributorActivity | undefined): number {
@@ -225,18 +248,11 @@ export function ContributorProfileView({
   const cleanHandle = normalizeHandle(a.handle);
   const verified = Boolean(a.github_verified);
   const ghUrl = githubProfileUrl(cleanHandle, verified);
-  const heat = useMemo(() => buildHeatmap(activity), [activity]);
+  const istTodayMs = istTodayUtcMs(effectiveNowMs);
+  const heat = useMemo(() => buildHeatmap(activity, istTodayMs), [activity, istTodayMs]);
   const streak = useMemo(() => longestStreak(activity), [activity]);
 
-  const last30 = useMemo(() => {
-    const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.points]));
-    const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
-    return Array.from({ length: 30 }, (_, i) => {
-      const ms = today - (29 - i) * DAY_MS;
-      const date = isoDay(ms);
-      return { date, points: byDay.get(date) ?? 0 };
-    });
-  }, [activity]);
+  const last30 = useMemo(() => buildLast30Points(activity, istTodayMs), [activity, istTodayMs]);
   const maxPts = Math.max(1, ...last30.map((d) => d.points));
   const pts30 = last30.reduce((s, d) => s + d.points, 0);
 
@@ -323,7 +339,7 @@ export function ContributorProfileView({
           </h1>
           <div className="pf-meta">
             {resolvedModels.length > 1 ? (
-              <span className="pf-models-list" aria-label="Harnesses and models used">
+              <span className="pf-models-list" role="group" aria-label="Harnesses and models used">
                 {resolvedModels.map((rm) => (
                   <span
                     key={rm.key}
@@ -447,7 +463,7 @@ export function ContributorProfileView({
           <span className="pf-sub">
             {activityUnavailable
               ? 'Totals above reflect completed checks; daily history was not returned.'
-              : `${heat.activeDays} active day${heat.activeDays === 1 ? '' : 's'} · longest streak ${streak} day${streak === 1 ? '' : 's'}`}
+              : `${heat.activeDays} active day${heat.activeDays === 1 ? '' : 's'} · longest streak ${streak} day${streak === 1 ? '' : 's'} (IST days)`}
           </span>
         </div>
         {!activityUnavailable && (
@@ -596,6 +612,14 @@ export function ContributorProfileView({
               return (
                 <li key={f.id}>
                   <span className={tag.chipClass}>{tag.label}</span>
+                  {f.is_demo_sample && (
+                    <span
+                      className="badge badge-demo-sample"
+                      title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+                    >
+                      Demo / sample
+                    </span>
+                  )}
                   <button type="button" onClick={() => onSelectFinding(f.id)} title={f.headline || f.title}>
                     {f.headline || f.title}
                   </button>

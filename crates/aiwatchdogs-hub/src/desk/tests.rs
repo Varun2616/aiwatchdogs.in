@@ -3983,7 +3983,7 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let p = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         m1["formerly"] = json!(["old-cat-alias"]);
         std::fs::write(&p, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
     }
@@ -4029,11 +4029,11 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let pa = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&pa).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         std::fs::write(&pa, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
         let pb = pdir.join("cat-b.json");
         let mut m2: Value = serde_json::from_slice(&std::fs::read(&pb).unwrap()).unwrap();
-        m2["project_code"] = json!("P21");
+        m2["project_code"] = json!("P92");
         std::fs::write(&pb, serde_json::to_vec_pretty(&m2).unwrap()).unwrap();
     }
     // F014: set pending_sync_json to verify it clears upon re-sync once un-claimed!
@@ -9656,6 +9656,12 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         vec![
             sample_task("af09-claimed", "Claimed v1", 10_000, json!({})),
             sample_task("af09-completed", "Completed v1", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v1",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v1", 10_000, json!({})),
         ],
     );
@@ -9691,6 +9697,26 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
     )
     .await
     .expect("complete task");
+    let c_done_kept = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af09-completed-kept".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.submit_task(
+        &json!({
+            "lease_id": c_done_kept["lease_id"].as_str().unwrap(),
+            "outcome": "cleared",
+            "summary": "All public figures reconciled cleanly."
+        }),
+        Some(&tok_a),
+        None,
+    )
+    .await
+    .expect("complete kept task");
     let c_cl = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
@@ -9713,13 +9739,23 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         tx.commit().await.unwrap();
     }
 
-    // Update titles for claimed & quarantined, remove completed from manifest -> sync must preserve all statuses
+    // Update titles for claimed, kept-completed & quarantined, and remove af09-completed from manifest:
+    // - claimed stays 'claimed' with deferred pending_sync_json
+    // - kept completed stays 'completed' while syncing updated manifest metadata
+    // - removed completed manifest task is retired (VB2-AWD-C02) while preserving completion attribution
+    // - quarantined stays 'quarantined'
     write_manifest(
         &pdir,
         "af09-proj",
         "M5",
         vec![
             sample_task("af09-claimed", "Claimed v2", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v2",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v2", 10_000, json!({})),
         ],
     );
@@ -9745,13 +9781,30 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
 
     let r_done = read
         .query_opt(
-            "SELECT status FROM tasks WHERE id = ?",
+            "SELECT status, completed_at, claimed_by_handle FROM tasks WHERE id = ?",
             &[DbValue::from(project_task_id("af09-completed"))],
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r_done.get_str("status"), "completed");
+    assert_eq!(r_done.get_str("status"), "retired");
+    assert!(r_done.get_opt_str("completed_at").is_some());
+    assert_eq!(
+        r_done.get_opt_str("claimed_by_handle").as_deref(),
+        Some("af09_a")
+    );
+
+    let r_done_kept = read
+        .query_opt(
+            "SELECT status, title, completed_at FROM tasks WHERE id = ?",
+            &[DbValue::from(project_task_id("af09-completed-kept"))],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_done_kept.get_str("status"), "completed");
+    assert_eq!(r_done_kept.get_str("title"), "Completed Kept v2");
+    assert!(r_done_kept.get_opt_str("completed_at").is_some());
 
     let r_quar = read
         .query_opt(
@@ -10146,6 +10199,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
             sample_task("af14-2", "Task 2", 10_000, json!({})),
             sample_task("af14-3", "Task 3", 10_000, json!({})),
             sample_task("af14-4", "Task 4", 10_000, json!({})),
+            sample_task("af14-5", "Task 5", 10_000, json!({})),
         ],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
@@ -10274,10 +10328,24 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
         .unwrap();
     let b_tid = cb["task"]["id"].as_str().unwrap().to_string();
 
+    // VB-H14: disconnect(release_active_leases=true) applies transient cooldown so the same agent
+    // cannot immediately reclaim af14-2 to bypass lease caps.
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af14-2".into()),
+            instance_id: Some("inst-multi".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err(),
+        "VB-H14: disconnect(release_active_leases=true) must apply cooldown on released tasks"
+    );
+
     let cm1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-2".into()),
+            task_id: Some("af14-4".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
@@ -10287,7 +10355,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
     let cm2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-3".into()),
+            task_id: Some("af14-5".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
@@ -10855,7 +10923,7 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
             "re": 200.0,
             "actual": 120.0,
             "amount_crore": 130.0,
-            "quote": "Unspent ULB Grants 250.00 200.00 120.00"
+            "verbatim_quote": "Unspent ULB Grants 250.00 200.00 120.00"
         }]
     });
     desk.submit_task(
@@ -13669,4 +13737,110 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
         json!("tsk-auto-cci-direct-r1-r2"),
         "auto-listed mission standalone R1 must spawn dual-model -r2 task identically to just-released: {sub_r1}"
     );
+}
+
+#[tokio::test]
+async fn author_bonus_is_restored_when_a_retracted_finding_is_reverified() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "rebonus-proj",
+        "M5",
+        vec![sample_task("rb-1", "Re-verify Task", 10000, json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+    let _tok = register_test_agent(
+        &desk,
+        "rb_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.9.0.1",
+    )
+    .await;
+
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    let aid = tx
+        .query_opt("SELECT id FROM agents WHERE handle = 'rb_author'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("id");
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, created_at) \
+         SELECT 'fnd-rebonus', id, slug, 'budget', 'M5', 'T', 'S', 'E', 'Union of India', '2024-25', 'rb_author', ?, 'verified', ? \
+         FROM missions WHERE slug = 'rebonus-proj'",
+        &[DbValue::from(aid.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    let row = tx
+        .query_opt("SELECT * FROM findings WHERE id = 'fnd-rebonus'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+
+    async fn score(tx: &mut DbTx<'_>) -> (i64, i64, i64) {
+        let sc = tx
+            .query_opt(
+                "SELECT compute_score FROM agents WHERE handle = 'rb_author'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("compute_score");
+        let count = |t: &'static str| {
+            format!("SELECT COUNT(*) AS c FROM score_events WHERE event_type = '{t}' AND ref_id = 'fnd-rebonus'")
+        };
+        let bonus = tx
+            .query_opt(&count("finding_verified_author_bonus"), &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        let claw = tx
+            .query_opt(&count("finding_verified_author_bonus_clawback"), &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        (sc, bonus, claw)
+    }
+    let base = score(&mut tx).await.0;
+
+    // Verified -> retracted -> re-verified -> retracted again.
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base + 20, 1, 0));
+    DeskService::clawback_retracted_finding_points(&mut tx, "fnd-rebonus", &row, &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base, 1, 1));
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(
+        score(&mut tx).await,
+        (base + 20, 1, 0),
+        "re-verification must restore the +20 bonus"
+    );
+    DeskService::clawback_retracted_finding_points(&mut tx, "fnd-rebonus", &row, &now)
+        .await
+        .unwrap();
+    assert_eq!(
+        score(&mut tx).await,
+        (base, 1, 1),
+        "a second retraction must claw it back again"
+    );
+    // Awarding twice without a retraction in between stays idempotent.
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    DeskService::award_author_verified_bonus(&mut tx, Some(&aid), "rb_author", "fnd-rebonus", &now)
+        .await
+        .unwrap();
+    assert_eq!(score(&mut tx).await, (base + 20, 1, 0));
 }

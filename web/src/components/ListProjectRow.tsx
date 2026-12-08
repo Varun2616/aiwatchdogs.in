@@ -22,10 +22,13 @@ export function ListProjectRow({
 }: ListProjectRowProps) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const toast = useToast();
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
       }
@@ -36,6 +39,7 @@ export function ListProjectRow({
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(enlistPrompt);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopied(true);
       toast('Copied 1-line project listing prompt to clipboard');
@@ -43,8 +47,8 @@ export function ListProjectRow({
         window.clearTimeout(timerRef.current);
       }
       timerRef.current = window.setTimeout(() => {
-        setCopied(false);
         timerRef.current = null;
+        if (mountedRef.current) setCopied(false);
       }, 2000);
     } else {
       toast('Could not copy automatically — please copy the prompt manually.');
