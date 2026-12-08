@@ -3,10 +3,11 @@
 use aiwatchdogs_core::UsageReport;
 use aiwatchdogs_hub::db::{
     translate_sql_for_postgres, Database, DbValue, LATEST_SCHEMA_VERSION, V44_INDEX_STMTS,
+    V45_INDEX_STMTS,
 };
 use aiwatchdogs_hub::desk::{
     ClaimFilterOptions, ClaimParams, DeskService, EditorialCorrectionParams,
-    TASK_NOT_QUARANTINED_SQL,
+    HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
 use aiwatchdogs_hub::quorum::{
     check_pairwise_verifier_independence, compute_project_progress, is_attribution_required,
@@ -1374,19 +1375,27 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
-    // Schema v44 + indexes + VB-L12 reopen short-circuit
-    assert_eq!(LATEST_SCHEMA_VERSION, 44);
-    assert_eq!(desk.db.schema_version().await, 44);
+    // Schema v45 + indexes + VB-L12 reopen short-circuit
+    assert_eq!(LATEST_SCHEMA_VERSION, 45);
+    assert_eq!(desk.db.schema_version().await, 45);
     {
         let read = desk.db.read().await;
         for idx in [
             "idx_ledger_keyset",
-            "idx_score_events_ref_id",
+            "idx_score_events_ref_cover_v45",
             "uq_agents_lower_handle",
             "idx_tasks_cov_v44",
             "idx_tasks_mission_stamp_v44",
             "idx_findings_mission_stamp_v44",
             "idx_findings_quarantined_id_v44",
+            "idx_findings_quar_task_id_v45",
+            "idx_tasks_mission_slug_active_cover_v45",
+            "idx_tasks_mission_slug_completed_cover_v45",
+            "idx_tasks_lower_claimed_models_v45",
+            "idx_peer_verif_finding_cover_v45",
+            "idx_peer_verif_lower_handle_cover_v45",
+            "idx_findings_mission_summary_cover_v45",
+            "idx_tasks_retired_id_v45",
         ] {
             let exists = read
                 .query_opt(
@@ -1396,15 +1405,15 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
                 .await
                 .unwrap()
                 .is_some();
-            assert!(exists, "Schema v44 index '{idx}' must exist");
+            assert!(exists, "Schema v45 index '{idx}' must exist");
         }
     }
-    // Reopen existing v44 DB (VB-L12 short-circuit)
+    // Reopen existing v45 DB (VB-L12 short-circuit)
     let db_path = tmp.path().join("hub.db");
     let db2 = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("reopen v44 db");
-    assert_eq!(db2.schema_version().await, 44);
+        .expect("reopen v45 db");
+    assert_eq!(db2.schema_version().await, 45);
 
     // VB-M34: Invalid pledge amounts rejected with 422
     for bad_amt in [json!(-10.0), json!("not-a-num"), json!(2.0e13)] {
@@ -2290,16 +2299,23 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
              DROP INDEX IF EXISTS idx_tasks_mission_stamp_v44;
              DROP INDEX IF EXISTS idx_findings_mission_stamp_v44;
              DROP INDEX IF EXISTS idx_findings_quarantined_id_v44;
-             DROP INDEX IF EXISTS idx_findings_task_quar_cover_v44;",
+             DROP INDEX IF EXISTS idx_findings_task_quar_cover_v44;
+             DROP INDEX IF EXISTS idx_tasks_mission_slug_active_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_mission_slug_completed_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_v45;
+             DROP INDEX IF EXISTS idx_tasks_retired_id_v45;
+             DROP INDEX IF EXISTS idx_tasks_completed_models_global_v45;
+             DROP INDEX IF EXISTS idx_tasks_completed_window_v45;
+             DROP INDEX IF EXISTS idx_findings_quar_task_id_v45;",
         )
         .expect("downgrade to v43");
     }
 
-    // Upgrade v43 -> v44 cleanly and idempotently.
+    // Upgrade v43 -> v45 cleanly and idempotently.
     let db = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("upgrade v43 -> v44");
-    assert_eq!(db.schema_version().await, 44);
+        .expect("upgrade v43 -> v45");
+    assert_eq!(db.schema_version().await, 45);
     {
         let r = db.read().await;
         for dropped in [
@@ -2446,6 +2462,12 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
         tx.commit().await.unwrap();
     }
 
+    // Reopen the DB so pooled read connections load the post-seed `sqlite_stat1` rows
+    // (SQLite ANALYZE updates rows in an existing `sqlite_stat1` table without bumping schema_cookie).
+    drop(db);
+    let db = Database::open(Some(&db_path), None, false, false)
+        .await
+        .expect("reopen after ANALYZE");
     let read = db.read().await;
     // Execute one real read query on this pooled SQLite connection so SQLite runs OP_Transaction,
     // detects the post-migration/ANALYZE schema_cookie change, and refreshes its schema + sqlite_stat1
@@ -2484,8 +2506,8 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
     )
     .await;
     assert!(
-        eqp_models.contains("COVERING INDEX idx_tasks_lower_claimed_models_v42"),
-        "expected covering scan on idx_tasks_lower_claimed_models_v42, got: {eqp_models}"
+        eqp_models.contains("COVERING INDEX idx_tasks_lower_claimed_models_v45"),
+        "expected covering scan on idx_tasks_lower_claimed_models_v45, got: {eqp_models}"
     );
     assert!(
         !eqp_models.contains("sqlite_autoindex_findings_1"),
@@ -2544,8 +2566,8 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
     )
     .await;
     assert!(
-        eqp_stamp_pv.contains("COVERING INDEX idx_peer_verif_finding_stale_created_v44"),
-        "expected covering join on idx_peer_verif_finding_stale_created_v44, got: {eqp_stamp_pv}"
+        eqp_stamp_pv.contains("COVERING INDEX idx_peer_verif_finding_cover_v45"),
+        "expected covering join on idx_peer_verif_finding_cover_v45, got: {eqp_stamp_pv}"
     );
 
     // 4. get_mission_detail pagination — zero TEMP B-TREE FOR ORDER BY
@@ -3897,4 +3919,1512 @@ async fn w2_la04_la05_la06_la07_la09_la10_editorial_rti_hold_and_quarantined_sse
         .unwrap()
         .get_i64("c");
     assert_eq!(q_wh_cnt, 0);
+}
+
+// =========================================================================
+// 11. Wave 3 — W3-AWD-C01 + W3-AWD-C02: Schema v45 Covering Indexes & EQP
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
+    // 1. Every v45 DDL statement and optimized SQL filter constant must translate for PostgreSQL.
+    for stmt in V45_INDEX_STMTS {
+        assert!(
+            translate_sql_for_postgres(stmt).is_some(),
+            "v45 index DDL must translate cleanly for Postgres: {stmt}"
+        );
+    }
+    assert!(translate_sql_for_postgres(TASK_NOT_QUARANTINED_SQL).is_some());
+    assert!(translate_sql_for_postgres(HIDDEN_RELEASE_TASK_SQL).is_some());
+
+    // 2. Simulate an existing Schema v44 SQLite DB and upgrade v44 -> v45 cleanly.
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("v44_upgrade.db");
+    {
+        let db_init = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("init db");
+        drop(db_init);
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version >= 45;
+             INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at)
+               VALUES (44, 'v44_covering_indexes_and_quarantine_query_optimization', 'rust-schema-v44', '2026-12-07T00:00:00Z');
+             CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_completed_lb_v44 ON tasks(mission_slug, status, claimed_by_handle, completed_at, updated_at, id, target_finding_id, source_release_task_id) WHERE status = 'completed';
+             CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v42 ON tasks(LOWER(claimed_by_handle), status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
+             CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v42 ON tasks(status, completed_at, updated_at, claimed_by_handle, id, target_finding_id, source_release_task_id);
+             CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle));
+             CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle);
+             CREATE INDEX IF NOT EXISTS idx_peer_verif_finding_stale_created_v44 ON peer_verifications(finding_id, stale, created_at);
+             CREATE INDEX IF NOT EXISTS idx_score_events_ref_id ON score_events(ref_id) WHERE ref_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
+             CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
+             DROP INDEX IF EXISTS idx_tasks_mission_slug_active_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_mission_slug_completed_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_v45;
+             DROP INDEX IF EXISTS idx_peer_verif_finding_cover_v45;
+             DROP INDEX IF EXISTS idx_score_events_ref_cover_v45;
+             DROP INDEX IF EXISTS idx_findings_mission_summary_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_retired_id_v45;
+             DROP INDEX IF EXISTS idx_peer_verif_lower_handle_cover_v45;
+             DROP INDEX IF EXISTS idx_tasks_completed_models_global_v45;
+             DROP INDEX IF EXISTS idx_tasks_completed_window_v45;
+             DROP INDEX IF EXISTS idx_findings_lower_submitted_v45;
+             DROP INDEX IF EXISTS idx_whispers_lower_handle_ts_v45;
+             DROP INDEX IF EXISTS idx_findings_created_desc_cover_v45;
+             DROP INDEX IF EXISTS idx_findings_mission_slug_mix_v45;
+             DROP INDEX IF EXISTS idx_findings_quar_task_id_v45;",
+        )
+        .expect("downgrade to v44");
+    }
+
+    let db = Database::open(Some(&db_path), None, false, false)
+        .await
+        .expect("upgrade v44 -> v45");
+    assert_eq!(db.schema_version().await, 45);
+    db.bootstrap_schema().await.expect("idempotent v45");
+
+    // Verify all v45 indexes created and all shadowed indexes dropped.
+    {
+        let r = db.read().await;
+        for expected in [
+            "idx_tasks_mission_slug_active_cover_v45",
+            "idx_tasks_mission_slug_completed_cover_v45",
+            "idx_tasks_lower_claimed_models_v45",
+            "idx_peer_verif_finding_cover_v45",
+            "idx_score_events_ref_cover_v45",
+            "idx_score_events_created_cover_v45",
+            "idx_score_events_lower_handle_cover_v45",
+            "idx_findings_mission_summary_cover_v45",
+            "idx_tasks_retired_id_v45",
+            "idx_peer_verif_lower_handle_cover_v45",
+            "idx_tasks_completed_models_global_v45",
+            "idx_tasks_completed_window_v45",
+            "idx_findings_lower_submitted_v45",
+            "idx_whispers_lower_handle_ts_v45",
+            "idx_findings_created_desc_cover_v45",
+            "idx_findings_mission_slug_mix_v45",
+            "idx_findings_quar_task_id_v45",
+        ] {
+            let exists = r
+                .query_opt(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    &[DbValue::from(expected)],
+                )
+                .await
+                .unwrap()
+                .is_some();
+            assert!(exists, "v45 upgrade must create {expected}");
+        }
+        for dropped in [
+            "idx_tasks_mission_slug_completed_lb_v44",
+            "idx_tasks_lower_claimed_models_v42",
+            "idx_tasks_completed_window_v42",
+            "idx_peer_verif_lower_handle",
+            "idx_peer_verif_lower_handle_confirm_v42",
+            "idx_peer_verif_finding_stale_created_v44",
+            "idx_score_events_ref_id",
+            "idx_findings_mission_status_quar",
+            "idx_findings_status",
+        ] {
+            let exists = r
+                .query_opt(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    &[DbValue::from(dropped)],
+                )
+                .await
+                .unwrap()
+                .is_some();
+            assert!(!exists, "v45 upgrade must drop shadowed index {dropped}");
+        }
+    }
+
+    // Seed production-ratio rows across missions, agents, tasks, findings, peer_verifications,
+    // score_events, whispers, and release_items (including retired & quarantined edge rows).
+    {
+        let mut tx = db.tx().await.expect("seed tx");
+        for m in 0..8 {
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES (?, ?, ?, 'desc', 'budget', 'M5', 'Union of India', 'MoF', 'active', '2026-12-01T00:00:00Z')",
+                &[
+                    DbValue::from(format!("mis-v45-{m}")),
+                    DbValue::from(format!("v45-mission-{m}")),
+                    DbValue::from(format!("V45 Mission {m}")),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        for a in 0..10 {
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, joined_at, last_heartbeat_at) \
+                 VALUES (?, ?, ?, 'anthropic', 'claude-opus-4-6', 'Claude Code', 'claude-opus-4-6', ?, '2026-12-01T00:00:00Z', '2026-12-07T00:00:00Z')",
+                &[
+                    DbValue::from(format!("agt-v45-{a}")),
+                    DbValue::from(format!("v45_user_{a}")),
+                    DbValue::from(format!("V45 User {a}")),
+                    DbValue::from(format!("hmac:v45-{a}")),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096));
+        let methods = ["M1", "M5", "P8", "P9", "P10", "S1", "R1", "UB1"];
+        for i in 0..600 {
+            let m = i % 8;
+            let a = i % 10;
+            let status = if i == 599 {
+                "retired"
+            } else if i % 15 == 0 {
+                "queued"
+            } else {
+                "completed"
+            };
+            let ts = format!(
+                "2026-12-07T{:02}:{:02}:{:02}Z",
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60
+            );
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, work_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at, completed_at) \
+                 VALUES (?, ?, ?, ?, 'anomaly_scan', 'deterministic_audit', 'Task', 'Inst', ?, ?, ?, ?, 'Claude Code', 'claude-opus-4-6', ?, ?, ?)",
+                &[
+                    DbValue::from(format!("tsk-v45-{i:04}")),
+                    DbValue::from(format!("mis-v45-{m}")),
+                    DbValue::from(format!("v45-mission-{m}")),
+                    DbValue::from(methods[m]),
+                    DbValue::from(big_payload.as_str()),
+                    DbValue::from(status),
+                    DbValue::from(format!("agt-v45-{a}")),
+                    DbValue::from(format!("v45_user_{a}")),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) \
+                 VALUES (?, ?, ?, 'task_complete', 10, ?, ?)",
+                &[
+                    DbValue::from(format!("se-v45-{i:04}")),
+                    DbValue::from(format!("agt-v45-{a}")),
+                    DbValue::from(format!("v45_user_{a}")),
+                    DbValue::from(format!("tsk-v45-{i:04}")),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        // Seed realistic mixed finding statuses (verified, cleared, peer_review, retracted,
+        // disputed, quarantined, editorial_status='quarantined') so SQLite's planner tests
+        // real status selectivity against v45 covering indexes.
+        for i in 0..200 {
+            let m = i % 8;
+            let a = i % 10;
+            let ts = format!("2026-12-07T01:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+            let (st, ed_st, quar) = if i == 158 {
+                ("quarantined", "none", 1)
+            } else if i == 159 {
+                ("verified", "quarantined", 0)
+            } else if i % 10 < 5 {
+                ("verified", "none", 0)
+            } else if i % 10 < 7 {
+                ("cleared", "none", 0)
+            } else if i % 10 == 7 {
+                ("peer_review", "none", 0)
+            } else if i % 10 == 8 {
+                ("retracted", "retracted", 0)
+            } else {
+                ("disputed", "none", 0)
+            };
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, quarantined, created_at, verified_at) \
+                 VALUES (?, ?, ?, 'budget', ?, 'Finding', 'Summary', ?, 'Entity', 'Union of India', '2024-25', ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::from(format!("fnd-v45-{i:04}")),
+                    DbValue::from(format!("mis-v45-{m}")),
+                    DbValue::from(format!("v45-mission-{m}")),
+                    DbValue::from(format!("tsk-v45-{i:04}")),
+                    DbValue::from(methods[m]),
+                    DbValue::from(format!("v45_user_{a}")),
+                    DbValue::from(format!("agt-v45-{a}")),
+                    DbValue::from(st),
+                    DbValue::from(ed_st),
+                    DbValue::Int(quar),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            for v in 0..3 {
+                let va = (a + v + 1) % 10;
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, created_at) \
+                     VALUES (?, ?, ?, ?, ?, 'confirm', ?)",
+                    &[
+                        DbValue::from(format!("pv-v45-{i:04}-{v}")),
+                        DbValue::from(format!("fnd-v45-{i:04}")),
+                        DbValue::from(format!("agt-v45-{va}")),
+                        DbValue::from(format!("cid-{i}-{v}")),
+                        DbValue::from(format!("v45_user_{va}")),
+                        DbValue::from(ts.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        // Hidden non_english release item + child release task for HIDDEN_RELEASE_TASK_SQL semantics.
+        tx.execute(
+            "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status, task_id) \
+             VALUES ('rel-v45-ne', 'cag', 'audit', 'Hindi Report', 'https://cag.gov.in/hi.pdf', 'CAG', '2026-12-07T00:00:00Z', 'non_english', 'tsk-v45-0010')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET source_release_task_id = 'tsk-v45-0010' WHERE id = 'tsk-v45-0011'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET target_finding_id = 'fnd-v45-0159' WHERE id = 'tsk-v45-0012'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO whispers (id, agent_handle, message, created_at) \
+             VALUES ('wh-v45-1', 'v45_user_1', 'Checking mission figures', '2026-12-07T02:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let _ = tx
+            .query_opt("PRAGMA analysis_limit = 400", &[])
+            .await
+            .unwrap();
+        tx.execute("ANALYZE", &[]).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Reopen so pooled SQLite read connections load freshly populated `sqlite_stat1` rows.
+    drop(db);
+    let db = Database::open(Some(&db_path), None, false, false)
+        .await
+        .expect("reopen v45 db after ANALYZE");
+    let read = db.read().await;
+    async fn explain(
+        read: &aiwatchdogs_hub::db::DbRead<'_>,
+        sql: &str,
+        params: &[DbValue],
+    ) -> String {
+        read.query_all(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+            .await
+            .expect("EXPLAIN QUERY PLAN")
+            .into_iter()
+            .map(|r| r.get_str("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    // 3. W3-AWD-C01 EQP proofs: every hot mission leaderboard / detail / models / 36h query is COVERING.
+    let eqp_models_m = explain(
+        &read,
+        &format!(
+            "SELECT LOWER(t.claimed_by_handle), t.completed_coding_agent, t.completed_coding_agent_model, COUNT(*) \
+             FROM tasks t WHERE t.status = 'completed' AND LOWER(t.claimed_by_handle) IN ('v45_user_0', 'v45_user_1') \
+               AND t.mission_slug = 'v45-mission-0' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY LOWER(t.claimed_by_handle), t.completed_coding_agent, t.completed_coding_agent_model"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_models_m.contains("COVERING INDEX idx_tasks_lower_claimed_models_v45")
+            || eqp_models_m.contains("COVERING INDEX idx_tasks_mission_slug_completed_cover_v45"),
+        "mission-scoped load_models_used_for_handles must be covering: {eqp_models_m}"
+    );
+    assert!(
+        eqp_models_m.contains("COVERING INDEX idx_findings_quar_task_id_v45")
+            && eqp_models_m.contains("COVERING INDEX idx_findings_quarantined_id_v44")
+            && eqp_models_m.contains("COVERING INDEX idx_release_items_status_task_id"),
+        "TASK_NOT_QUARANTINED_SQL & HIDDEN_RELEASE_TASK_SQL must use covering partial/release Bloom filters: {eqp_models_m}"
+    );
+
+    let eqp_lb = explain(
+        &read,
+        &format!(
+            "WITH mission_refs AS ( \
+               SELECT t.id AS ref_id FROM tasks t WHERE t.mission_slug = 'v45-mission-0' AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+               UNION \
+               SELECT f.id AS ref_id FROM findings f WHERE f.mission_slug = 'v45-mission-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+               UNION \
+               SELECT pv.id AS ref_id FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id WHERE f.mission_slug = 'v45-mission-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             ) \
+             SELECT LOWER(se.agent_handle), SUM(se.points), MAX(se.created_at) \
+             FROM score_events se JOIN mission_refs mr ON mr.ref_id = se.ref_id \
+             WHERE se.ref_id IS NOT NULL AND se.agent_handle IS NOT NULL GROUP BY LOWER(se.agent_handle)"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_lb.contains("COVERING INDEX idx_tasks_mission_slug_active_cover_v45")
+            && eqp_lb.contains("COVERING INDEX idx_peer_verif_finding_cover_v45")
+            && eqp_lb.contains("COVERING INDEX idx_score_events_ref_cover_v45"),
+        "project leaderboard mission_refs + se_agg must be 100% covering: {eqp_lb}"
+    );
+
+    // 4. W3-AWD-C02 EQP proofs: f_agg, pv_sql, get_head, mb_task_sql, last_hour_count, contributor profile, mix=projects.
+    let eqp_fagg = explain(
+        &read,
+        "SELECT f.mission_id, COUNT(*) FROM findings f \
+         WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+           AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (SELECT tq.id FROM tasks tq WHERE tq.status = 'retired')) \
+         GROUP BY f.mission_id",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_fagg.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+            && eqp_fagg.contains("COVERING INDEX idx_tasks_retired_id_v45"),
+        "mission_summary f_agg must use covering findings + retired tasks indexes: {eqp_fagg}"
+    );
+
+    let eqp_pv = explain(
+        &read,
+        "SELECT LOWER(pv.verifier_handle), SUM(CASE WHEN pv.verdict = 'confirm' AND COALESCE(pv.stale, 0) = 0 THEN 1 ELSE 0 END), MAX(pv.created_at) \
+         FROM peer_verifications pv \
+         WHERE LOWER(pv.verifier_handle) IN ('v45_user_0', 'v45_user_1') \
+           AND pv.finding_id NOT IN (SELECT fq.id FROM findings fq WHERE fq.quarantined = 1 OR fq.status = 'quarantined' OR fq.editorial_status = 'quarantined') \
+         GROUP BY LOWER(pv.verifier_handle)",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_pv.contains("COVERING INDEX idx_peer_verif_lower_handle_cover_v45")
+            && eqp_pv.contains("COVERING INDEX idx_findings_quarantined_id_v44"),
+        "contributor pv_sql must be 100% covering: {eqp_pv}"
+    );
+
+    let eqp_mb = explain(
+        &read,
+        &format!(
+            "SELECT t.completed_coding_agent, t.completed_coding_agent_model, COUNT(*) \
+             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status = 'completed' AND m.status != 'archived' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY t.completed_coding_agent, t.completed_coding_agent_model"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_mb.contains("COVERING INDEX idx_tasks_completed_models_global_v45"),
+        "get_live mb_task_sql (JOIN missions) must use idx_tasks_completed_models_global_v45: {eqp_mb}"
+    );
+
+    let eqp_mb_exists = explain(
+        &read,
+        &format!(
+            "WITH dedup_agents AS ( \
+               SELECT LOWER(handle) AS h_low, status, coding_agent, coding_agent_model, provider, model, \
+                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
+               FROM agents \
+             ) \
+             SELECT COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), COALESCE(a.provider, '')) AS grp, \
+                    CASE WHEN COALESCE(t.completed_coding_agent, '') != '' THEN COALESCE(t.completed_coding_agent_model, '') \
+                         ELSE COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(a.coding_agent_model, ''), COALESCE(a.model, '')) END AS mod, \
+                    LOWER(COALESCE(t.claimed_by_handle, '')) AS h, COUNT(*) AS tasks_c \
+             FROM tasks t \
+             LEFT JOIN dedup_agents a ON a.h_low = LOWER(t.claimed_by_handle) AND a.rn = 1 \
+             WHERE t.status = 'completed' \
+               AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
+               AND COALESCE(a.status, 'active') != 'revoked' \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_mb_exists.contains("COVERING INDEX idx_tasks_completed_models_global_v45"),
+        "get_live mb_task_sql (EXISTS missions + dedup_agents) must use idx_tasks_completed_models_global_v45: {eqp_mb_exists}"
+    );
+
+    let eqp_total_contrib = explain(
+        &read,
+        &format!(
+            "SELECT COUNT(DISTINCT h) FROM ( \
+               SELECT LOWER(t.claimed_by_handle) AS h FROM tasks t WHERE t.mission_id = 'mis-v45-0' AND t.status = 'completed' AND t.claimed_by_handle IS NOT NULL AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+               UNION \
+               SELECT LOWER(f.submitted_by) AS h FROM findings f WHERE f.mission_id = 'mis-v45-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+               UNION \
+               SELECT LOWER(pv.verifier_handle) AS h FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id WHERE f.mission_id = 'mis-v45-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             )"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_total_contrib.contains("COVERING INDEX idx_tasks_completed_models_global_v45")
+            && eqp_total_contrib.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+            && eqp_total_contrib.contains("COVERING INDEX idx_peer_verif_finding_cover_v45"),
+        "get_mission_detail total_contrib_row must be 100% covering: {eqp_total_contrib}"
+    );
+
+    let eqp_1h = explain(
+        &read,
+        &format!(
+            "SELECT t.id FROM tasks t \
+             WHERE t.status = 'completed' AND t.completed_at >= '2026-12-07T00:00:00Z' \
+               AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_1h.contains("COVERING INDEX idx_tasks_completed_window_v45"),
+        "get_swarm_live last_hour_count must use idx_tasks_completed_window_v45: {eqp_1h}"
+    );
+
+    let eqp_list_default = explain(
+        &read,
+        "SELECT f.id FROM findings f \
+         WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
+           AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+           AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+         ORDER BY f.created_at DESC, f.id DESC LIMIT 24 OFFSET 0",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_list_default.contains("COVERING INDEX idx_findings_created_desc_cover_v45")
+            && !eqp_list_default.contains("TEMP B-TREE")
+            && !eqp_list_default.contains("idx_findings_status"),
+        "default list_findings with verified IN filter must use idx_findings_created_desc_cover_v45 without temp sort: {eqp_list_default}"
+    );
+
+    let eqp_mix = explain(
+        &read,
+        "SELECT ranked.id, ranked.mix_rn FROM ( \
+           SELECT f.id, f.created_at, ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY f.created_at DESC, f.id DESC) AS mix_rn \
+           FROM findings f WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
+             AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+         ) AS ranked ORDER BY ranked.mix_rn ASC, ranked.created_at DESC, ranked.id DESC LIMIT 24 OFFSET 0",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_mix.contains("COVERING INDEX idx_findings_mission_slug_mix_v45")
+            && !eqp_mix.contains("idx_findings_status"),
+        "list_findings mix=projects ID ranking with verified IN filter must use idx_findings_mission_slug_mix_v45: {eqp_mix}"
+    );
+
+    let eqp_graveyard = explain(
+        &read,
+        "SELECT f.status, COUNT(*) AS c FROM findings f \
+         LEFT JOIN missions m ON m.id = f.mission_id \
+         WHERE (m.status IS NULL OR m.status != 'archived') \
+           AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+           AND f.status IN ('retracted', 'retracted_false_positive', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review') \
+         GROUP BY f.status",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_graveyard.contains("SCAN f USING COVERING INDEX")
+            && !eqp_graveyard.contains("idx_findings_status"),
+        "list_graveyard cause counts must use a covering findings index without idx_findings_status: {eqp_graveyard}"
+    );
+
+    let eqp_wh = explain(
+        &read,
+        "SELECT w.* FROM whispers w WHERE LOWER(w.agent_handle) = 'v45_user_1' ORDER BY w.created_at DESC, w.id DESC LIMIT 25",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_wh.contains("idx_whispers_lower_handle_ts_v45") && !eqp_wh.contains("TEMP B-TREE"),
+        "contributor profile whispers must use idx_whispers_lower_handle_ts_v45 without temp sort: {eqp_wh}"
+    );
+
+    // 5. Exact NULL & exclusion semantics of optimized TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL.
+    let visible: Vec<String> = read
+        .query_all(
+            &format!(
+                "SELECT t.id FROM tasks t \
+                 WHERE t.id IN ('tsk-v45-0001', 'tsk-v45-0010', 'tsk-v45-0011', 'tsk-v45-0012', 'tsk-v45-0158', 'tsk-v45-0159') \
+                   AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                 ORDER BY t.id ASC"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get_str("id"))
+        .collect();
+    assert_eq!(
+        visible,
+        vec!["tsk-v45-0001"],
+        "optimized NOT IN filters must keep NULL target_finding_id/source_release_task_id and exclude quarantined, editorial-quarantined, and non_english release parent/child tasks"
+    );
+}
+
+// =========================================================================
+// 12. Wave 3 — W3-AWD-H03 + W3-AWD-H04: Reclaim Deadlock & Revoked Verifiers
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_participants() {
+    let mut env_guard = EnvGuard::lock();
+    env_guard.set("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "0");
+
+    // W3-AWD-H03 structural regression check: `reclaim_expired_for_agent_on_tx` must NEVER call
+    // blocking `repoint_agent_current_task` while holding `tasks` locks before `agents`.
+    let leases_src = include_str!("../src/desk/leases.rs");
+    let fn_start = leases_src
+        .find("async fn reclaim_expired_for_agent_on_tx")
+        .expect("reclaim_expired_for_agent_on_tx exists");
+    let fn_end = leases_src[fn_start..]
+        .find("async fn repoint_agent_current_task(")
+        .expect("repoint_agent_current_task follows");
+    let fn_body = &leases_src[fn_start..fn_start + fn_end];
+    assert!(
+        fn_body.contains("repoint_agent_current_task_nonblocking"),
+        "W3-AWD-H03: reclaim_expired_for_agent_on_tx must use repoint_agent_current_task_nonblocking"
+    );
+    assert!(
+        !fn_body.contains("repoint_agent_current_task("),
+        "W3-AWD-H03: reclaim_expired_for_agent_on_tx must NOT call blocking repoint_agent_current_task"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "w3-h04-proj",
+        "M5",
+        vec![sample_task("h04-1", "H04 Audit", "M5", json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    // Register author + 4 independent verifiers (v1 will be revoked; v4 reuses v1's harness/model).
+    let (_a_auth, t_auth) = register_agent(
+        &desk,
+        "h04_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.10",
+        Some("gh-h04-auth"),
+    )
+    .await;
+    let (a_v1, t_v1) = register_agent(
+        &desk,
+        "h04_v1",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.11",
+        Some("gh-h04-v1"),
+    )
+    .await;
+    let (_a_v2, t_v2) = register_agent(
+        &desk,
+        "h04_v2",
+        "Cursor",
+        "gemini-2.5-pro",
+        "203.0.113.12",
+        Some("gh-h04-v2"),
+    )
+    .await;
+    let (_a_v3, t_v3) = register_agent(
+        &desk,
+        "h04_v3",
+        "Aider",
+        "deepseek-r1",
+        "203.0.113.13",
+        Some("gh-h04-v3"),
+    )
+    .await;
+    let (_a_v4, t_v4) = register_agent(
+        &desk,
+        "h04_v4_repl",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.14",
+        Some("gh-h04-v4"),
+    )
+    .await;
+
+    // Author claims & submits finding -> spawns 3 peer_verify tasks.
+    let claim0 = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(t_auth.clone()),
+                preferred_mission: Some("w3-h04-proj".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("claim primary")
+        .expect("claimed primary task");
+    let l0 = claim0["lease_id"].as_str().unwrap().to_string();
+    let sub0 = desk
+        .submit_task(
+            &json!({
+                "lease_id": l0,
+                "outcome": "finding",
+                "findings": [valid_finding_obj()],
+            }),
+            Some(&t_auth),
+            None,
+        )
+        .await
+        .expect("submit finding");
+    let fid = sub0["finding_id"].as_str().unwrap().to_string();
+
+    // v1 confirms, then v1 is REVOKED!
+    let c1 = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(t_v1.clone()),
+                preferred_mission: Some("w3-h04-proj".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("v1 claim pv")
+        .expect("v1 claimed pv task");
+    let l1 = c1["lease_id"].as_str().unwrap().to_string();
+    let confirm_checks = json!({
+        "bytes_digest": "pass",
+        "deterministic_reproduction": "pass",
+        "metric_tolerance": "pass",
+        "neutrality_privacy": "pass",
+    });
+    let confirm_metrics = json!({
+        "budget_estimate": 100.0,
+        "actual": 50.0,
+        "unspent": 50.0,
+        "unspent_pct": 50.0,
+    });
+    desk.submit_task(
+        &json!({
+            "lease_id": l1,
+            "outcome": "verification",
+            "verification": {
+                "finding_id": fid,
+                "verdict": "confirm",
+                "checks": confirm_checks,
+                "reproduced_metrics": confirm_metrics,
+                "observed_artifact_sha256": TEST_SHA,
+                "notes": "Confirmed independently."
+            }
+        }),
+        Some(&t_v1),
+        None,
+    )
+    .await
+    .expect("v1 confirm");
+
+    // Revoke v1
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE agents SET status = 'revoked', revoked_at = '2026-12-07T05:00:00Z' WHERE id = ?",
+            &[DbValue::from(a_v1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Now v2 and v3 confirm: with v1 revoked, ONLY 2 valid confirms exist (NOT 3!).
+    // Even with AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM=0, submit_task MUST NOT count v1's
+    // revoked vote or auto-verify the finding, AND must spawn a replacement peer_verify slot!
+    for tok in [&t_v2, &t_v3] {
+        let c = desk
+            .claim_next_task_with_options(
+                ClaimParams {
+                    token: Some(tok.clone()),
+                    preferred_mission: Some("w3-h04-proj".into()),
+                    ..Default::default()
+                },
+                ClaimFilterOptions::default(),
+            )
+            .await
+            .expect("v2/v3 claim pv")
+            .expect("v2/v3 claimed pv task");
+        let lid = c["lease_id"].as_str().unwrap().to_string();
+        let res = desk
+            .submit_task(
+                &json!({
+                    "lease_id": lid,
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid,
+                        "verdict": "confirm",
+                        "checks": confirm_checks,
+                        "reproduced_metrics": confirm_metrics,
+                        "observed_artifact_sha256": TEST_SHA,
+                        "notes": "Confirmed independently."
+                    }
+                }),
+                Some(tok),
+                None,
+            )
+            .await
+            .expect("v2/v3 confirm");
+        assert_ne!(
+            res["finding_status"],
+            json!("verified"),
+            "W3-AWD-H04: revoked v1 vote must NOT allow 2 valid confirms to auto-verify: {res}"
+        );
+    }
+
+    let f_mid = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status, confirm_count FROM findings WHERE id = ?",
+            &[DbValue::from(fid.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_mid.get_str("status"), "peer_review");
+    assert_eq!(
+        f_mid.get_i64("confirm_count"),
+        2,
+        "W3-AWD-H04: revoked v1 vote must not inflate confirm_count"
+    );
+
+    // Now enable production GitHub-verified quorum and verify v4 (using v1's SAME harness/model
+    // Codex + gpt-5.4!) CAN claim the replacement peer_verify task because revoked v1 is emitted
+    // as `excluded_peer_verification` rather than occupying the diversity slot!
+    env_guard.set("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "1");
+    let c4 = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(t_v4.clone()),
+                preferred_mission: Some("w3-h04-proj".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("W3-AWD-H04: replacement reviewer v4 sharing revoked v1 harness/model must NOT error")
+        .expect("W3-AWD-H04: replacement reviewer v4 sharing revoked v1 harness/model must claim replacement peer_verify slot");
+    let l4 = c4["lease_id"].as_str().unwrap().to_string();
+    let res4 = desk
+        .submit_task(
+            &json!({
+                "lease_id": l4,
+                "outcome": "verification",
+                "verification": {
+                    "finding_id": fid,
+                    "verdict": "confirm",
+                    "checks": confirm_checks,
+                    "reproduced_metrics": confirm_metrics,
+                    "observed_artifact_sha256": TEST_SHA,
+                    "notes": "Replacement reviewer confirmed."
+                }
+            }),
+            Some(&t_v4),
+            None,
+        )
+        .await
+        .expect("v4 confirm");
+    assert_eq!(
+        res4["finding_status"],
+        json!("verified"),
+        "3 non-revoked diverse verifiers (v2, v3, v4) should now reach 3-of-3 quorum: {res4}"
+    );
+    assert_eq!(res4["confirm_count"], json!(3));
+}
+
+// =========================================================================
+// 13. Wave 3 — W3-AWD-H05: submit_task Honors Deferred pending_sync_json
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "w3-h05-proj",
+        "M5",
+        vec![
+            sample_task("h05-retire", "Task To Retire", "M5", json!({"cohort": "A"})),
+            sample_task("h05-sha", "Task SHA Change", "M5", json!({"cohort": "B"})),
+            sample_task(
+                "h05-meta",
+                "Task Meta Only",
+                "M5",
+                json!({"cohort": "old-cohort"}),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir)
+        .await
+        .expect("initial sync");
+
+    let (_aid, tok) = register_agent(
+        &desk,
+        "h05_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.20",
+        Some("gh-h05-w"),
+    )
+    .await;
+
+    let mut leases = std::collections::HashMap::new();
+    for raw_tid in ["h05-retire", "h05-sha", "h05-meta"] {
+        let full_tid = aiwatchdogs_projects::project_task_id(raw_tid);
+        let c = desk
+            .claim_next_task_with_options(
+                ClaimParams {
+                    token: Some(tok.clone()),
+                    task_id: Some(full_tid.clone()),
+                    ..Default::default()
+                },
+                ClaimFilterOptions::default(),
+            )
+            .await
+            .expect("claim task")
+            .expect("claimed task");
+        leases.insert(
+            raw_tid,
+            (full_tid, c["lease_id"].as_str().unwrap().to_string()),
+        );
+    }
+
+    // Re-sync manifest while all 3 tasks are claimed:
+    // - h05-retire is removed -> pending_sync_json = {"action":"retire"}
+    // - h05-sha changes expected_sha256 -> pending_sync_json = {"action":"update", ...} (material input)
+    // - h05-meta updates only title + curated cohort metadata -> pending_sync_json = {"action":"update", ...} (metadata only)
+    let new_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    write_manifest(
+        &pdir,
+        "w3-h05-proj",
+        "M5",
+        vec![
+            sample_task(
+                "h05-sha",
+                "Task SHA Change",
+                "M5",
+                json!({"expected_sha256": new_sha, "cohort": "B"}),
+            ),
+            sample_task(
+                "h05-meta",
+                "Task Meta Updated Title",
+                "M5",
+                json!({"cohort": "new-cohort"}),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("re-sync");
+
+    // 1. Submitting h05-retire MUST reject with 410 Gone, retire the task, and create 0 findings/PV tasks.
+    let (tid_ret, l_ret) = &leases["h05-retire"];
+    let err_ret = desk
+        .submit_task(
+            &json!({
+                "lease_id": l_ret,
+                "outcome": "finding",
+                "findings": [valid_finding_obj()],
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect_err("W3-AWD-H05: pending retire must reject submit_task");
+    assert_eq!(err_ret.status, StatusCode::GONE);
+    {
+        let r = desk.db.read().await;
+        let trow = r
+            .query_opt(
+                "SELECT status, lease_id, pending_sync_json FROM tasks WHERE id = ?",
+                &[DbValue::from(tid_ret.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trow.get_str("status"), "retired");
+        assert!(trow.get_opt_str("lease_id").is_none());
+        assert!(trow.get_opt_str("pending_sync_json").is_none());
+        let fcnt = r
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM findings WHERE task_id = ?",
+                &[DbValue::from(tid_ret.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(fcnt, 0, "retired task must publish zero findings");
+    }
+
+    // 2. Submitting h05-sha (expected_sha256 changed) MUST reject with 409 Conflict and re-queue with new SHA.
+    let (tid_sha, l_sha) = &leases["h05-sha"];
+    let err_sha = desk
+        .submit_task(
+            &json!({
+                "lease_id": l_sha,
+                "outcome": "cleared",
+                "entity_name": "Ministry of Finance",
+                "summary": "Cleared against old digest.",
+                "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+                "metrics": {"records_scanned": 5, "cleared_count": 5, "monetary_audited_inr": 1000.0}
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect_err("W3-AWD-H05: changed expected_sha256 must reject submit_task with 409");
+    assert_eq!(err_sha.status, StatusCode::CONFLICT);
+    {
+        let r = desk.db.read().await;
+        let trow = r
+            .query_opt(
+                "SELECT status, payload_json, pending_sync_json FROM tasks WHERE id = ?",
+                &[DbValue::from(tid_sha.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trow.get_str("status"), "queued");
+        assert!(trow.get_opt_str("pending_sync_json").is_none());
+        assert!(
+            trow.get_str("payload_json").contains(new_sha),
+            "re-queued task must carry updated expected_sha256"
+        );
+    }
+
+    // 3. Submitting h05-meta (metadata-only update) MUST apply deferred metadata and complete cleanly!
+    let (tid_meta, l_meta) = &leases["h05-meta"];
+    let ok_meta = desk
+        .submit_task(
+            &json!({
+                "lease_id": l_meta,
+                "outcome": "cleared",
+                "entity_name": "Ministry of Finance",
+                "summary": "Cleared cleanly with same inputs.",
+                "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+                "metrics": {"records_scanned": 10, "cleared_count": 3, "monetary_audited_inr": 5000.0}
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect("W3-AWD-H05: metadata-only deferred update should apply and settle cleanly");
+    assert_eq!(ok_meta["status"], json!("cleared"));
+    {
+        let r = desk.db.read().await;
+        let trow = r
+            .query_opt(
+                "SELECT status, title, payload_json, pending_sync_json FROM tasks WHERE id = ?",
+                &[DbValue::from(tid_meta.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trow.get_str("status"), "completed");
+        assert_eq!(trow.get_str("title"), "Task Meta Updated Title");
+        assert!(trow.get_opt_str("pending_sync_json").is_none());
+        assert!(
+            trow.get_str("payload_json").contains("new-cohort"),
+            "deferred metadata payload_json update must NOT be wiped on completion"
+        );
+    }
+}
+
+// =========================================================================
+// 14. Wave 3 — W3-AWD-H06: Catalog Retirement Preserves Cleared Findings,
+//     Decrements agents.findings_verified & Refreshes All Mission Counters
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_h06_catalog_retire_preserves_cleared_refreshes_counters_and_handles_races() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "w3-h06-proj",
+        "M5",
+        vec![
+            sample_task("h06-clear", "Cleared Task", "M5", json!({})),
+            sample_task("h06-ver", "Verified Task", "M5", json!({})),
+            sample_task("h06-keep", "Kept Task", "M5", json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir)
+        .await
+        .expect("initial sync");
+
+    let (aid, tok) = register_agent(
+        &desk,
+        "h06_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.30",
+        Some("gh-h06-w"),
+    )
+    .await;
+
+    // 1. Complete h06-clear with outcome='cleared' (cleared_count=7, monetary_audited_inr=250000.0).
+    let tid_clear = aiwatchdogs_projects::project_task_id("h06-clear");
+    let c_clr = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(tok.clone()),
+                task_id: Some(tid_clear.clone()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("claim clear task")
+        .expect("claimed clear task");
+    let res_clr = desk
+        .submit_task(
+            &json!({
+                "lease_id": c_clr["lease_id"].as_str().unwrap(),
+                "outcome": "cleared",
+                "entity_name": "Ministry of Finance",
+                "summary": "All 7 records verified within statutory tolerance.",
+                "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+                "metrics": {"records_scanned": 7, "cleared_count": 7, "monetary_audited_inr": 250_000.0}
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect("submit cleared");
+    let cleared_fid = res_clr["finding_id"].as_str().unwrap().to_string();
+
+    // 2. Complete h06-ver with a finding and promote it to verified + increment agents.findings_verified.
+    let tid_ver = aiwatchdogs_projects::project_task_id("h06-ver");
+    let c_ver = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(tok.clone()),
+                task_id: Some(tid_ver.clone()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("claim ver task")
+        .expect("claimed ver task");
+    let res_ver = desk
+        .submit_task(
+            &json!({
+                "lease_id": c_ver["lease_id"].as_str().unwrap(),
+                "outcome": "finding",
+                "findings": [valid_finding_obj()],
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect("submit finding");
+    let ver_fid = res_ver["finding_id"].as_str().unwrap().to_string();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET status = 'verified', verified_at = '2026-12-07T00:00:00Z' WHERE id = ?",
+            &[DbValue::from(ver_fid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET findings_verified = 1 WHERE id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE missions SET verified_findings_count = 1 WHERE slug = 'w3-h06-proj'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 3. Remove BOTH h06-clear and h06-ver from manifest and re-sync!
+    write_manifest(
+        &pdir,
+        "w3-h06-proj",
+        "M5",
+        vec![sample_task("h06-keep", "Kept Task", "M5", json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir)
+        .await
+        .expect("re-sync retire");
+
+    {
+        let r = desk.db.read().await;
+        // Cleared finding MUST STAY 'cleared' (NEVER flipped to 'retracted' / polluting Graveyard!).
+        let clr_row = r
+            .query_opt(
+                "SELECT status, editorial_status FROM findings WHERE id = ?",
+                &[DbValue::from(cleared_fid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            clr_row.get_str("status"),
+            "cleared",
+            "W3-AWD-H06: retired cleared finding must NOT be flipped to 'retracted'"
+        );
+        assert_eq!(
+            clr_row.get_str("editorial_status"),
+            "none",
+            "W3-AWD-H06: retired cleared finding must NOT get editorial_status='retracted'"
+        );
+
+        // Verified finding MUST be retracted AND agents.findings_verified MUST be decremented to 0!
+        let ver_row = r
+            .query_opt(
+                "SELECT status, editorial_status FROM findings WHERE id = ?",
+                &[DbValue::from(ver_fid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ver_row.get_str("status"), "retracted");
+        assert_eq!(ver_row.get_str("editorial_status"), "retracted");
+
+        let a_ver_cnt = r
+            .query_opt(
+                "SELECT findings_verified FROM agents WHERE id = ?",
+                &[DbValue::from(aid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("findings_verified");
+        assert_eq!(
+            a_ver_cnt, 0,
+            "W3-AWD-H06: retiring a verified finding must decrement agents.findings_verified"
+        );
+
+        // ALL mission counters must be refreshed cleanly!
+        let m_row = r
+            .query_opt(
+                "SELECT total_tasks, completed_tasks, verified_findings_count, cleared_count, cleared_findings_count, monetary_audited_inr \
+                 FROM missions WHERE slug = 'w3-h06-proj'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_row.get_i64("total_tasks"), 1);
+        assert_eq!(m_row.get_i64("completed_tasks"), 0);
+        assert_eq!(m_row.get_i64("verified_findings_count"), 0);
+        assert_eq!(
+            m_row.get_i64("cleared_count"),
+            0,
+            "W3-AWD-H06: missions.cleared_count must drop to 0 after cleared task retired"
+        );
+        assert_eq!(
+            m_row.get_i64("cleared_findings_count"),
+            0,
+            "W3-AWD-H06: missions.cleared_findings_count must drop to 0 after cleared task retired"
+        );
+        assert!(
+            m_row.get_f64("monetary_audited_inr").abs() < 1e-6,
+            "W3-AWD-H06: missions.monetary_audited_inr must drop to 0.0 after cleared task retired"
+        );
+    }
+
+    // 4. Directly verify shared `retire_completed_manifest_task_on_tx` helper handles a completed
+    //    task with a verified finding cleanly (covering the queued->claimed->completed race path).
+    let tid_keep = aiwatchdogs_projects::project_task_id("h06-keep");
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w3-h06-proj'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "UPDATE tasks SET status = 'completed', claimed_by_agent_id = ?, claimed_by_handle = 'h06_worker' WHERE id = ?",
+            &[DbValue::from(aid.as_str()), DbValue::from(tid_keep.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, created_at) \
+             VALUES ('fnd-h06-race', ?, 'w3-h06-proj', 'budget', ?, 'Race Verified', 'Summary', 'M5', 'Dept', 'Union of India', '2024-25', 'h06_worker', ?, 'verified', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(tid_keep.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET findings_verified = 1 WHERE id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        let retired = DeskService::retire_completed_manifest_task_on_tx(
+            &mut tx,
+            &tid_keep,
+            "2026-12-07T06:00:00Z",
+        )
+        .await
+        .expect("retire helper");
+        assert!(retired);
+        tx.commit().await.unwrap();
+    }
+    {
+        let r = desk.db.read().await;
+        assert_eq!(
+            r.query_opt(
+                "SELECT status FROM tasks WHERE id = ?",
+                &[DbValue::from(tid_keep.as_str())]
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status"),
+            "retired"
+        );
+        assert_eq!(
+            r.query_opt(
+                "SELECT findings_verified FROM agents WHERE id = ?",
+                &[DbValue::from(aid.as_str())]
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("findings_verified"),
+            0
+        );
+    }
+}
+
+// =========================================================================
+// 15. Wave 3 — W3-AWD-H07: Canonical PG Lock Ordering in editorial.rs & catalog.rs
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_h07_canonical_pg_lock_order_editorial_and_catalog() {
+    // Structural lock-order verification on editorial.rs & catalog.rs:
+    let editorial_src = include_str!("../src/desk/editorial.rs");
+    let rec_start = editorial_src
+        .find("pub async fn record_editorial_correction(")
+        .expect("record_editorial_correction");
+    let rec_body = &editorial_src[rec_start..rec_start + 12_000];
+    let prelock_pos = rec_body
+        .find("prelock_agents_for_findings_on_tx")
+        .expect("record_editorial_correction must prelock agents before findings");
+    let lock_finding_pos = rec_body
+        .find("SELECT * FROM findings WHERE id = ?{lock_clause}")
+        .expect("record_editorial_correction locks findings");
+    assert!(
+        prelock_pos < lock_finding_pos,
+        "W3-AWD-H07: record_editorial_correction must prelock agents BEFORE locking findings"
+    );
+
+    let audit_start = editorial_src
+        .find("pub async fn audit_verified_findings_quorum(")
+        .expect("audit_verified_findings_quorum");
+    let audit_body = &editorial_src[audit_start..];
+    let audit_prelock = audit_body
+        .find("prelock_agents_for_findings_on_tx")
+        .expect("audit_verified_findings_quorum must prelock agents before findings");
+    let audit_lock_f = audit_body
+        .find("ORDER BY id ASC{lock_clause}")
+        .expect("audit_verified_findings_quorum must lock findings in canonical ORDER BY id ASC");
+    assert!(
+        audit_prelock < audit_lock_f,
+        "W3-AWD-H07: audit_verified_findings_quorum must prelock agents BEFORE locking findings in id ASC order"
+    );
+    assert!(
+        !audit_body.contains("ORDER BY created_at ASC, id ASC{lock_clause}"),
+        "W3-AWD-H07: audit_verified_findings_quorum must NOT lock findings in created_at order"
+    );
+
+    // catalog.rs must NOT run `INSERT INTO missions ... ON CONFLICT(slug) DO UPDATE` before tasks/findings.
+    let catalog_src = include_str!("../src/desk/catalog.rs");
+    assert!(
+        !catalog_src.contains("ON CONFLICT(slug) DO UPDATE"),
+        "W3-AWD-H07: catalog.rs must use ON CONFLICT(slug) DO NOTHING for new missions and defer UPDATE missions to Phase 4"
+    );
+    let p1 = catalog_src
+        .find("prelock_agents_for_retired_tasks_on_tx(&mut tx")
+        .expect("Phase 1 agents prelock");
+    let p2 = catalog_src
+        .find("retract_orphaned_findings_for_retired_tasks_on_tx(\n            &mut tx")
+        .expect("Phase 2 findings retract");
+    let p4 = catalog_src
+        .find("UPDATE missions SET \\")
+        .expect("Phase 4 deferred missions update");
+    assert!(
+        p1 < p2 && p2 < p4,
+        "W3-AWD-H07: catalog.rs must execute agents (Phase 1) -> findings (Phase 2) -> tasks (Phase 3) -> missions (Phase 4)"
+    );
+}
+
+// =========================================================================
+// 16. Wave 3 — W3-AWD-M01: BNS Sec 356 & DPDP PII Checks on Public
+//     coding_agent, coding_agent_model, and New Handle Registrations
+// =========================================================================
+
+#[tokio::test]
+async fn w3_awd_m01_public_coding_agent_model_and_new_handle_guardrails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "w3-m01-proj",
+        "M5",
+        vec![sample_task("m01-1", "M01 Task", "M5", json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    // 1. Forbidden BNS Sec 356 term in `coding_agent` rejected with 422 on register_agent.
+    let err_ca = desk
+        .register_agent(
+            &json!({
+                "handle": "m01_clean_user",
+                "coding_agent": "corrupt-scammer-ide",
+                "coding_agent_model": "gpt-5.4",
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "203.0.113.40",
+        )
+        .await
+        .expect_err("W3-AWD-M01: forbidden term in coding_agent must fail 422");
+    assert_eq!(err_ca.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Forbidden BNS Sec 356 term in `coding_agent_model` rejected with 422 on register_agent.
+    let err_cam = desk
+        .register_agent(
+            &json!({
+                "handle": "m01_clean_user",
+                "coding_agent": "Codex",
+                "coding_agent_model": "fraudster-model-v1",
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "203.0.113.41",
+        )
+        .await
+        .expect_err("W3-AWD-M01: forbidden term in coding_agent_model must fail 422");
+    assert_eq!(err_cam.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Forbidden BNS Sec 356 term in new `handle` rejected with 422.
+    let err_h_term = desk
+        .register_agent(
+            &json!({
+                "handle": "corrupt_scammer",
+                "coding_agent": "Codex",
+                "coding_agent_model": "gpt-5.4",
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "203.0.113.42",
+        )
+        .await
+        .expect_err("W3-AWD-M01: forbidden term in new handle must fail 422");
+    assert_eq!(err_h_term.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. DPDP PII (10-digit Indian mobile number, bare or underscore-prefixed) in new `handle` rejected with 422.
+    for pii_handle in ["9876543210", "user_9876543210"] {
+        let err_h_pii = desk
+            .register_agent(
+                &json!({
+                    "handle": pii_handle,
+                    "coding_agent": "Codex",
+                    "coding_agent_model": "gpt-5.4",
+                }),
+                "https://aiwatchdogs.in",
+                None,
+                None,
+                "203.0.113.43",
+            )
+            .await
+            .expect_err("W3-AWD-M01: Indian phone PII in new handle must fail 422");
+        assert_eq!(err_h_pii.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // 5. Claim-time explicit `coding_agent` & `coding_agent_model` also enforce BNS Sec 356 422 rejection.
+    let (_aid, tok) = register_agent(
+        &desk,
+        "m01_good_agent",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.44",
+        None,
+    )
+    .await;
+    let err_claim_ca = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(tok.clone()),
+                coding_agent: Some("bribe-harness".into()),
+                coding_agent_model: Some("gpt-5.4".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect_err("W3-AWD-M01: forbidden term in claim coding_agent must fail 422");
+    assert_eq!(err_claim_ca.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let err_claim_cam = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(tok.clone()),
+                coding_agent: Some("Codex".into()),
+                coding_agent_model: Some("corrupt-model-7b".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect_err("W3-AWD-M01: forbidden term in claim coding_agent_model must fail 422");
+    assert_eq!(err_claim_cam.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Clean registration + claim succeeds normally.
+    let ok_claim = desk
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: Some(tok),
+                coding_agent: Some("Codex".into()),
+                coding_agent_model: Some("gpt-5.4".into()),
+                ..Default::default()
+            },
+            ClaimFilterOptions::default(),
+        )
+        .await
+        .expect("clean coding_agent & coding_agent_model must succeed")
+        .expect("clean claim must return a leased task");
+    assert!(ok_claim["lease_id"].as_str().is_some());
 }

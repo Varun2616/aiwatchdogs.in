@@ -467,6 +467,10 @@ impl DeskService {
 
         let mut tx = self.db.tx().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        // W3-AWD-H07: Pre-lock all candidate `agents` rows (`ORDER BY id ASC FOR UPDATE`)
+        // BEFORE locking `findings` so editorial corrections strictly match the canonical
+        // `agents -> findings -> tasks -> missions` PG lock order (`submit_task`).
+        Self::prelock_agents_for_findings_on_tx(&mut tx, &[finding_id.to_string()]).await?;
         let row = tx
             .query_opt(
                 &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
@@ -933,11 +937,6 @@ impl DeskService {
                 )
                 .await?;
             }
-            tx.execute(
-                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
-                &[DbValue::from(row.get_str("mission_id").as_str())],
-            )
-            .await?;
         } else if !was_verified && now_verified {
             if let Some(aaid) = row
                 .get_opt_str("submitted_by_agent_id")
@@ -950,11 +949,6 @@ impl DeskService {
                 )
                 .await?;
             }
-            tx.execute(
-                "UPDATE missions SET verified_findings_count = verified_findings_count + 1 WHERE id = ?",
-                &[DbValue::from(row.get_str("mission_id").as_str())],
-            )
-            .await?;
         }
 
         let notice = clean_rti_notice.as_deref().unwrap_or(&clean_summary);
@@ -1492,7 +1486,8 @@ impl DeskService {
             tx.query_opt(
                 "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
                  WHERE LOWER(handle) = LOWER(?) \
-                 ORDER BY CASE WHEN status != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, id ASC LIMIT 1",
+                 ORDER BY CASE WHEN COALESCE(status, '') != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, \
+                          github_verified DESC, id ASC LIMIT 1",
                 &[DbValue::from(author_handle.as_str())],
             )
             .await?
@@ -1542,6 +1537,27 @@ impl DeskService {
         } else {
             ""
         };
+        if reopen_noncompliant && tx.is_postgres() {
+            // W3-AWD-H07: Pre-lock all candidate author `agents` in canonical `ORDER BY id ASC`
+            // BEFORE locking `findings` (which are locked in canonical `ORDER BY id ASC`).
+            let cand_fids: Vec<String> = tx
+                .query_all(
+                    &format!(
+                        "SELECT id FROM findings \
+                         WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
+                         AND COALESCE(quarantined, 0) = 0 \
+                         AND COALESCE(editorial_status, '') != 'editorially_verified' \
+                         ORDER BY id ASC"
+                    ),
+                    &[],
+                )
+                .await?
+                .into_iter()
+                .map(|r| r.get_str("id"))
+                .filter(|s| !s.is_empty())
+                .collect();
+            Self::prelock_agents_for_findings_on_tx(&mut tx, &cand_fids).await?;
+        }
         let rows = tx
             .query_all(
                 &format!(
@@ -1549,7 +1565,7 @@ impl DeskService {
                      WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
                      AND COALESCE(quarantined, 0) = 0 \
                      AND COALESCE(editorial_status, '') != 'editorially_verified' \
-                     ORDER BY created_at ASC, id ASC{lock_clause}"
+                     ORDER BY id ASC{lock_clause}"
                 ),
                 &[],
             )
@@ -1560,6 +1576,7 @@ impl DeskService {
         let mut stalled_corrected_count = 0usize;
         let mut pending_corrected_reverification_count = 0usize;
         let mut reopened = 0usize;
+        let mut mission_verified_decs: BTreeMap<String, i64> = BTreeMap::new();
 
         for row in rows {
             let fid = row.get_str("id");
@@ -1648,11 +1665,10 @@ impl DeskService {
                     )
                     .await?;
                 }
-                tx.execute(
-                    "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > 0 THEN verified_findings_count - 1 ELSE 0 END WHERE id = ?",
-                    &[DbValue::from(row.get_str("mission_id").as_str())],
-                )
-                .await?;
+                let f_mid = row.get_str("mission_id");
+                if !f_mid.trim().is_empty() {
+                    *mission_verified_decs.entry(f_mid).or_insert(0) += 1;
+                }
                 tx.execute(
                     "UPDATE rti_drafts SET status = 'editorial_hold', \
                      editorial_notice = ?, \
@@ -1724,6 +1740,19 @@ impl DeskService {
                 reopened += 1;
             }
         }
+        // W3-AWD-H07: Apply deferred `missions` counter updates in sorted `id ASC` order strictly
+        // AFTER all `agents -> findings -> tasks` mutations complete.
+        for (mid, dec) in mission_verified_decs {
+            tx.execute(
+                "UPDATE missions SET verified_findings_count = CASE WHEN verified_findings_count > ? THEN verified_findings_count - ? ELSE 0 END WHERE id = ?",
+                &[
+                    DbValue::Int(dec),
+                    DbValue::Int(dec),
+                    DbValue::from(mid.as_str()),
+                ],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(json!({
             "checked": checked,
@@ -1733,5 +1762,146 @@ impl DeskService {
             "reopened": reopened,
             "noncompliant": noncompliant,
         }))
+    }
+
+    /// Pre-lock all candidate `agents` rows (author, peer verifiers, score-event recipients, and
+    /// active peer_verify lease holders) for a set of findings in canonical `ORDER BY id ASC FOR UPDATE`
+    /// order BEFORE locking `findings` (`W3-AWD-H07`).
+    pub(super) async fn prelock_agents_for_findings_on_tx(
+        tx: &mut DbTx<'_>,
+        finding_ids: &[String],
+    ) -> Result<(), DbError> {
+        if !tx.is_postgres() || finding_ids.is_empty() {
+            return Ok(());
+        }
+        let mut agent_ids: Vec<String> = Vec::new();
+        let mut fallback_handles: Vec<String> = Vec::new();
+        for chunk in finding_ids.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+
+            for fr in tx
+                .query_all(
+                    &format!(
+                        "SELECT submitted_by_agent_id, submitted_by FROM findings WHERE id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = fr.get_str("submitted_by_agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = fr.get_str("submitted_by");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for sr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT agent_id, agent_handle FROM score_events WHERE ref_id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = sr.get_str("agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = sr.get_str("agent_handle");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for sr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT se.agent_id, se.agent_handle \
+                         FROM score_events se \
+                         JOIN peer_verifications pv ON pv.id = se.ref_id \
+                         WHERE se.event_type = 'peer_verification' AND pv.finding_id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = sr.get_str("agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = sr.get_str("agent_handle");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            for pvr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT verifier_node_id FROM peer_verifications \
+                         WHERE finding_id IN ({ph}) AND COALESCE(TRIM(verifier_node_id), '') != ''"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = pvr.get_str("verifier_node_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+            for tr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT claimed_by_agent_id FROM tasks \
+                         WHERE target_finding_id IN ({ph}) AND status = 'claimed' \
+                           AND COALESCE(TRIM(claimed_by_agent_id), '') != ''"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = tr.get_str("claimed_by_agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+        }
+        fallback_handles.sort();
+        fallback_handles.dedup();
+        for chunk in fallback_handles.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+            for ar in tx
+                .query_all(
+                    &format!("SELECT id FROM agents WHERE LOWER(handle) IN ({ph})"),
+                    &params,
+                )
+                .await?
+            {
+                let aid = ar.get_str("id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                }
+            }
+        }
+        agent_ids.sort();
+        agent_ids.dedup();
+        for chunk in agent_ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+            let _ = tx
+                .query_all(
+                    &format!("SELECT id FROM agents WHERE id IN ({ph}) ORDER BY id ASC FOR UPDATE"),
+                    &params,
+                )
+                .await?;
+        }
+        Ok(())
     }
 }
