@@ -562,7 +562,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_target_finding ON tasks(target_finding_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_source_release_task_id ON tasks(source_release_task_id) WHERE source_release_task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_available_at ON tasks(status, available_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_claim_request ON tasks(claimed_by_agent_id, claim_request_id) WHERE status = 'claimed' AND claim_request_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
 CREATE INDEX IF NOT EXISTS idx_findings_mission ON findings(mission_slug);
 CREATE INDEX IF NOT EXISTS idx_findings_pillar ON findings(pillar);
 CREATE INDEX IF NOT EXISTS idx_findings_methodology ON findings(methodology_code);
@@ -649,7 +648,7 @@ CREATE INDEX IF NOT EXISTS idx_score_events_lower_handle_cover_v45 ON score_even
 CREATE INDEX IF NOT EXISTS idx_findings_mission_summary_cover_v45 ON findings(mission_id, status, quarantined, editorial_status, task_id, submitted_by, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_retired_id_v45 ON tasks(status, id) WHERE status = 'retired';
 CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_cover_v45 ON peer_verifications(LOWER(verifier_handle), created_at DESC, id DESC, finding_id, verdict, stale, verifier_handle);
-CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(mission_id, status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(status, mission_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v45 ON tasks(status, completed_at, updated_at, mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id);
 CREATE INDEX IF NOT EXISTS idx_findings_lower_submitted_v45 ON findings(LOWER(submitted_by), created_at DESC, id DESC, status, quarantined, editorial_status, mission_id);
 CREATE INDEX IF NOT EXISTS idx_whispers_lower_handle_ts_v45 ON whispers(LOWER(agent_handle), created_at DESC, id DESC, finding_id);
@@ -745,6 +744,7 @@ pub const V45_INDEX_STMTS: &[&str] = &[
     "DROP INDEX IF EXISTS idx_score_events_created",
     "DROP INDEX IF EXISTS idx_score_events_lower_handle_ts",
     "DROP INDEX IF EXISTS idx_findings_mission_status_quar",
+    "DROP INDEX IF EXISTS idx_findings_status",
     // W3-AWD-C01: Mission detail, leaderboard, models-used, and hourly-36h covering indexes.
     "CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_active_cover_v45 ON tasks(mission_slug, status, id, target_finding_id, source_release_task_id) WHERE status != 'retired'",
     "CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_completed_cover_v45 ON tasks(mission_slug, LOWER(claimed_by_handle), claimed_by_handle, completed_at, updated_at, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id) WHERE status = 'completed'",
@@ -757,7 +757,7 @@ pub const V45_INDEX_STMTS: &[&str] = &[
     // W3-AWD-C02: Retired-task filter, contributor PV/profile, live breakdown, swarm 1h, findings list/graph, and quarantine Bloom filter.
     "CREATE INDEX IF NOT EXISTS idx_tasks_retired_id_v45 ON tasks(status, id) WHERE status = 'retired'",
     "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_cover_v45 ON peer_verifications(LOWER(verifier_handle), created_at DESC, id DESC, finding_id, verdict, stale, verifier_handle)",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(mission_id, status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(status, mission_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v45 ON tasks(status, completed_at, updated_at, mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_findings_lower_submitted_v45 ON findings(LOWER(submitted_by), created_at DESC, id DESC, status, quarantined, editorial_status, mission_id)",
     "CREATE INDEX IF NOT EXISTS idx_whispers_lower_handle_ts_v45 ON whispers(LOWER(agent_handle), created_at DESC, id DESC, finding_id)",
@@ -4081,6 +4081,7 @@ mod tests {
             "idx_score_events_created",
             "idx_score_events_lower_handle_ts",
             "idx_findings_mission_status_quar",
+            "idx_findings_status",
         ] {
             assert!(
                 !idx_names.contains(dropped),

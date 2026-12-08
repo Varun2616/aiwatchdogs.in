@@ -3958,6 +3958,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
              CREATE INDEX IF NOT EXISTS idx_peer_verif_finding_stale_created_v44 ON peer_verifications(finding_id, stale, created_at);
              CREATE INDEX IF NOT EXISTS idx_score_events_ref_id ON score_events(ref_id) WHERE ref_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
+             CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
              DROP INDEX IF EXISTS idx_tasks_mission_slug_active_cover_v45;
              DROP INDEX IF EXISTS idx_tasks_mission_slug_completed_cover_v45;
              DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_v45;
@@ -4024,6 +4025,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             "idx_peer_verif_finding_stale_created_v44",
             "idx_score_events_ref_id",
             "idx_findings_mission_status_quar",
+            "idx_findings_status",
         ] {
             let exists = r
                 .query_opt(
@@ -4069,6 +4071,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             .unwrap();
         }
         let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096));
+        let methods = ["M1", "M5", "P8", "P9", "P10", "S1", "R1", "UB1"];
         for i in 0..600 {
             let m = i % 8;
             let a = i % 10;
@@ -4087,11 +4090,12 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             );
             tx.execute(
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, work_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, created_at, updated_at, completed_at) \
-                 VALUES (?, ?, ?, 'M5', 'anomaly_scan', 'deterministic_audit', 'Task', 'Inst', ?, ?, ?, ?, 'Claude Code', 'claude-opus-4-6', ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, 'anomaly_scan', 'deterministic_audit', 'Task', 'Inst', ?, ?, ?, ?, 'Claude Code', 'claude-opus-4-6', ?, ?, ?)",
                 &[
                     DbValue::from(format!("tsk-v45-{i:04}")),
                     DbValue::from(format!("mis-v45-{m}")),
                     DbValue::from(format!("v45-mission-{m}")),
+                    DbValue::from(methods[m]),
                     DbValue::from(big_payload.as_str()),
                     DbValue::from(status),
                     DbValue::from(format!("agt-v45-{a}")),
@@ -4117,26 +4121,42 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             .await
             .unwrap();
         }
-        for i in 0..160 {
+        // Seed realistic mixed finding statuses (verified, cleared, peer_review, retracted,
+        // disputed, quarantined, editorial_status='quarantined') so SQLite's planner tests
+        // real status selectivity against v45 covering indexes.
+        for i in 0..200 {
             let m = i % 8;
             let a = i % 10;
             let ts = format!("2026-12-07T01:{:02}:{:02}Z", (i / 60) % 60, i % 60);
-            let quar = i == 158;
-            let ed_st = if i == 159 { "quarantined" } else { "none" };
-            let st = if quar { "quarantined" } else { "verified" };
+            let (st, ed_st, quar) = if i == 158 {
+                ("quarantined", "none", 1)
+            } else if i == 159 {
+                ("verified", "quarantined", 0)
+            } else if i % 10 < 5 {
+                ("verified", "none", 0)
+            } else if i % 10 < 7 {
+                ("cleared", "none", 0)
+            } else if i % 10 == 7 {
+                ("peer_review", "none", 0)
+            } else if i % 10 == 8 {
+                ("retracted", "retracted", 0)
+            } else {
+                ("disputed", "none", 0)
+            };
             tx.execute(
                 "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, quarantined, created_at, verified_at) \
-                 VALUES (?, ?, ?, 'budget', ?, 'Finding', 'Summary', 'M5', 'Entity', 'Union of India', '2024-25', ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, 'budget', ?, 'Finding', 'Summary', ?, 'Entity', 'Union of India', '2024-25', ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     DbValue::from(format!("fnd-v45-{i:04}")),
                     DbValue::from(format!("mis-v45-{m}")),
                     DbValue::from(format!("v45-mission-{m}")),
                     DbValue::from(format!("tsk-v45-{i:04}")),
+                    DbValue::from(methods[m]),
                     DbValue::from(format!("v45_user_{a}")),
                     DbValue::from(format!("agt-v45-{a}")),
                     DbValue::from(st),
                     DbValue::from(ed_st),
-                    DbValue::Int(if quar { 1 } else { 0 }),
+                    DbValue::Int(quar),
                     DbValue::from(ts.as_str()),
                     DbValue::from(ts.as_str()),
                 ],
@@ -4309,14 +4329,64 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
     .await;
     assert!(
         eqp_mb.contains("COVERING INDEX idx_tasks_completed_models_global_v45"),
-        "get_live mb_task_sql must use idx_tasks_completed_models_global_v45: {eqp_mb}"
+        "get_live mb_task_sql (JOIN missions) must use idx_tasks_completed_models_global_v45: {eqp_mb}"
+    );
+
+    let eqp_mb_exists = explain(
+        &read,
+        &format!(
+            "WITH dedup_agents AS ( \
+               SELECT LOWER(handle) AS h_low, status, coding_agent, coding_agent_model, provider, model, \
+                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
+               FROM agents \
+             ) \
+             SELECT COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), COALESCE(a.provider, '')) AS grp, \
+                    CASE WHEN COALESCE(t.completed_coding_agent, '') != '' THEN COALESCE(t.completed_coding_agent_model, '') \
+                         ELSE COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(a.coding_agent_model, ''), COALESCE(a.model, '')) END AS mod, \
+                    LOWER(COALESCE(t.claimed_by_handle, '')) AS h, COUNT(*) AS tasks_c \
+             FROM tasks t \
+             LEFT JOIN dedup_agents a ON a.h_low = LOWER(t.claimed_by_handle) AND a.rn = 1 \
+             WHERE t.status = 'completed' \
+               AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
+               AND COALESCE(a.status, 'active') != 'revoked' \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_mb_exists.contains("COVERING INDEX idx_tasks_completed_models_global_v45"),
+        "get_live mb_task_sql (EXISTS missions + dedup_agents) must use idx_tasks_completed_models_global_v45: {eqp_mb_exists}"
+    );
+
+    let eqp_total_contrib = explain(
+        &read,
+        &format!(
+            "SELECT COUNT(DISTINCT h) FROM ( \
+               SELECT LOWER(t.claimed_by_handle) AS h FROM tasks t WHERE t.mission_id = 'mis-v45-0' AND t.status = 'completed' AND t.claimed_by_handle IS NOT NULL AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+               UNION \
+               SELECT LOWER(f.submitted_by) AS h FROM findings f WHERE f.mission_id = 'mis-v45-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+               UNION \
+               SELECT LOWER(pv.verifier_handle) AS h FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id WHERE f.mission_id = 'mis-v45-0' AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             )"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_total_contrib.contains("COVERING INDEX idx_tasks_completed_models_global_v45")
+            && eqp_total_contrib.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+            && eqp_total_contrib.contains("COVERING INDEX idx_peer_verif_finding_cover_v45"),
+        "get_mission_detail total_contrib_row must be 100% covering: {eqp_total_contrib}"
     );
 
     let eqp_1h = explain(
         &read,
         &format!(
-            "SELECT t.id FROM tasks t JOIN missions m ON m.id = t.mission_id \
-             WHERE t.status = 'completed' AND t.completed_at >= '2026-12-07T00:00:00Z' AND m.status != 'archived' \
+            "SELECT t.id FROM tasks t \
+             WHERE t.status = 'completed' AND t.completed_at >= '2026-12-07T00:00:00Z' \
+               AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         ),
         &[],
@@ -4327,19 +4397,55 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
         "get_swarm_live last_hour_count must use idx_tasks_completed_window_v45: {eqp_1h}"
     );
 
-    let eqp_mix = explain(
+    let eqp_list_default = explain(
         &read,
-        "SELECT id FROM ( \
-           SELECT f.id, f.created_at, ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY f.created_at DESC, f.id DESC) AS mix_rn \
-           FROM findings f WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
-             AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
-         ) ORDER BY mix_rn ASC, created_at DESC, id DESC LIMIT 24",
+        "SELECT f.id FROM findings f \
+         WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
+           AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+           AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+         ORDER BY f.created_at DESC, f.id DESC LIMIT 24 OFFSET 0",
         &[],
     )
     .await;
     assert!(
-        eqp_mix.contains("COVERING INDEX idx_findings_mission_slug_mix_v45"),
-        "list_findings mix=projects ID ranking must use idx_findings_mission_slug_mix_v45: {eqp_mix}"
+        eqp_list_default.contains("COVERING INDEX idx_findings_created_desc_cover_v45")
+            && !eqp_list_default.contains("TEMP B-TREE")
+            && !eqp_list_default.contains("idx_findings_status"),
+        "default list_findings with verified IN filter must use idx_findings_created_desc_cover_v45 without temp sort: {eqp_list_default}"
+    );
+
+    let eqp_mix = explain(
+        &read,
+        "SELECT ranked.id, ranked.mix_rn FROM ( \
+           SELECT f.id, f.created_at, ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY f.created_at DESC, f.id DESC) AS mix_rn \
+           FROM findings f WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
+             AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+         ) AS ranked ORDER BY ranked.mix_rn ASC, ranked.created_at DESC, ranked.id DESC LIMIT 24 OFFSET 0",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_mix.contains("COVERING INDEX idx_findings_mission_slug_mix_v45")
+            && !eqp_mix.contains("idx_findings_status"),
+        "list_findings mix=projects ID ranking with verified IN filter must use idx_findings_mission_slug_mix_v45: {eqp_mix}"
+    );
+
+    let eqp_graveyard = explain(
+        &read,
+        "SELECT f.status, COUNT(*) AS c FROM findings f \
+         LEFT JOIN missions m ON m.id = f.mission_id \
+         WHERE (m.status IS NULL OR m.status != 'archived') \
+           AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+           AND f.status IN ('retracted', 'retracted_false_positive', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review') \
+         GROUP BY f.status",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_graveyard.contains("SCAN f USING COVERING INDEX")
+            && !eqp_graveyard.contains("idx_findings_status"),
+        "list_graveyard cause counts must use a covering findings index without idx_findings_status: {eqp_graveyard}"
     );
 
     let eqp_wh = explain(
