@@ -267,9 +267,49 @@ fn recv_pipe_bounded(
     }
 }
 
+/// Safe process-group cleanup guard (mirrors `crowdsourcecompute::verifiers::ProcessGroupGuard`)
+/// so timeout, cancellation, or pipe-reader deadline expiry kills the entire child process group
+/// (`-pgid`) and closes grandchild pipe write-ends immediately without `unsafe` code (`VB2-AWD-M50`).
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: u32) -> Self {
+        Self { pgid: Some(pgid) }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let target = format!("-{pgid}");
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 /// Execute a short-lived local subprocess with an explicit wall-clock deadline, optional
 /// cooperative cancellation flag, and bounded stdout/stderr collection, killing the child
-/// immediately if it exceeds `timeout` or is cancelled.
+/// process group immediately if it exceeds `timeout`, is cancelled, or holds pipes past deadline.
 pub(crate) fn run_command_with_timeout_cancelable(
     mut cmd: Command,
     timeout: Duration,
@@ -286,7 +326,13 @@ pub(crate) fn run_command_with_timeout_cancelable(
         } else {
             Stdio::null()
         });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().ok()?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stdout_rx = child
         .stdout
@@ -301,6 +347,7 @@ pub(crate) fn run_command_with_timeout_cancelable(
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             stop_flag.store(true, Ordering::Release);
+            pg_guard.kill_group();
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -311,6 +358,7 @@ pub(crate) fn run_command_with_timeout_cancelable(
                 let now = Instant::now();
                 if now >= deadline {
                     stop_flag.store(true, Ordering::Release);
+                    pg_guard.kill_group();
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -320,6 +368,7 @@ pub(crate) fn run_command_with_timeout_cancelable(
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -330,13 +379,14 @@ pub(crate) fn run_command_with_timeout_cancelable(
     let status = status?;
     // Bound reader-thread waits by the remaining deadline (with a tiny post-exit grace window
     // so clean EOF delivery right at the boundary isn't dropped, while grandchild pipe inheritance
-    // can never hang past the timeout).
+    // triggers SIGKILL on `-pgid` to terminate orphaned grandchildren and unblock pipe readers).
     let reader_deadline = deadline.max(Instant::now() + Duration::from_millis(50));
     let stdout = match stdout_rx {
         Some(rx) => match recv_pipe_bounded(rx, reader_deadline, cancel) {
             Some(buf) => buf,
             None => {
                 stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
                 return None;
             }
         },
@@ -347,11 +397,13 @@ pub(crate) fn run_command_with_timeout_cancelable(
             Some(buf) => buf,
             None => {
                 stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
                 return None;
             }
         },
         None => Vec::new(),
     };
+    pg_guard.disarm();
     Some((status, stdout, stderr))
 }
 
@@ -836,5 +888,47 @@ mod tests {
             "VB-M94: grandchild pipe inheritance must not hang past timeout; elapsed={:?}",
             t0.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_m50_kills_grandchild_process_group_on_reader_deadline_and_timeout() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}' ; echo parent_done",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let res = run_command_with_timeout(cmd, Duration::from_millis(400), true);
+        assert!(
+            res.is_none(),
+            "VB2-AWD-M50: grandchild holding pipe past reader_deadline must return None and kill group"
+        );
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            let gpid = pid_str.trim();
+            if !gpid.is_empty() {
+                // Allow brief kernel reap window after SIGKILL -pgid
+                let mut alive = true;
+                for _ in 0..20 {
+                    let st = Command::new("kill")
+                        .args(["-0", gpid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if !matches!(st, Ok(s) if s.success()) {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    !alive,
+                    "VB2-AWD-M50: grandchild PID {gpid} must be terminated by SIGKILL -pgid"
+                );
+            }
+        }
     }
 }

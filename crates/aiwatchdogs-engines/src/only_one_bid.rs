@@ -14,14 +14,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
+use aiwatchdogs_core::safety::{
+    sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
+};
 use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
     digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
-    validate_safe_citation_url,
+    truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -53,14 +55,6 @@ static FY_FULL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FY_YEAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(20\d{2})").expect("valid static regex"));
-static ACB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
-static NEUTRAL_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
-    )
-    .expect("valid static regex")
-});
 static ENTITY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:m\s*/\s*s\.\s*|m\s*/\s*s\s+|messrs\.\s*|messrs\s+|ms\.\s*|ms\s+|shri\.\s*|shri\s+|smt\.\s*|smt\s+|sri\.\s*|sri\s+|dr\.\s*|dr\s+|er\.\s*|er\s+)",
@@ -396,7 +390,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -406,8 +404,13 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
-    let abs_int = v.abs() as u128;
-    insert_thousands_commas(&abs_int.to_string())
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
+    insert_thousands_commas(&s)
 }
 
 fn format_commas_2(val: f64) -> String {
@@ -448,7 +451,7 @@ fn val_to_str(val: Option<&Value>) -> String {
     }
 }
 
-fn clean_text(val: Option<&Value>, max_len: usize) -> String {
+fn clean_raw_id(val: Option<&Value>, max_len: usize) -> String {
     let raw = val_to_str(val);
     if raw.is_empty() {
         return String::new();
@@ -456,10 +459,7 @@ fn clean_text(val: Option<&Value>, max_len: usize) -> String {
     let no_ctrl = CTRL_CHARS_RE.replace_all(&raw, " ");
     let compact = MULTI_SPACE_RE.replace_all(&no_ctrl, " ").trim().to_string();
     if max_len > 0 && compact.chars().count() > max_len {
-        compact
-            .chars()
-            .take(max_len)
-            .collect::<String>()
+        truncate_preserving_redaction_tokens(&compact, max_len)
             .trim_end()
             .to_string()
     } else {
@@ -467,18 +467,27 @@ fn clean_text(val: Option<&Value>, max_len: usize) -> String {
     }
 }
 
+fn clean_text(val: Option<&Value>, max_len: usize) -> String {
+    let raw = val_to_str(val);
+    if raw.is_empty() {
+        return String::new();
+    }
+    clean_str(&raw, max_len)
+}
+
 fn clean_str(raw: &str, max_len: usize) -> String {
     let no_ctrl = CTRL_CHARS_RE.replace_all(raw, " ");
     let compact = MULTI_SPACE_RE.replace_all(&no_ctrl, " ").trim().to_string();
-    if max_len > 0 && compact.chars().count() > max_len {
-        compact
-            .chars()
-            .take(max_len)
-            .collect::<String>()
+    if compact.is_empty() {
+        return String::new();
+    }
+    let scrubbed = scrub_pii(&compact);
+    if max_len > 0 && scrubbed.chars().count() > max_len {
+        truncate_preserving_redaction_tokens(&scrubbed, max_len)
             .trim_end()
             .to_string()
     } else {
-        compact
+        scrubbed
     }
 }
 
@@ -488,22 +497,11 @@ fn neutralize_external_text(text: &str) -> String {
     }
     let scrubbed = scrub_pii(text);
     let no_ctrl = CTRL_CHARS_RE.replace_all(&scrubbed, " ");
-    let acb = ACB_RE.replace_all(&no_ctrl, "Vigilance");
-    let src = sanitize_external_neutrality_text(acb.as_ref());
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut last = 0_usize;
-    for m in NEUTRAL_TERM_RE.find_iter(&src) {
-        let prev_alpha = m.start() > 0 && bytes[m.start() - 1].is_ascii_alphabetic();
-        let next_alpha = m.end() < bytes.len() && bytes[m.end()].is_ascii_alphabetic();
-        if !prev_alpha && !next_alpha {
-            out.push_str(&src[last..m.start()]);
-            out.push_str("compliance-review");
-            last = m.end();
-        }
-    }
-    out.push_str(&src[last..]);
-    MULTI_SPACE_RE.replace_all(&out, " ").trim().to_string()
+    let sanitized = sanitize_external_neutrality_text(&no_ctrl);
+    MULTI_SPACE_RE
+        .replace_all(&sanitized, " ")
+        .trim()
+        .to_string()
 }
 
 pub fn normalize_entity_name(name: &str) -> String {
@@ -557,8 +555,8 @@ fn parse_int_strict(val: Option<&Value>) -> Option<i64> {
                 i64::try_from(u).ok()
             } else {
                 let f = n.as_f64()?;
-                if f.is_finite() && f >= 0.0 && f <= (i64::MAX as f64) {
-                    Some(f.round() as i64)
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
+                    Some(f as i64)
                 } else {
                     None
                 }
@@ -577,8 +575,8 @@ fn parse_int_strict(val: Option<&Value>) -> Option<i64> {
             }
             let cleaned = trimmed.replace(',', "");
             let f = cleaned.parse::<f64>().ok()?;
-            if f.is_finite() && f >= 0.0 && f <= (i64::MAX as f64) {
-                Some(f.round() as i64)
+            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
+                Some(f as i64)
             } else {
                 None
             }
@@ -902,7 +900,10 @@ struct ExtractedAwards {
     consortium_split_assumed_equal: bool,
 }
 
-fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<f64>, Option<f64>) {
+fn parse_supplier_explicit_amt_and_share_with_currency(
+    s_obj: &Map<String, Value>,
+    enclosing_currency: &str,
+) -> (Option<f64>, Option<f64>) {
     let mut amt = None;
     for k in [
         "award_amount_inr",
@@ -922,7 +923,12 @@ fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<
             s_obj,
             &["value/currency", "currency"],
         ));
-        if !is_non_inr_currency(&flat_curr) {
+        let eff_curr = if flat_curr.is_empty() {
+            enclosing_currency
+        } else {
+            flat_curr.as_str()
+        };
+        if !is_non_inr_currency(eff_curr) {
             amt = parse_nonneg_float_opt(s_obj.get("value/amount"));
         }
     }
@@ -937,7 +943,12 @@ fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<
                             .filter(|v| is_non_blank_value(Some(v)))
                     }),
             );
-            if !is_non_inr_currency(&curr) {
+            let eff_curr = if curr.is_empty() {
+                enclosing_currency
+            } else {
+                curr.as_str()
+            };
+            if !is_non_inr_currency(eff_curr) {
                 amt = parse_nonneg_float_opt(vobj.get("amount"));
             }
         }
@@ -950,6 +961,11 @@ fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<
         }
     }
     (amt, share)
+}
+
+#[cfg(test)]
+fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<f64>, Option<f64>) {
+    parse_supplier_explicit_amt_and_share_with_currency(s_obj, "")
 }
 
 fn extract_award_entries_and_suppliers(
@@ -998,7 +1014,7 @@ fn extract_award_entries_and_suppliers(
                 format!("row:{row_index}:a{a_idx}")
             };
             let awd_id = {
-                let s = clean_text(awd.get("id"), 120);
+                let s = clean_raw_id(awd.get("id"), 120);
                 if s.is_empty() {
                     default_aid
                 } else {
@@ -1073,7 +1089,9 @@ fn extract_award_entries_and_suppliers(
                 for s_item in sup_list {
                     let (s_name, s_amt, s_share) = match s_item {
                         Value::Object(sobj) => {
-                            let (a, sh) = parse_supplier_explicit_amt_and_share(sobj);
+                            let (a, sh) = parse_supplier_explicit_amt_and_share_with_currency(
+                                sobj, &awd_curr,
+                            );
                             (val_to_str(sobj.get("name")), a, sh)
                         }
                         other => (val_to_str(Some(other)), None, None),
@@ -1225,7 +1243,7 @@ fn extract_award_entries_and_suppliers(
         None
     } else if explicit_total_inr.is_some() && !non_inr_seen {
         explicit_total_inr
-    } else if fallback_award_val.is_some() && !is_non_inr_currency(fallback_award_currency) {
+    } else if fallback_award_val.is_some() && !non_inr_seen {
         fallback_award_val
     } else {
         None
@@ -1326,9 +1344,9 @@ fn extract_row(
     let row_index = parse_int_strict(rec.get("source_row_index"))
         .filter(|&v| v > 0)
         .unwrap_or(idx);
-    let ocid = clean_text(get_field(rec, "ocid", field_map), 120);
+    let ocid = clean_raw_id(get_field(rec, "ocid", field_map), 120);
     let tender_id = {
-        let t = clean_text(get_field(rec, "tender_id", field_map), 120);
+        let t = clean_raw_id(get_field(rec, "tender_id", field_map), 120);
         if t.is_empty() {
             ocid.clone()
         } else {
@@ -1348,7 +1366,7 @@ fn extract_row(
             "lot_number",
             "contract_id",
         ] {
-            let s = clean_text(rec.get(k), 120);
+            let s = clean_raw_id(rec.get(k), 120);
             if !s.is_empty() {
                 l = s;
                 break;
@@ -1499,14 +1517,14 @@ fn extract_row(
             j
         }
     };
-    let record_url = safe_citation_str(&clean_text(get_field(rec, "record_url", field_map), 500));
+    let record_url = safe_citation_str(&clean_raw_id(get_field(rec, "record_url", field_map), 500));
     let sec_sha = if doc_role.eq_ignore_ascii_case("secondary") {
-        clean_text(
+        clean_raw_id(
             first_non_blank_key(rec, &["secondary_sha256", "observed_sha256", "sha256"]),
             64,
         )
     } else {
-        clean_text(rec.get("secondary_sha256"), 64)
+        clean_raw_id(rec.get("secondary_sha256"), 64)
     };
 
     let dedup_key = if !ocid.is_empty() {
@@ -1514,7 +1532,7 @@ fn extract_row(
     } else if !tender_id.is_empty() {
         format!("tid:{}", tender_id.to_lowercase())
     } else {
-        format!("row:{doc_role}:{row_index}")
+        format!("row:{doc_role}:{row_index}:{idx}")
     };
 
     let norm_winner = normalize_entity_name(&winner_name);
@@ -1676,8 +1694,10 @@ fn detect_exemption(row: &ExtractedRow) -> (&'static str, String) {
         } else {
             "PAC/OEM exemption"
         };
-        let neut = neutralize_external_text(basis);
-        return ("documented_pac_oem", neut.chars().take(160).collect());
+        return (
+            "documented_pac_oem",
+            truncate_scrubbed_then_neutralize(basis, 160, false),
+        );
     }
 
     if DIRECT_METHOD_RE.is_match(&row.procurement_method)
@@ -1692,10 +1712,9 @@ fn detect_exemption(row: &ExtractedRow) -> (&'static str, String) {
             && !NEGATED_JUSTIFICATION_RE.is_match(&justification_text)
             && JUSTIFICATION_MARKER_RE.is_match(&justification_text)
         {
-            let neut = neutralize_external_text(&justification_text);
             return (
                 "documented_emergency_or_direct",
-                neut.chars().take(160).collect(),
+                truncate_scrubbed_then_neutralize(&justification_text, 160, false),
             );
         }
     }
@@ -1705,26 +1724,20 @@ fn detect_exemption(row: &ExtractedRow) -> (&'static str, String) {
 
 fn combine_text_preserve_exempt(a: &str, b: &str, max_len: usize) -> String {
     if a.is_empty() {
-        return b.to_string();
+        return clean_str(b, max_len);
     }
     if b.is_empty() || b.eq_ignore_ascii_case(a) {
-        return a.to_string();
+        return clean_str(a, max_len);
     }
     let al = a.to_lowercase();
     let bl = b.to_lowercase();
     if al.contains(&bl) {
-        return a.to_string();
+        return clean_str(a, max_len);
     }
     if bl.contains(&al) {
-        return b.to_string();
+        return clean_str(b, max_len);
     }
-    let combined = format!("{a}; {b}");
-    combined
-        .chars()
-        .take(max_len)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    clean_str(&format!("{a}; {b}"), max_len)
 }
 
 fn merge_procurement_method(primary_method: &str, secondary_method: &str) -> String {
@@ -2403,9 +2416,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let tid_low = row.tender_id.to_lowercase();
         let ocid_low = row.ocid.to_lowercase();
 
-        let existing_key: Option<String> = if deduped_by_key
-            .get(&row.dedup_key)
-            .is_some_and(|prev| !ocids_conflict(&prev.ocid, &row.ocid))
+        let existing_key: Option<String> = if !row.dedup_key.starts_with("row:")
+            && deduped_by_key
+                .get(&row.dedup_key)
+                .is_some_and(|prev| !ocids_conflict(&prev.ocid, &row.ocid))
         {
             Some(row.dedup_key.clone())
         } else if !ocid_low.is_empty() {
@@ -2505,11 +2519,11 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("unevaluable_count".into(), json!(1));
         meta.insert("amount_type".into(), json!("unrecorded"));
-        meta.insert("case_key".into(), json!(case_key));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 unevaluable ({case_key}): target tender record not found in verified procurement dataset."
+                "P7 unevaluable ({safe_case_key_early}): target tender record not found in verified procurement dataset."
             )),
         );
         return Ok(EngineOutput {
@@ -2523,6 +2537,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     };
 
+    let safe_target_tender_id = neutralize_external_text(&target.tender_id);
     let resolved_authority_raw = if !target.buyer_name.is_empty() {
         target.buyer_name.clone()
     } else {
@@ -2535,14 +2550,15 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             spec_authority.clone()
         }
     };
-    let safe_authority: String = neutralize_external_text(if resolved_authority_raw.is_empty() {
-        "Unspecified Procuring Authority"
-    } else {
-        &resolved_authority_raw
-    })
-    .chars()
-    .take(160)
-    .collect();
+    let safe_authority = truncate_scrubbed_then_neutralize(
+        if resolved_authority_raw.is_empty() {
+            "Unspecified Procuring Authority"
+        } else {
+            &resolved_authority_raw
+        },
+        160,
+        false,
+    );
     let norm_authority = {
         let n1 = normalize_entity_name(&resolved_authority_raw);
         if !n1.is_empty() {
@@ -2557,10 +2573,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut target_winner_key = target.normalized_winner.clone();
 
     if target.all_awards_inactive {
-        let target_ref = if target.tender_id.is_empty() {
-            case_key.as_str()
+        let safe_target_ref_early = if safe_target_tender_id.is_empty() {
+            safe_case_key_early.as_str()
         } else {
-            target.tender_id.as_str()
+            safe_target_tender_id.as_str()
         };
         let mut meta = Map::new();
         meta.insert("verdict".into(), json!("cleared_cancelled_or_retendered"));
@@ -2569,12 +2585,12 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("effective_bids".into(), json!(target.effective_bids));
         meta.insert("unevaluable_count".into(), json!(0));
         meta.insert("amount_type".into(), json!("unrecorded"));
-        meta.insert("case_key".into(), json!(case_key));
-        meta.insert("tender_id".into(), json!(target.tender_id));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
+        meta.insert("tender_id".into(), json!(safe_target_tender_id));
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 cleared ({case_key}, cleared_cancelled_or_retendered): {target_ref} has zero active awards (cancelled/unsuccessful/retendered)."
+                "P7 cleared ({safe_case_key_early}, cleared_cancelled_or_retendered): {safe_target_ref_early} has zero active awards (cancelled/unsuccessful/retendered)."
             )),
         );
         return Ok(EngineOutput {
@@ -2597,12 +2613,12 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("unevaluable_count".into(), json!(1));
         meta.insert("amount_type".into(), json!(target.amount_type));
-        meta.insert("case_key".into(), json!(case_key));
-        meta.insert("tender_id".into(), json!(target.tender_id));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
+        meta.insert("tender_id".into(), json!(safe_target_tender_id));
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 unevaluable ({case_key}): bidder count and winner name are both blank/zero in verified record."
+                "P7 unevaluable ({safe_case_key_early}): bidder count and winner name are both blank/zero in verified record."
             )),
         );
         return Ok(EngineOutput {
@@ -2687,31 +2703,33 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
         let wins = wrows.len();
         let sb_wins = wrows.iter().filter(|r| r.effective_bids == Some(1)).count();
-        let total_val = round_dp(
-            wrows
-                .iter()
-                .map(|r| {
-                    let Some(row_v) = r.value_inr.filter(|&v| v.is_finite() && v > 0.0) else {
-                        return 0.0;
-                    };
-                    if let Some(&sv) = r.supplier_values_inr.get(wkey) {
-                        if sv.is_finite() && sv > 0.0 {
-                            sv.min(row_v)
-                        } else {
-                            0.0
-                        }
-                    } else if r.supplier_values_inr.is_empty()
-                        && (r.awards.len() <= 1 || !r.awards.iter().any(|a| a.value_inr.is_some()))
-                    {
-                        let denom = r.normalized_suppliers.len().max(1) as f64;
-                        row_v / denom
+        let raw_total: f64 = wrows
+            .iter()
+            .map(|r| {
+                let Some(row_v) = r.value_inr.filter(|&v| v.is_finite() && v > 0.0) else {
+                    return 0.0;
+                };
+                if let Some(&sv) = r.supplier_values_inr.get(wkey) {
+                    if sv.is_finite() && sv > 0.0 {
+                        sv.min(row_v)
                     } else {
                         0.0
                     }
-                })
-                .sum(),
-            2,
-        );
+                } else if r.supplier_values_inr.is_empty()
+                    && (r.awards.len() <= 1 || !r.awards.iter().any(|a| a.value_inr.is_some()))
+                {
+                    let denom = r.normalized_suppliers.len().max(1) as f64;
+                    row_v / denom
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        let total_val = if raw_total.is_finite() {
+            round_dp(raw_total, 2)
+        } else {
+            f64::INFINITY
+        };
         (wrows, wins, sb_wins, total_val)
     };
 
@@ -2760,6 +2778,31 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let (winner_rows, winner_total_wins, winner_single_bid_wins, winner_cohort_total_inr) =
         winner_cohort_for_key(&target_winner_key);
 
+    if !authority_total_value_inr.is_finite() || !winner_cohort_total_inr.is_finite() {
+        let mut meta = Map::new();
+        meta.insert("verdict".into(), json!("unevaluable"));
+        meta.insert("reason".into(), json!("non_finite_award_total"));
+        meta.insert("unevaluable_count".into(), json!(1));
+        meta.insert("amount_type".into(), json!(target.amount_type));
+        meta.insert("case_key".into(), json!(safe_case_key_early));
+        meta.insert("tender_id".into(), json!(safe_target_tender_id));
+        meta.insert(
+            "summary".into(),
+            json!(format!(
+                "P7 unevaluable ({safe_case_key_early}): cohort or winner award total overflows representable currency bounds."
+            )),
+        );
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: 1,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: target.amount_type.clone(),
+            engine_meta: meta,
+        });
+    }
+
     let winner_share_by_count_pct = if authority_awarded_tenders > 0 && winner_total_wins > 0 {
         Some(round_dp(
             (winner_total_wins as f64 / authority_awarded_tenders as f64) * 100.0,
@@ -2770,10 +2813,8 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let winner_share_by_value_pct =
         if authority_total_value_inr > 0.0 && winner_cohort_total_inr > 0.0 {
-            Some(round_dp(
-                (winner_cohort_total_inr / authority_total_value_inr) * 100.0,
-                2,
-            ))
+            let ratio = (winner_cohort_total_inr / authority_total_value_inr) * 100.0;
+            ratio.is_finite().then(|| round_dp(ratio, 2))
         } else {
             None
         };
@@ -2866,12 +2907,14 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         target.procurement_method.as_str()
     };
+    let safe_proc_method = neutralize_external_text(resolved_proc_method);
 
     let target_ref = if target.tender_id.is_empty() {
         case_key.as_str()
     } else {
         target.tender_id.as_str()
     };
+    let safe_target_ref = neutralize_external_text(target_ref);
 
     // 0. Zero effective/qualified bids MUST ALWAYS fail closed as unevaluable regardless of audit_mode.
     if target.effective_bids == Some(0) {
@@ -2888,7 +2931,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 unevaluable ({safe_case_key_early}): {target_ref} has effective_bids=Some(0) (bids_received={:?}, qualified_bids={:?}); cannot evaluate or clear.",
+                "P7 unevaluable ({safe_case_key_early}): {safe_target_ref} has effective_bids=Some(0) (bids_received={:?}, qualified_bids={:?}); cannot evaluate or clear.",
                 target.bids_received, target.qualified_bids
             )),
         );
@@ -2910,7 +2953,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             || check_repeat_winner)
     {
         let basis_disp = if exemption_basis.is_empty() {
-            resolved_proc_method
+            safe_proc_method.as_str()
         } else {
             exemption_basis.as_str()
         };
@@ -2927,7 +2970,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 cleared ({case_key}, cleared_exempt): {target_ref} records {exemption_status} ({basis_disp}); winner wins={winner_total_wins}."
+                "P7 cleared ({safe_case_key_early}, cleared_exempt): {safe_target_ref} records {exemption_status} ({basis_disp}); winner wins={winner_total_wins}."
             )),
         );
         return Ok(EngineOutput {
@@ -3016,7 +3059,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             meta.insert(
                 "summary".into(),
                 json!(format!(
-                    "P7 cleared ({case_key}, cleared_de_minimis): single-bidder tender {target_ref} valued at {} is below INR 5 lakh LPC ceiling with no repeat-winner streak.",
+                    "P7 cleared ({safe_case_key_early}, cleared_de_minimis): single-bidder tender {safe_target_ref} valued at {} is below INR 5 lakh LPC ceiling with no repeat-winner streak.",
                     format_inr_brief(target.value_inr)
                 )),
             );
@@ -3177,7 +3220,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             meta.insert(
                 "summary".into(),
                 json!(format!(
-                    "P7 unevaluable ({case_key}): {target_ref} has effective_bids={:?} (bids_received={:?}, qualified_bids={:?}); cannot clear as competitive.",
+                    "P7 unevaluable ({safe_case_key_early}): {safe_target_ref} has effective_bids={:?} (bids_received={:?}, qualified_bids={:?}); cannot clear as competitive.",
                     target.effective_bids, target.bids_received, target.qualified_bids
                 )),
             );
@@ -3204,7 +3247,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert(
             "summary".into(),
             json!(format!(
-                "P7 cleared ({case_key}, cleared_competitive): {target_ref} drew {:?} effective bid(s) and winner wins={winner_total_wins} stayed within norms.",
+                "P7 cleared ({safe_case_key_early}, cleared_competitive): {safe_target_ref} drew {:?} effective bid(s) and winner wins={winner_total_wins} stayed within norms.",
                 target.effective_bids
             )),
         );
@@ -3219,27 +3262,26 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     };
 
-    let fallback_title = format!("Tender {target_ref}");
-    let safe_title: String = neutralize_external_text(if target.title.is_empty() {
-        &fallback_title
-    } else {
-        &target.title
-    })
-    .chars()
-    .take(180)
-    .collect();
-    let safe_category: String = neutralize_external_text(if target.category.is_empty() {
-        "Public Procurement"
-    } else {
-        &target.category
-    })
-    .chars()
-    .take(100)
-    .collect();
-    let safe_portal: String = neutralize_external_text(&portal)
-        .chars()
-        .take(100)
-        .collect();
+    let fallback_title = format!("Tender {safe_target_ref}");
+    let safe_title = truncate_scrubbed_then_neutralize(
+        if target.title.is_empty() {
+            &fallback_title
+        } else {
+            &target.title
+        },
+        180,
+        false,
+    );
+    let safe_category = truncate_scrubbed_then_neutralize(
+        if target.category.is_empty() {
+            "Public Procurement"
+        } else {
+            &target.category
+        },
+        100,
+        false,
+    );
+    let safe_portal = truncate_scrubbed_then_neutralize(&portal, 100, false);
 
     let is_generic_jur = |j: &str| {
         matches!(
@@ -3703,7 +3745,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         (None, None)
     };
 
-    let title_trunc: String = lead_title.chars().take(200).collect();
+    let title_trunc = truncate_scrubbed_then_neutralize(&lead_title, 200, false);
     let lead = AuditLead {
         title: title_trunc,
         summary,
@@ -3731,7 +3773,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
 
     let run_summary = format!(
-        "P7 flagged {target_ref} ({safe_authority}): {signal_category} (bids={:?}, winner_wins={winner_total_wins}, target={}).",
+        "P7 flagged {safe_target_ref} ({safe_authority}): {signal_category} (bids={:?}, winner_wins={winner_total_wins}, target={}).",
         target.effective_bids,
         format_inr_brief(target.value_inr)
     );
@@ -3741,7 +3783,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     meta.insert("signal_category".into(), json!(signal_category));
     meta.insert("unevaluable_count".into(), json!(0));
     meta.insert("amount_type".into(), json!(target.amount_type));
-    meta.insert("case_key".into(), json!(case_key));
+    meta.insert("case_key".into(), json!(safe_case_key_early));
 
     Ok(EngineOutput {
         leads: vec![lead],
@@ -5140,5 +5182,141 @@ mod tests {
             None,
             "flat value/amount with USD currency must be rejected"
         );
+    }
+
+    #[test]
+    fn vb2_h27_h28_m39_m40_l14_l17_p7_fixes() {
+        // VB2-AWD-M39: Statutory titles preserved (no ACB_RE / NEUTRAL_TERM_RE corruption)
+        assert!(
+            neutralize_external_text("Anti-Corruption Bureau").contains("Anti-Corruption Bureau")
+        );
+        assert!(
+            neutralize_external_text("Prevention of Corruption Act 1988")
+                .contains("Prevention of Corruption Act")
+        );
+        assert!(
+            neutralize_external_text("Serious Fraud Investigation Office")
+                .contains("Serious Fraud Investigation Office")
+        );
+
+        // VB2-AWD-M39: early return engine_meta paths neutralize forbidden stems in case_key/tender_id
+        let missing_ctx = base_ctx(json!({
+            "case_key": "fraud-case-missing",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "NO-SUCH-TENDER"}
+        }));
+        let out_missing = run_p7(&[rec(json!({"tender_id": "T1"}))], &missing_ctx).unwrap();
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(
+            out_missing.engine_meta["summary"].as_str().unwrap_or("")
+        )
+        .is_empty());
+
+        // VB2-AWD-M40: parse_int_strict rejects fractional floats
+        assert_eq!(parse_int_strict(Some(&json!(1.4))), None);
+        assert_eq!(parse_int_strict(Some(&json!(6.6))), None);
+        assert_eq!(parse_int_strict(Some(&json!("0.6"))), None);
+        assert_eq!(parse_int_strict(Some(&json!(1.0))), Some(1));
+        assert_eq!(parse_int_strict(Some(&json!("3"))), Some(3));
+
+        // VB2-AWD-M40: multi-award USD-to-INR fallback leakage blocked & inherited enclosing USD currency respected
+        let usd_fallback_rec = rec(json!({
+            "award_value": 100_000.0,
+            "awards": [
+                {"id": "A1", "suppliers": [{"name": "Alpha"}]},
+                {"id": "A2", "value": {"amount": 100_000.0, "currency": "USD"}, "suppliers": [{"name": "Beta"}]}
+            ]
+        }));
+        let ext_fb =
+            extract_award_entries_and_suppliers(&usd_fallback_rec, "", Some(100_000.0), "", 1, "");
+        assert_eq!(
+            ext_fb.resolved_award_inr, None,
+            "USD award in awards[] must block unverified fallback_award_val"
+        );
+
+        let inherited_usd = rec(json!({
+            "awards": [{
+                "id": "A1",
+                "value": {"amount": 100_000.0, "currency": "USD"},
+                "value_inr": 8_300_000.0,
+                "suppliers": [
+                    {"name": "Alpha", "value": {"amount": 60_000.0}},
+                    {"name": "Beta", "value": {"amount": 40_000.0}}
+                ]
+            }]
+        }));
+        let ext_inh = extract_award_entries_and_suppliers(&inherited_usd, "", None, "", 1, "");
+        assert!(
+            (ext_inh.supplier_values_inr["alpha"] - 4_150_000.0).abs() < 1.0,
+            "USD supplier amount without explicit currency must inherit enclosing USD and not be read as INR 60,000, got {:?}",
+            ext_inh.supplier_values_inr
+        );
+
+        // VB2-AWD-L14: duplicate source_row_index without ocid/tender_id must NOT falsely merge distinct tenders
+        let dup_idx_recs = vec![
+            rec(json!({
+                "source_row_index": 1,
+                "buyer_name": "PWD",
+                "tender_title": "Bridge Alpha",
+                "vendor_name": "Vendor One",
+                "bid_count": 1,
+                "award_value_inr": 2_000_000.0
+            })),
+            rec(json!({
+                "source_row_index": 1,
+                "buyer_name": "PWD",
+                "tender_title": "Bridge Beta",
+                "vendor_name": "Vendor Two",
+                "bid_count": 4,
+                "award_value_inr": 5_000_000.0
+            })),
+        ];
+        let ctx_l14 = base_ctx(json!({
+            "case_key": "dup-row-idx",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_title", "match_value": "Bridge Alpha"}
+        }));
+        let out_l14 = run_p7(&dup_idx_recs, &ctx_l14).unwrap();
+        assert_eq!(out_l14.leads.len(), 1);
+        assert_eq!(
+            out_l14.leads[0].anomaly_metrics["authority_cohort_tenders"],
+            json!(2),
+            "distinct tenders with duplicate source_row_index=1 must stay separate"
+        );
+
+        // VB2-AWD-L17: non-finite cohort sum fails closed as unevaluable instead of NaN -> 0.0%
+        let inf_recs = vec![
+            rec(json!({
+                "tender_id": "INF-1",
+                "buyer_name": "PWD",
+                "vendor_name": "Huge Co",
+                "bid_count": 2,
+                "award_value_inr": 1e308
+            })),
+            rec(json!({
+                "tender_id": "INF-2",
+                "buyer_name": "PWD",
+                "vendor_name": "Huge Co",
+                "bid_count": 2,
+                "award_value_inr": 1e308
+            })),
+        ];
+        let ctx_inf = base_ctx(json!({
+            "case_key": "inf-sum",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "INF-1"}
+        }));
+        let out_inf = run_p7(&inf_recs, &ctx_inf).unwrap();
+        assert!(out_inf.leads.is_empty());
+        assert_eq!(out_inf.unevaluable_count, 1);
+        assert_eq!(
+            out_inf.engine_meta["reason"],
+            json!("non_finite_award_total")
+        );
+
+        // VB2-AWD-H27 & H28: clean_str scrubs PII before slicing and preserves [REDACTED_*]
+        let long_pii = format!("{} 2345 6789 0123", "Tender description ".repeat(12));
+        let cleaned = clean_str(&long_pii, 235);
+        assert!(!cleaned.contains("2345 6789"));
+        assert!(!cleaned.ends_with("[REDACTED"));
     }
 }

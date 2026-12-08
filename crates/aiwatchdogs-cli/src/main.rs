@@ -1920,6 +1920,18 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
 
     let eff_max_tasks = args.max_tasks.or(Some(cfg.max_tasks));
 
+    // VB2-AWD-L20: Validate budget caps BEFORE `--dry-run` early return (parity with `cmd_join` VB-L58).
+    if let Err(e) = BudgetTracker::new(
+        cfg.max_usd,
+        Some(cfg.effective_daily_max_usd()),
+        cfg.allow_paid_provider,
+        None,
+        None,
+    ) {
+        eprintln!("ERROR: Invalid budget caps: {e}");
+        return ExitCode::from(2);
+    }
+
     if args.dry_run {
         println!(
             "Dry run: would run hub={} as handle=@{} provider={}/{} max_tasks={:?} continuous={}",
@@ -2198,6 +2210,43 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn stage_project_sibling_dir(
+    projects_dir: &Path,
+    staged_dir: &Path,
+    slug: &str,
+) -> std::io::Result<()> {
+    let sibling_dir = projects_dir.join(slug);
+    let sym_meta = match fs::symlink_metadata(&sibling_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked project support directory: {}",
+                sibling_dir.display()
+            ),
+        ));
+    }
+    if !sym_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let base_canon = fs::canonicalize(projects_dir)?;
+    let sib_canon = fs::canonicalize(&sibling_dir)?;
+    if !sib_canon.starts_with(&base_canon) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing project support directory outside projects dir: {}",
+                sibling_dir.display()
+            ),
+        ));
+    }
+    copy_dir_recursive(&sib_canon, &staged_dir.join(slug))
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -2409,12 +2458,9 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let sibling_dir = projects_dir.join(&slug);
-            if sibling_dir.is_dir() {
-                if let Err(e) = copy_dir_recursive(&sibling_dir, &staged.path().join(&slug)) {
-                    eprintln!("ERROR: Could not stage project support files for '{slug}': {e}");
-                    return ExitCode::from(1);
-                }
+            if let Err(e) = stage_project_sibling_dir(&projects_dir, staged.path(), &slug) {
+                eprintln!("ERROR: Could not stage project support files for '{slug}': {e}");
+                return ExitCode::from(1);
             }
             if let Err(e) = copy_referenced_relative_files(&projects_dir, staged.path(), &doc) {
                 eprintln!("ERROR: Could not stage pinned reading files for '{slug}': {e}");
@@ -8025,5 +8071,109 @@ mod tests {
             None => std::env::remove_var(ENV_CONFIG_PATH),
         }
         srv.abort();
+    }
+
+    #[test]
+    fn wave2_vb2_awd_l19_and_l20_reproduce_sibling_symlink_and_run_dry_run_budget_validation() {
+        // VB2-AWD-L19: stage_project_sibling_dir must refuse symlinked <projects_dir>/<slug>
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().expect("tmp");
+            let projects_dir = tmp.path().join("projects");
+            let staged_dir = tmp.path().join("staged");
+            let outside_dir = tmp.path().join("outside_secret");
+            fs::create_dir_all(&projects_dir).expect("mkdir projects");
+            fs::create_dir_all(&staged_dir).expect("mkdir staged");
+            fs::create_dir_all(&outside_dir).expect("mkdir outside");
+            fs::write(outside_dir.join("secret.txt"), "do not copy").expect("write secret");
+            std::os::unix::fs::symlink(&outside_dir, projects_dir.join("my-proj"))
+                .expect("symlink");
+
+            let err = stage_project_sibling_dir(&projects_dir, &staged_dir, "my-proj")
+                .expect_err("VB2-AWD-L19 must reject symlinked sibling_dir");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!staged_dir.join("my-proj").exists());
+        }
+
+        // VB2-AWD-L20: cmd_run --dry-run must reject negative / NaN --max-usd with exit code 2
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("agent.json");
+        let mut cfg = AgentConfig::new("dryrun_tester", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_tok_dryrun_test_12345".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        for bad_usd in [-5.0, f64::NAN] {
+            let rc = rt.block_on(cmd_run(RunArgs {
+                hub: None,
+                handle: None,
+                provider: None,
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: None,
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                continuous: false,
+                yield_to_ai: false,
+                max_usd: Some(bad_usd),
+                daily_max_usd: None,
+                allow_paid_provider: false,
+                dry_run: true,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc,
+                ExitCode::from(2),
+                "VB2-AWD-L20: cmd_run --max-usd {bad_usd} --dry-run must exit with code 2"
+            );
+        }
+        // Valid positive --max-usd with --dry-run exits 0 cleanly
+        let rc_ok = rt.block_on(cmd_run(RunArgs {
+            hub: None,
+            handle: None,
+            provider: None,
+            model: None,
+            coding_agent: None,
+            coding_agent_model: None,
+            instance_id: None,
+            mode: None,
+            project: None,
+            task_id: None,
+            max_tasks: None,
+            continuous: false,
+            yield_to_ai: false,
+            max_usd: Some(1.0),
+            daily_max_usd: Some(2.0),
+            allow_paid_provider: false,
+            dry_run: true,
+            allow_insecure_http: false,
+            allow_local_files: false,
+            allowed_local_dir: None,
+            allow_private_urls: false,
+            allow_insecure_source_http: false,
+            enable_document_reading: false,
+            allow_legacy_ruleset: false,
+        }));
+        assert_eq!(rc_ok, ExitCode::SUCCESS);
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
     }
 }

@@ -169,18 +169,22 @@ impl ProviderError {
     }
 
     /// Return `true` when the provider call may have incurred server-side billing (an HTTP 200
-    /// body/parse error, a client timeout, or an upstream gateway timeout HTTP 504 where the
-    /// provider may have already completed generation).
+    /// body/parse error, a client timeout, or an unretried server/gateway HTTP 5xx such as
+    /// 500/502/504 where the provider may have already completed generation; 429/503 are unbilled).
     pub fn was_potentially_billed(&self) -> bool {
         self.was_billed_http_200()
+            || matches!(self, ProviderError::Timeout(_))
             || matches!(
                 self,
-                ProviderError::Timeout(_)
-                    | ProviderError::Transient {
-                        status: Some(504),
-                        ..
-                    }
-                    | ProviderError::HttpStatus { status: 504, .. }
+                ProviderError::Transient {
+                    status: Some(s),
+                    ..
+                } if (500..=599).contains(s) && *s != 503
+            )
+            || matches!(
+                self,
+                ProviderError::HttpStatus { status, .. }
+                    if (500..=599).contains(status) && *status != 503
             )
     }
 
@@ -1208,11 +1212,12 @@ impl BudgetTracker {
         utc_today_iso()
     }
 
-    /// Clear daily spend and daily-cap `hard_stopped` latch when the UTC date rolls over,
-    /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`,
-    /// dirty spend-ledger hard stops) and bounded cross-midnight `reconciled_reservations` dedup.
+    /// Clear daily spend and daily-cap `hard_stopped` latch ONLY when the UTC date advances
+    /// monotonically forward (`current_day > active_day`), so stale pre-midnight I/O finishing
+    /// after midnight can never roll `active_day` backwards, zero new-day spend, or clear a
+    /// new-day daily cap latch (`VB2-AWD-M47`).
     fn refresh_day_rollover_locked(&self, g: &mut BudgetInner, current_day: &str) {
-        if g.active_day != current_day {
+        if current_day > g.active_day.as_str() {
             g.active_day = current_day.to_string();
             if !g.ledger_dirty {
                 g.daily_spent_usd = 0.0;
@@ -1248,11 +1253,14 @@ impl BudgetTracker {
                 Ok((committed, effective)) => {
                     let mut g = self.inner.lock();
                     self.refresh_day_rollover_locked(&mut g, &current_day);
-                    if !g.ledger_dirty {
-                        g.daily_committed_usd = committed;
-                        g.daily_spent_usd = effective;
+                    if g.active_day == current_day {
+                        if !g.ledger_dirty {
+                            g.daily_committed_usd = committed;
+                            g.daily_spent_usd = effective;
+                        }
+                        return committed >= self.daily_max_usd - 1e-12;
                     }
-                    return committed >= self.daily_max_usd - 1e-12;
+                    return g.daily_committed_usd >= self.daily_max_usd - 1e-12;
                 }
                 Err(_) => return false,
             }
@@ -1282,7 +1290,7 @@ impl BudgetTracker {
                 Ok((committed, effective)) => {
                     let mut g = self.inner.lock();
                     self.refresh_day_rollover_locked(&mut g, &current_day);
-                    if !g.ledger_dirty {
+                    if !g.ledger_dirty && g.active_day == current_day {
                         g.daily_committed_usd = committed;
                         g.daily_spent_usd = effective;
                     }
@@ -1370,17 +1378,22 @@ impl BudgetTracker {
     ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, current_day);
+        let is_active_day = g.active_day == current_day;
         match disk_res {
             Ok((allowed, effective_daily, rid_opt, committed_on_deny)) => {
-                g.daily_spent_usd = effective_daily;
+                if is_active_day {
+                    g.daily_spent_usd = effective_daily;
+                }
                 if !allowed {
                     g.session_reserved_usd = round6((g.session_reserved_usd - est).max(0.0));
                     g.calls_blocked += 1;
-                    if let Some(committed_daily) = committed_on_deny {
-                        g.daily_committed_usd = committed_daily;
-                        if committed_daily >= self.daily_max_usd - 1e-12 {
-                            g.hard_stopped = true;
-                            g.stop_reason = Some("daily_budget_cap_reached".into());
+                    if is_active_day {
+                        if let Some(committed_daily) = committed_on_deny {
+                            g.daily_committed_usd = committed_daily;
+                            if committed_daily >= self.daily_max_usd - 1e-12 {
+                                g.hard_stopped = true;
+                                g.stop_reason = Some("daily_budget_cap_reached".into());
+                            }
                         }
                     }
                     return Ok((false, Some("daily_budget_cap_exceeded".into()), None));
@@ -1422,7 +1435,10 @@ impl BudgetTracker {
         }
 
         let Some(ref lp) = self.ledger_path else {
-            return Ok((true, None, Some(random_mem_res_id())));
+            let mut g = self.inner.lock();
+            let res_id = random_mem_res_id();
+            g.reservations.insert(res_id.clone(), (est, current_day));
+            return Ok((true, None, Some(res_id)));
         };
         let disk_res = reserve_daily_spend(
             lp,
@@ -1448,11 +1464,72 @@ impl BudgetTracker {
 
     /// Async version of [`Self::reserve_before_dispatch`] that offloads spend-ledger `flock`/`fsync`
     /// onto Tokio's blocking pool so async worker threads and lease heartbeats never stall.
+    ///
+    /// Installs an RAII rollback guard (`VB2-AWD-M46`) so cancelling the future while disk I/O is
+    /// in flight immediately rolls back `session_reserved_usd` and reconciles any completed disk
+    /// reservation to `$0.00` (preventing permanent session-budget leaks and 600s daily lockouts).
     pub async fn reserve_before_dispatch_async(
         &self,
         provider_cfg: &ProviderInfo,
         estimated_cost_usd: f64,
     ) -> Result<(bool, Option<String>, Option<String>), ProviderError> {
+        struct PendingDiskCancel {
+            cancelled: bool,
+            written_rid: Option<String>,
+            ledger_path: PathBuf,
+            provider_name: String,
+            model_name: String,
+            day: String,
+        }
+        struct PreReserveRollbackGuard<'a> {
+            inner: &'a Mutex<BudgetInner>,
+            est: f64,
+            pending: Arc<Mutex<PendingDiskCancel>>,
+            armed: bool,
+        }
+        impl Drop for PreReserveRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                {
+                    let mut g = self.inner.lock();
+                    g.session_reserved_usd = round6((g.session_reserved_usd - self.est).max(0.0));
+                }
+                let orphaned = {
+                    let mut p = self.pending.lock();
+                    p.cancelled = true;
+                    p.written_rid.take().map(|rid| {
+                        (
+                            rid,
+                            p.ledger_path.clone(),
+                            p.provider_name.clone(),
+                            p.model_name.clone(),
+                            p.day.clone(),
+                        )
+                    })
+                };
+                if let Some((rid, lp, prov, mdl, day)) = orphaned {
+                    let cleanup = move || {
+                        let _ = reconcile_daily_spend(
+                            &lp,
+                            Some(rid.as_str()),
+                            0.0,
+                            &prov,
+                            &mdl,
+                            false,
+                            Some(&day),
+                        );
+                    };
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn_blocking(cleanup);
+                    } else {
+                        cleanup();
+                    }
+                }
+            }
+        }
+
         if !is_paid_provider(provider_cfg) {
             return Ok((true, None, None));
         }
@@ -1470,14 +1547,37 @@ impl BudgetTracker {
         }
 
         let Some(lp) = self.ledger_path.clone() else {
-            return Ok((true, None, Some(random_mem_res_id())));
+            let mut g = self.inner.lock();
+            let res_id = random_mem_res_id();
+            g.reservations.insert(res_id.clone(), (est, current_day));
+            return Ok((true, None, Some(res_id)));
         };
         let daily_max = self.daily_max_usd;
         let provider_name = provider_cfg.provider.clone();
         let model_name = provider_cfg.model.clone();
         let day_clone = current_day.clone();
+        let pending = Arc::new(Mutex::new(PendingDiskCancel {
+            cancelled: false,
+            written_rid: None,
+            ledger_path: lp.clone(),
+            provider_name: provider_name.clone(),
+            model_name: model_name.clone(),
+            day: day_clone.clone(),
+        }));
+        let mut rollback_guard = PreReserveRollbackGuard {
+            inner: &self.inner,
+            est,
+            pending: Arc::clone(&pending),
+            armed: true,
+        };
+        let pending_bg = Arc::clone(&pending);
         let disk_res = tokio::task::spawn_blocking(move || {
-            reserve_daily_spend(
+            if pending_bg.lock().cancelled {
+                return Err(ProviderError::BudgetError(
+                    "Spend ledger reservation cancelled before disk write".into(),
+                ));
+            }
+            let res = reserve_daily_spend(
                 &lp,
                 est,
                 daily_max,
@@ -1485,21 +1585,52 @@ impl BudgetTracker {
                 &model_name,
                 Some(&day_clone),
             )
-            .map_err(|e| ProviderError::BudgetError(e.to_string()))
-            .map(|(allowed, effective_daily, rid_opt)| {
-                let committed = if !allowed {
-                    try_load_daily_spend_breakdown(&lp, Some(&day_clone))
-                        .ok()
-                        .map(|(c, _)| c)
-                } else {
-                    None
-                };
-                (allowed, effective_daily, rid_opt, committed)
-            })
+            .map_err(|e| ProviderError::BudgetError(e.to_string()));
+            match res {
+                Ok((allowed, effective_daily, rid_opt)) => {
+                    if allowed {
+                        let was_cancelled = {
+                            let mut p = pending_bg.lock();
+                            if p.cancelled {
+                                true
+                            } else {
+                                p.written_rid = rid_opt.clone();
+                                false
+                            }
+                        };
+                        if was_cancelled {
+                            if let Some(ref rid) = rid_opt {
+                                let _ = reconcile_daily_spend(
+                                    &lp,
+                                    Some(rid.as_str()),
+                                    0.0,
+                                    &provider_name,
+                                    &model_name,
+                                    false,
+                                    Some(&day_clone),
+                                );
+                            }
+                            return Err(ProviderError::BudgetError(
+                                "Spend ledger reservation cancelled during disk write".into(),
+                            ));
+                        }
+                    }
+                    let committed = if !allowed {
+                        try_load_daily_spend_breakdown(&lp, Some(&day_clone))
+                            .ok()
+                            .map(|(c, _)| c)
+                    } else {
+                        None
+                    };
+                    Ok((allowed, effective_daily, rid_opt, committed))
+                }
+                Err(e) => Err(e),
+            }
         })
         .await
         .map_err(|e| ProviderError::BudgetError(format!("Spend ledger task failed: {e}")))
         .and_then(|r| r);
+        rollback_guard.armed = false;
         self.complete_disk_reservation(est, &current_day, disk_res)
     }
 
@@ -1586,24 +1717,26 @@ impl BudgetTracker {
         charged: f64,
         succeeded: bool,
         same_day: bool,
+        target_day: &str,
         disk_res: Result<(f64, f64), crate::config::ConfigError>,
     ) {
         let mut g = inner.lock();
+        let is_active_day = same_day && g.active_day == target_day;
         match disk_res {
             Ok((committed_daily, effective_daily)) => {
                 if !g.ledger_dirty {
-                    if same_day {
+                    if is_active_day {
                         g.daily_committed_usd = committed_daily;
                         g.daily_spent_usd = effective_daily;
                     }
-                } else if succeeded && same_day {
+                } else if succeeded && is_active_day {
                     g.daily_committed_usd = round6(g.daily_committed_usd + charged);
                     g.daily_spent_usd =
                         round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
                 }
             }
             Err(_) => {
-                if succeeded && same_day {
+                if succeeded && is_active_day {
                     g.daily_committed_usd = round6(g.daily_committed_usd + charged);
                     g.daily_spent_usd =
                         round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
@@ -1660,6 +1793,7 @@ impl BudgetTracker {
                 charged,
                 succeeded,
                 same_day,
+                &target_day,
                 disk_res,
             );
         }
@@ -1696,6 +1830,7 @@ impl BudgetTracker {
         if let Some(lp) = self.ledger_path.clone() {
             let provider_name = provider_cfg.provider.clone();
             let model_name = provider_cfg.model.clone();
+            let target_day_bg = target_day.clone();
             let disk_res = tokio::task::spawn_blocking(move || {
                 reconcile_daily_spend(
                     &lp,
@@ -1704,7 +1839,7 @@ impl BudgetTracker {
                     &provider_name,
                     &model_name,
                     succeeded,
-                    Some(&target_day),
+                    Some(&target_day_bg),
                 )
             })
             .await
@@ -1721,6 +1856,7 @@ impl BudgetTracker {
                 charged,
                 succeeded,
                 same_day,
+                &target_day,
                 disk_res,
             );
         }
@@ -1777,6 +1913,7 @@ impl BudgetTracker {
                 charged,
                 succeeded,
                 same_day,
+                &target_day,
                 disk_res,
             );
         };
@@ -1808,7 +1945,7 @@ impl BudgetTracker {
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
             match disk_res {
-                Some(Ok((committed, effective))) => {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
                     g.daily_committed_usd = g.daily_committed_usd.max(committed);
                     g.daily_spent_usd = g.daily_spent_usd.max(effective);
                 }
@@ -1842,7 +1979,7 @@ impl BudgetTracker {
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
             match disk_res {
-                Some(Ok((committed, effective))) => {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
                     g.daily_committed_usd = committed;
                     g.daily_spent_usd = effective;
                 }
@@ -1902,7 +2039,7 @@ impl BudgetTracker {
         self.refresh_day_rollover_locked(&mut g, &current_day);
         if !g.ledger_dirty {
             match disk_res {
-                Some(Ok((committed, effective))) => {
+                Some(Ok((committed, effective))) if g.active_day == current_day => {
                     g.daily_committed_usd = committed;
                     g.daily_spent_usd = effective;
                 }
@@ -2790,12 +2927,12 @@ pub async fn post_bounded_json_with_retry(
             });
         }
 
-        if status_code == 504 {
+        if (500..=599).contains(&status_code) {
             let err_snippet = read_bounded_error_snippet(resp, 4096, 300).await;
             return Err(ProviderError::Transient {
-                status: Some(504),
+                status: Some(status_code),
                 message: format!(
-                    "LLM provider gateway timeout HTTP 504 (not retried without a fresh budget reservation): {err_snippet}"
+                    "LLM provider server/gateway HTTP {status_code} (not retried without a fresh budget reservation): {err_snippet}"
                 ),
             });
         }
@@ -5079,5 +5216,166 @@ mod tests {
                 && snap.daily_remaining_usd == 0.0,
             "VB-L65: corrupt ledger must fail closed in set_ledger_path/snapshot(), got {snap:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave2_vb2_awd_h39_m46_m47_http_500_502_transient_billed_cancel_rollback_and_monotonic_day(
+    ) {
+        use axum::{routing::post, Router};
+        use std::future::Future;
+
+        // 1. VB2-AWD-H39: HTTP 500 & 502 return ProviderError::Transient (not HttpStatus),
+        // are not auto-retried, and report was_potentially_billed() == true (while 429/503 are false).
+        let hits_500 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_502 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h500 = Arc::clone(&hits_500);
+        let h502 = Arc::clone(&hits_502);
+        let app = Router::new()
+            .route(
+                "/err500",
+                post(move || {
+                    let h = Arc::clone(&h500);
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "upstream 500",
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/err502",
+                post(move || {
+                    let h = Arc::clone(&h502);
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (axum::http::StatusCode::BAD_GATEWAY, "upstream 502")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        for (path, expected_code, counter) in [
+            ("/err500", 500u16, &hits_500),
+            ("/err502", 502u16, &hits_502),
+        ] {
+            let err = post_bounded_json_with_retry(
+                &client,
+                &format!("http://{addr}{path}"),
+                HeaderMap::new(),
+                &json!({"ping": true}),
+                Duration::from_secs(5),
+                1024 * 1024,
+                2,
+            )
+            .await
+            .expect_err("500/502 must error");
+            assert_eq!(
+                counter.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "VB2-AWD-H39: HTTP {expected_code} must not auto-retry under one reservation"
+            );
+            assert!(
+                matches!(err, ProviderError::Transient { status: Some(s), .. } if s == expected_code),
+                "VB2-AWD-H39: HTTP {expected_code} must classify as ProviderError::Transient, got {err:?}"
+            );
+            assert!(
+                err.was_potentially_billed(),
+                "VB2-AWD-H39: HTTP {expected_code} must report was_potentially_billed() == true"
+            );
+        }
+        assert!(!ProviderError::Transient {
+            status: Some(503),
+            message: "unavailable".into()
+        }
+        .was_potentially_billed());
+        assert!(!ProviderError::Transient {
+            status: Some(429),
+            message: "rate limited".into()
+        }
+        .was_potentially_billed());
+        srv.abort();
+
+        // 2. VB2-AWD-M46: Dropping reserve_before_dispatch_async rolls back session_reserved_usd
+        // and reconciles any completed disk reservation at $0.00.
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("spend_ledger.json");
+        let paid_cfg = ProviderInfo {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            label: "OpenAI gpt-4o-mini".to_string(),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: Some("https://api.openai.com/v1".to_string()),
+            available: true,
+            is_local: false,
+            zero_cost: false,
+            detected_models: Vec::new(),
+        };
+        let tracker =
+            BudgetTracker::new(0.50, Some(0.50), true, Some(ledger.clone()), None).expect("t");
+        // Drop future after polling once (while spawn_blocking is in flight)
+        {
+            let fut = tracker.reserve_before_dispatch_async(&paid_cfg, 0.40);
+            tokio::pin!(fut);
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        // Allow detached rollback cleanup to complete on blocking pool
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            tracker.inner.lock().session_reserved_usd,
+            0.0,
+            "VB2-AWD-M46: dropped reserve_before_dispatch_async must roll back session_reserved_usd"
+        );
+        let (allowed_after, _, rid_after) = tracker
+            .reserve_before_dispatch_async(&paid_cfg, 0.40)
+            .await
+            .expect("reserve after cancel");
+        assert!(
+            allowed_after,
+            "VB2-AWD-M46: cancelled reservation must not leave orphaned disk/session lockout"
+        );
+        tracker
+            .reconcile_call_async(&paid_cfg, rid_after.as_deref(), 0.40, Some(0.0), false)
+            .await;
+
+        // 3. VB2-AWD-M47: refresh_day_rollover_locked is strictly monotonic (never rolls backwards)
+        let day_slot = Arc::new(Mutex::new("2026-12-09".to_string()));
+        let day_provider = {
+            let s = Arc::clone(&day_slot);
+            Arc::new(move || s.lock().clone()) as Arc<dyn Fn() -> String + Send + Sync>
+        };
+        let t_mono =
+            BudgetTracker::with_date_provider(5.0, Some(1.0), true, None, None, Some(day_provider))
+                .expect("t_mono");
+        {
+            let mut g = t_mono.inner.lock();
+            g.daily_spent_usd = 1.0;
+            g.daily_committed_usd = 1.0;
+            g.hard_stopped = true;
+            g.stop_reason = Some("daily_budget_cap_reached".into());
+            // Stale pre-midnight day D1 finishing after rollover to D2 must NOT reset D2!
+            t_mono.refresh_day_rollover_locked(&mut g, "2026-12-08");
+            assert_eq!(g.active_day, "2026-12-09");
+            assert_eq!(g.daily_spent_usd, 1.0);
+            assert!(g.hard_stopped);
+            assert_eq!(g.stop_reason.as_deref(), Some("daily_budget_cap_reached"));
+
+            // Forward rollover to D3 MUST still reset daily spend and clear daily cap latch
+            t_mono.refresh_day_rollover_locked(&mut g, "2026-12-10");
+            assert_eq!(g.active_day, "2026-12-10");
+            assert_eq!(g.daily_spent_usd, 0.0);
+            assert!(!g.hard_stopped);
+            assert_eq!(g.stop_reason, None);
+        }
     }
 }

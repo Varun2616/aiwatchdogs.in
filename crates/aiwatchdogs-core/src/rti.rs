@@ -721,13 +721,22 @@ fn clean_single_line(raw: Option<&str>, max_len: usize, default: &str) -> String
     if trimmed.is_empty() {
         return default.to_string();
     }
-    let scrubbed = scrub_pii(trimmed);
-    let rescanned = ws_re().replace_all(&scrubbed, " ");
-    let out = truncate_preserving_redaction_tokens(rescanned.trim(), max_len);
-    if out.is_empty() {
+    let mut cur = trimmed.to_string();
+    for _ in 0..16 {
+        let scrubbed = scrub_pii(&cur);
+        let rescanned = ws_re().replace_all(&scrubbed, " ");
+        let next = truncate_preserving_redaction_tokens(rescanned.trim(), max_len)
+            .trim_end()
+            .to_string();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    if cur.is_empty() || crate::safety::contains_pii(&cur) {
         default.to_string()
     } else {
-        out
+        cur
     }
 }
 
@@ -2712,5 +2721,26 @@ mod tests {
         assert!(is_finding_under_editorial_hold(
             &json!({"status": "editorial_review"})
         ));
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h15_rti_clean_single_line_post_truncation_pii_guard() {
+        for payload in [
+            "my-custom-agent-v1-build-refx-98765432101",
+            "my-agent-prefix-padded-to-30x-ABCDE1234FX",
+            "my-agent-prefix-padded-to-28x-2345678901249",
+        ] {
+            let cleaned = clean_single_line(Some(payload), 40, "fallback");
+            assert!(
+                !crate::safety::contains_pii(&cleaned),
+                "VB2-AWD-H15 rti::clean_single_line leaked PII: {payload:?} -> {cleaned:?}"
+            );
+            assert!(cleaned.chars().count() <= 40, "exceeded 40: {cleaned:?}");
+            assert_eq!(
+                clean_single_line(Some(&cleaned), 40, "fallback"),
+                cleaned,
+                "clean_single_line not idempotent: {cleaned:?}"
+            );
+        }
     }
 }

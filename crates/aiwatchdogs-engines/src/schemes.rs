@@ -15,7 +15,10 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::registry::{first_non_blank_value, parse_rfc3339_date_ist, validate_safe_citation_url};
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 fn safe_citation_url(val: Option<&Value>, default_portal: &str) -> Option<String> {
@@ -56,7 +59,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -67,10 +74,14 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
     let neg = v < 0.0;
-    let abs_int = v.abs() as u128;
-    let s = abs_int.to_string();
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
     let grouped = insert_thousands_commas(&s);
-    if neg && abs_int > 0 {
+    if neg && abs_v > 0.0 {
         format!("-{grouped}")
     } else {
         grouped
@@ -804,9 +815,12 @@ fn eval_mplads(
 
     if triggers.is_empty() {
         let unevaluable = explicit_rel_pct.is_some_and(|v| v < 0.0)
+            || released_opt.is_some_and(|v| v < 0.0)
+            || sanctioned_opt.is_some_and(|v| v < 0.0)
+            || (has_release_col && released_pct.is_none())
             || (!is_completed_status
                 && ((!is_ongoing_status && !has_release_col)
-                    || (has_release_col && (released_pct.is_none() || months_elapsed.is_none()))
+                    || (has_release_col && months_elapsed.is_none())
                     || (!has_release_col
                         && is_ongoing_status
                         && (months_elapsed.is_none() || sanctioned <= 0.0))));
@@ -1452,6 +1466,12 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
 /// M7: Unified deterministic verification for PMGSY, MPLADS, and MGNREGA records.
 pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("M7", records, ctx, "scheme_outlay_and_expenditure")
+    {
+        return Ok(fail);
+    }
+
     let as_of_override = parse_date(ctx.get("as_of_date"));
 
     let mut leads: Vec<AuditLead> = Vec::new();
@@ -2020,5 +2040,47 @@ mod tests {
             na_fallback.anomaly_metrics["is_fallback_identifier"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn vb2_m34_l10_l17_mplads_negative_release_and_float_bounds_and_digest_gate() {
+        // VB2-AWD-M34: completed MPLADS work with negative released_inr or sanctioned_inr <= 0
+        // and has_geotag_photo: false must be unevaluable, not cleared.
+        let rec_neg: Record = serde_json::from_value(json!({
+            "scheme": "MPLADS",
+            "work_status": "completed",
+            "sanctioned_inr": 1_000_000,
+            "released_inr": -500_000,
+            "has_geotag_photo": false
+        }))
+        .unwrap();
+        let rec_zero_sanc: Record = serde_json::from_value(json!({
+            "scheme": "MPLADS",
+            "work_status": "completed",
+            "sanctioned_inr": 0,
+            "released_inr": 900_000,
+            "has_geotag_photo": false
+        }))
+        .unwrap();
+        let out = run_m7(&[rec_neg.clone(), rec_zero_sanc], &Context::new()).unwrap();
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 2);
+
+        // VB2-AWD-L17: extreme floats must not overflow round_dp to Inf or saturate u128 in format_commas_0
+        assert!(round_dp(1e307, 2).is_finite());
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        let big_fmt = format_commas_0(1e40);
+        assert!(
+            !big_fmt.starts_with("340,282,366"),
+            "format_commas_0(1e40) must not saturate to u128::MAX, got {big_fmt}"
+        );
+
+        // VB2-AWD-L10: direct run_m7 enforces internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        let bad_out = run_m7(&[rec_neg], &bad_ctx).unwrap();
+        assert!(bad_out.leads.is_empty());
+        assert_eq!(bad_out.unevaluable_count, 1);
+        assert_eq!(bad_out.engine_meta["verdict"], json!("unevaluable"));
     }
 }

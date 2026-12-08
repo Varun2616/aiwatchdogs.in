@@ -23,7 +23,7 @@ use crate::plain::common::{
     char_len, clean_str, clean_val, clip, fmt_days_f64, fmt_inr, fmt_pct_f64, generic, metrics,
     num, round_to, BRIEF_MAX, HEADLINE_MAX,
 };
-use crate::safety::{scan_forbidden_terms, scrub_pii};
+use crate::safety::{contains_pii, scan_forbidden_terms, scrub_pii};
 
 /// Reader-facing headline (`<= 110` chars) and one-line brief (`<= 260` chars).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,12 +199,41 @@ fn plain_brief_internal(finding: &Value) -> (PlainBrief, bool) {
             String::new()
         };
     }
-    let mut final_headline = scrub_pii(&clip(&headline, HEADLINE_MAX));
-    if !scan_forbidden_terms(&final_headline).is_empty() {
+    let mut final_headline = clip(&headline, HEADLINE_MAX);
+    for _ in 0..8 {
+        let scrubbed = scrub_pii(&final_headline);
+        let next = if char_len(&scrubbed) > HEADLINE_MAX {
+            clip(&scrubbed, HEADLINE_MAX)
+        } else {
+            scrubbed
+        };
+        if next == final_headline {
+            break;
+        }
+        final_headline = next;
+    }
+    if final_headline.is_empty()
+        || contains_pii(&final_headline)
+        || !scan_forbidden_terms(&final_headline).is_empty()
+    {
         final_headline = "Public record observation".to_string();
     }
-    let mut final_brief = scrub_pii(&finalize_brief(&brief));
-    if !final_brief.is_empty() && !scan_forbidden_terms(&final_brief).is_empty() {
+    let mut final_brief = finalize_brief(&brief);
+    for _ in 0..8 {
+        let scrubbed = scrub_pii(&final_brief);
+        let next = if char_len(&scrubbed) > BRIEF_MAX {
+            finalize_brief(&scrubbed)
+        } else {
+            scrubbed
+        };
+        if next == final_brief {
+            break;
+        }
+        final_brief = next;
+    }
+    if !final_brief.is_empty()
+        && (contains_pii(&final_brief) || !scan_forbidden_terms(&final_brief).is_empty())
+    {
         final_brief.clear();
         suppress_raw_summary = true;
     }
@@ -947,6 +976,42 @@ mod tests {
         assert!(
             !p8h.contains("₹ crore") && !p8b.contains("₹ crore"),
             "VB-L36 p8 emitted broken currency: h={p8h:?}, b={p8b:?}"
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_l11_plain_brief_preserves_char_bounds_after_post_clip_scrub() {
+        // Construct a title whose clipped 110-char boundary slices off the 11th digit of a trailing
+        // phone number, causing post-clip scrub_pii to expand it to `[REDACTED_PHONE]`.
+        let headline_title = format!("{}-98765432101", "a".repeat(98));
+        let brief_summary = format!("{}-98765432101", "b".repeat(248));
+        let finding = json!({
+            "methodology_code": "M1",
+            "title": headline_title,
+            "summary": brief_summary,
+        });
+        let pb = plain_brief(&finding);
+        assert!(
+            char_len(&pb.headline) <= HEADLINE_MAX,
+            "VB2-AWD-L11 headline exceeded {HEADLINE_MAX} chars ({}): {:?}",
+            char_len(&pb.headline),
+            pb.headline
+        );
+        assert!(
+            !contains_pii(&pb.headline),
+            "VB2-AWD-L11 headline leaked PII: {:?}",
+            pb.headline
+        );
+        assert!(
+            char_len(&pb.brief) <= BRIEF_MAX,
+            "VB2-AWD-L11 brief exceeded {BRIEF_MAX} chars ({}): {:?}",
+            char_len(&pb.brief),
+            pb.brief
+        );
+        assert!(
+            !contains_pii(&pb.brief),
+            "VB2-AWD-L11 brief leaked PII: {:?}",
+            pb.brief
         );
     }
 }

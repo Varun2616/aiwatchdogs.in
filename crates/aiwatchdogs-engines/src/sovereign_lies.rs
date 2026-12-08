@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use crate::registry::{
     digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
-    validate_safe_citation_url,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -206,14 +206,6 @@ static QUOTE_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
 });
-static ACB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
-static NEUTRAL_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
-    )
-    .expect("valid static regex")
-});
 
 static FLEX_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -298,14 +290,14 @@ static PROSE_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PROSE_ZERO_STRONG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:did\s+not\s+(?:release|recommend|sanction|disburse)|no\s+(?:fund|funds|release|releases|grant)|not\s+released|nil|zero)\b",
+        r"(?i)\b(?:did\s+not\s+(?:release|recommend|sanction|disburse)|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|not\s+released|(?:zero|nil)\s+(?:fund|funds|funding|release|releases|grant|grants|disbursement|disbursements|allocation|allocations|outlay|expenditure)|(?:fund|funds|funding|release|releases|grant|grants|disbursement|allocation|outlay|expenditure)\s*(?:was|were|is|remained|stood\s+at|:|=)?\s*(?:zero|nil|rs\.?\s*0(?:\.0+)?|inr\s*0(?:\.0+)?|₹\s*0(?:\.0+)?))\b",
     )
     .expect("valid static regex")
 });
 
 static UNION_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:nil|zero|0\.00|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded|rs\.?\s*0\b|inr\s*0\b|₹\s*0\b)\b",
+        r"(?i)\b(?:no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded|(?:zero|nil)\s+(?:fund|funds|funding|release|releases|grant|grants|disbursement|disbursements|allocation|allocations|outlay|expenditure)|(?:fund|funds|funding|release|releases|grant|grants|disbursement|allocation|outlay|expenditure)\s*(?:was|were|is|remained|stood\s+at|:|=)?\s*(?:zero|nil|0\.00|rs\.?\s*0(?:\.0+)?|inr\s*0(?:\.0+)?|₹\s*0(?:\.0+)?)|(?:rs\.?|inr|₹)\s*0(?:\.0+)?\s*(?:cr|crore|lakh|lakhs)?\s*(?:released|disbursed|allocated|sanctioned))\b",
     )
     .expect("valid static regex")
 });
@@ -429,36 +421,17 @@ fn find_token_in_norm(norm_tok: &str, norm_text: &str) -> Option<(usize, usize)>
     None
 }
 
+fn is_valid_evidence_token(tok: &str) -> bool {
+    let ntok = norm_search(tok);
+    ntok.chars().count() >= 3 && ntok.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
 fn neutral_text(text: &str) -> String {
-    let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = sanitize_external_neutrality_text(cleaned.as_ref());
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut last = 0_usize;
-    for m in NEUTRAL_TERM_RE.find_iter(&src) {
-        let prev_alpha = m.start() > 0 && bytes[m.start() - 1].is_ascii_alphabetic();
-        let next_alpha = m.end() < bytes.len() && bytes[m.end()].is_ascii_alphabetic();
-        if !prev_alpha && !next_alpha {
-            out.push_str(&src[last..m.start()]);
-            out.push_str("compliance-review");
-            last = m.end();
-        }
-    }
-    out.push_str(&src[last..]);
-    out
+    sanitize_external_neutrality_text(&scrub_pii(text))
 }
 
 fn safe_https_url(val: Option<&Value>) -> String {
     validate_safe_citation_url(&val_to_str(val)).unwrap_or_default()
-}
-
-fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        return s.to_string();
-    }
-    let keep = max_len.saturating_sub(1).max(1);
-    let prefix: String = s.chars().take(keep).collect();
-    format!("{}…", prefix.trim_end())
 }
 
 fn is_non_blank_val(val: &Value) -> bool {
@@ -490,15 +463,14 @@ fn clean_scheme_text(text: &str, max_len: Option<usize>) -> String {
     if compact.is_empty() {
         return String::new();
     }
-    let scrubbed = scrub_pii(&compact);
-    let neutral = MULTI_SPACE_RE
-        .replace_all(&neutral_text(&scrubbed), " ")
+    let processed = match max_len {
+        Some(ml) => truncate_scrubbed_then_neutralize(&compact, ml, true),
+        None => neutral_text(&compact),
+    };
+    MULTI_SPACE_RE
+        .replace_all(&processed, " ")
         .trim()
-        .to_string();
-    match max_len {
-        Some(ml) => truncate_with_ellipsis(&neutral, ml),
-        None => neutral,
-    }
+        .to_string()
 }
 
 fn canonical_key(name: &str, max_len: usize) -> String {
@@ -537,7 +509,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -865,6 +841,9 @@ fn extract_announced_end_date(
         let Some(explicit_dt) = parse_iso_date(Some(er)) else {
             return (None, "invalid_explicit_announced_end_date");
         };
+        if promise_dt.is_some_and(|p| explicit_dt <= p) {
+            return (None, "announced_end_date_not_after_promise_date");
+        }
         if date_corroborated_in_text(explicit_dt, &promise_text)
             || date_corroborated_in_text(explicit_dt, &all_text)
         {
@@ -986,6 +965,9 @@ fn extract_actual_end_date(
         let Some(explicit_dt) = parse_iso_date(Some(er)) else {
             return (None, "invalid_explicit_actual_end_date");
         };
+        if promise_dt.is_some_and(|p| explicit_dt <= p) {
+            return (None, "actual_end_date_not_after_promise_date");
+        }
         if date_corroborated_in_text(explicit_dt, &walkback_text) {
             return (Some(explicit_dt), "spec_corroborated");
         }
@@ -1262,31 +1244,46 @@ fn strip_currency_prefix(raw: &str) -> &str {
 
 fn strip_currency_and_unit_for_amount(raw: &str) -> String {
     let mut s = strip_currency_prefix(raw).trim().to_string();
-    if let Some(stripped) = s.strip_suffix("/-") {
-        s = stripped.trim_end().to_string();
-    }
-    let lower = s.to_ascii_lowercase();
-    for sfx in [
-        "crores",
-        "crore",
-        "crs.",
-        "crs",
-        "cr.",
-        "cr",
-        "lakhs",
-        "lakh",
-        "lacs",
-        "lac",
-        "thousands",
-        "thousand",
-        "only",
-    ] {
-        if lower.ends_with(sfx) {
-            let cut = s.len() - sfx.len();
-            if cut > 0 && !s[..cut].ends_with(|c: char| c.is_ascii_alphabetic()) {
-                s = s[..cut].trim_end().to_string();
-                break;
+    for _ in 0..8 {
+        let before = s.clone();
+        s = strip_currency_prefix(&s).trim().to_string();
+        if let Some(stripped) = s.strip_suffix("/-") {
+            s = stripped.trim_end().to_string();
+        }
+        let lower = s.to_ascii_lowercase();
+        for sfx in [
+            "crores",
+            "crore",
+            "crs.",
+            "crs",
+            "cr.",
+            "cr",
+            "lakhs",
+            "lakh",
+            "lacs",
+            "lac",
+            "thousands",
+            "thousand",
+            "millions",
+            "million",
+            "mn.",
+            "mn",
+            "billions",
+            "billion",
+            "bn.",
+            "bn",
+            "only",
+        ] {
+            if lower.ends_with(sfx) {
+                let cut = s.len() - sfx.len();
+                if cut > 0 && !s[..cut].ends_with(|c: char| c.is_ascii_alphabetic()) {
+                    s = s[..cut].trim_end().to_string();
+                    break;
+                }
             }
+        }
+        if s == before {
+            break;
         }
     }
     s
@@ -1457,10 +1454,11 @@ fn has_positive_arrears_cue(text: &str) -> bool {
     has_unnegated_cue || ZERO_RELEASE_PROSE_RE.is_match(text)
 }
 
-fn verify_arrears_documentary_evidence(
+fn verify_arrears_documentary_evidence_with_state(
     walkback_tokens: &[String],
     walkback_segments: &[TextSegment],
     walkback_pool: &[Record],
+    state_or_ut_hint: Option<&str>,
 ) -> (bool, &'static str) {
     if !walkback_tokens.is_empty() && walkback_tokens.iter().all(|t| is_bare_extension_token(t)) {
         return (false, "bare_extension_not_arrears");
@@ -1472,12 +1470,25 @@ fn verify_arrears_documentary_evidence(
     if seg_has_cue {
         return (true, "");
     }
+    let norm_state = state_or_ut_hint
+        .map(norm_search)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
     for rec in walkback_pool {
         if is_page_text_record(rec) {
             continue;
         }
+        if !norm_state.is_empty() {
+            let row_str = norm_search(&flatten_record_text(rec, 0));
+            if find_token_in_norm(&norm_state, &row_str).is_none() {
+                continue;
+            }
+        }
         for (k, v) in rec {
             if SKIP_FLATTEN_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if matches!(v, Value::Bool(false)) {
                 continue;
             }
             let s = val_to_str(Some(v));
@@ -1492,16 +1503,41 @@ fn verify_arrears_documentary_evidence(
                 if amt_clean.is_empty() {
                     continue;
                 }
+                let amt_low = amt_clean.to_ascii_lowercase();
+                let trimmed_low = trimmed.to_ascii_lowercase();
+                let combined_kv = format!("{k_spaced} {trimmed}");
                 if let Ok(num) = amt_clean.replace(',', "").parse::<f64>() {
                     if num.is_finite() && num > 0.0 {
                         return (true, "");
                     }
                 } else if !is_zero_or_nil_token(&amt_clean)
                     && !NEGATED_ARREARS_RE.is_match(trimmed)
+                    && !NEGATED_ARREARS_RE.is_match(&combined_kv)
                     && !matches!(
-                        amt_clean.to_ascii_lowercase().as_str(),
-                        "no" | "none" | "n/a" | "na" | "cleared" | "settled"
+                        amt_low.as_str(),
+                        "false"
+                            | "no"
+                            | "none"
+                            | "n/a"
+                            | "na"
+                            | "cleared"
+                            | "settled"
+                            | "zero"
+                            | "nil"
+                            | "not applicable"
+                            | "paid in full"
+                            | "fully paid"
+                            | "fully disbursed"
+                            | "fully settled"
+                            | "not pending"
+                            | "no dues"
+                            | "no arrears"
                     )
+                    && !trimmed_low.contains("paid in full")
+                    && !trimmed_low.contains("fully disbursed")
+                    && !trimmed_low.contains("fully settled")
+                    && !trimmed_low.contains("not applicable")
+                    && !trimmed_low.contains("not pending")
                 {
                     return (true, "");
                 }
@@ -1518,10 +1554,45 @@ fn verify_arrears_documentary_evidence(
     (false, "arrears_evidence_not_documented")
 }
 
+#[cfg(test)]
+fn verify_arrears_documentary_evidence(
+    walkback_tokens: &[String],
+    walkback_segments: &[TextSegment],
+    walkback_pool: &[Record],
+) -> (bool, &'static str) {
+    verify_arrears_documentary_evidence_with_state(
+        walkback_tokens,
+        walkback_segments,
+        walkback_pool,
+        None,
+    )
+}
+
+fn extract_state_from_jurisdiction(jur_raw: &str) -> String {
+    let trimmed = jur_raw.trim();
+    let low = trimmed.to_lowercase();
+    if let Some((_, rest)) = trimmed.split_once(':') {
+        if low.starts_with("state:") || low.starts_with("ut:") {
+            return rest.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
 fn verify_numeric_funding_binding(
     spec: &Map<String, Value>,
     walkback_records: &[Record],
     walkback_segments: &[TextSegment],
+) -> (bool, &'static str, Map<String, Value>) {
+    verify_numeric_funding_binding_with_state(spec, walkback_records, walkback_segments, None)
+}
+
+fn verify_numeric_funding_binding_with_state(
+    spec: &Map<String, Value>,
+    walkback_records: &[Record],
+    walkback_segments: &[TextSegment],
+    state_or_ut_hint: Option<&str>,
 ) -> (bool, &'static str, Map<String, Value>) {
     let claim_text = ["tranche_or_phase", "walkback_summary", "revised_metric"]
         .iter()
@@ -1538,12 +1609,11 @@ fn verify_numeric_funding_binding(
     let claimed_fys = extract_fy_labels(&claim_text);
     let mut state_or_ut = val_to_str(spec.get("state_or_ut")).trim().to_string();
     if state_or_ut.is_empty() {
-        let jur_raw = val_to_str(spec.get("jurisdiction")).trim().to_string();
-        let low = jur_raw.to_lowercase();
-        if let Some((_, rest)) = jur_raw.split_once(':') {
-            if low.starts_with("state:") || low.starts_with("ut:") {
-                state_or_ut = rest.trim().to_string();
-            }
+        state_or_ut = extract_state_from_jurisdiction(&val_to_str(spec.get("jurisdiction")));
+    }
+    if state_or_ut.is_empty() {
+        if let Some(hint) = state_or_ut_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            state_or_ut = hint.to_string();
         }
     }
     let norm_state = if state_or_ut.is_empty() {
@@ -1559,7 +1629,8 @@ fn verify_numeric_funding_binding(
         min_zero_years = min_zero_years.max(3);
     }
 
-    // 1. Structured rows first (CSV/JSON)
+    // 1. Structured rows first (CSV/JSON) — accumulate across ALL matching candidate rows
+    //    before returning true so a second subplan/component zero row can never discard a non-zero release.
     let structured_rows: Vec<&Record> = walkback_records
         .iter()
         .filter(|r| !is_page_text_record(r))
@@ -1583,8 +1654,13 @@ fn verify_numeric_funding_binding(
         }
 
         let mut first_struct_failure: Option<(&'static str, Map<String, Value>)> = None;
-        let mut long_format_zero_fys: HashSet<String> = HashSet::new();
-        let mut long_format_nonzero_fys: HashSet<String> = HashSet::new();
+        let mut acc_zero_fys: HashSet<String> = HashSet::new();
+        let mut acc_nonzero_fys: HashSet<String> = HashSet::new();
+        let mut acc_bound_vals: Map<String, Value> = Map::new();
+        let mut saw_wide_fy = false;
+        let mut unlabeled_zero_rows: usize = 0;
+        let mut unlabeled_nonzero_rows: usize = 0;
+
         for row in candidate_rows {
             // Preserve all same-FY columns keyed by (fy -> Vec<(col_key, value)>) so
             // alphabetical BTreeMap order never overwrites release columns with sanctioned/unspent!
@@ -1618,7 +1694,6 @@ fn verify_numeric_funding_binding(
 
             let pick_fy_vals = |fy: &str| -> Option<Vec<String>> {
                 let entries = fy_col_entries.get(fy)?;
-                // Priority 1: ALL explicit release/disbursal/actual/expenditure columns for this FY.
                 let release_vals: Vec<String> = entries
                     .iter()
                     .filter(|(ck, _)| {
@@ -1629,7 +1704,6 @@ fn verify_numeric_funding_binding(
                 if !release_vals.is_empty() {
                     return Some(release_vals);
                 }
-                // Priority 2: ALL funding or bare-FY columns (excluding non-funding columns like "Complaints 2023-24").
                 let funding_vals: Vec<String> = entries
                     .iter()
                     .filter(|(ck, _)| is_funding_or_bare_fy_col(ck))
@@ -1642,72 +1716,42 @@ fn verify_numeric_funding_binding(
             };
 
             if !fy_col_entries.is_empty() {
-                if !claimed_fys.is_empty() {
-                    let mut obs = Map::new();
-                    let mut present_count = 0_usize;
-                    let mut any_claimed_nonzero = false;
-                    for fy in &claimed_fys {
-                        if let Some(vals) = pick_fy_vals(fy) {
-                            present_count += 1;
-                            if vals.iter().any(|val| {
-                                let cleaned = strip_currency_and_unit_for_amount(val);
-                                cleaned.is_empty() || !is_zero_or_nil_token(&cleaned)
-                            }) {
+                saw_wide_fy = true;
+                let fys_to_check: Vec<String> = if !claimed_fys.is_empty() {
+                    claimed_fys.clone()
+                } else {
+                    fy_col_entries.keys().cloned().collect()
+                };
+                let mut obs = Map::new();
+                let mut any_claimed_nonzero = false;
+                for fy in &fys_to_check {
+                    if let Some(vals) = pick_fy_vals(fy) {
+                        let is_nonzero = vals.iter().any(|val| {
+                            let cleaned = strip_currency_and_unit_for_amount(val);
+                            cleaned.is_empty() || !is_zero_or_nil_token(&cleaned)
+                        });
+                        let val_json = if vals.len() == 1 {
+                            json!(vals[0])
+                        } else {
+                            json!(vals)
+                        };
+                        if is_nonzero {
+                            acc_nonzero_fys.insert(fy.clone());
+                            if claimed_fys.contains(fy) {
                                 any_claimed_nonzero = true;
                             }
-                            let val_json = if vals.len() == 1 {
-                                json!(vals[0])
-                            } else {
-                                json!(vals)
-                            };
                             obs.insert(fy.clone(), val_json);
-                        }
-                    }
-                    if present_count == claimed_fys.len() {
-                        let mut d = Map::new();
-                        d.insert("claimed_fys".into(), json!(claimed_fys));
-                        if !any_claimed_nonzero {
-                            d.insert("bound_values".into(), Value::Object(obs));
-                            return (true, "structured_fy_bound", d);
-                        }
-                        if first_struct_failure.is_none() {
-                            d.insert("observed_values".into(), Value::Object(obs));
-                            first_struct_failure =
-                                Some(("numeric_funding_nonzero_in_claimed_fy", d));
-                        }
-                        continue;
-                    }
-                    if any_claimed_nonzero {
-                        if first_struct_failure.is_none() {
-                            let mut d = Map::new();
-                            d.insert("claimed_fys".into(), json!(claimed_fys));
-                            d.insert("observed_values".into(), Value::Object(obs));
-                            first_struct_failure =
-                                Some(("numeric_funding_nonzero_in_claimed_fy", d));
-                        }
-                        continue;
-                    }
-                    continue;
-                }
-
-                // Count DISTINCT FYs where ALL release/funding columns are zero (never double-counting 2 columns of 1 FY).
-                let mut distinct_zero_fys: HashSet<String> = HashSet::new();
-                for fy in fy_col_entries.keys() {
-                    if let Some(vals) = pick_fy_vals(fy) {
-                        let all_zero = vals.iter().all(|val| {
-                            let cleaned = strip_currency_and_unit_for_amount(val);
-                            !cleaned.is_empty() && is_zero_or_nil_token(&cleaned)
-                        });
-                        if all_zero {
-                            distinct_zero_fys.insert(fy.clone());
+                        } else {
+                            acc_zero_fys.insert(fy.clone());
+                            acc_bound_vals.entry(fy.clone()).or_insert(val_json);
                         }
                     }
                 }
-                if distinct_zero_fys.len() >= min_zero_years {
+                if any_claimed_nonzero && first_struct_failure.is_none() {
                     let mut d = Map::new();
                     d.insert("claimed_fys".into(), json!(claimed_fys));
-                    d.insert("zero_cells".into(), json!(distinct_zero_fys.len()));
-                    return (true, "structured_row_zero_bound", d);
+                    d.insert("observed_values".into(), Value::Object(obs));
+                    first_struct_failure = Some(("numeric_funding_nonzero_in_claimed_fy", d));
                 }
                 continue;
             }
@@ -1727,8 +1771,12 @@ fn verify_numeric_funding_binding(
             let row_raw = flatten_record_text(row, 0);
             let row_fys = extract_fy_labels(&row_raw);
             if !all_zero {
-                for fy in &row_fys {
-                    long_format_nonzero_fys.insert(fy.clone());
+                if row_fys.is_empty() {
+                    unlabeled_nonzero_rows += 1;
+                } else {
+                    for fy in &row_fys {
+                        acc_nonzero_fys.insert(fy.clone());
+                    }
                 }
                 if (claimed_fys.is_empty() || row_fys.iter().any(|fy| claimed_fys.contains(fy)))
                     && first_struct_failure.is_none()
@@ -1741,37 +1789,42 @@ fn verify_numeric_funding_binding(
                 continue;
             }
             if row_fys.is_empty() {
-                if claimed_fys.is_empty() && min_zero_years <= 1 {
-                    let mut d = Map::new();
-                    d.insert("claimed_fys".into(), json!(claimed_fys));
-                    d.insert("zero_cells".into(), json!(1));
-                    return (true, "structured_row_zero_bound", d);
-                }
+                unlabeled_zero_rows += 1;
             } else {
                 for fy in row_fys {
-                    long_format_zero_fys.insert(fy);
+                    acc_zero_fys.insert(fy);
                 }
             }
         }
 
-        let clean_long_zero_fys: HashSet<&String> = long_format_zero_fys
+        let clean_zero_fys: HashSet<&String> = acc_zero_fys
             .iter()
-            .filter(|fy| !long_format_nonzero_fys.contains(*fy))
+            .filter(|fy| !acc_nonzero_fys.contains(*fy))
             .collect();
         if !claimed_fys.is_empty() {
-            if claimed_fys
-                .iter()
-                .all(|fy| clean_long_zero_fys.contains(fy))
-            {
+            if claimed_fys.iter().all(|fy| clean_zero_fys.contains(fy)) {
                 let mut d = Map::new();
                 d.insert("claimed_fys".into(), json!(claimed_fys));
+                if saw_wide_fy && !acc_bound_vals.is_empty() {
+                    d.insert("bound_values".into(), Value::Object(acc_bound_vals));
+                    return (true, "structured_fy_bound", d);
+                }
                 d.insert("zero_cells".into(), json!(claimed_fys.len()));
                 return (true, "structured_row_zero_bound", d);
             }
-        } else if clean_long_zero_fys.len() >= min_zero_years {
+        } else if clean_zero_fys.len() >= min_zero_years {
             let mut d = Map::new();
             d.insert("claimed_fys".into(), json!(claimed_fys));
-            d.insert("zero_cells".into(), json!(clean_long_zero_fys.len()));
+            d.insert("zero_cells".into(), json!(clean_zero_fys.len()));
+            return (true, "structured_row_zero_bound", d);
+        } else if unlabeled_nonzero_rows == 0
+            && acc_nonzero_fys.is_empty()
+            && unlabeled_zero_rows > 0
+            && min_zero_years <= 1
+        {
+            let mut d = Map::new();
+            d.insert("claimed_fys".into(), json!(claimed_fys));
+            d.insert("zero_cells".into(), json!(unlabeled_zero_rows));
             return (true, "structured_row_zero_bound", d);
         }
 
@@ -1784,7 +1837,8 @@ fn verify_numeric_funding_binding(
         return (false, "numeric_funding_claim_unverified", d);
     }
 
-    // 2. Prose / PDF-extracted table segments
+    // 2. Prose / PDF-extracted table segments — accumulate across ALL tables/segments
+    //    before returning true so a second table's zero row cannot override an earlier non-zero release.
     let combined_raw = walkback_segments
         .iter()
         .map(|s| s.raw_text.as_str())
@@ -1800,7 +1854,66 @@ fn verify_numeric_funding_binding(
 
     let mut last_header_fys: Vec<String> = Vec::new();
     let mut last_header_has_total = false;
+    let mut last_header_non_funding = false;
     let mut first_pdf_failure: Option<(&'static str, Map<String, Value>)> = None;
+    let mut pdf_zero_fys: HashSet<String> = HashSet::new();
+    let mut pdf_nonzero_fys: HashSet<String> = HashSet::new();
+    let mut pdf_bound_vals: Map<String, Value> = Map::new();
+    let mut pdf_nonzero_entity_row = false;
+    let mut pdf_success_candidate: Option<(&'static str, Map<String, Value>)> = None;
+
+    let is_non_funding_table_header = |lines: &[&str], header_idx: usize| -> bool {
+        let start = header_idx.saturating_sub(2);
+        let ctx_low = lines[start..=header_idx].join(" ").to_ascii_lowercase();
+        let has_funding_cue = [
+            "fund",
+            "release",
+            "grant",
+            "expenditure",
+            "budget",
+            "allocat",
+            "disburs",
+            "crore",
+            "lakh",
+            "rupee",
+            "rs.",
+            "rs ",
+            "inr",
+            "financial",
+            "sanction",
+            "assistance",
+            "amount",
+            "central share",
+        ]
+        .iter()
+        .any(|kw| ctx_low.contains(kw));
+        if has_funding_cue {
+            return false;
+        }
+        [
+            "beneficiar",
+            "applicants",
+            "enrol",
+            "persons",
+            "families",
+            "households",
+            "students",
+            "farmers",
+            "villages",
+            "schools",
+            "centres",
+            "centers",
+            "patients",
+            "physical",
+            "no. of",
+            "number of",
+            "units",
+            "coverage",
+        ]
+        .iter()
+        .any(|kw| ctx_low.contains(kw))
+    };
+
     for seg in walkback_segments {
         let seg_fys = extract_fy_labels(&seg.raw_text);
         let lines: Vec<&str> = seg
@@ -1809,7 +1922,7 @@ fn verify_numeric_funding_binding(
             .map(str::trim)
             .filter(|ln| !ln.is_empty())
             .collect();
-        let page_headers: Vec<(usize, Vec<String>, bool)> = lines
+        let page_headers: Vec<(usize, Vec<String>, bool, bool)> = lines
             .iter()
             .enumerate()
             .filter_map(|(i, &ln)| {
@@ -1819,7 +1932,8 @@ fn verify_numeric_funding_binding(
                 let ln_fys = extract_fy_labels(ln);
                 if ln_fys.len() >= 2 {
                     let has_total = ln.to_ascii_lowercase().contains("total");
-                    Some((i, ln_fys, has_total))
+                    let non_funding = is_non_funding_table_header(&lines, i);
+                    Some((i, ln_fys, has_total, non_funding))
                 } else {
                     None
                 }
@@ -1834,19 +1948,27 @@ fn verify_numeric_funding_binding(
                 .map(|(i, _)| i)
                 .collect();
             if entity_line_indices.is_empty() {
-                if let Some((_, fys, ht)) = page_headers.last() {
+                if let Some((_, fys, ht, nf)) = page_headers.last() {
                     last_header_fys = fys.clone();
                     last_header_has_total = *ht;
+                    last_header_non_funding = *nf;
                 }
                 continue;
             }
 
             for idx in entity_line_indices {
-                let (header_fys, header_has_total): (&[String], bool) =
-                    match page_headers.iter().rev().find(|(hi, _, _)| *hi < idx) {
-                        Some((_, fys, ht)) => (fys.as_slice(), *ht),
-                        None => (last_header_fys.as_slice(), last_header_has_total),
+                let (header_fys, header_has_total, header_non_funding): (&[String], bool, bool) =
+                    match page_headers.iter().rev().find(|(hi, _, _, _)| *hi < idx) {
+                        Some((_, fys, ht, nf)) => (fys.as_slice(), *ht, *nf),
+                        None => (
+                            last_header_fys.as_slice(),
+                            last_header_has_total,
+                            last_header_non_funding,
+                        ),
                     };
+                if header_non_funding {
+                    continue;
+                }
                 let eline = lines[idx];
                 let norm_eline = norm_search(eline);
                 let after_state = match find_token_in_norm(&norm_state, &norm_eline) {
@@ -1880,6 +2002,19 @@ fn verify_numeric_funding_binding(
                     for (fy, cell) in header_fys.iter().zip(aligned_cells.iter()) {
                         col_map.entry(fy.as_str()).or_default().push(cell.as_str());
                     }
+                    for (&fy, vals) in &col_map {
+                        if vals.iter().all(|v| is_zero_or_nil_token(v)) {
+                            pdf_zero_fys.insert(fy.to_string());
+                            let v_json = if vals.len() == 1 {
+                                json!(vals[0])
+                            } else {
+                                json!(vals)
+                            };
+                            pdf_bound_vals.entry(fy.to_string()).or_insert(v_json);
+                        } else {
+                            pdf_nonzero_fys.insert(fy.to_string());
+                        }
+                    }
                     if !claimed_fys.is_empty() {
                         if claimed_fys
                             .iter()
@@ -1890,22 +2025,18 @@ fn verify_numeric_funding_binding(
                                     !vals.is_empty() && vals.iter().all(|v| is_zero_or_nil_token(v))
                                 })
                             });
-                            let mut bmap = Map::new();
-                            for fy in &claimed_fys {
-                                let v_json = match col_map.get(fy.as_str()) {
-                                    Some(vals) if vals.len() == 1 => json!(vals[0]),
-                                    Some(vals) => json!(vals),
-                                    None => Value::Null,
-                                };
-                                bmap.insert(fy.clone(), v_json);
-                            }
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            if all_zero {
-                                d.insert("bound_values".into(), Value::Object(bmap));
-                                return (true, "table_fy_row_bound", d);
-                            }
-                            if first_pdf_failure.is_none() {
+                            if !all_zero && first_pdf_failure.is_none() {
+                                let mut bmap = Map::new();
+                                for fy in &claimed_fys {
+                                    let v_json = match col_map.get(fy.as_str()) {
+                                        Some(vals) if vals.len() == 1 => json!(vals[0]),
+                                        Some(vals) => json!(vals),
+                                        None => Value::Null,
+                                    };
+                                    bmap.insert(fy.clone(), v_json);
+                                }
+                                let mut d = Map::new();
+                                d.insert("entity".into(), json!(state_or_ut));
                                 d.insert("observed_values".into(), Value::Object(bmap));
                                 first_pdf_failure =
                                     Some(("numeric_funding_nonzero_in_claimed_fy", d));
@@ -1923,13 +2054,17 @@ fn verify_numeric_funding_binding(
                         .iter()
                         .filter(|c| is_zero_or_nil_token(c))
                         .count();
-                    let mut d = Map::new();
-                    d.insert("entity".into(), json!(state_or_ut));
-                    if zero_cells >= min_zero_years {
-                        d.insert("zero_cells".into(), json!(zero_cells));
-                        return (true, "table_row_zero_bound", d);
+                    if zero_cells < aligned_cells.len() {
+                        pdf_nonzero_entity_row = true;
                     }
-                    if first_pdf_failure.is_none() {
+                    if zero_cells >= min_zero_years && pdf_success_candidate.is_none() {
+                        let mut d = Map::new();
+                        d.insert("entity".into(), json!(state_or_ut));
+                        d.insert("zero_cells".into(), json!(zero_cells));
+                        pdf_success_candidate = Some(("table_row_zero_bound", d));
+                    } else if zero_cells < min_zero_years && first_pdf_failure.is_none() {
+                        let mut d = Map::new();
+                        d.insert("entity".into(), json!(state_or_ut));
                         d.insert("row_values".into(), json!(aligned_cells));
                         first_pdf_failure = Some(("numeric_funding_nonzero_in_entity_row", d));
                     }
@@ -1937,8 +2072,6 @@ fn verify_numeric_funding_binding(
                 }
 
                 // Multi-column per-FY table (e.g. Allocated + Released per FY) where cells.len() > header_fys.len():
-                // do not blindly misalign &cells[..header_fys.len()]; fall back only if all cells on row are zero
-                // and every claimed FY appears in the table header.
                 if !header_fys.is_empty() && cells.len() > header_fys.len() {
                     let header_covers_claimed = claimed_fys.is_empty()
                         || claimed_fys.iter().all(|fy| header_fys.contains(fy));
@@ -1947,48 +2080,65 @@ fn verify_numeric_funding_binding(
                         && cells.iter().all(|c| is_zero_or_nil_token(c))
                         && cells.len() >= min_zero_years;
                     if all_cells_zero {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("zero_cells".into(), json!(cells.len()));
-                        return (true, "table_multi_col_all_zero_bound", d);
-                    }
-                    if first_pdf_failure.is_none() {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("row_values".into(), json!(cells));
-                        first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
+                        for fy in header_fys {
+                            pdf_zero_fys.insert(fy.clone());
+                        }
+                        if pdf_success_candidate.is_none() {
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            d.insert("zero_cells".into(), json!(cells.len()));
+                            pdf_success_candidate = Some(("table_multi_col_all_zero_bound", d));
+                        }
+                    } else {
+                        if cells.iter().any(|c| !is_zero_or_nil_token(c)) {
+                            pdf_nonzero_entity_row = true;
+                        }
+                        if first_pdf_failure.is_none() {
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            d.insert("row_values".into(), json!(cells));
+                            first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
+                        }
                     }
                     continue;
                 }
 
-                // Truncated PDF row (fewer numeric cells than FY headers): treat as ambiguous
-                // unless every cell on the row is zero and no specific FYs were claimed.
+                // Truncated PDF row (fewer numeric cells than FY headers)
                 if !header_fys.is_empty() && !cells.is_empty() && cells.len() < header_fys.len() {
                     let all_cells_zero = claimed_fys.is_empty()
                         && cells.iter().all(|c| is_zero_or_nil_token(c))
                         && cells.len() >= min_zero_years;
                     if all_cells_zero {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("zero_cells".into(), json!(cells.len()));
-                        return (true, "entity_line_zero_bound", d);
-                    }
-                    if first_pdf_failure.is_none() {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("row_values".into(), json!(cells));
-                        d.insert("header_fys".into(), json!(header_fys));
-                        first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
+                        if pdf_success_candidate.is_none() {
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            d.insert("zero_cells".into(), json!(cells.len()));
+                            pdf_success_candidate = Some(("entity_line_zero_bound", d));
+                        }
+                    } else {
+                        if cells.iter().any(|c| !is_zero_or_nil_token(c)) {
+                            pdf_nonzero_entity_row = true;
+                        }
+                        if first_pdf_failure.is_none() {
+                            let mut d = Map::new();
+                            d.insert("entity".into(), json!(state_or_ut));
+                            d.insert("row_values".into(), json!(cells));
+                            d.insert("header_fys".into(), json!(header_fys));
+                            first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
+                        }
                     }
                     continue;
                 }
 
                 let zero_cells_line = cells.iter().filter(|c| is_zero_or_nil_token(c)).count();
                 if claimed_fys.is_empty() && zero_cells_line >= min_zero_years {
-                    let mut d = Map::new();
-                    d.insert("entity".into(), json!(state_or_ut));
-                    d.insert("zero_cells".into(), json!(zero_cells_line));
-                    return (true, "entity_line_zero_bound", d);
+                    if pdf_success_candidate.is_none() {
+                        let mut d = Map::new();
+                        d.insert("entity".into(), json!(state_or_ut));
+                        d.insert("zero_cells".into(), json!(zero_cells_line));
+                        pdf_success_candidate = Some(("entity_line_zero_bound", d));
+                    }
+                    continue;
                 }
                 let eline_fys = extract_fy_labels(eline);
                 if PROSE_ZERO_RE.is_match(&norm_eline)
@@ -1999,27 +2149,71 @@ fn verify_numeric_funding_binding(
                     && (cells.is_empty()
                         || cells.iter().any(|c| is_zero_or_nil_token(c))
                         || PROSE_ZERO_STRONG_RE.is_match(&norm_eline))
+                    && pdf_success_candidate.is_none()
                 {
                     let mut d = Map::new();
                     d.insert("entity".into(), json!(state_or_ut));
-                    return (true, "entity_prose_zero_bound", d);
+                    pdf_success_candidate = Some(("entity_prose_zero_bound", d));
                 }
             }
         } else {
             if !claimed_fys.is_empty() && !claimed_fys.iter().all(|fy| seg_fys.contains(fy)) {
                 continue;
             }
-            if UNION_ZERO_RE.is_match(&seg.norm_text) {
+            if UNION_ZERO_RE.is_match(&seg.norm_text) && pdf_success_candidate.is_none() {
                 let mut d = Map::new();
                 d.insert("claimed_fys".into(), json!(claimed_fys));
-                return (true, "union_segment_zero_bound", d);
+                pdf_success_candidate = Some(("union_segment_zero_bound", d));
             }
         }
-        if let Some((_, fys, ht)) = page_headers.last() {
+        if let Some((_, fys, ht, nf)) = page_headers.last() {
             last_header_fys = fys.clone();
             last_header_has_total = *ht;
+            last_header_non_funding = *nf;
         }
     }
+
+    let clean_pdf_zero_fys: HashSet<&String> = pdf_zero_fys
+        .iter()
+        .filter(|fy| !pdf_nonzero_fys.contains(*fy))
+        .collect();
+    if !claimed_fys.is_empty() {
+        let any_claimed_nonzero = claimed_fys.iter().any(|fy| pdf_nonzero_fys.contains(fy));
+        if any_claimed_nonzero {
+            if let Some((reason, detail)) = first_pdf_failure {
+                return (false, reason, detail);
+            }
+            let mut d = Map::new();
+            d.insert("entity".into(), json!(state_or_ut));
+            d.insert("claimed_fys".into(), json!(claimed_fys));
+            return (false, "numeric_funding_nonzero_in_claimed_fy", d);
+        }
+        if claimed_fys.iter().all(|fy| clean_pdf_zero_fys.contains(fy)) {
+            let mut bmap = Map::new();
+            for fy in &claimed_fys {
+                if let Some(v) = pdf_bound_vals.get(fy) {
+                    bmap.insert(fy.clone(), v.clone());
+                }
+            }
+            let mut d = Map::new();
+            d.insert("entity".into(), json!(state_or_ut));
+            d.insert("bound_values".into(), Value::Object(bmap));
+            return (true, "table_fy_row_bound", d);
+        }
+        if let Some((tag, detail)) = pdf_success_candidate {
+            return (true, tag, detail);
+        }
+    } else if clean_pdf_zero_fys.len() >= min_zero_years {
+        let mut d = Map::new();
+        d.insert("entity".into(), json!(state_or_ut));
+        d.insert("zero_cells".into(), json!(clean_pdf_zero_fys.len()));
+        return (true, "table_row_zero_bound", d);
+    } else if !pdf_nonzero_entity_row {
+        if let Some((tag, detail)) = pdf_success_candidate {
+            return (true, tag, detail);
+        }
+    }
+
     if let Some((reason, detail)) = first_pdf_failure {
         return (false, reason, detail);
     }
@@ -2140,42 +2334,22 @@ fn extract_verbatim_window(raw_text: &str, token: &str, window_chars: usize) -> 
     if compact_raw.is_empty() {
         return String::new();
     }
-    let norm_raw = norm_search(&compact_raw);
+    let scrubbed = scrub_pii(&compact_raw);
+    let norm_scrubbed = norm_search(&scrubbed);
     let norm_tok = norm_search(token);
-    let Some((pos_bytes, _)) = find_token_in_norm(&norm_tok, &norm_raw) else {
-        let prefix: String = compact_raw.chars().take(window_chars).collect();
-        return clean_scheme_text(&prefix, Some(window_chars));
+    let Some((pos_bytes, _)) = find_token_in_norm(&norm_tok, &norm_scrubbed) else {
+        return truncate_scrubbed_then_neutralize(&scrubbed, window_chars, true);
     };
 
-    let compact_chars: Vec<char> = compact_raw.chars().collect();
-    let norm_char_pos = norm_raw[..pos_bytes].chars().count();
-    let norm_char_len = norm_raw.chars().count().max(1);
-    let ratio = (compact_chars.len() as f64) / (norm_char_len as f64);
+    let scrubbed_char_len = scrubbed.chars().count();
+    let norm_char_pos = norm_scrubbed[..pos_bytes].chars().count();
+    let norm_char_len = norm_scrubbed.chars().count().max(1);
+    let ratio = (scrubbed_char_len as f64) / (norm_char_len as f64);
     let approx_start = ((norm_char_pos as f64) * ratio) as usize;
     let half = window_chars / 2;
-    let mut start = approx_start.saturating_sub(half);
-    let end = (start + window_chars).min(compact_chars.len());
-    if start > 0 {
-        let look_end = (start + 24).min(compact_chars.len());
-        if let Some(rel) = compact_chars[start..look_end]
-            .iter()
-            .position(|&c| c == ' ')
-        {
-            start = start + rel + 1;
-        }
-    }
-    let mut snippet: String = compact_chars[start.min(end)..end]
-        .iter()
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if start > 0 {
-        snippet = format!("…{snippet}");
-    }
-    if end < compact_chars.len() {
-        snippet = format!("{}…", snippet.trim_end());
-    }
-    clean_scheme_text(&snippet, Some(window_chars + 16))
+    let start = approx_start.saturating_sub(half);
+    let end = (start + window_chars).min(scrubbed_char_len);
+    slice_scrubbed_char_window(&scrubbed, start, end)
 }
 
 fn verify_evidence_tokens(
@@ -2208,7 +2382,7 @@ fn verify_evidence_tokens(
 
     for tok in tokens {
         let ntok = norm_search(tok);
-        if !ntok.is_empty() && find_token_in_norm(&ntok, &combined_norm).is_some() {
+        if is_valid_evidence_token(tok) && find_token_in_norm(&ntok, &combined_norm).is_some() {
             matched.push(tok.clone());
         } else {
             missing.push(tok.clone());
@@ -2447,8 +2621,9 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
     }
 
-    let extract_tokens = |key: &str| -> Vec<String> {
-        spec.get(key)
+    let extract_tokens = |key: &str| -> (Vec<String>, usize, bool, bool) {
+        let raw_list: Vec<String> = spec
+            .get(key)
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -2458,31 +2633,54 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     .map(ToString::to_string)
                     .collect()
             })
-            .unwrap_or_default()
-    };
-    let promise_tokens = extract_tokens("promise_evidence_tokens");
-    let walkback_tokens = extract_tokens("walkback_evidence_tokens");
-    if promise_tokens.len() < MIN_EVIDENCE_TOKENS || walkback_tokens.len() < MIN_EVIDENCE_TOKENS {
-        return uneval(
-            meta,
-            "insufficient_evidence_tokens",
-            format!(
-                "P8 unevaluable ({case_key}): at least {MIN_EVIDENCE_TOKENS} promise and walkback evidence tokens are required."
-            ),
-        );
-    }
-    if promise_tokens.len() > MAX_EVIDENCE_TOKENS
-        || walkback_tokens.len() > MAX_EVIDENCE_TOKENS
-        || promise_tokens
+            .unwrap_or_default();
+        let raw_count = raw_list.len();
+        let any_too_long = raw_list
             .iter()
-            .chain(walkback_tokens.iter())
-            .any(|t| t.chars().count() > MAX_EVIDENCE_TOKEN_CHARS)
+            .any(|t| t.chars().count() > MAX_EVIDENCE_TOKEN_CHARS);
+        let any_invalid = raw_list.iter().any(|t| !is_valid_evidence_token(t));
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut deduped: Vec<String> = Vec::new();
+        for tok in raw_list {
+            let nt = norm_search(&tok);
+            if is_valid_evidence_token(&tok) && seen.insert(nt) {
+                deduped.push(tok);
+            }
+        }
+        (deduped, raw_count, any_too_long, any_invalid)
+    };
+    let (promise_tokens, raw_p_cnt, p_too_long, p_invalid) =
+        extract_tokens("promise_evidence_tokens");
+    let (walkback_tokens, raw_w_cnt, w_too_long, w_invalid) =
+        extract_tokens("walkback_evidence_tokens");
+    if raw_p_cnt > MAX_EVIDENCE_TOKENS
+        || raw_w_cnt > MAX_EVIDENCE_TOKENS
+        || p_too_long
+        || w_too_long
     {
         return uneval(
             meta,
             "excessive_evidence_tokens",
             format!(
                 "P8 unevaluable ({case_key}): evidence tokens exceed maximum count ({MAX_EVIDENCE_TOKENS}) or per-token length ({MAX_EVIDENCE_TOKEN_CHARS} chars)."
+            ),
+        );
+    }
+    if p_invalid || w_invalid {
+        return uneval(
+            meta,
+            "invalid_evidence_tokens",
+            format!(
+                "P8 unevaluable ({case_key}): every evidence token must contain at least 3 characters and 2 alphanumeric characters."
+            ),
+        );
+    }
+    if promise_tokens.len() < MIN_EVIDENCE_TOKENS || walkback_tokens.len() < MIN_EVIDENCE_TOKENS {
+        return uneval(
+            meta,
+            "insufficient_evidence_tokens",
+            format!(
+                "P8 unevaluable ({case_key}): at least {MIN_EVIDENCE_TOKENS} distinct meaningful promise and walkback evidence tokens are required."
             ),
         );
     }
@@ -2604,9 +2802,21 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         &["secondary_url", "secondary_dataset_url"],
     ));
     let spec_secondary_role_configured = !val_to_str(spec.get("secondary_role")).trim().is_empty();
+    let has_secondary_digest_or_path = first_non_blank_value(
+        ctx,
+        &[
+            "secondary_expected_sha256",
+            "secondary_sha256",
+            "secondary_observed_sha256",
+            "observed_secondary_sha256",
+            "secondary_path",
+        ],
+    )
+    .is_some();
     let has_secondary_config = (!raw_secondary_url.is_empty()
         && raw_secondary_url != raw_retrieval_url)
-        || spec_secondary_role_configured;
+        || spec_secondary_role_configured
+        || has_secondary_digest_or_path;
     let has_secondary = !secondary_records.is_empty() || has_secondary_config;
     if has_secondary_config && secondary_records.is_empty() {
         return uneval(
@@ -2885,10 +3095,19 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         _ => None,
     };
 
+    let resolved_state_for_binding: Option<String> = state_or_ut.clone().or_else(|| {
+        let s = extract_state_from_jurisdiction(&jurisdiction);
+        (!s.is_empty()).then_some(s)
+    });
+
     // Numeric / zero funding binding check
     if walkback_mechanism != "grandfathered_or_honored" {
-        let (num_ok, num_reason, num_detail) =
-            verify_numeric_funding_binding(spec, &walkback_pool, &walkback_segments);
+        let (num_ok, num_reason, num_detail) = verify_numeric_funding_binding_with_state(
+            spec,
+            &walkback_pool,
+            &walkback_segments,
+            resolved_state_for_binding.as_deref(),
+        );
         if !num_ok {
             let reason = if num_reason.is_empty() {
                 "numeric_funding_claim_unverified"
@@ -2909,10 +3128,11 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     // F044: arrears_or_unfunded_promise requires explicit overdue/arrears/pending/shortfall
     // documentary evidence (bare "extended"/"extension" tokens alone are insufficient).
     if walkback_mechanism == "arrears_or_unfunded_promise" {
-        let (arr_ok, arr_reason) = verify_arrears_documentary_evidence(
+        let (arr_ok, arr_reason) = verify_arrears_documentary_evidence_with_state(
             &walkback_tokens,
             &walkback_segments,
             &walkback_pool,
+            resolved_state_for_binding.as_deref(),
         );
         if !arr_ok {
             return uneval(
@@ -3268,7 +3488,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             excerpt: Some(if !promise_ver.excerpt.is_empty() {
                 promise_ver.excerpt.clone()
             } else {
-                promise_summary.chars().take(340).collect()
+                truncate_scrubbed_then_neutralize(&promise_summary, 340, false)
             }),
             extra,
             ..Default::default()
@@ -3298,7 +3518,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             excerpt: Some(if !walkback_ver.excerpt.is_empty() {
                 walkback_ver.excerpt.clone()
             } else {
-                walkback_summary.chars().take(340).collect()
+                truncate_scrubbed_then_neutralize(&walkback_summary, 340, false)
             }),
             extra,
             ..Default::default()
@@ -3444,7 +3664,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         (None, None)
     };
 
-    let auth_trunc: String = authority.chars().take(160).collect();
+    let auth_trunc = truncate_scrubbed_then_neutralize(&authority, 160, false);
     let lead = AuditLead {
         title: lead_title,
         summary,
@@ -4500,5 +4720,204 @@ mod tests {
             "Complaints 2023-24": 0
         }))];
         assert!(!verify_arrears_documentary_evidence(&[], &[], &recs_rs_zero).0);
+    }
+
+    #[test]
+    fn vb2_h26_h27_h28_h33_h34_m35_m36_m37_m38_m39_l17_p8_fixes() {
+        // VB2-AWD-H26: punctuation / 1-char / duplicate evidence tokens rejected as unevaluable
+        let unrelated_doc = vec![rec(json!({
+            "page": 1,
+            "raw_text": "Notification of holiday schedule, effective immediately across all administrative offices and regional centres."
+        }))];
+        let mut ctx_punct = Context::new();
+        ctx_punct.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "punct-bypass",
+                "scheme_name": "Holiday Scheme",
+                "walkback_mechanism": "midstream_benefit_cut",
+                "retroactive_impact": "retroactive_existing_holders",
+                "promise_evidence_tokens": [".", ","],
+                "walkback_evidence_tokens": [".", "."]
+            }),
+        );
+        let out_punct = run_p8(&unrelated_doc, &ctx_punct).unwrap();
+        assert!(out_punct.leads.is_empty());
+        assert_eq!(
+            out_punct.engine_meta["reason"],
+            json!("invalid_evidence_tokens")
+        );
+
+        let mut ctx_dup = Context::new();
+        ctx_dup.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "dup-tok",
+                "scheme_name": "Holiday Scheme",
+                "walkback_mechanism": "midstream_benefit_cut",
+                "retroactive_impact": "retroactive_existing_holders",
+                "promise_evidence_tokens": ["holiday", "HOLIDAY"],
+                "walkback_evidence_tokens": ["schedule", "SCHEDULE"]
+            }),
+        );
+        let out_dup = run_p8(&unrelated_doc, &ctx_dup).unwrap();
+        assert!(out_dup.leads.is_empty());
+        assert_eq!(
+            out_dup.engine_meta["reason"],
+            json!("insufficient_evidence_tokens")
+        );
+
+        // VB2-AWD-H33: wide CSV/JSON & multi-table PDF must NOT early-return true on second zero row
+        let spec_kerala: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Kerala",
+            "walkback_summary": "Zero funds released to Kerala in FY 2023-24"
+        }))
+        .unwrap();
+        let wide_rows = vec![
+            rec(json!({"state": "Kerala", "component": "General", "released_2023_24": 500.0})),
+            rec(json!({"state": "Kerala", "component": "SC_Subplan", "released_2023_24": 0.0})),
+        ];
+        assert!(
+            !verify_numeric_funding_binding(&spec_kerala, &wide_rows, &[]).0,
+            "second zero subplan row must not override Rs 500 General release for Kerala"
+        );
+        let pdf_segs = vec![
+            TextSegment {
+                doc_role: "primary".into(),
+                page: Some(1),
+                locator: "p.1".into(),
+                is_page_text: true,
+                raw_text: "State 2022-23 2023-24\nKerala 250.00 500.00".into(),
+                norm_text: norm_search("State 2022-23 2023-24\nKerala 250.00 500.00"),
+            },
+            TextSegment {
+                doc_role: "primary".into(),
+                page: Some(2),
+                locator: "p.2".into(),
+                is_page_text: true,
+                raw_text: "State 2022-23 2023-24\nKerala 0.00 0.00".into(),
+                norm_text: norm_search("State 2022-23 2023-24\nKerala 0.00 0.00"),
+            },
+        ];
+        assert!(
+            !verify_numeric_funding_binding(&spec_kerala, &[], &pdf_segs).0,
+            "table 2 zero row must not override table 1 non-zero release for Kerala"
+        );
+
+        // VB2-AWD-H34: top-level ctx["jurisdiction"] binds state entity in verify_numeric_funding_binding
+        let ctx_top_jur_recs = vec![
+            rec(
+                json!({"state": "Kerala", "released_2023_24": 500.0, "note": "Scheme Alpha promise walkback zero funding"}),
+            ),
+            rec(
+                json!({"state": "Goa", "released_2023_24": 0.0, "note": "Scheme Alpha promise walkback zero funding"}),
+            ),
+        ];
+        let mut ctx_h34 = Context::new();
+        ctx_h34.insert("jurisdiction".into(), json!("State:Kerala"));
+        ctx_h34.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "kerala-top-jur",
+                "scheme_name": "Scheme Alpha",
+                "walkback_mechanism": "arrears_or_unfunded_promise",
+                "retroactive_impact": "unfulfilled_arrears",
+                "walkback_summary": "Zero funds released in FY 2023-24",
+                "promise_evidence_tokens": ["Scheme Alpha", "promise"],
+                "walkback_evidence_tokens": ["walkback", "zero funding"]
+            }),
+        );
+        let out_h34 = run_p8(&ctx_top_jur_recs, &ctx_h34).unwrap();
+        assert!(
+            out_h34.leads.is_empty(),
+            "Goa's zero row must not satisfy State:Kerala when Kerala received 500.0"
+        );
+
+        // VB2-AWD-M35: F044 arrears gate rejects boolean false, negated strings, compound/million zero, and cross-state rows
+        let neg_arrears = vec![
+            rec(
+                json!({"state": "Kerala", "has_arrears": false, "pending_dues": "Rs. 0.00 crore only"}),
+            ),
+            rec(
+                json!({"state": "Kerala", "pending_dues": "INR 0 million", "arrears_status": "Paid in full"}),
+            ),
+            rec(json!({"state": "Kerala", "arrears_status": "Fully disbursed"})),
+            rec(json!({"state": "Goa", "pending_dues": "Rs. 50 crore"})),
+        ];
+        assert!(
+            !verify_arrears_documentary_evidence_with_state(&[], &[], &neg_arrears, Some("Kerala"))
+                .0
+        );
+
+        // VB2-AWD-M36: prose with non-zero Rs. 450 crore grant and "nil pending utilization certificates" must NOT pass zero funding
+        let prose_nonzero_seg = vec![TextSegment {
+            doc_role: "primary".into(),
+            page: Some(1),
+            locator: "p.1".into(),
+            is_page_text: true,
+            raw_text: "In FY 2023-24, Kerala received Rs. 450.00 crore grant with nil pending utilization certificates under Scheme X.".into(),
+            norm_text: norm_search("In FY 2023-24, Kerala received Rs. 450.00 crore grant with nil pending utilization certificates under Scheme X."),
+        }];
+        assert!(!verify_numeric_funding_binding(&spec_kerala, &[], &prose_nonzero_seg).0);
+
+        // VB2-AWD-M37: explicit actual_end_date <= promise_date rejected
+        let spec_prelaunch: Map<String, Value> = serde_json::from_value(json!({
+            "announced_end_date": "2027-03-31",
+            "actual_end_date": "2021-01-15"
+        }))
+        .unwrap();
+        let discont_seg = vec![TextSegment {
+            doc_role: "primary".into(),
+            page: Some(1),
+            locator: "p.1".into(),
+            is_page_text: true,
+            raw_text: "Ref Order dated 2021-01-15: Scheme X discontinued prior to 2027-03-31."
+                .into(),
+            norm_text: norm_search(
+                "Ref Order dated 2021-01-15: Scheme X discontinued prior to 2027-03-31.",
+            ),
+        }];
+        let p_dt = NaiveDate::from_ymd_opt(2022, 4, 1);
+        assert_eq!(
+            extract_actual_end_date(&spec_prelaunch, &discont_seg, p_dt).0,
+            None
+        );
+
+        // VB2-AWD-M38: secondary_expected_sha256 without secondary records triggers secondary_document_unloaded
+        let mut ctx_m38 = Context::new();
+        ctx_m38.insert("secondary_expected_sha256".into(), json!("b".repeat(64)));
+        ctx_m38.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "sec-sha-unloaded",
+                "scheme_name": "Scheme X",
+                "walkback_mechanism": "midstream_benefit_cut",
+                "retroactive_impact": "retroactive_existing_holders",
+                "promise_evidence_tokens": ["holiday", "schedule"],
+                "walkback_evidence_tokens": ["effective", "administrative"]
+            }),
+        );
+        let out_m38 = run_p8(&unrelated_doc, &ctx_m38).unwrap();
+        assert_eq!(
+            out_m38.engine_meta["reason"],
+            json!("secondary_document_unloaded")
+        );
+
+        // VB2-AWD-M39 & H27 & H28 & L17: statutory titles preserved, PII scrubbed before window slicing, round_dp safe
+        assert!(neutral_text("Prevention of Corruption Act 1988")
+            .contains("Prevention of Corruption Act"));
+        assert!(neutral_text("Anti-Corruption Bureau").contains("Anti-Corruption Bureau"));
+        let pii_win = extract_verbatim_window(
+            &format!(
+                "{}Bank A/c No. 123456789012 target_token_xyz Aadhaar 2345 6789 0124 {}",
+                "Intro clause. ".repeat(15),
+                "Tail clause. ".repeat(15)
+            ),
+            "target_token_xyz",
+            120,
+        );
+        assert!(!pii_win.contains("123456789012"));
+        assert!(!pii_win.contains("2345 6789"));
+        assert_eq!(round_dp(1e307, 2), 1e307);
     }
 }

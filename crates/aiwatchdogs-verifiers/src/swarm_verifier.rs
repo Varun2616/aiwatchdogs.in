@@ -44,7 +44,7 @@ static METRIC_CURRENCY_OR_PCT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static METRIC_PREFIX_IN_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bin\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?(billions?|bn\.?|crores?|crs?\.?|millions?|mn\.?|lakhs?|lacs?|thousands?|['\u{2018}\u{2019}\u{02BC}`\u{2032}]000(?:['\u{2018}\u{2019}]?s)?|000['\u{2018}\u{2019}]?s)\s*[:=\-–—]*\s*$",
+        r"(?i)\bin\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?((?:(?:lakhs?|lacs?|thousands?|hundreds?)\s+(?:crores?|crs?\.?)|hundreds?\s+(?:lakhs?|lacs?)|billions?|bn\.?|crores?|crs?\.?|millions?|mn\.?|lakhs?|lacs?|thousands?|['\u{2018}\u{2019}\u{02BC}`\u{2032}]000(?:['\u{2018}\u{2019}]?s)?|000['\u{2018}\u{2019}]?s))\s*[:=\-–—]*\s*$",
     )
     .expect("valid METRIC_PREFIX_IN_SCALE_RE")
 });
@@ -444,43 +444,401 @@ const NON_MONETARY_COL_SUFFIXES: &[&str] = &[
     "_reported",
 ];
 
-// Explicit monetary column allowlist stems for `derive_grounded_metric_pools` (`VB-C03`).
-const MONETARY_COL_STEMS: &[&str] = &[
+// Hard non-monetary unit/ratio/count/identifier tokens that disqualify a column from `inr_pool`
+// anywhere in its `_`-delimited tokens unless `col_name_inr_multiplier` explicitly names a currency unit (`VB2-AWD-H18`).
+const HARD_NON_MONETARY_COL_TOKENS: &[&str] = &[
+    "pct",
+    "percent",
+    "percentage",
+    "ratio",
+    "rate",
+    "share",
+    "ptr",
+    "count",
+    "counts",
+    "cnt",
+    "num",
+    "number",
+    "numbers",
+    "nos",
+    "no",
+    "qty",
+    "quantity",
+    "km",
+    "kms",
+    "sqkm",
+    "hectare",
+    "hectares",
+    "acre",
+    "acres",
+    "mw",
+    "kw",
+    "kwh",
+    "ton",
+    "tons",
+    "tonne",
+    "tonnes",
+    "mt",
+    "kg",
+    "litre",
+    "litres",
+    "liter",
+    "liters",
+    "rank",
+    "score",
+    "index",
+    "page",
+    "pages",
+    "row",
+    "rows",
+    "line",
+    "lines",
+    "serial",
+    "code",
+    "id",
+    "ids",
+    "age",
+    "hour",
+    "hours",
+    "minute",
+    "minutes",
+];
+
+// Non-monetary headcount/entity/event/status/time tokens: whenever any appears in a column name,
+// bare ambiguous stems (`total`, `sanctioned`, `shortfall`, `actual`, `claims`, `value`, `balance`,
+// `excess`, `plan`, etc.) are disqualified from `inr_pool` (`VB2-AWD-H18`).
+const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
+    "post",
+    "posts",
+    "vacancy",
+    "vacancies",
+    "vacant",
+    "doctor",
+    "doctors",
+    "nurse",
+    "nurses",
+    "specialist",
+    "specialists",
+    "teacher",
+    "teachers",
+    "faculty",
+    "professor",
+    "professors",
+    "judge",
+    "judges",
+    "magistrate",
+    "magistrates",
+    "officer",
+    "officers",
+    "constable",
+    "constables",
+    "inspector",
+    "inspectors",
+    "personnel",
+    "staff",
+    "employee",
+    "employees",
+    "worker",
+    "workers",
+    "labourer",
+    "labourers",
+    "laborer",
+    "laborers",
+    "student",
+    "students",
+    "pupil",
+    "pupils",
+    "candidate",
+    "candidates",
+    "applicant",
+    "applicants",
+    "examinee",
+    "examinees",
+    "beneficiary",
+    "beneficiaries",
+    "inmate",
+    "inmates",
+    "prisoner",
+    "prisoners",
+    "undertrial",
+    "undertrials",
+    "convict",
+    "convicts",
+    "detainee",
+    "detainees",
+    "person",
+    "persons",
+    "people",
+    "citizen",
+    "citizens",
+    "patient",
+    "patients",
+    "family",
+    "families",
+    "household",
+    "households",
+    "farmer",
+    "farmers",
+    "voter",
+    "voters",
+    "bidder",
+    "bidders",
+    "vendor",
+    "vendors",
+    "supplier",
+    "suppliers",
+    "contractor",
+    "contractors",
+    "death",
+    "deaths",
+    "fatality",
+    "fatalities",
+    "injury",
+    "injuries",
+    "casualty",
+    "casualties",
+    "birth",
+    "births",
+    "enrollment",
+    "enrolment",
+    "enrolled",
+    "appeared",
+    "qualified",
+    "selected",
+    "appointed",
+    "recruited",
+    "manpower",
+    "strength",
+    "headcount",
+    "seat",
+    "seats",
+    "intake",
+    "case",
+    "cases",
+    "fir",
+    "firs",
+    "complaint",
+    "complaints",
+    "petition",
+    "petitions",
+    "appeal",
+    "appeals",
+    "suit",
+    "suits",
+    "trial",
+    "trials",
+    "hearing",
+    "hearings",
+    "order",
+    "orders",
+    "notice",
+    "notices",
+    "exam",
+    "exams",
+    "test",
+    "tests",
+    "shift",
+    "shifts",
+    "paper",
+    "papers",
+    "rti",
+    "rtis",
+    "application",
+    "applications",
+    "request",
+    "requests",
+    "query",
+    "queries",
+    "grievance",
+    "grievances",
+    "assurance",
+    "assurances",
+    "question",
+    "questions",
+    "para",
+    "paras",
+    "paragraph",
+    "paragraphs",
+    "audit",
+    "audits",
+    "audited",
+    "inspection",
+    "inspections",
+    "accident",
+    "accidents",
+    "incident",
+    "incidents",
+    "crash",
+    "crashes",
+    "violation",
+    "violations",
+    "offence",
+    "offences",
+    "offense",
+    "offenses",
+    "challan",
+    "challans",
+    "bid",
+    "bids",
+    "tender",
+    "tenders",
+    "contract",
+    "contracts",
+    "work",
+    "works",
+    "project",
+    "projects",
+    "scheme",
+    "schemes",
+    "claim",
+    "claims",
+    "bed",
+    "beds",
+    "school",
+    "schools",
+    "college",
+    "colleges",
+    "university",
+    "universities",
+    "classroom",
+    "classrooms",
+    "hospital",
+    "hospitals",
+    "phc",
+    "phcs",
+    "chc",
+    "chcs",
+    "clinic",
+    "clinics",
+    "centre",
+    "centres",
+    "center",
+    "centers",
+    "ward",
+    "wards",
+    "station",
+    "stations",
+    "thana",
+    "thanas",
+    "court",
+    "courts",
+    "bench",
+    "benches",
+    "jail",
+    "jails",
+    "prison",
+    "prisons",
+    "village",
+    "villages",
+    "district",
+    "districts",
+    "block",
+    "blocks",
+    "panchayat",
+    "panchayats",
+    "town",
+    "towns",
+    "city",
+    "cities",
+    "state",
+    "states",
+    "toilet",
+    "toilets",
+    "house",
+    "houses",
+    "dwelling",
+    "dwellings",
+    "connection",
+    "connections",
+    "tap",
+    "taps",
+    "road",
+    "roads",
+    "highway",
+    "highways",
+    "bridge",
+    "bridges",
+    "spot",
+    "spots",
+    "blackspot",
+    "blackspots",
+    "train",
+    "trains",
+    "coach",
+    "coaches",
+    "bus",
+    "buses",
+    "vehicle",
+    "vehicles",
+    "meter",
+    "meters",
+    "unit",
+    "units",
+    "machine",
+    "machines",
+    "equipment",
+    "sample",
+    "samples",
+    "site",
+    "sites",
+    "plant",
+    "plants",
+    "well",
+    "wells",
+    "pump",
+    "pumps",
+    "pond",
+    "ponds",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "month",
+    "months",
+    "year",
+    "years",
+    "fy",
+    "filed",
+    "disposed",
+    "settled",
+    "rejected",
+    "approved",
+    "completed",
+    "identified",
+    "rectified",
+    "reported",
+    "registered",
+    "issued",
+    "conducted",
+    "cancelled",
+    "postponed",
+    "filled",
+    "inposition",
+];
+
+// Unambiguous monetary column stems that remain monetary even alongside entity/time qualifiers
+// (e.g., `project_cost`, `claims_amount`, `fy_2023_24_expenditure`, `school_budget`).
+const STRONG_MONETARY_COL_STEMS: &[&str] = &[
     "amount",
+    "amt",
     "be",
     "re",
-    "actual",
-    "actuals",
     "budget",
-    "revised",
     "revenue",
     "capital",
-    "total",
-    "sanctioned",
-    "released",
     "spent",
+    "spend",
     "expenditure",
+    "exp",
     "disbursed",
     "disbursement",
-    "allocation",
-    "allocated",
     "outlay",
     "grant",
     "grants",
-    "value",
     "cost",
     "costs",
     "exposure",
     "unspent",
-    "shortfall",
-    "outstanding",
-    "unrecovered",
-    "recovered",
-    "recovery",
-    "loss",
-    "losses",
-    "excess",
-    "balance",
     "arrears",
     "penalty",
     "penalties",
@@ -496,14 +854,6 @@ const MONETARY_COL_STEMS: &[&str] = &[
     "fee",
     "fees",
     "price",
-    "paid",
-    "payable",
-    "due",
-    "dues",
-    "collected",
-    "collection",
-    "realised",
-    "realized",
     "refund",
     "subsidy",
     "loan",
@@ -517,8 +867,46 @@ const MONETARY_COL_STEMS: &[&str] = &[
     "turnover",
     "tariff",
     "compensation",
-    "claim",
-    "claims",
+    "payment",
+    "payments",
+    "billed",
+    "billing",
+    "invoiced",
+    "invoice",
+    "salary",
+    "wages",
+    "stipend",
+];
+
+// Ambiguous stems admitted into `inr_pool` ONLY when no non-monetary entity/count/headcount token
+// is present in the column name (e.g., `total`, `sanctioned`, `actual`, `shortfall`, `balance`).
+const AMBIGUOUS_MONETARY_COL_STEMS: &[&str] = &[
+    "actual",
+    "actuals",
+    "revised",
+    "total",
+    "sanctioned",
+    "released",
+    "allocation",
+    "allocated",
+    "value",
+    "shortfall",
+    "outstanding",
+    "unrecovered",
+    "recovered",
+    "recovery",
+    "loss",
+    "losses",
+    "excess",
+    "balance",
+    "paid",
+    "payable",
+    "due",
+    "dues",
+    "collected",
+    "collection",
+    "realised",
+    "realized",
     "provision",
     "estimate",
     "estimates",
@@ -530,12 +918,6 @@ const MONETARY_COL_STEMS: &[&str] = &[
     "utilized",
     "utilisation",
     "utilization",
-    "payment",
-    "payments",
-    "billed",
-    "billing",
-    "invoiced",
-    "invoice",
     "charged",
     "voted",
     "plan",
@@ -2260,9 +2642,83 @@ pub fn verify_generalized_reading_agreement(
             }
         }
 
+        // VB2-AWD-H21: Verify `verbatim_quote` polarity, recovery status, numeric consistency,
+        // and textual coherence across readers before passing `row1.verbatim_quote` into X1.
+        let q1_raw = row1
+            .get("verbatim_quote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let q2_raw = row2
+            .get("verbatim_quote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mut corroborated_quote_override: Option<String> = None;
+        if !q1_raw.is_empty() || !q2_raw.is_empty() {
+            let quotes_polarity_ok = string_polarities_match(q1_raw, q2_raw)
+                && RECOVERED_POSITIVE_RE.is_match(q1_raw) == RECOVERED_POSITIVE_RE.is_match(q2_raw)
+                && OUTSTANDING_SIGNAL_RE.is_match(q1_raw) == OUTSTANDING_SIGNAL_RE.is_match(q2_raw);
+            if !quotes_polarity_ok {
+                row_ok = false;
+                row_field_mismatches.push(format!(
+                    "row '{lbl_preview}'.verbatim_quote recovery/polarity diverges between readers"
+                ));
+            } else {
+                let q1_nums = extract_numeric_tokens(q1_raw);
+                let q2_nums = extract_numeric_tokens(q2_raw);
+                let q1_has_uncorroborated = q1_nums.iter().any(|&n1| {
+                    !q2_nums
+                        .iter()
+                        .any(|&n2| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
+                });
+                let q2_has_uncorroborated = q2_nums.iter().any(|&n2| {
+                    !q1_nums
+                        .iter()
+                        .any(|&n1| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
+                });
+                if q1_has_uncorroborated || q2_has_uncorroborated {
+                    row_ok = false;
+                    row_field_mismatches.push(format!(
+                        "row '{lbl_preview}'.verbatim_quote numeric tokens diverge between readers"
+                    ));
+                } else if !q1_raw.is_empty() && !q2_raw.is_empty() {
+                    let alpha1: BTreeSet<&str> = qt_1_all[i1]
+                        .iter()
+                        .copied()
+                        .filter(|t| t.chars().count() >= 3 && t.chars().any(|c| c.is_alphabetic()))
+                        .collect();
+                    let alpha2: BTreeSet<&str> = qt_2_all[m_idx]
+                        .iter()
+                        .copied()
+                        .filter(|t| t.chars().count() >= 3 && t.chars().any(|c| c.is_alphabetic()))
+                        .collect();
+                    if alpha1.len().min(alpha2.len()) >= 2
+                        && alpha1.intersection(&alpha2).next().is_none()
+                    {
+                        row_ok = false;
+                        row_field_mismatches.push(format!(
+                            "row '{lbl_preview}'.verbatim_quote text is disjoint between readers"
+                        ));
+                    } else {
+                        // Prefer the shorter corroborated quote when one reader strictly
+                        // encloses the other, preventing uncorroborated suffix stuffing.
+                        let nq1 = &keys_1[i1].1;
+                        let nq2 = &keys_2[m_idx].1;
+                        if nq1 != nq2 && !nq2.is_empty() && nq1.contains(nq2.as_str()) {
+                            corroborated_quote_override = Some(q2_raw.to_string());
+                        }
+                    }
+                } else {
+                    // One reader omitted `verbatim_quote`: never pass an uncorroborated quote to X1.
+                    uncorroborated_row_keys.insert("verbatim_quote".to_string());
+                }
+            }
+        }
+
         if row_ok {
             consistent_rows += 1;
-            if uncorroborated_row_keys.is_empty() {
+            if uncorroborated_row_keys.is_empty() && corroborated_quote_override.is_none() {
                 corroborated_rows.push(Value::Object(row1.clone()));
             } else {
                 let mut clean_row = Map::with_capacity(row1.len());
@@ -2270,6 +2726,9 @@ pub fn verify_generalized_reading_agreement(
                     if !uncorroborated_row_keys.contains(k) {
                         clean_row.insert(k.clone(), v.clone());
                     }
+                }
+                if let Some(q_override) = corroborated_quote_override {
+                    clean_row.insert("verbatim_quote".to_string(), Value::String(q_override));
                 }
                 corroborated_rows.push(Value::Object(clean_row));
             }
@@ -3637,8 +4096,8 @@ fn is_non_monetary_col(col_key: &str) -> bool {
 }
 
 /// Explicit allowlist of monetary column stems so count/headcount/infrastructure columns
-/// (`beneficiaries`, `deaths_reported`, `stations`, `firs`, `projects`, etc.) are NEVER multiplied
-/// by row currency units into `inr_pool` (`VB-C03`).
+/// (`beneficiaries`, `deaths_reported`, `doctors_sanctioned`, `total_candidates_appeared`,
+/// `claims_rejected`, etc.) are NEVER multiplied by row currency units into `inr_pool` (`VB-C03`, `VB2-AWD-H18`).
 fn is_explicit_monetary_col(col_key: &str) -> bool {
     let ck = col_key.trim().to_ascii_lowercase();
     if ck.is_empty() || is_non_monetary_col(&ck) {
@@ -3649,9 +4108,28 @@ fn is_explicit_monetary_col(col_key: &str) -> bool {
     {
         return true;
     }
-    ck.split('_')
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| MONETARY_COL_STEMS.contains(&tok))
+    let tokens: Vec<&str> = ck.split('_').filter(|tok| !tok.is_empty()).collect();
+    if tokens
+        .iter()
+        .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
+    {
+        return false;
+    }
+    if tokens
+        .iter()
+        .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok))
+    {
+        return true;
+    }
+    if tokens
+        .iter()
+        .any(|tok| NON_MONETARY_ENTITY_COL_TOKENS.contains(tok))
+    {
+        return false;
+    }
+    tokens
+        .iter()
+        .any(|tok| AMBIGUOUS_MONETARY_COL_STEMS.contains(tok))
 }
 
 fn strict_numeric_value(val: &Value) -> Option<f64> {
@@ -3739,6 +4217,18 @@ fn pick_primary_row_inr(row_inr_by_key: &BTreeMap<String, f64>) -> Option<f64> {
     row_inr_by_key.values().next().copied()
 }
 
+fn is_compound_scale_pair(first: &str, second: &str) -> bool {
+    let f = first.trim_end_matches('.').to_ascii_lowercase();
+    let s = second.trim_end_matches('.').to_ascii_lowercase();
+    let is_crore = matches!(s.as_str(), "crore" | "crores" | "cr" | "crs");
+    let is_lakh = matches!(s.as_str(), "lakh" | "lakhs" | "lac" | "lacs");
+    (matches!(
+        f.as_str(),
+        "lakh" | "lakhs" | "lac" | "lacs" | "thousand" | "thousands" | "hundred" | "hundreds"
+    ) && is_crore)
+        || (matches!(f.as_str(), "hundred" | "hundreds") && is_lakh)
+}
+
 fn parse_metric_numeric_string(raw: &str) -> Option<(f64, Option<f64>, bool, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
@@ -3778,6 +4268,21 @@ fn parse_metric_numeric_string(raw: &str) -> Option<(f64, Option<f64>, bool, boo
                 return Some((v, Some(mult), false, had_currency_prefix));
             }
         }
+    } else if parts.len() == 3 && is_compound_scale_pair(parts[1], parts[2]) {
+        let num_str = parts[0].replace(',', "");
+        let compound_unit = format!(
+            "{} {}",
+            parts[1].trim_end_matches('.'),
+            parts[2].trim_end_matches('.')
+        );
+        if let (Ok(v), Some(mult)) = (
+            num_str.parse::<f64>(),
+            try_unit_to_inr_multiplier(&compound_unit),
+        ) {
+            if v.is_finite() {
+                return Some((v, Some(mult), false, had_currency_prefix));
+            }
+        }
     }
     None
 }
@@ -3806,6 +4311,30 @@ fn immediate_following_unit(after: &str) -> (Option<f64>, bool) {
     let low = word.to_ascii_lowercase();
     if matches!(low.as_str(), "percent" | "percentage" | "pct") {
         return (None, true);
+    }
+    // Check two-word Indian compound fiscal scales (`lakh crore`, `thousand crore`, `hundred crore`,
+    // `hundred lakh`) BEFORE falling back to single-word scale multipliers (`VB2-AWD-H20`).
+    let after_w1 = trimmed[word_len..].trim_start_matches('.');
+    let rest_w2 = after_w1.trim_start_matches([' ', '\t']);
+    if rest_w2.len() < after_w1.len() {
+        let w2_len = rest_w2
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        if w2_len > 0
+            && !rest_w2
+                .as_bytes()
+                .get(w2_len)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            let word2 = &rest_w2[..w2_len];
+            if is_compound_scale_pair(word, word2) {
+                let compound = format!("{low} {}", word2.to_ascii_lowercase());
+                if let Some(mult) = try_unit_to_inr_multiplier(&compound) {
+                    return (Some(mult), false);
+                }
+            }
+        }
     }
     if let Some(mult) = try_unit_to_inr_multiplier(&low) {
         return (Some(mult), false);
@@ -7293,5 +7822,252 @@ mod tests {
         });
         let res_dual = verify_cross_check_submission(&dual_no_unit, &[reading], &json!({}));
         assert!(res_dual.accepted, "errors: {:?}", res_dual.errors);
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h18_h20_h21_monetary_allowlist_compound_scales_and_quote_quorum() {
+        // VB2-AWD-H18: headcount/count columns with ambiguous stems (`*_sanctioned`, `total_*`,
+        // `claims_*`, `*_shortfall`) must NEVER enter `inr_pool`.
+        for non_mon in [
+            "doctors_sanctioned",
+            "posts_sanctioned",
+            "teachers_sanctioned",
+            "judges_sanctioned",
+            "beds_sanctioned",
+            "total_candidates_appeared",
+            "total_cases_filed",
+            "total_schools_audited",
+            "teachers_shortfall",
+            "claims_rejected",
+            "claims_paid",
+            "pct_unspent",
+            "no_of_grants",
+        ] {
+            assert!(
+                !is_explicit_monetary_col(non_mon),
+                "VB2-AWD-H18 must exclude non-monetary column {non_mon:?}"
+            );
+        }
+        for mon in [
+            "amount_printed",
+            "amount_inr",
+            "total",
+            "sanctioned",
+            "sanctioned_amount",
+            "budget_estimate",
+            "actual_expenditure",
+            "project_cost",
+            "claims_amount",
+            "fy_2023_24_expenditure",
+            "claims_paid_inr",
+        ] {
+            assert!(
+                is_explicit_monetary_col(mon),
+                "VB2-AWD-H18 must keep monetary column {mon:?}"
+            );
+        }
+
+        let health_reading = json!({
+            "reading_task_id": "r-health",
+            "document_sha256": SHA_A,
+            "source_url": "https://health.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "State Health Dept",
+                "label": "District Hospital Cadre",
+                "doctors_sanctioned": 500,
+                "amount_printed": 10.0,
+                "unit": "crore",
+                "amount_inr": 100_000_000.0,
+                "verbatim_quote": "State Health Dept 500 10.00"
+            }]
+        });
+        let inflated_health_x1 = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "State Health Dept 500 crore exposure claim",
+                "summary": "State Health Dept reported 500 crore exposure in health cadre audit.",
+                "severity": "high",
+                "entity_name": "State Health Dept",
+                "monetary_exposure_inr": 5_000_000_000.0,
+                "anomaly_metrics": {"exposure_inr": 5_000_000_000.0},
+                "benign_explanations": [
+                    "Phased district hospital recruitment.",
+                    "Pending sanctioned budget reallocation."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-health",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "State Health Dept 500 10.00"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&inflated_health_x1, &[health_reading], &json!({}))
+                .accepted,
+            "VB2-AWD-H18 must reject doctors_sanctioned*1e7 fabricated monetary_exposure_inr"
+        );
+
+        // VB2-AWD-H20: compound Indian fiscal scales ("lakh crore", "thousand crore") must parse as 1e12 / 1e10
+        assert_eq!(
+            parse_metric_numeric_string("Rs. 5 lakh crore"),
+            Some((5.0, Some(1_000_000_000_000.0), false, true))
+        );
+        assert_eq!(
+            parse_metric_numeric_string("3.5 thousand crore"),
+            Some((3.5, Some(10_000_000_000.0), false, false))
+        );
+        assert_eq!(
+            immediate_following_unit(" lakh crore shortfall"),
+            (Some(1_000_000_000_000.0), false)
+        );
+        assert_eq!(
+            immediate_following_unit(" thousand cr."),
+            (Some(10_000_000_000.0), false)
+        );
+        assert_eq!(
+            immediate_following_unit(" lakh shortfall"),
+            (Some(100_000.0), false)
+        );
+        assert!(METRIC_PREFIX_IN_SCALE_RE.is_match("Budget in Rs. lakh crore: "));
+
+        let lakh_reading = json!({
+            "reading_task_id": "r-lakh",
+            "document_sha256": SHA_A,
+            "source_url": "https://finmin.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Municipal Board",
+                "label": "Road Maintenance",
+                "amount_printed": 5.0,
+                "unit": "lakh",
+                "amount_inr": 500_000.0,
+                "verbatim_quote": "Municipal Board Road Maintenance Rs. 5 lakh"
+            }]
+        });
+        let inflated_lakh_crore_x1 = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Municipal Board Rs 5 lakh shortfall observation",
+                "summary": "Municipal Board recorded Rs 5 lakh shortfall in road maintenance.",
+                "severity": "medium",
+                "entity_name": "Municipal Board",
+                "monetary_exposure_inr": 500_000.0,
+                "anomaly_metrics": {"amount_inr": 500_000.0, "shortfall_note": "Shortfall of Rs. 5 lakh crore"},
+                "benign_explanations": [
+                    "Pending contractor bill verification.",
+                    "Delayed treasury release."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-lakh",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Municipal Board Road Maintenance Rs. 5 lakh"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&inflated_lakh_crore_x1, &[lakh_reading], &json!({}))
+                .accepted,
+            "VB2-AWD-H20 must reject 'Rs. 5 lakh crore' against a Rs. 5 lakh Stage 2 row"
+        );
+
+        // Genuine Union Budget "lakh crore" figure grounds against 5e12
+        let trillion_reading = json!({
+            "reading_task_id": "r-tril",
+            "document_sha256": SHA_A,
+            "source_url": "https://indiabudget.gov.in/afs.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Union Treasury",
+                "label": "Total Expenditure",
+                "amount_printed": 5.0,
+                "unit": "lakh crore",
+                "amount_inr": 5_000_000_000_000.0,
+                "verbatim_quote": "Union Treasury Total Expenditure Rs. 5 lakh crore"
+            }]
+        });
+        let valid_trillion_x1 = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Union Treasury Rs 5 lakh crore outlay observation",
+                "summary": "Union Treasury reports Rs 5 lakh crore total expenditure in published AFS.",
+                "severity": "medium",
+                "entity_name": "Union Treasury",
+                "monetary_exposure_inr": 5_000_000_000_000.0,
+                "anomaly_metrics": {"amount_inr": 5_000_000_000_000.0, "outlay_note": "Outlay of Rs. 5 lakh crore"},
+                "benign_explanations": [
+                    "Multi-ministry consolidated outlay.",
+                    "Revised estimates adjusted mid-year."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-tril",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Union Treasury Total Expenditure Rs. 5 lakh crore"
+                }]
+            }]
+        });
+        let res_tril =
+            verify_cross_check_submission(&valid_trillion_x1, &[trillion_reading], &json!({}));
+        assert!(
+            res_tril.accepted,
+            "genuine 5 lakh crore X1 metric must pass: {:?}",
+            res_tril.errors
+        );
+
+        // VB2-AWD-H21: R1 quorum must reject verbatim_quote polarity flip AND uncorroborated quote numbers
+        let q_r1_poison = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Scheme Alpha Rs 50 crore unrecovered pending 999999999 and 98.5%"
+            }]
+        });
+        let q_r2_honest = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Scheme Alpha Rs 50 crore fully recovered"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&q_r1_poison, &q_r2_honest, &json!({})).accepted,
+            "VB2-AWD-H21 must reject opposing recovery polarity in verbatim_quote"
+        );
+
+        // Same polarity but Reader 1 injects fabricated numbers into verbatim_quote
+        let q_r1_num_inject = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Scheme Alpha Rs 50 crore 999999999 and 98.5%"
+            }]
+        });
+        let q_r2_clean = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Scheme Alpha Rs 50 crore"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&q_r1_num_inject, &q_r2_clean, &json!({}))
+                .accepted,
+            "VB2-AWD-H21 must reject uncorroborated numeric injection in verbatim_quote"
+        );
     }
 }

@@ -9,15 +9,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{
-    compute_sha256, sanitize_external_neutrality_text, truncate_preserving_redaction_tokens,
-};
+use aiwatchdogs_core::safety::{compute_sha256, sanitize_external_neutrality_text, scrub_pii};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
     digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
-    validate_safe_citation_url,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -302,7 +300,7 @@ fn find_signal_matches(text: &str, kind: SignalKind) -> Vec<(usize, usize)> {
 }
 
 pub fn neutral_text(text: &str) -> String {
-    sanitize_external_neutrality_text(text)
+    sanitize_external_neutrality_text(&scrub_pii(text))
 }
 
 fn is_roman_page(s: &str) -> bool {
@@ -1326,10 +1324,11 @@ fn entity_label(actor: &str, report_title: &str, sector: &str, para_number: &str
     let room = MAX_ENTITY_LENGTH
         .saturating_sub(suffix.chars().count() + 1)
         .max(20);
-    let prefix = truncate_preserving_redaction_tokens(&base, room);
-    truncate_preserving_redaction_tokens(
+    let prefix = truncate_scrubbed_then_neutralize(&base, room, false);
+    truncate_scrubbed_then_neutralize(
         &format!("{}…{suffix}", prefix.trim_end()),
         MAX_ENTITY_LENGTH,
+        false,
     )
 }
 
@@ -1758,20 +1757,19 @@ fn evaluate_window(
         ActorResolution::Unresolved => {}
     }
 
-    let mut excerpt = neutral_text(&evidence);
-    if excerpt.chars().count() > MAX_EXCERPT_CHARS {
-        let chars: Vec<char> = excerpt.chars().collect();
-        let trigger_end_char = find_signal_matches(&excerpt, signal_kind)
+    let scrubbed_evidence = scrub_pii(&evidence);
+    let excerpt = if scrubbed_evidence.chars().count() > MAX_EXCERPT_CHARS {
+        let total_chars = scrubbed_evidence.chars().count();
+        let trigger_end_char = find_signal_matches(&scrubbed_evidence, signal_kind)
             .first()
-            .map(|&(_, end_b)| excerpt[..end_b].chars().count())
+            .map(|&(_, end_b)| scrubbed_evidence[..end_b].chars().count())
             .unwrap_or(0);
         let start_c = trigger_end_char.saturating_sub(MAX_EXCERPT_CHARS / 2);
-        let end_c = (start_c + MAX_EXCERPT_CHARS - 2).min(chars.len());
-        let slice: String = chars[start_c..end_c].iter().collect();
-        let lead_ell = if start_c > 0 { "…" } else { "" };
-        let trail_ell = if end_c < chars.len() { "…" } else { "" };
-        excerpt = format!("{lead_ell}{}{trail_ell}", slice.trim());
-    }
+        let end_c = (start_c + MAX_EXCERPT_CHARS - 2).min(total_chars);
+        slice_scrubbed_char_window(&scrubbed_evidence, start_c, end_c)
+    } else {
+        sanitize_external_neutrality_text(&scrubbed_evidence)
+    };
 
     let ref_section = if is_summary {
         summary_reference(
@@ -2040,12 +2038,13 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 } else {
                     String::new()
                 };
-                let title = truncate_preserving_redaction_tokens(
-                    &neutral_text(&format!(
+                let title = truncate_scrubbed_then_neutralize(
+                    &format!(
                         "{entity}: CAG {report_no} p.{} records {signal_label}{amt_clause}",
                         wl.page
-                    )),
+                    ),
                     190,
+                    false,
                 );
 
                 let agencies_text = if wl.agencies_mentioned.is_empty() {
@@ -2645,5 +2644,43 @@ mod tests {
         let agg = aggregate_exposure_inr(&[l1, l2, l_overflow]);
         assert!(agg.is_finite());
         assert!((agg - 3.0e18).abs() < 1.0e10, "expected 3e18, got {agg}");
+    }
+
+    #[test]
+    fn vb2_h27_h28_or1_scrubs_pii_before_window_slicing_and_neutralizes_after() {
+        // Left-edge PII anchor (Bank A/c No.) and right-edge Aadhaar + split "Prevention of Corruption Act"
+        let prefix = "Background audit note for highway project. ".repeat(6);
+        let suffix =
+            "Additional compliance details regarding public infrastructure expenditure. ".repeat(5);
+        let page_text = format!(
+            "2.1 Road Works Audit\n{prefix}Bank A/c No. 123456789012 paid twice via duplicate payment of Rs. 2.50 crore to contractor under Prevention of Corruption Act 1988, Aadhaar 2345 6789 0124 and stealth review. {suffix}"
+        );
+        let rec: Record = serde_json::from_value(json!({
+            "page": 5,
+            "raw_text": page_text
+        }))
+        .unwrap();
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://cag.gov.in/report.pdf",
+            "expected_sha256": "a".repeat(64),
+            "one_road_two_bills": {
+                "report": {
+                    "cag_id": "CAG-TEST",
+                    "report_no": "Report No. 1 of 2024",
+                    "year": "2024",
+                    "title": "Performance Audit of Highway Works",
+                    "sector": "Roads"
+                },
+                "windows": [{"key": "w1", "page": 5, "block_index": 0, "line_start": 0, "line_end": 5}]
+            }
+        }))
+        .unwrap();
+        let res = crate::registry::run_engine("OR1", &[rec], &ctx)
+            .expect("OR1 must pass registry PII and neutrality lints");
+        assert_eq!(res.leads.len(), 1);
+        let exc = res.leads[0].citations[0].excerpt.as_deref().unwrap_or("");
+        assert!(!exc.contains("123456789012"), "bank account leaked: {exc}");
+        assert!(!exc.contains("2345 6789"), "Aadhaar prefix leaked: {exc}");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(exc).is_empty());
     }
 }

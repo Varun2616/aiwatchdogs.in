@@ -9,15 +9,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{
-    sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
-};
+use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
     digest_gate_failure_reason, first_non_blank_value, normalize_as_of_date_val,
-    record_is_secondary, validate_safe_citation_url,
+    record_is_secondary, truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -448,7 +446,14 @@ fn find_table_page_and_rows(
     let req_low = required_phrase.map(str::to_lowercase);
     let matches_page = |txt: &str| -> bool {
         let norm = collapse_ws(txt).to_lowercase();
-        norm.contains(&prefix_low)
+        let has_bounded_prefix = norm.match_indices(&prefix_low).any(|(idx, _)| {
+            let after = &norm[idx + prefix_low.len()..];
+            !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        });
+        has_bounded_prefix
             && req_low
                 .as_deref()
                 .is_none_or(|phrase| norm.contains(phrase))
@@ -908,9 +913,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let entity_label = truncate_preserving_redaction_tokens(
+    let entity_label = truncate_scrubbed_then_neutralize(
         &format!("{safe_state_name} — School Education Dept (UDISE+ {safe_academic_year})"),
         160,
+        false,
     );
     let title_full = match signal_category {
         "severe_concentration_and_overcrowding" => format!(
@@ -936,7 +942,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             format_int_commas(m.gov_primary_1_5_schools)
         ),
     };
-    let title = truncate_preserving_redaction_tokens(&title_full, 180);
+    let title = truncate_scrubbed_then_neutralize(&title_full, 180, false);
 
     let gov_ptr_str = match m.gov_overall_ptr() {
         Some(v) => format!("{v:.1}:1"),
@@ -960,7 +966,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         format_int_commas(m.gov_total_teachers),
         triggered.join(", "),
     );
-    let lead_summary = truncate_preserving_redaction_tokens(&summary_full, 1500);
+    let lead_summary = truncate_scrubbed_then_neutralize(&summary_full, 1500, false);
 
     let mut citations = Vec::new();
     let has_retrieval_url = !retrieval_url.is_empty();
@@ -1745,5 +1751,46 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         let parsed = extract_udise_table_rows(&big_line, 64);
         assert_eq!(parsed.get("jharkhand").map(|v| v.1.len()), Some(64));
         assert!(extract_udise_table_rows(&big_line, 0).is_empty());
+    }
+
+    #[test]
+    fn vb2_l13_h28_p5_table_prefix_numeric_boundary_and_post_truncation_neutrality() {
+        // VB2-AWD-L13: "Table 2.2" must NOT match "Table 2.20"
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Table 2.20: Single Teacher Schools Other Metric\nJharkhand 999 999 999 999 999 999\n"
+                .to_string(),
+        );
+        pages.insert(
+            2,
+            "Table 2.2: Single Teacher Schools\nJharkhand 100 10 20 30 40 50\n".to_string(),
+        );
+        let found = find_table_page_and_rows(
+            &pages,
+            1,
+            "Table 2.2",
+            Some("Single Teacher"),
+            6,
+            "jharkhand",
+            "jharkhand",
+        )
+        .expect("must find Table 2.2 on page 2, not Table 2.20 on page 1");
+        assert_eq!(found.0, 2);
+
+        // VB2-AWD-H28: truncating a long state_name containing "Prevention of Corruption Act" at 160 chars passes neutrality lint
+        let long_state = format!(
+            "{} Prevention of Corruption Act 1988",
+            "StateName ".repeat(14)
+        );
+        let lbl = truncate_scrubbed_then_neutralize(
+            &format!("{long_state} — School Education Dept (UDISE+ 2024-25)"),
+            160,
+            false,
+        );
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&lbl).is_empty(),
+            "truncated P5 label must pass neutrality lint: {lbl}"
+        );
     }
 }

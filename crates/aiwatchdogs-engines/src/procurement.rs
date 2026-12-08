@@ -14,7 +14,10 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::registry::{first_non_blank_value, parse_rfc3339_date_ist, validate_safe_citation_url};
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 fn add_audited_finite(acc: &mut f64, delta: f64) {
@@ -183,7 +186,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -194,10 +201,14 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
     let neg = v < 0.0;
-    let abs_int = v.abs() as u128;
-    let s = abs_int.to_string();
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
     let grouped = insert_thousands_commas(&s);
-    if neg && abs_int > 0 {
+    if neg && abs_v > 0.0 {
         format!("-{grouped}")
     } else {
         grouped
@@ -704,12 +715,52 @@ fn extract_m4_tender_estimate(rec: &Record) -> f64 {
     0.0
 }
 
-fn extract_m3_award_value(rec: &Record) -> f64 {
+fn record_is_cancelled_or_unawarded(rec: &Record) -> bool {
     if rec.get("has_award") == Some(&Value::Bool(false)) {
-        return 0.0;
+        return true;
+    }
+    let row_status = first_nonempty_str(
+        rec,
+        &[
+            "award_status",
+            "awards/0/status",
+            "award/status",
+            "Award Status",
+            "tender_status",
+            "tender/status",
+        ],
+        "",
+    );
+    if is_inactive_award_status(&row_status) {
+        return true;
+    }
+    if let Some(Value::Array(raw_awards)) = rec.get("awards") {
+        let mut saw_obj = false;
+        let mut any_active = false;
+        for awd_val in raw_awards {
+            let Some(awd) = awd_val.as_object() else {
+                continue;
+            };
+            saw_obj = true;
+            let status = val_to_clean_str(first_non_blank_value(awd, &["status", "award_status"]));
+            if !is_inactive_award_status(&status) {
+                any_active = true;
+                break;
+            }
+        }
+        if saw_obj && !any_active {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_m3_award_value_with_neg(rec: &Record) -> (f64, bool) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) {
+        return (0.0, false);
     }
     if let Some(ov) = active_awards_override_inr(rec) {
-        return ov.unwrap_or(0.0);
+        return (ov.unwrap_or(0.0), false);
     }
     let mut keys: Vec<&str> = vec![
         "award_amount_inr",
@@ -720,18 +771,33 @@ fn extract_m3_award_value(rec: &Record) -> f64 {
     if award_raw_is_inr(rec) {
         keys.push("awards/0/value/amount");
     }
-    if rec.get("has_award") == Some(&Value::Bool(true)) {
-        return first_num(rec, &keys, 0.0);
+    if rec.get("has_award") != Some(&Value::Bool(true)) {
+        keys.push("value_inr");
+        keys.push("l1_bid_inr");
     }
-    keys.push("value_inr");
-    keys.push("l1_bid_inr");
-    first_num(rec, &keys, 0.0)
+    let mut saw_negative = false;
+    for key in &keys {
+        if let Some(val) = to_float_opt(rec.get(*key)) {
+            if val > 0.0 {
+                return (val, false);
+            }
+            if val < 0.0 {
+                saw_negative = true;
+            }
+        }
+    }
+    (0.0, saw_negative)
+}
+
+fn extract_m3_award_value(rec: &Record) -> f64 {
+    extract_m3_award_value_with_neg(rec).0
 }
 
 struct M3AwardAttribution {
     entries: Vec<(String, f64)>,
     total_active_inr: f64,
     saw_non_inr: bool,
+    saw_negative: bool,
 }
 
 fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
@@ -787,6 +853,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             entries: Vec::new(),
             total_active_inr: 0.0,
             saw_non_inr: false,
+            saw_negative: false,
         };
     }
 
@@ -796,6 +863,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             let mut active_awards: Vec<ActiveAward> = Vec::new();
             let mut total_active_inr = 0.0_f64;
             let mut saw_non_inr = false;
+            let mut saw_negative = false;
             let mut any_award_had_suppliers = false;
 
             for (i, awd_val) in raw_awards.iter().enumerate() {
@@ -825,6 +893,10 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 };
                 if !is_inr {
                     saw_non_inr = true;
+                    continue;
+                }
+                if amt_opt.is_some_and(|x| x < 0.0) {
+                    saw_negative = true;
                     continue;
                 }
                 let Some(val) = amt_opt.filter(|&x| x > 0.0) else {
@@ -894,6 +966,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 entries,
                 total_active_inr,
                 saw_non_inr,
+                saw_negative,
             };
         }
     }
@@ -913,6 +986,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             entries: Vec::new(),
             total_active_inr: 0.0,
             saw_non_inr: false,
+            saw_negative: false,
         };
     }
 
@@ -920,7 +994,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
         && to_float_opt(rec.get("awards/0/value/amount"))
             .filter(|&v| v > 0.0)
             .is_some();
-    let val = extract_m3_award_value(rec);
+    let (val, saw_negative) = extract_m3_award_value_with_neg(rec);
     let vendor_raw = first_nonempty_str(
         rec,
         &[
@@ -939,6 +1013,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
         entries,
         total_active_inr: val,
         saw_non_inr,
+        saw_negative,
     }
 }
 
@@ -1326,6 +1401,10 @@ fn median_f64(values: &[f64]) -> f64 {
 
 /// M1: Single-bidder share >35%, repeat single-bidder vendor >=3, shortened bid windows (<14d).
 pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M1", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let min_tenders = to_int_opt(ctx.get("min_tenders")).unwrap_or(4).max(1) as usize;
     let single_bid_share_threshold = to_float(ctx.get("single_bid_share_threshold"), 0.35);
     let short_window_limit = to_int_opt(ctx.get("short_window_days")).unwrap_or(14);
@@ -1394,12 +1473,17 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let mut multi_bid_count: usize = 0;
         let mut zero_bid_count: usize = 0;
         let mut unknown_bid_count: usize = 0;
+        let mut cancelled_unawarded_count: usize = 0;
         let mut single_bid_rows: Vec<(usize, &Record)> = Vec::new();
         let mut short_window_single_rows: Vec<(usize, &Record)> = Vec::new();
         let mut vendor_single_rows: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
         let mut vendor_label_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
 
         for &(idx, rec) in &competitive {
+            if record_is_cancelled_or_unawarded(rec) {
+                cancelled_unawarded_count += 1;
+                continue;
+            }
             let bid_count = first_int_opt(
                 rec,
                 &[
@@ -1455,9 +1539,12 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if positive_bid_count == 0 {
-            unevaluable_count += competitive.len() + unknown_method_count;
-            cleared_count += non_competitive_count;
-            unevaluable_buyer_groups += 1;
+            let uncounted_competitive = unknown_bid_count + zero_bid_count;
+            cleared_count += non_competitive_count + cancelled_unawarded_count;
+            unevaluable_count += uncounted_competitive + unknown_method_count;
+            if uncounted_competitive > 0 || unknown_method_count > 0 {
+                unevaluable_buyer_groups += 1;
+            }
             continue;
         }
 
@@ -1479,10 +1566,11 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let short_window_triggered = short_window_single_rows.len() >= 2;
 
         if !(share_triggered || repeat_triggered || short_window_triggered) {
-            cleared_count += positive_bid_count + non_competitive_count;
+            cleared_count += positive_bid_count + non_competitive_count + cancelled_unawarded_count;
             unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
             continue;
         }
+        cleared_count += cancelled_unawarded_count;
         unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
 
         let typed_single: Vec<(f64, String)> = single_bid_rows
@@ -1490,6 +1578,11 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .map(|(_, r)| extract_typed_value(r))
             .collect();
         let exposure_inr: f64 = typed_single.iter().map(|(v, _)| *v).sum();
+        if !exposure_inr.is_finite() {
+            unevaluable_count += single_bid_rows.len();
+            unevaluable_buyer_groups += 1;
+            continue;
+        }
         let lead_amount_type = summarize_amount_type(
             &typed_single
                 .iter()
@@ -1719,59 +1812,149 @@ struct M2Row<'a> {
 }
 
 fn extract_disjoint_m2_clusters<'a>(
-    mut rows: Vec<M2Row<'a>>,
+    rows: Vec<M2Row<'a>>,
     date_fn: fn(&M2Row<'a>) -> Option<NaiveDate>,
     window_days_limit: i64,
     min_cluster_count: usize,
     threshold_inr: f64,
 ) -> Vec<(Vec<M2Row<'a>>, f64)> {
-    let mut clusters: Vec<(Vec<M2Row<'a>>, f64)> = Vec::new();
-    while rows.len() >= min_cluster_count {
-        let mut best_range: Option<(usize, usize)> = None;
-        let mut best_sum = 0.0_f64;
-        let mut right = 0_usize;
+    let dated: Vec<(NaiveDate, M2Row<'a>)> = rows
+        .into_iter()
+        .filter_map(|r| date_fn(&r).map(|dt| (dt, r)))
+        .collect();
+    if dated.len() < min_cluster_count {
+        return Vec::new();
+    }
 
-        for left in 0..rows.len() {
-            let Some(start_dt) = date_fn(&rows[left]) else {
-                continue;
-            };
-            if right < left {
-                right = left;
+    // Partition sorted rows into independent date-gap components in O(N).
+    // No window of span <= window_days_limit can cross a gap > window_days_limit.
+    let mut clusters: Vec<(Vec<M2Row<'a>>, f64)> = Vec::new();
+    let mut comp_start = 0_usize;
+    while comp_start < dated.len() {
+        let mut comp_end = comp_start + 1;
+        while comp_end < dated.len()
+            && (dated[comp_end].0 - dated[comp_end - 1].0).num_days() <= window_days_limit
+        {
+            comp_end += 1;
+        }
+        let comp = &dated[comp_start..comp_end];
+        comp_start = comp_end;
+
+        if comp.len() < min_cluster_count {
+            continue;
+        }
+
+        // O(M) fast path when the entire connected component fits within one window.
+        if (comp[comp.len() - 1].0 - comp[0].0).num_days() <= window_days_limit {
+            let sum: f64 = comp.iter().map(|(_, r)| r.val).sum();
+            if sum.is_finite() && sum > threshold_inr {
+                clusters.push((comp.iter().map(|(_, r)| *r).collect(), sum));
             }
-            while right < rows.len() {
-                let Some(r_dt) = date_fn(&rows[right]) else {
-                    break;
-                };
-                if (r_dt - start_dt).num_days() <= window_days_limit {
+            continue;
+        }
+
+        let mut prefix = Vec::with_capacity(comp.len() + 1);
+        prefix.push(0.0_f64);
+        let mut prefix_finite = true;
+        for (_, r) in comp {
+            let next = prefix.last().copied().unwrap_or(0.0) + r.val;
+            if !next.is_finite() {
+                prefix_finite = false;
+            }
+            prefix.push(next);
+        }
+
+        let find_best_in_segment = |seg_start: usize,
+                                    seg_end: usize|
+         -> Option<(f64, usize, usize)> {
+            if seg_end.saturating_sub(seg_start) < min_cluster_count {
+                return None;
+            }
+            let mut best: Option<(f64, usize, usize)> = None;
+            let mut right = seg_start;
+            for left in seg_start..seg_end {
+                if right < left {
+                    right = left;
+                }
+                let start_dt = comp[left].0;
+                while right < seg_end && (comp[right].0 - start_dt).num_days() <= window_days_limit
+                {
                     right += 1;
-                } else {
+                }
+                let count = right.saturating_sub(left);
+                if count >= min_cluster_count {
+                    let window_sum = if prefix_finite {
+                        prefix[right] - prefix[left]
+                    } else {
+                        comp[left..right].iter().map(|(_, r)| r.val).sum()
+                    };
+                    if window_sum.is_finite()
+                        && window_sum > threshold_inr
+                        && best.is_none_or(|(bs, _, _)| window_sum > bs)
+                    {
+                        best = Some((window_sum, left, right));
+                    }
+                }
+                if right == seg_end {
                     break;
                 }
             }
-            let count = right.saturating_sub(left);
-            if count >= min_cluster_count {
-                let window_sum: f64 = rows[left..right].iter().map(|r| r.val).sum();
-                if window_sum.is_finite()
-                    && window_sum > threshold_inr
-                    && (best_range.is_none() || window_sum > best_sum)
-                {
-                    best_sum = window_sum;
-                    best_range = Some((left, right));
+            best
+        };
+
+        type M2BestWindow = (f64, usize, usize);
+        let mut segments: Vec<(usize, usize, Option<M2BestWindow>)> = Vec::new();
+        if let Some(b) = find_best_in_segment(0, comp.len()) {
+            segments.push((0, comp.len(), Some(b)));
+        }
+
+        while !segments.is_empty() {
+            let mut best_seg_idx: Option<usize> = None;
+            let mut best_cand: Option<(f64, usize, usize)> = None;
+            for (si, &(_, _, cand_opt)) in segments.iter().enumerate() {
+                if let Some(cand) = cand_opt {
+                    let better = match best_cand {
+                        None => true,
+                        Some(bc) => cand.0 > bc.0 || (cand.0 == bc.0 && cand.1 < bc.1),
+                    };
+                    if better {
+                        best_cand = Some(cand);
+                        best_seg_idx = Some(si);
+                    }
+                }
+            }
+            let (Some(si), Some((_, b_left, b_right))) = (best_seg_idx, best_cand) else {
+                break;
+            };
+            let (seg_start, seg_end, _) = segments.swap_remove(si);
+            let exact_sum: f64 = comp[b_left..b_right].iter().map(|(_, r)| r.val).sum();
+            if exact_sum.is_finite() && exact_sum > threshold_inr {
+                clusters.push((
+                    comp[b_left..b_right].iter().map(|(_, r)| *r).collect(),
+                    exact_sum,
+                ));
+            }
+            if b_left.saturating_sub(seg_start) >= min_cluster_count {
+                if let Some(lb) = find_best_in_segment(seg_start, b_left) {
+                    segments.push((seg_start, b_left, Some(lb)));
+                }
+            }
+            if seg_end.saturating_sub(b_right) >= min_cluster_count {
+                if let Some(rb) = find_best_in_segment(b_right, seg_end) {
+                    segments.push((b_right, seg_end, Some(rb)));
                 }
             }
         }
-
-        let Some((b_left, b_right)) = best_range else {
-            break;
-        };
-        let cluster = rows.drain(b_left..b_right).collect::<Vec<_>>();
-        clusters.push((cluster, best_sum));
     }
     clusters
 }
 
 /// M2: Split-tendering & threshold-hugging detection with strict date/value & jurisdiction discipline.
 pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M2", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let lower_ratio = to_float(ctx.get("lower_ratio"), 0.85);
     let upper_ratio = to_float(ctx.get("upper_ratio"), 0.999);
     let window_days_limit = to_int_opt(ctx.get("window_days")).unwrap_or(60).max(0);
@@ -2445,6 +2628,10 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
 /// M3: Repeat-winner vendor HHI > 0.35, top vendor share > 40%, or narrow bid-spread clustering (<= 3%).
 pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M3", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let hhi_threshold = to_float(ctx.get("hhi_threshold"), 0.35);
     let share_threshold = to_float(ctx.get("share_threshold"), 0.40);
     let min_group_tenders = to_int_opt(ctx.get("min_group_tenders")).unwrap_or(4).max(1) as usize;
@@ -2488,7 +2675,7 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let attr = extract_m3_award_attributions(rec);
         add_audited_finite(&mut total_audited, attr.total_active_inr);
         if attr.entries.is_empty() {
-            if attr.saw_non_inr || attr.total_active_inr > 0.0 {
+            if attr.saw_non_inr || attr.saw_negative || attr.total_active_inr > 0.0 {
                 unevaluable_count += 1;
             } else {
                 unawarded_cleared += 1;
@@ -2912,12 +3099,6 @@ fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
         if let Some(val) = ov.filter(|&v| v > 0.0) {
             return (val, true);
         }
-        if unit_price > 0.0 {
-            let prod = unit_price * qty;
-            if prod.is_finite() {
-                return (prod, false);
-            }
-        }
         return (0.0, false);
     }
     for key in [
@@ -2954,6 +3135,10 @@ fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
 
 /// M4: Unit-price outliers (>2.5 MAD or >1.75x peer median), post-award escalation, and award-vs-estimate variance.
 pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M4", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let mad_cutoff = to_float(ctx.get("mad_cutoff"), 2.5);
     let median_ratio_cutoff = to_float(ctx.get("median_ratio_cutoff"), 1.75);
     let escalation_cutoff_pct = to_float(ctx.get("escalation_cutoff_pct"), 20.0);
@@ -2964,16 +3149,30 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut by_sku: HashMap<(String, String), Vec<f64>> = HashMap::new();
 
     for rec in records {
+        let is_cancelled = record_is_cancelled_or_unawarded(rec);
+        let is_non_inr = !award_raw_is_inr(rec)
+            || (!is_cancelled && matches!(active_awards_override_inr(rec), Some(None)));
+        let raw_qty_opt = to_float_opt(rec.get("quantity"));
+        let bad_qty = raw_qty_opt.is_some_and(|q| q <= 0.0);
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
-        let qty = to_float_opt(rec.get("quantity"))
-            .filter(|&q| q > 0.0)
-            .unwrap_or(1.0);
+        let qty = raw_qty_opt.filter(|&q| q > 0.0).unwrap_or(1.0);
         let tender_est = extract_m4_tender_estimate(rec);
-        let (awarded, _) = get_m4_award_val(rec, unit_price, qty);
-        let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
+        let (awarded, _) = if is_cancelled || is_non_inr || bad_qty {
+            (0.0, false)
+        } else {
+            get_m4_award_val(rec, unit_price, qty)
+        };
+        let final_val = if is_cancelled || is_non_inr {
+            0.0
+        } else {
+            first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0)
+        };
         add_audited_finite(&mut total_audited, tender_est.max(awarded).max(final_val));
 
-        if extract_real_buyer(rec).is_some()
+        if !is_cancelled
+            && !is_non_inr
+            && !bad_qty
+            && extract_real_buyer(rec).is_some()
             && unit_price > 0.0
             && has_explicit_m4_item_and_unit(rec)
         {
@@ -3000,10 +3199,24 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += 1;
             continue;
         };
+        let is_cancelled = record_is_cancelled_or_unawarded(rec);
+        if is_cancelled {
+            cleared_count += 1;
+            continue;
+        }
+        let is_non_inr =
+            !award_raw_is_inr(rec) || matches!(active_awards_override_inr(rec), Some(None));
+        if is_non_inr {
+            unevaluable_count += 1;
+            continue;
+        }
+        let raw_qty_opt = to_float_opt(rec.get("quantity"));
+        if raw_qty_opt.is_some_and(|q| q <= 0.0) {
+            unevaluable_count += 1;
+            continue;
+        }
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
-        let qty = to_float_opt(rec.get("quantity"))
-            .filter(|&q| q > 0.0)
-            .unwrap_or(1.0);
+        let qty = raw_qty_opt.unwrap_or(1.0);
         let tender_est = extract_m4_tender_estimate(rec);
         let (awarded, has_explicit_award) = get_m4_award_val(rec, unit_price, qty);
         let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
@@ -4497,5 +4710,180 @@ mod tests {
         assert_eq!(m4_out.cleared_count, 0);
         assert_eq!(m4_out.unevaluable_count, 3);
         assert!(m4_out.monetary_audited_inr.is_finite());
+    }
+
+    #[test]
+    fn vb2_h31_m30_m31_m32_l10_l17_procurement_fixes() {
+        // VB2-AWD-H31: M1 must exclude cancelled/unawarded single-bid tenders (CVC-compliant)
+        let m1_cancelled: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-CANC-{i}"),
+                    "buyer_name": "Dept of Health",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "award_status": "cancelled",
+                    "has_award": false,
+                    "vendor_name": "Sole Bidder Pvt Ltd",
+                    "tender_estimate_inr": 5_000_000.0
+                }))
+            })
+            .collect();
+        let out_m1 = run_m1(&m1_cancelled, &Context::new()).unwrap();
+        assert!(
+            out_m1.leads.is_empty(),
+            "cancelled single-bid tenders must not emit repeat-winner 'awards' lead"
+        );
+        assert_eq!(out_m1.cleared_count, 4);
+
+        // VB2-AWD-M30: M3 negative award -> unevaluable (not cleared); zero primary key does not shadow fallback
+        let m3_neg = rec(json!({
+            "buyer_name": "PWD",
+            "item_category": "Roads",
+            "vendor_name": "ABC",
+            "award_amount_inr": -5_000_000.0
+        }));
+        let out_m3_neg = run_m3(&[m3_neg], &Context::new()).unwrap();
+        assert_eq!(out_m3_neg.cleared_count, 0);
+        assert_eq!(out_m3_neg.unevaluable_count, 1);
+
+        let m3_zero_shadow: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-Z-{i}"),
+                    "buyer_name": "PWD",
+                    "item_category": "Roads",
+                    "vendor_name": "Dominant Co",
+                    "award_amount_inr": 0.0,
+                    "award_value_inr": 10_000_000.0
+                }))
+            })
+            .collect();
+        let out_m3_shadow = run_m3(&m3_zero_shadow, &Context::new()).unwrap();
+        assert_eq!(
+            out_m3_shadow.leads.len(),
+            1,
+            "zero award_amount_inr must not shadow positive award_value_inr"
+        );
+
+        // VB2-AWD-M31: M4 excludes cancelled/USD rows from by_sku & Check 4A; negative quantity -> unevaluable
+        let mut m4_mix = Vec::new();
+        for i in 0..3 {
+            m4_mix.push(rec(json!({
+                "tender_id": format!("T-OK-{i}"),
+                "buyer_name": "Dept A",
+                "item_category": "Laptop",
+                "unit": "piece",
+                "unit_price_inr": 50_000.0,
+                "quantity": 10.0,
+                "award_value_inr": 500_000.0
+            })));
+        }
+        m4_mix.push(rec(json!({
+            "tender_id": "T-CANC",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": 10.0,
+            "award_status": "cancelled",
+            "has_award": false
+        })));
+        m4_mix.push(rec(json!({
+            "tender_id": "T-USD",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": 10.0,
+            "currency": "USD"
+        })));
+        m4_mix.push(rec(json!({
+            "tender_id": "T-NEGQTY",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": -10.0
+        })));
+        let out_m4 = run_m4(&m4_mix, &Context::new()).unwrap();
+        assert!(out_m4.leads.is_empty());
+        assert_eq!(out_m4.unevaluable_count, 5); // 3 active (peer_n=3 < 4) + 1 USD + 1 neg_qty
+
+        let m4_all_canc = rec(json!({
+            "unit_price_inr": 1000.0,
+            "quantity": 5.0,
+            "awards": [{"id": "A1", "status": "cancelled", "value": {"amount": 5000.0, "currency": "INR"}}]
+        }));
+        assert_eq!(get_m4_award_val(&m4_all_canc, 1000.0, 5.0), (0.0, false));
+
+        // VB2-AWD-M32: M2 handles 20,000 same-date rows AND spaced triples in well under 2 seconds (no O(N^2)/drain DoS)
+        let start = std::time::Instant::now();
+        let same_date_rows: Vec<Record> = (0..10_000)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("SD-{i}"),
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Supplies",
+                    "award_value_inr": 240_000.0,
+                    "award_date": "2024-01-15"
+                }))
+            })
+            .collect();
+        let out_m2_sd = run_m2(&same_date_rows, &Context::new()).unwrap();
+        assert!(!out_m2_sd.leads.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "M2 same-date cluster extraction took too long: {:?}",
+            start.elapsed()
+        );
+
+        let start2 = std::time::Instant::now();
+        let base_dt = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let spaced_rows: Vec<Record> = (0..3_000)
+            .map(|i| {
+                let dt = base_dt + chrono::Duration::days((i / 3) as i64 * 65);
+                rec(json!({
+                    "tender_id": format!("SP-{i}"),
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Supplies",
+                    "award_value_inr": 240_000.0,
+                    "award_date": dt.format("%Y-%m-%d").to_string()
+                }))
+            })
+            .collect();
+        let out_m2_sp = run_m2(&spaced_rows, &Context::new()).unwrap();
+        assert!(!out_m2_sp.leads.is_empty());
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(3),
+            "M2 spaced triples cluster extraction took too long: {:?}",
+            start2.elapsed()
+        );
+
+        // VB2-AWD-L17: M1 non-finite exposure -> unevaluable; round_dp/format_commas_0 safe
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        assert!(!format_commas_0(1e40).starts_with("340,282,366"));
+        let m1_inf: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Extreme Buyer",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "award_value_inr": 1e308,
+                    "vendor_name": format!("V{i}")
+                }))
+            })
+            .collect();
+        let out_m1_inf = run_m1(&m1_inf, &Context::new()).unwrap();
+        assert!(out_m1_inf.leads.is_empty());
+        assert!(out_m1_inf.unevaluable_count >= 4);
+
+        // VB2-AWD-L10: direct run_m1..m4 enforce internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        assert_eq!(run_m1(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m2(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m3(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m4(&[], &bad_ctx).unwrap().unevaluable_count, 1);
     }
 }

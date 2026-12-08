@@ -1641,7 +1641,7 @@ async fn run_reconcile_body(
                  SET confirm_count = ?, dispute_count = ?, verification_score = ?, \
                      status = ?, editorial_status = ?, quarantined = ?, quarantine_reason = ?, \
                      verified_at = ?, \
-                     ever_published = CASE WHEN ? THEN 1 ELSE ever_published END \
+                     ever_published = CASE WHEN ? = 1 THEN 1 ELSE ever_published END \
                  WHERE id = ?",
                 &[
                     DbValue::from(qc as i64),
@@ -4665,6 +4665,26 @@ mod tests {
         assert_eq!(
             adj_task.get_opt_str("source_release_task_id").as_deref(),
             Some("tsk-rel-35")
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h38_reconcile_sql_has_no_pg_42804_bare_case_when_placeholder() {
+        let src = include_str!("reconcile.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let bare_pattern = concat!("CASE WHEN ", "?", " THEN");
+        assert!(
+            !prod_src.contains(bare_pattern),
+            "VB2-AWD-H38: reconcile.rs must use `CASE WHEN ? = 1 THEN` for PostgreSQL compatibility"
+        );
+        let pg_safe = concat!(
+            "ever_published = CASE WHEN ",
+            "?",
+            " = 1 THEN 1 ELSE ever_published END"
+        );
+        assert!(
+            prod_src.contains(pg_safe),
+            "VB2-AWD-H38: expected PG-safe ever_published CASE expression in reconcile.rs"
         );
     }
 }

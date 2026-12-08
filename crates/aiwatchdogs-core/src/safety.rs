@@ -2481,7 +2481,10 @@ fn value_to_pii_scalar(val: &Value) -> Option<String> {
     }
 }
 
-fn normalize_sensitive_key(key: &str) -> String {
+/// Normalize a JSON key name for DPDP sensitive-field classification: strips `\0` and
+/// Unicode invisible/format characters, folds fullwidth/math-alphanumeric characters to ASCII,
+/// and splits camelCase transitions into lowercase `snake_case`.
+pub fn normalize_sensitive_key(key: &str) -> String {
     let clean = normalize_pii_scalar_str(key);
     let chars: Vec<char> = clean.chars().collect();
     let mut out = String::with_capacity(clean.len() + 4);
@@ -2531,6 +2534,13 @@ fn matches_key_or_suffix(norm_key: &str, keys: &[&str]) -> bool {
                 && norm_key.ends_with(k)
                 && norm_key.as_bytes()[norm_key.len() - k.len() - 1] == b'_')
     })
+}
+
+/// Return `true` when `key` (after Unicode/invisible stripping and camelCase splitting)
+/// matches a DPDP-sensitive personal-data field name or suffix (excluding explicit measure suffixes).
+pub fn is_classified_sensitive_key(key: &str) -> bool {
+    let norm = normalize_sensitive_key(key);
+    classify_sensitive_key(&norm).is_some()
 }
 
 fn classify_sensitive_key(norm_key: &str) -> Option<SensitiveKeyKind> {
@@ -3014,16 +3024,24 @@ fn walk_value_pii(
         ),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
+            // Process clean unmodified keys before NUL-bearing or PII-rewritten keys so
+            // a NUL-obfuscated sibling (e.g. `"\0amount"` or `"amount\0"`) can never win
+            // over or clobber a clean sibling key `"amount"` regardless of BTreeMap order.
+            let mut prepared: Vec<(&String, &Value, String, bool, bool)> =
+                Vec::with_capacity(map.len());
             for (k, v) in map {
+                let had_nul = k.contains('\0');
                 let (candidate_k, k_tags) = scrub_pii_with_tags(k);
                 for tag in k_tags {
                     record_redaction(redactions, &tag);
                 }
-                let clean_k = if candidate_k != *k {
-                    candidate_k
-                } else {
-                    k.clone()
-                };
+                let key_changed = candidate_k != *k;
+                let clean_k = if key_changed { candidate_k } else { k.clone() };
+                prepared.push((k, v, clean_k, had_nul, key_changed));
+            }
+            prepared.sort_by_key(|(_, _, _, had_nul, key_changed)| (*key_changed, *had_nul));
+
+            for (_orig_k, v, clean_k, had_nul, _key_changed) in prepared {
                 let norm_k = normalize_sensitive_key(&clean_k);
                 let key_kind = classify_sensitive_key(&norm_k);
                 let is_explicit_measure = !norm_k.is_empty()
@@ -3040,21 +3058,41 @@ fn walk_value_pii(
                 };
                 let effective_kind =
                     key_kind.or_else(|| (!is_explicit_measure).then_some(sensitive_key).flatten());
-                if let Some(kind) = effective_kind {
+                let cleaned_v = if let Some(kind) = effective_kind {
                     if let Some(redacted_v) = scrub_sensitive_field_value_kind(kind, v, redactions)
                     {
-                        out.insert(clean_k, redacted_v);
-                        continue;
+                        redacted_v
+                    } else {
+                        walk_value_pii(
+                            v,
+                            depth + 1,
+                            max_depth,
+                            child_allow_int,
+                            effective_kind,
+                            redactions,
+                        )
                     }
+                } else {
+                    walk_value_pii(
+                        v,
+                        depth + 1,
+                        max_depth,
+                        child_allow_int,
+                        effective_kind,
+                        redactions,
+                    )
+                };
+                if out.contains_key(&clean_k) {
+                    record_redaction(
+                        redactions,
+                        if had_nul {
+                            "nul_key_collision"
+                        } else {
+                            "key_collision"
+                        },
+                    );
+                    continue;
                 }
-                let cleaned_v = walk_value_pii(
-                    v,
-                    depth + 1,
-                    max_depth,
-                    child_allow_int,
-                    effective_kind,
-                    redactions,
-                );
                 out.insert(clean_k, cleaned_v);
             }
             Value::Object(out)
@@ -3768,9 +3806,32 @@ pub fn truncate_preserving_redaction_tokens(text: &str, max_len: usize) -> Strin
     crowdsourcecompute::crypto::truncate_preserving_redaction_tokens(text, max_len)
 }
 
+/// Bounded fixed-point `scrub_pii` + `truncate_preserving_redaction_tokens` loop so
+/// slicing off a trailing masking character at `max_len` can never expose live PII
+/// (phone/PAN/Aadhaar/email) or break idempotency.
+pub(crate) fn scrub_and_truncate_preserving_redaction_tokens(text: &str, max_len: usize) -> String {
+    let mut cur = scrub_pii(text);
+    for _ in 0..16 {
+        let truncated = truncate_preserving_redaction_tokens(&cur, max_len);
+        let trimmed = truncated.trim_end();
+        let resc = scrub_pii(trimmed);
+        if resc == trimmed {
+            return trimmed.to_string();
+        }
+        cur = resc;
+    }
+    let final_out = truncate_preserving_redaction_tokens(&cur, max_len);
+    let trimmed = final_out.trim_end();
+    if contains_pii(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Sanitize a single-line public text field: strips newlines, control and invisible
-/// format characters (`Cc`/`Cf`), collapses whitespace, scrubs PII BEFORE truncating,
-/// and never bisects `[REDACTED_*]` tokens.
+/// format characters (`Cc`/`Cf`), collapses whitespace, scrubs PII in a fixed-point loop
+/// across truncation, and never bisects `[REDACTED_*]` tokens.
 pub fn validate_safe_single_line_text(text: &str, max_len: usize) -> String {
     let mut flat = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -3781,12 +3842,12 @@ pub fn validate_safe_single_line_text(text: &str, max_len: usize) -> String {
         }
     }
     let collapsed: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    let scrubbed = scrub_pii(&collapsed);
-    truncate_preserving_redaction_tokens(&scrubbed, max_len)
+    scrub_and_truncate_preserving_redaction_tokens(&collapsed, max_len)
 }
 
 /// Strict HTTP-422 single-line text validator matching Python's `validate_safe_single_line_text`:
-/// rejects CR/LF, `Cc`/`Cf`, and (when `disallow_html`) `<`/`>` before scrubbing PII and truncating.
+/// rejects CR/LF, `Cc`/`Cf`, and (when `disallow_html`) `<`/`>` before scrubbing PII in a
+/// fixed-point loop across truncation.
 pub fn validate_strict_single_line_text(
     text: &str,
     field: &str,
@@ -3811,8 +3872,9 @@ pub fn validate_strict_single_line_text(
         }
     }
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let scrubbed = scrub_pii(&collapsed);
-    Ok(truncate_preserving_redaction_tokens(&scrubbed, max_len))
+    Ok(scrub_and_truncate_preserving_redaction_tokens(
+        &collapsed, max_len,
+    ))
 }
 
 /// Neutralize Excel/CSV formula injection triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`).
@@ -5206,5 +5268,63 @@ mod tests {
             scrub_pii(local_doc).contains("[REDACTED_AADHAAR]"),
             "VB-M55 missed local Aadhaar cue"
         );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h15_and_m20_post_truncation_pii_and_nul_key_collision() {
+        // VB2-AWD-H15: Post-scrub truncation must never expose masked trailing PII or break idempotency
+        for payload in [
+            "my-custom-agent-v1-build-refx-98765432101",
+            "my-agent-prefix-padded-to-30x-ABCDE1234FX",
+            "my-agent-prefix-padded-to-28x-2345678901249",
+        ] {
+            let safe = validate_safe_single_line_text(payload, 40);
+            assert!(
+                !contains_pii(&safe),
+                "VB2-AWD-H15 validate_safe_single_line_text leaked PII: {payload:?} -> {safe:?}"
+            );
+            assert!(safe.chars().count() <= 40, "exceeded max_len: {safe:?}");
+            assert_eq!(
+                validate_safe_single_line_text(&safe, 40),
+                safe,
+                "validate_safe_single_line_text not idempotent: {safe:?}"
+            );
+
+            let strict = validate_strict_single_line_text(payload, "field", 40, true).unwrap();
+            assert!(
+                !contains_pii(&strict),
+                "VB2-AWD-H15 validate_strict_single_line_text leaked PII: {payload:?} -> {strict:?}"
+            );
+            assert!(strict.chars().count() <= 40, "exceeded max_len: {strict:?}");
+            assert_eq!(
+                validate_strict_single_line_text(&strict, "field", 40, true).unwrap(),
+                strict,
+                "validate_strict_single_line_text not idempotent: {strict:?}"
+            );
+        }
+
+        // VB2-AWD-M20: NUL-suffixed or NUL-prefixed sibling keys must never clobber clean siblings
+        let (clean_trail, tags_trail) =
+            scrub_pii_in_value_with_tags(&serde_json::json!({"amount": 100, "amount\0": 999999}));
+        assert_eq!(clean_trail["amount"], 100);
+        assert!(
+            tags_trail.iter().any(|t| t == "nul_key_collision"),
+            "expected nul_key_collision tag, got {tags_trail:?}"
+        );
+
+        let (clean_lead, tags_lead) =
+            scrub_pii_in_value_with_tags(&serde_json::json!({"\0amount": 999999, "amount": 100}));
+        assert_eq!(clean_lead["amount"], 100);
+        assert!(
+            tags_lead.iter().any(|t| t == "nul_key_collision"),
+            "expected nul_key_collision tag for leading NUL, got {tags_lead:?}"
+        );
+
+        let (clean_aadhaar, tags_aadhaar) = scrub_pii_in_value_with_tags(
+            &serde_json::json!({"aadhaar": 234567890124u64, "aadhaar\0": "benign"}),
+        );
+        assert_eq!(clean_aadhaar["aadhaar"], "[REDACTED_AADHAAR]");
+        assert!(tags_aadhaar.iter().any(|t| t == "aadhaar"));
+        assert!(tags_aadhaar.iter().any(|t| t == "nul_key_collision"));
     }
 }
