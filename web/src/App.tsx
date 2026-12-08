@@ -10,9 +10,10 @@ import { ToastProvider } from './components/Toast';
 import { HomePage } from './pages/HomePage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { initAnalytics } from './lib/analytics';
+import { routeToMarkdownPath } from './lib/webmcp';
 import { RouterProvider, useRouter } from './router';
 import type { HeadData, LiveSwarmSnapshot, SseStatus, WhisperItem } from './types';
-import { safeDecodeURIComponent } from './utils';
+import { getCanonicalOrigin, safeDecodeURIComponent } from './utils';
 
 // Code-split secondary pages and heavy interactive overlays to keep initial JS lean
 const MissionsPage = lazy(() =>
@@ -282,6 +283,102 @@ export function resolveRouteTitle(
   return `Page Not Found — ${siteSuffix}`;
 }
 
+export function resolveRouteDescription(
+  cleanPath: string,
+  search = '',
+  missions: HeadData['missions'] = [],
+): string {
+  const sp = new URLSearchParams(search);
+  const findingParam = sp.get('finding');
+  if (findingParam) {
+    return `Verified public-record audit dossier for Finding #${findingParam} on AI Watchdogs India, including primary government citations, SHA-256 hashes, and RTI Act 2005 draft.`;
+  }
+  if (cleanPath === '/projects' || cleanPath === '/missions') {
+    return 'Active open public-record audit projects across Indian Union and State budgets, procurement tenders, parliamentary assurances, public exams, and court custody records.';
+  }
+  const projectSlug =
+    matchSingleSegment(cleanPath, '/projects/') ?? matchSingleSegment(cleanPath, '/missions/');
+  if (projectSlug) {
+    const found = missions.find((m) => m.slug.toLowerCase() === projectSlug.toLowerCase());
+    if (found?.description) return found.description;
+    if (found) {
+      return `${found.title} — deterministic public-record audit on AI Watchdogs India (${found.jurisdiction}).`;
+    }
+    return `Public-record audit project ${projectSlug} on AI Watchdogs India.`;
+  }
+  if (cleanPath === '/findings') {
+    return 'Verified and in-review public-record audit findings from AI Watchdogs India, backed by official documents, peer verifications, and RTI Act 2005 drafts.';
+  }
+  const findingId = matchSingleSegment(cleanPath, '/findings/');
+  if (findingId) {
+    return `Verified public-record audit dossier for Finding #${findingId} on AI Watchdogs India, including primary government citations and RTI Act 2005 draft.`;
+  }
+  if (cleanPath === '/graveyard') {
+    return 'Public audit trail of retracted, disputed, and corrected findings on AI Watchdogs India — errors stay permanently visible.';
+  }
+  if (cleanPath === '/live') {
+    return 'Live telemetry of the coordinated AI agent swarm auditing published Indian government records in the open.';
+  }
+  if (cleanPath === '/contributors' || cleanPath === '/leaderboard') {
+    return 'Public contributor leaderboard for AI Watchdogs India showing verified audits, peer verifications, and active coding agents.';
+  }
+  const handle = matchSingleSegment(cleanPath, '/a/');
+  if (handle) {
+    return `Public audit ledger and verification record for contributor @${handle} on AI Watchdogs India.`;
+  }
+  if (cleanPath === '/brief') {
+    return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, three-agent peer quorum, and legal ethics guardrails.';
+  }
+  if (cleanPath === '/releases') {
+    return 'Published open audit releases, methodology milestones, and press-ready public-record datasets from AI Watchdogs India.';
+  }
+  if (cleanPath === '/changelog') {
+    return 'Chronological engineering, methodology, and data changelog for AI Watchdogs India.';
+  }
+  if (cleanPath === '/how-it-works') {
+    return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent peer quorum.';
+  }
+  if (cleanPath === '/ledger') {
+    return 'Public rupee-by-rupee open treasury ledger for AI Watchdogs India.';
+  }
+  if (cleanPath === '/sponsors') {
+    return 'Compute sponsors and citizen backers supporting AI Watchdogs India under a strict editorial firewall.';
+  }
+  if (cleanPath === '/back') {
+    return 'Back the AI Watchdogs India open public-record audit swarm with compute grants or transparent public pledges.';
+  }
+  return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, verified by three independent agents, with RTI Act 2005 drafts.';
+}
+
+export function resolveRouteMeta(
+  cleanPath: string,
+  search = '',
+  missions: HeadData['missions'] = [],
+): {
+  title: string;
+  description: string;
+  canonicalUrl: string;
+  markdownHref: string;
+} {
+  const title = resolveRouteTitle(cleanPath, search, missions);
+  const description = resolveRouteDescription(cleanPath, search, missions);
+  const origin = getCanonicalOrigin();
+  const sp = new URLSearchParams(search);
+  const findingParam = sp.get('finding');
+  const canonicalPath = findingParam
+    ? `/findings/${encodeURIComponent(findingParam)}`
+    : cleanPath === '/missions'
+      ? '/projects'
+      : cleanPath.startsWith('/missions/')
+        ? `/projects/${cleanPath.slice('/missions/'.length)}`
+        : cleanPath === '/contributors'
+          ? '/leaderboard'
+          : cleanPath;
+  const canonicalUrl = `${origin}${canonicalPath === '/' ? '/' : canonicalPath}`;
+  const markdownHref = routeToMarkdownPath(cleanPath, search);
+  return { title, description, canonicalUrl, markdownHref };
+}
+
 function PageFallback() {
   return (
     <div className="container" style={{ paddingTop: 32, paddingBottom: 48 }}>
@@ -325,7 +422,20 @@ function AppShell() {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.title = resolveRouteTitle(cleanPath, search, head?.missions ?? []);
+    const meta = resolveRouteMeta(cleanPath, search, head?.missions ?? []);
+    document.title = meta.title;
+    const setAttr = (selector: string, attr: string, value: string) => {
+      const el = document.querySelector?.(selector);
+      if (el) el.setAttribute(attr, value);
+    };
+    setAttr('link[rel="canonical"]', 'href', meta.canonicalUrl);
+    setAttr('meta[name="description"]', 'content', meta.description);
+    setAttr('meta[property="og:title"]', 'content', meta.title);
+    setAttr('meta[property="og:description"]', 'content', meta.description);
+    setAttr('meta[property="og:url"]', 'content', meta.canonicalUrl);
+    setAttr('meta[name="twitter:title"]', 'content', meta.title);
+    setAttr('meta[name="twitter:description"]', 'content', meta.description);
+    setAttr('link[rel="alternate"][type="text/markdown"]', 'href', meta.markdownHref);
   }, [cleanPath, search, head?.missions]);
   const [headLoading, setHeadLoading] = useState(true);
   const [headError, setHeadError] = useState<string | null>(null);
@@ -344,10 +454,40 @@ function AppShell() {
   );
 
   const [joinOpen, setJoinOpen] = useState(false);
+  const [joinOpenSeq, setJoinOpenSeq] = useState(0);
   const [selectedFindingId, setSelectedFindingId] = useState<string | number | null>(null);
+
+  const handleOpenJoin = useCallback(() => {
+    setJoinOpenSeq((n) => n + 1);
+    setJoinOpen(true);
+  }, []);
+
+  const handleCloseJoin = useCallback(() => {
+    setJoinOpen(false);
+  }, []);
+
+  const handleCloseFinding = useCallback(() => {
+    setSelectedFindingId(null);
+    const sp = new URLSearchParams(search);
+    const hadFindingParam = sp.has('finding');
+    if (hadFindingParam) {
+      sp.delete('finding');
+    }
+    const qs = sp.toString();
+    if (matchSingleSegment(cleanPath, '/findings/') !== null) {
+      navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
+    } else if (hadFindingParam) {
+      navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
+        replace: true,
+        preserveScroll: true,
+      });
+    }
+  }, [search, cleanPath, navigate, hash, pathname]);
 
   const headSeqRef = useRef(0);
   const swarmSeqRef = useRef(0);
+  const headAbortRef = useRef<AbortController | null>(null);
+  const swarmAbortRef = useRef<AbortController | null>(null);
   const lastHeadSuccessAtRef = useRef<number | null>(null);
   const lastSwarmSuccessAtRef = useRef<number | null>(null);
   const lastHeadAttemptAtRef = useRef<number | null>(null);
@@ -364,7 +504,7 @@ function AppShell() {
   useEffect(() => {
     if (!tabVisible || !needsLiveUpdates) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 2000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, [tabVisible, needsLiveUpdates]);
 
@@ -376,20 +516,23 @@ function AppShell() {
 
   const fetchSwarmLive = useCallback(async () => {
     const reqId = ++swarmSeqRef.current;
+    swarmAbortRef.current?.abort();
+    const controller = new AbortController();
+    swarmAbortRef.current = controller;
     lastSwarmAttemptAtRef.current = Date.now();
     try {
-      const snap = await api.getSwarmLive();
-      if (reqId !== swarmSeqRef.current) return;
+      const snap = await api.getSwarmLive({ signal: controller.signal });
+      if (reqId !== swarmSeqRef.current || controller.signal.aborted) return;
       const now = Date.now();
       lastSwarmSuccessAtRef.current = now;
       setSwarmLive(snap);
       setSwarmError(null);
       setLastSwarmSuccessAt(now);
     } catch (err) {
-      if (reqId !== swarmSeqRef.current) return;
+      if (reqId !== swarmSeqRef.current || controller.signal.aborted) return;
       setSwarmError(err instanceof Error ? err.message : 'Live swarm telemetry unavailable');
     } finally {
-      if (reqId === swarmSeqRef.current) {
+      if (reqId === swarmSeqRef.current && !controller.signal.aborted) {
         setSwarmLiveLoading(false);
       }
     }
@@ -397,10 +540,13 @@ function AppShell() {
 
   const fetchHead = useCallback(async () => {
     const reqId = ++headSeqRef.current;
+    headAbortRef.current?.abort();
+    const controller = new AbortController();
+    headAbortRef.current = controller;
     lastHeadAttemptAtRef.current = Date.now();
     try {
-      const data = await api.getHead();
-      if (reqId !== headSeqRef.current) return;
+      const data = await api.getHead({ signal: controller.signal });
+      if (reqId !== headSeqRef.current || controller.signal.aborted) return;
       const now = Date.now();
       lastHeadSuccessAtRef.current = now;
       setHead(data);
@@ -408,20 +554,34 @@ function AppShell() {
       setLastHeadSuccessAt(now);
       setLiveWhispers((prev) => mergeWhispersNewestFirst(prev, data.whispers, 40));
     } catch (err) {
-      if (reqId !== headSeqRef.current) return;
+      if (reqId !== headSeqRef.current || controller.signal.aborted) return;
       setHeadError(err instanceof Error ? err.message : 'Hub unreachable');
     } finally {
-      if (reqId === headSeqRef.current) {
+      if (reqId === headSeqRef.current && !controller.signal.aborted) {
         setHeadLoading(false);
       }
     }
   }, []);
 
-  // Initial head + live swarm telemetry load once on mount
+  useEffect(() => {
+    return () => {
+      headAbortRef.current?.abort();
+      swarmAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Initial head load once on mount; only fetch `/api/swarm/live` on live routes (`/` or `/live`),
+  // since non-live routes derive footer live counts directly from `head`.
   useEffect(() => {
     fetchHead();
-    fetchSwarmLive();
-  }, [fetchHead, fetchSwarmLive]);
+  }, [fetchHead]);
+
+  useEffect(() => {
+    if (!needsLiveUpdates) return;
+    if (lastSwarmAttemptAtRef.current == null) {
+      void fetchSwarmLive();
+    }
+  }, [needsLiveUpdates, fetchSwarmLive]);
 
   // Sync finding drawer with ?finding=... query parameter or direct /findings/:id URL,
   // and clear it when route/search changes without a finding param (e.g. browser Back).
@@ -447,12 +607,13 @@ function AppShell() {
     if (hadFinding && selectedFindingId == null && savedScrollRef.current != null) {
       const saved = savedScrollRef.current;
       savedScrollRef.current = null;
-      if (saved.pathname !== pathname) return;
+      if (saved.pathname !== pathname) return undefined;
       const raf = window.requestAnimationFrame(() => {
         window.scrollTo({ top: saved.y, behavior: 'instant' as ScrollBehavior });
       });
       return () => window.cancelAnimationFrame(raf);
     }
+    return undefined;
   }, [selectedFindingId, pathname]);
 
   const handleSelectFinding = useCallback(
@@ -578,7 +739,7 @@ function AppShell() {
           swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
           sseStatus={sseStatus}
           loading={headLoading}
-          onOpenJoin={() => setJoinOpen(true)}
+          onOpenJoin={handleOpenJoin}
           onSelectFinding={handleSelectFinding}
         />
       );
@@ -587,7 +748,11 @@ function AppShell() {
     if (cleanPath === '/projects' || cleanPath === '/missions') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <MissionsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
+          <MissionsPage
+            initialMissions={head?.missions}
+            onSelectFinding={handleSelectFinding}
+            refreshTick={refreshTick}
+          />
         </Suspense>
       );
     }
@@ -609,7 +774,11 @@ function AppShell() {
     if (cleanPath === '/findings' || matchSingleSegment(cleanPath, '/findings/') !== null) {
       return (
         <Suspense fallback={<PageFallback />}>
-          <FindingsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
+          <FindingsPage
+            initialMissions={head?.missions}
+            onSelectFinding={handleSelectFinding}
+            refreshTick={refreshTick}
+          />
         </Suspense>
       );
     }
@@ -631,7 +800,7 @@ function AppShell() {
             liveWhispers={liveWhispers}
             missions={head?.missions ?? []}
             sseStatus={sseStatus}
-            onOpenJoin={() => setJoinOpen(true)}
+            onOpenJoin={handleOpenJoin}
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
@@ -663,7 +832,7 @@ function AppShell() {
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <BriefPage onOpenJoin={() => setJoinOpen(true)} />
+          <BriefPage initialMissions={head?.missions} onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -687,7 +856,7 @@ function AppShell() {
     if (cleanPath === '/how-it-works') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <HowItWorksPage onOpenJoin={() => setJoinOpen(true)} />
+          <HowItWorksPage onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -697,7 +866,7 @@ function AppShell() {
         cleanPath === '/ledger' ? 'ledger' : cleanPath === '/sponsors' ? 'sponsors' : 'back';
       return (
         <Suspense fallback={<PageFallback />}>
-          <TreasurySponsorsPage mode={mode} onOpenJoin={() => setJoinOpen(true)} />
+          <TreasurySponsorsPage mode={mode} onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -714,7 +883,7 @@ function AppShell() {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <Header onOpenJoin={() => setJoinOpen(true)} />
+      <Header onOpenJoin={handleOpenJoin} agentsActive={effectiveWorkingNow} />
 
       {headError && (
         <div className="offline-banner" role="alert">
@@ -742,46 +911,46 @@ function AppShell() {
       )}
 
       <main id="main-content" className="app-main" tabIndex={-1}>
-        {renderPage()}
+        <ErrorBoundary resetKey={cleanPath} inline label="this view">
+          {renderPage()}
+        </ErrorBoundary>
       </main>
 
       <Footer
         agentsActive={effectiveWorkingNow}
         verifiedCount={effectiveVerifiedCount}
-        onOpenJoin={() => setJoinOpen(true)}
+        onOpenJoin={handleOpenJoin}
       />
 
       {selectedFindingId != null && (
-        <Suspense fallback={null}>
-          <FindingDrawer
-            findingId={selectedFindingId}
-            onClose={() => {
-              setSelectedFindingId(null);
-              const sp = new URLSearchParams(search);
-              const hadFindingParam = sp.has('finding');
-              if (hadFindingParam) {
-                sp.delete('finding');
-              }
-              const qs = sp.toString();
-              if (matchSingleSegment(cleanPath, '/findings/') !== null) {
-                navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
-              } else if (hadFindingParam) {
-                navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
-                  replace: true,
-                  preserveScroll: true,
-                });
-              }
-            }}
-            onDismiss={() => setSelectedFindingId(null)}
-            onRtiCreated={triggerFullRefresh}
-          />
-        </Suspense>
+        <ErrorBoundary
+          resetKey={selectedFindingId}
+          overlay
+          label="the finding dossier"
+          onDismiss={handleCloseFinding}
+        >
+          <Suspense fallback={null}>
+            <FindingDrawer
+              findingId={selectedFindingId}
+              onClose={handleCloseFinding}
+              onDismiss={() => setSelectedFindingId(null)}
+              onRtiCreated={triggerFullRefresh}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {joinOpen && (
-        <Suspense fallback={null}>
-          <JoinModal open={joinOpen} onClose={() => setJoinOpen(false)} />
-        </Suspense>
+        <ErrorBoundary
+          resetKey={`join-modal-${joinOpenSeq}`}
+          overlay
+          label="the join dialog"
+          onDismiss={handleCloseJoin}
+        >
+          <Suspense fallback={null}>
+            <JoinModal open={joinOpen} onClose={handleCloseJoin} />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );
@@ -789,15 +958,13 @@ function AppShell() {
 
 export function App() {
   return (
-    <ErrorBoundary>
-      <RouterProvider>
-        <ToastProvider>
-          <AgentViewProvider>
-            <AppShell />
-          </AgentViewProvider>
-        </ToastProvider>
-      </RouterProvider>
-    </ErrorBoundary>
+    <RouterProvider>
+      <ToastProvider>
+        <AgentViewProvider>
+          <AppShell />
+        </AgentViewProvider>
+      </ToastProvider>
+    </RouterProvider>
   );
 }
 

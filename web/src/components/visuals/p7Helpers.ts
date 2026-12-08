@@ -117,7 +117,7 @@ export function p7FormatRepeatWinnerShare(w: {
     return {
       primary: `${sc.toFixed(1)}% count`,
       secondary: sv != null ? `${sv.toFixed(1)}% value` : tasksLabel,
-      barPct: Math.min(100, Math.max(4, sc)),
+      barPct: sc > 0 ? Math.min(100, Math.max(4, sc)) : 0,
     };
   }
   if (shareVal != null && Number.isFinite(Number(shareVal))) {
@@ -125,14 +125,15 @@ export function p7FormatRepeatWinnerShare(w: {
     return {
       primary: `${sv.toFixed(1)}% value`,
       secondary: tasksLabel,
-      barPct: Math.min(100, Math.max(4, sv)),
+      barPct: sv > 0 ? Math.min(100, Math.max(4, sv)) : 0,
     };
   }
   if (singleWins > 0 && wins > 0) {
+    const ratioPct = calcPct(singleWins, wins);
     return {
       primary: `${fmtCount(singleWins)}/${fmtCount(wins)} single-bid`,
       secondary: tasksLabel,
-      barPct: Math.min(100, Math.max(4, calcPct(singleWins, wins))),
+      barPct: ratioPct > 0 ? Math.min(100, Math.max(4, ratioPct)) : 0,
     };
   }
   return {
@@ -188,7 +189,7 @@ export function p7NormalizeCohorts(
       }
     }
     if (typeof raw === 'number') {
-      const tasks = Math.max(0, raw);
+      const tasks = Number.isFinite(raw) && raw > 0 ? raw : 0;
       return {
         key,
         label: p7CohortLabel(key),
@@ -203,14 +204,18 @@ export function p7NormalizeCohorts(
       };
     }
     const obj = raw && typeof raw === 'object' ? raw : null;
-    const tasks = Math.max(0, Number(obj?.tasks) || 0);
-    const done = Math.max(0, Number(obj?.done) || 0);
-    const claimed = Math.max(0, Number(obj?.claimed) || 0);
+    const finiteNonNeg = (v: unknown) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const tasks = finiteNonNeg(obj?.tasks);
+    const done = finiteNonNeg(obj?.done);
+    const claimed = finiteNonNeg(obj?.claimed);
     const open =
-      obj?.open != null ? Math.max(0, Number(obj.open) || 0) : Math.max(0, tasks - done - claimed);
+      obj?.open != null ? finiteNonNeg(obj.open) : Math.max(0, tasks - done - claimed);
     const pct =
       obj?.pct != null && Number.isFinite(Number(obj.pct))
-        ? Math.max(0, Number(obj.pct))
+        ? Math.min(100, Math.max(0, Number(obj.pct)))
         : calcPct(done, tasks);
     return {
       key,
@@ -221,8 +226,8 @@ export function p7NormalizeCohorts(
       claimed,
       open,
       pct,
-      leads: Math.max(0, Number(obj?.leads) || 0),
-      flagged_inr_cr: Math.max(0, Number(obj?.flagged_inr_cr) || 0),
+      leads: finiteNonNeg(obj?.leads),
+      flagged_inr_cr: finiteNonNeg(obj?.flagged_inr_cr),
     };
   };
 

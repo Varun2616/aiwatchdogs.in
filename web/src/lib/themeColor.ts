@@ -113,7 +113,47 @@ function flipLightness(L: number): number {
   return 0;
 }
 
+/**
+ * Exact light -> dark surface and semantic pairs from `styles/tokens.css` so
+ * JavaScript canvas/SVG colours match the night stylesheet precisely.
+ */
+const TOKEN_DARK_OVERRIDES: Record<string, string> = {
+  '#F5F2EA': '#0E1014', // --paper
+  '#FDFCF8': '#161920', // --sheet / --raised
+  '#EBE7DB': '#08090C', // --sunk
+  '#E3DECF': '#050608', // --sunk-2
+  '#15171C': '#EFECE4', // --ink
+  '#363A44': '#C9C6BD', // --ink-2
+  '#4F535E': '#A9A69E', // --ink-3
+  '#5C606A': '#9A978F', // --ink-4
+  '#8E8F93': '#6C6B67', // --ink-5
+  '#BFBDB5': '#45464B', // --ink-6
+  '#D8D2C3': '#2B2F38', // --rule
+  '#E6E1D5': '#1F222A', // --rule-soft
+  '#B5AE9C': '#454A56', // --rule-strong
+  '#A84B06': '#F2A65A', // --saffron-ink
+  '#1A2A80': '#B9C8FF', // --navy-ink
+  '#000080': '#C3D3FF', // --flag-navy
+  '#138808': '#3AA532', // --flag-green / --green
+  '#0E6B06': '#62BD59', // --flag-green-deep
+  '#0C6305': '#74C56B', // --flag-green-card
+  '#FBE8CF': '#33210B', // --saffron-wash
+  '#E2F0DE': '#10260F', // --green-wash / --green-bg
+  '#E4E8F6': '#1B2240', // --navy-wash
+  '#A42A18': '#EE8068', // --red
+  '#F7E2DC': '#2E1410', // --red-bg
+  '#C2412D': '#DB5A44', // --mid
+  '#8A4200': '#E8A166', // --in-work-ink
+  '#F2A04A': '#C98A3C', // --in-work-ring
+};
+
 export function darkRgba({ r, g, b, a }: Rgba): Rgba {
+  const hexKey = `#${[r, g, b].map((c) => clamp(Math.round(c), 0, 255).toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+  const mappedHex = TOKEN_DARK_OVERRIDES[hexKey];
+  if (mappedHex) {
+    const mapped = parseColor(mappedHex);
+    if (mapped) return { r: mapped.r, g: mapped.g, b: mapped.b, a };
+  }
   const [L, sourceC, H] = rgbToOklch(r, g, b);
   // The light palette's greys are warm (a faint yellow cast); on black that
   // warmth reads as brown, so they go fully neutral. Real tints keep their hue.

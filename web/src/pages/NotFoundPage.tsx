@@ -7,15 +7,16 @@ interface NotFoundPageProps {
 
 export function NotFoundPage({ path }: NotFoundPageProps) {
   return (
-    <div className="container" style={{ paddingTop: 48, paddingBottom: 64, maxWidth: 720 }}>
-      <section className="card card-pad" aria-labelledby="not-found-title">
-        <div className="kicker font-mono" style={{ marginBottom: 8 }}>
-          HTTP 404 · PAGE NOT FOUND
-        </div>
-        <h1 id="not-found-title" className="font-serif" style={{ margin: '0 0 12px', fontSize: 32, lineHeight: 1.2 }}>
+    <div className="container not-found">
+      <section className="not-found-sheet" aria-labelledby="not-found-title">
+        <p className="not-found-code t-num" aria-hidden="true">
+          404
+        </p>
+        <div className="kicker page-head-kicker">HTTP 404 · Page not found</div>
+        <h1 id="not-found-title" className="page-head-title">
           We couldn’t find that page
         </h1>
-        <p style={{ margin: '0 0 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink-2)' }}>
+        <p className="page-head-lead">
           {path ? (
             <>
               No route matches <code className="font-mono">{path}</code> on AI Watchdogs India. It
@@ -26,7 +27,7 @@ export function NotFoundPage({ path }: NotFoundPageProps) {
           )}
         </p>
 
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 20 }}>
+        <div className="not-found-actions">
           <Link to="/" className="btn btn-primary btn-sm">
             <Home size={14} aria-hidden="true" />
             <span>Back to Home</span>

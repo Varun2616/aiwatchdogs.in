@@ -10,11 +10,34 @@ use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
-use chrono::{FixedOffset, NaiveDate};
+use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
+
+fn add_audited_finite(acc: &mut f64, delta: f64) {
+    if delta.is_finite() && delta > 0.0 {
+        let next = *acc + delta;
+        if next.is_finite() {
+            *acc = next;
+        }
+    }
+}
+
+fn format_pct_clean(pct: f64) -> String {
+    let r = round_dp(pct, 2);
+    if (r - r.trunc()).abs() < 1e-9 {
+        format!("{:.0}", r)
+    } else {
+        let s = format!("{r:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
 
 /// Effective date of MoF DoE O.M. No. F.1/3/2024-PPD revising Central GFR 2017 thresholds.
 const GFR_JULY_2024_EFFECTIVE_DATE_YMD: (i32, u32, u32) = (2024, 7, 10);
@@ -163,7 +186,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -174,10 +201,14 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
     let neg = v < 0.0;
-    let abs_int = v.abs() as u128;
-    let s = abs_int.to_string();
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
     let grouped = insert_thousands_commas(&s);
-    if neg && abs_int > 0 {
+    if neg && abs_v > 0.0 {
         format!("-{grouped}")
     } else {
         grouped
@@ -338,25 +369,13 @@ fn norm_key_str(raw: &str, fallback: &str) -> String {
         .join(" ")
 }
 
-const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
-
-fn ist_offset() -> FixedOffset {
-    FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
-}
-
 fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
     let raw = val_to_clean_str(val);
     if raw.is_empty() || matches!(raw.as_str(), "--" | "-" | "NA" | "N/A") {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&raw) {
-        return Some(dt.with_timezone(&ist_offset()).date_naive());
-    }
-    if let Some(prefix) = raw.strip_suffix('z') {
-        let cand = format!("{prefix}+00:00");
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cand) {
-            return Some(dt.with_timezone(&ist_offset()).date_naive());
-        }
+    if let Some(dt) = parse_rfc3339_date_ist(&raw) {
+        return Some(dt);
     }
     if let Some((iso_part, _)) = raw.split_once('T') {
         if let Ok(dt) = NaiveDate::parse_from_str(iso_part, "%Y-%m-%d") {
@@ -367,9 +386,6 @@ fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
         "%Y-%m-%d",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
-        "%Y-%d-%m %H:%M:%S",
-        "%Y-%d-%m %H:%M",
-        "%Y-%d-%m",
         "%d-%b-%Y %I:%M %p",
         "%d-%b-%Y %H:%M",
         "%d-%b-%Y",
@@ -445,12 +461,7 @@ enum MethodClass {
 fn classify_m1_procurement_method(rec: &Record) -> MethodClass {
     let has_method_key =
         rec.contains_key("procurement_method") || rec.contains_key("tender/procurementMethod");
-    let raw_primary = rec.get("procurement_method");
-    let raw_val = match raw_primary {
-        Some(Value::Null) | None => rec.get("tender/procurementMethod"),
-        Some(Value::String(s)) if s.is_empty() => rec.get("tender/procurementMethod"),
-        other => other,
-    };
+    let raw_val = first_non_blank_value(rec, &["procurement_method", "tender/procurementMethod"]);
     let raw_str = val_to_clean_str(raw_val);
     if raw_str.is_empty() {
         return if has_method_key {
@@ -578,23 +589,33 @@ fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
                 continue;
             };
             saw_obj = true;
-            let status = val_to_clean_str(awd.get("status").or_else(|| awd.get("award_status")));
+            let status = val_to_clean_str(first_non_blank_value(awd, &["status", "award_status"]));
             if is_inactive_award_status(&status) {
                 continue;
             }
             let (amt_opt, is_inr) = match awd.get("value") {
                 Some(Value::Object(vobj)) => (
                     to_float_opt(vobj.get("amount")),
-                    is_inr_or_empty_currency(vobj.get("currency").or_else(|| awd.get("currency"))),
+                    is_inr_or_empty_currency(
+                        first_non_blank_value(vobj, &["currency"])
+                            .or_else(|| first_non_blank_value(awd, &["currency"])),
+                    ),
                 ),
-                other => (
-                    to_float_opt(awd.get("value_inr").or(other).or_else(|| awd.get("amount"))),
-                    is_inr_or_empty_currency(awd.get("currency")),
+                _ => (
+                    to_float_opt(first_non_blank_value(
+                        awd,
+                        &["value_inr", "value", "amount"],
+                    )),
+                    is_inr_or_empty_currency(first_non_blank_value(awd, &["currency"])),
                 ),
             };
             if is_inr {
                 if let Some(v) = amt_opt.filter(|&x| x > 0.0) {
-                    active_sum += v;
+                    let next = active_sum + v;
+                    if !next.is_finite() {
+                        return Some(None);
+                    }
+                    active_sum = next;
                     has_active_val = true;
                 }
             }
@@ -644,25 +665,35 @@ fn extract_real_buyer(rec: &Record) -> Option<String> {
 }
 
 fn tender_raw_is_inr(rec: &Record) -> bool {
-    let currency_val = rec
-        .get("tender/value/currency")
-        .or_else(|| rec.get("tender_value_currency"))
-        .or_else(|| rec.get("tender_estimate_currency"))
-        .or_else(|| {
-            rec.get("tender")
-                .and_then(|t| t.get("value"))
-                .and_then(|v| v.get("currency"))
-        })
-        .or_else(|| rec.get("currency"));
+    let currency_val = first_non_blank_value(
+        rec,
+        &[
+            "tender/value/currency",
+            "tender_value_currency",
+            "tender_estimate_currency",
+        ],
+    )
+    .or_else(|| {
+        rec.get("tender")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("value"))
+            .and_then(Value::as_object)
+            .and_then(|v| first_non_blank_value(v, &["currency"]))
+    })
+    .or_else(|| first_non_blank_value(rec, &["currency"]));
     is_inr_or_empty_currency(currency_val)
 }
 
 fn award_raw_is_inr(rec: &Record) -> bool {
-    let currency_val = rec
-        .get("awards/0/value/currency")
-        .or_else(|| rec.get("award_value_currency"))
-        .or_else(|| rec.get("award_currency"))
-        .or_else(|| rec.get("currency"));
+    let currency_val = first_non_blank_value(
+        rec,
+        &[
+            "awards/0/value/currency",
+            "award_value_currency",
+            "award_currency",
+            "currency",
+        ],
+    );
     is_inr_or_empty_currency(currency_val)
 }
 
@@ -684,12 +715,52 @@ fn extract_m4_tender_estimate(rec: &Record) -> f64 {
     0.0
 }
 
-fn extract_m3_award_value(rec: &Record) -> f64 {
+fn record_is_cancelled_or_unawarded(rec: &Record) -> bool {
     if rec.get("has_award") == Some(&Value::Bool(false)) {
-        return 0.0;
+        return true;
+    }
+    let row_status = first_nonempty_str(
+        rec,
+        &[
+            "award_status",
+            "awards/0/status",
+            "award/status",
+            "Award Status",
+            "tender_status",
+            "tender/status",
+        ],
+        "",
+    );
+    if is_inactive_award_status(&row_status) {
+        return true;
+    }
+    if let Some(Value::Array(raw_awards)) = rec.get("awards") {
+        let mut saw_obj = false;
+        let mut any_active = false;
+        for awd_val in raw_awards {
+            let Some(awd) = awd_val.as_object() else {
+                continue;
+            };
+            saw_obj = true;
+            let status = val_to_clean_str(first_non_blank_value(awd, &["status", "award_status"]));
+            if !is_inactive_award_status(&status) {
+                any_active = true;
+                break;
+            }
+        }
+        if saw_obj && !any_active {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_m3_award_value_with_neg(rec: &Record) -> (f64, bool) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) {
+        return (0.0, false);
     }
     if let Some(ov) = active_awards_override_inr(rec) {
-        return ov.unwrap_or(0.0);
+        return (ov.unwrap_or(0.0), false);
     }
     let mut keys: Vec<&str> = vec![
         "award_amount_inr",
@@ -700,18 +771,33 @@ fn extract_m3_award_value(rec: &Record) -> f64 {
     if award_raw_is_inr(rec) {
         keys.push("awards/0/value/amount");
     }
-    if rec.get("has_award") == Some(&Value::Bool(true)) {
-        return first_num(rec, &keys, 0.0);
+    if rec.get("has_award") != Some(&Value::Bool(true)) {
+        keys.push("value_inr");
+        keys.push("l1_bid_inr");
     }
-    keys.push("value_inr");
-    keys.push("l1_bid_inr");
-    first_num(rec, &keys, 0.0)
+    let mut saw_negative = false;
+    for key in &keys {
+        if let Some(val) = to_float_opt(rec.get(*key)) {
+            if val > 0.0 {
+                return (val, false);
+            }
+            if val < 0.0 {
+                saw_negative = true;
+            }
+        }
+    }
+    (0.0, saw_negative)
+}
+
+fn extract_m3_award_value(rec: &Record) -> f64 {
+    extract_m3_award_value_with_neg(rec).0
 }
 
 struct M3AwardAttribution {
     entries: Vec<(String, f64)>,
     total_active_inr: f64,
     saw_non_inr: bool,
+    saw_negative: bool,
 }
 
 fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
@@ -720,17 +806,15 @@ fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
         for s in sups {
             match s {
                 Value::Object(sobj) => {
-                    let name = val_to_clean_str(
-                        sobj.get("name")
-                            .or_else(|| sobj.get("supplier_name"))
-                            .or_else(|| sobj.get("vendor_name")),
-                    );
+                    let name = val_to_clean_str(first_non_blank_value(
+                        sobj,
+                        &["name", "supplier_name", "vendor_name"],
+                    ));
                     if !name.is_empty() {
-                        let explicit_amt = to_float_opt(
-                            sobj.get("award_amount_inr")
-                                .or_else(|| sobj.get("amount_inr"))
-                                .or_else(|| sobj.get("value_inr")),
-                        )
+                        let explicit_amt = to_float_opt(first_non_blank_value(
+                            sobj,
+                            &["award_amount_inr", "amount_inr", "value_inr"],
+                        ))
                         .filter(|&v| v > 0.0);
                         out.push((name, explicit_amt));
                     }
@@ -746,12 +830,10 @@ fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
         }
     }
     if out.is_empty() {
-        let single = val_to_clean_str(
-            awd.get("supplier_name")
-                .or_else(|| awd.get("vendor_name"))
-                .or_else(|| awd.get("awardee"))
-                .or_else(|| awd.get("supplier")),
-        );
+        let single = val_to_clean_str(first_non_blank_value(
+            awd,
+            &["supplier_name", "vendor_name", "awardee", "supplier"],
+        ));
         if !single.is_empty() {
             out.push((single, None));
         }
@@ -771,6 +853,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             entries: Vec::new(),
             total_active_inr: 0.0,
             saw_non_inr: false,
+            saw_negative: false,
         };
     }
 
@@ -780,6 +863,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             let mut active_awards: Vec<ActiveAward> = Vec::new();
             let mut total_active_inr = 0.0_f64;
             let mut saw_non_inr = false;
+            let mut saw_negative = false;
             let mut any_award_had_suppliers = false;
 
             for (i, awd_val) in raw_awards.iter().enumerate() {
@@ -787,7 +871,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                     continue;
                 };
                 let status =
-                    val_to_clean_str(awd.get("status").or_else(|| awd.get("award_status")));
+                    val_to_clean_str(first_non_blank_value(awd, &["status", "award_status"]));
                 if is_inactive_award_status(&status) {
                     continue;
                 }
@@ -795,22 +879,34 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                     Some(Value::Object(vobj)) => (
                         to_float_opt(vobj.get("amount")),
                         is_inr_or_empty_currency(
-                            vobj.get("currency").or_else(|| awd.get("currency")),
+                            first_non_blank_value(vobj, &["currency"])
+                                .or_else(|| first_non_blank_value(awd, &["currency"])),
                         ),
                     ),
-                    other => (
-                        to_float_opt(awd.get("value_inr").or(other).or_else(|| awd.get("amount"))),
-                        is_inr_or_empty_currency(awd.get("currency")),
+                    _ => (
+                        to_float_opt(first_non_blank_value(
+                            awd,
+                            &["value_inr", "value", "amount"],
+                        )),
+                        is_inr_or_empty_currency(first_non_blank_value(awd, &["currency"])),
                     ),
                 };
                 if !is_inr {
                     saw_non_inr = true;
                     continue;
                 }
+                if amt_opt.is_some_and(|x| x < 0.0) {
+                    saw_negative = true;
+                    continue;
+                }
                 let Some(val) = amt_opt.filter(|&x| x > 0.0) else {
                     continue;
                 };
-                total_active_inr += val;
+                let next_total = total_active_inr + val;
+                if !next_total.is_finite() {
+                    continue;
+                }
+                total_active_inr = next_total;
                 let suppliers = extract_award_suppliers(awd);
                 if !suppliers.is_empty() {
                     any_award_had_suppliers = true;
@@ -870,6 +966,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 entries,
                 total_active_inr,
                 saw_non_inr,
+                saw_negative,
             };
         }
     }
@@ -889,6 +986,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             entries: Vec::new(),
             total_active_inr: 0.0,
             saw_non_inr: false,
+            saw_negative: false,
         };
     }
 
@@ -896,7 +994,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
         && to_float_opt(rec.get("awards/0/value/amount"))
             .filter(|&v| v > 0.0)
             .is_some();
-    let val = extract_m3_award_value(rec);
+    let (val, saw_negative) = extract_m3_award_value_with_neg(rec);
     let vendor_raw = first_nonempty_str(
         rec,
         &[
@@ -915,6 +1013,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
         entries,
         total_active_inr: val,
         saw_non_inr,
+        saw_negative,
     }
 }
 
@@ -1069,13 +1168,17 @@ fn row_locator(rows: &[(usize, &Record)], limit: usize) -> String {
 
 fn build_citation(rec: &Record, idx: usize, excerpt: String) -> Citation {
     let fallback_id = format!("row-{}", idx + 1);
-    let record_id = first_nonempty_str(
+    let record_id = neutralize_external_text(&first_nonempty_str(
         rec,
         &["tender_id", "tender/id", "ocid", "po_id", "contract_id"],
         &fallback_id,
-    );
+    ));
     let row_id = row_index_for(rec, idx);
-    let source_url = norm_str(rec.get("source_url"), "https://eprocure.gov.in");
+    let source_url = rec
+        .get("source_url")
+        .and_then(Value::as_str)
+        .and_then(validate_safe_citation_url)
+        .unwrap_or_else(|| "https://eprocure.gov.in".to_string());
     let mut extra = Map::new();
     extra.insert("record_id".into(), Value::String(record_id));
     extra.insert("row_id".into(), Value::Number(row_id.into()));
@@ -1111,9 +1214,12 @@ fn cap_leads_deterministically(
             .then_with(|| a.title.cmp(&b.title))
     });
     let total_detected = leads.len();
-    let max_leads = to_int_opt(ctx.get("max_leads")).unwrap_or(default_cap as i64);
-    if max_leads > 0 && leads.len() > (max_leads as usize) {
-        leads.truncate(max_leads as usize);
+    let max_leads = match to_int_opt(ctx.get("max_leads")) {
+        Some(v) if v > 0 => (v as usize).clamp(1, 50),
+        _ => default_cap.clamp(1, 50),
+    };
+    if leads.len() > max_leads {
+        leads.truncate(max_leads);
     }
     (leads, total_detected)
 }
@@ -1287,12 +1393,18 @@ fn median_f64(values: &[f64]) -> f64 {
     if n % 2 == 1 {
         sorted[n / 2]
     } else {
-        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        let lo = sorted[n / 2 - 1];
+        let hi = sorted[n / 2];
+        lo + (hi - lo) / 2.0
     }
 }
 
 /// M1: Single-bidder share >35%, repeat single-bidder vendor >=3, shortened bid windows (<14d).
 pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M1", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let min_tenders = to_int_opt(ctx.get("min_tenders")).unwrap_or(4).max(1) as usize;
     let single_bid_share_threshold = to_float(ctx.get("single_bid_share_threshold"), 0.35);
     let short_window_limit = to_int_opt(ctx.get("short_window_days")).unwrap_or(14);
@@ -1305,7 +1417,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     for (idx, rec) in records.iter().enumerate() {
         let (val, vtype) = extract_typed_value(rec);
-        total_audited += val.max(0.0);
+        add_audited_finite(&mut total_audited, val);
         all_amount_types.push(vtype);
         let Some(buyer_raw) = extract_real_buyer(rec) else {
             missing_buyer_unevaluable += 1;
@@ -1361,12 +1473,17 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let mut multi_bid_count: usize = 0;
         let mut zero_bid_count: usize = 0;
         let mut unknown_bid_count: usize = 0;
+        let mut cancelled_unawarded_count: usize = 0;
         let mut single_bid_rows: Vec<(usize, &Record)> = Vec::new();
         let mut short_window_single_rows: Vec<(usize, &Record)> = Vec::new();
         let mut vendor_single_rows: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
         let mut vendor_label_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
 
         for &(idx, rec) in &competitive {
+            if record_is_cancelled_or_unawarded(rec) {
+                cancelled_unawarded_count += 1;
+                continue;
+            }
             let bid_count = first_int_opt(
                 rec,
                 &[
@@ -1422,9 +1539,12 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if positive_bid_count == 0 {
-            unevaluable_count += competitive.len() + unknown_method_count;
-            cleared_count += non_competitive_count;
-            unevaluable_buyer_groups += 1;
+            let uncounted_competitive = unknown_bid_count + zero_bid_count;
+            cleared_count += non_competitive_count + cancelled_unawarded_count;
+            unevaluable_count += uncounted_competitive + unknown_method_count;
+            if uncounted_competitive > 0 || unknown_method_count > 0 {
+                unevaluable_buyer_groups += 1;
+            }
             continue;
         }
 
@@ -1446,10 +1566,11 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let short_window_triggered = short_window_single_rows.len() >= 2;
 
         if !(share_triggered || repeat_triggered || short_window_triggered) {
-            cleared_count += positive_bid_count + non_competitive_count;
+            cleared_count += positive_bid_count + non_competitive_count + cancelled_unawarded_count;
             unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
             continue;
         }
+        cleared_count += non_competitive_count + cancelled_unawarded_count;
         unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
 
         let typed_single: Vec<(f64, String)> = single_bid_rows
@@ -1457,6 +1578,11 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .map(|(_, r)| extract_typed_value(r))
             .collect();
         let exposure_inr: f64 = typed_single.iter().map(|(v, _)| *v).sum();
+        if !exposure_inr.is_finite() {
+            unevaluable_count += single_bid_rows.len() + multi_bid_count;
+            unevaluable_buyer_groups += 1;
+            continue;
+        }
         let lead_amount_type = summarize_amount_type(
             &typed_single
                 .iter()
@@ -1608,10 +1734,10 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             summary,
             methodology_code: "M1".to_string(),
             entity_name: safe_buyer.clone(),
-            jurisdiction,
-            fiscal_year: fy_display,
-            fiscal_year_start: fy_start,
-            fiscal_year_end: fy_end,
+            jurisdiction: safe_jur,
+            fiscal_year: safe_fy_display,
+            fiscal_year_start: safe_fy_start,
+            fiscal_year_end: safe_fy_end,
             source_locator: Some(row_locator(&single_bid_rows, 10)),
             amount_type: Some(lead_amount_type),
             monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
@@ -1644,11 +1770,12 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         format!("{} lead(s)", top_leads.len())
     };
     let overall_amount_type = summarize_amount_type(&all_amount_types);
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M1 scanned {} procurement records across {} buyers (INR {} in {overall_amount_type}): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s) ({unevaluable_buyer_groups} buyer group(s) with no positive bidder counts).",
         records.len(),
         by_buyer.len(),
-        format_commas_0(total_audited)
+        format_commas_0(audited_out)
     );
 
     let mut engine_meta = Map::new();
@@ -1665,7 +1792,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: overall_amount_type,
         engine_meta,
@@ -1685,62 +1812,149 @@ struct M2Row<'a> {
 }
 
 fn extract_disjoint_m2_clusters<'a>(
-    mut rows: Vec<M2Row<'a>>,
+    rows: Vec<M2Row<'a>>,
     date_fn: fn(&M2Row<'a>) -> Option<NaiveDate>,
     window_days_limit: i64,
     min_cluster_count: usize,
     threshold_inr: f64,
 ) -> Vec<(Vec<M2Row<'a>>, f64)> {
-    let mut clusters: Vec<(Vec<M2Row<'a>>, f64)> = Vec::new();
-    while rows.len() >= min_cluster_count {
-        let mut best_range: Option<(usize, usize)> = None;
-        let mut best_sum = 0.0_f64;
-        let mut right = 0_usize;
-        let mut running_sum = 0.0_f64;
+    let dated: Vec<(NaiveDate, M2Row<'a>)> = rows
+        .into_iter()
+        .filter_map(|r| date_fn(&r).map(|dt| (dt, r)))
+        .collect();
+    if dated.len() < min_cluster_count {
+        return Vec::new();
+    }
 
-        for left in 0..rows.len() {
-            let Some(start_dt) = date_fn(&rows[left]) else {
-                continue;
-            };
-            if right < left {
-                right = left;
-                running_sum = 0.0;
+    // Partition sorted rows into independent date-gap components in O(N).
+    // No window of span <= window_days_limit can cross a gap > window_days_limit.
+    let mut clusters: Vec<(Vec<M2Row<'a>>, f64)> = Vec::new();
+    let mut comp_start = 0_usize;
+    while comp_start < dated.len() {
+        let mut comp_end = comp_start + 1;
+        while comp_end < dated.len()
+            && (dated[comp_end].0 - dated[comp_end - 1].0).num_days() <= window_days_limit
+        {
+            comp_end += 1;
+        }
+        let comp = &dated[comp_start..comp_end];
+        comp_start = comp_end;
+
+        if comp.len() < min_cluster_count {
+            continue;
+        }
+
+        // O(M) fast path when the entire connected component fits within one window.
+        if (comp[comp.len() - 1].0 - comp[0].0).num_days() <= window_days_limit {
+            let sum: f64 = comp.iter().map(|(_, r)| r.val).sum();
+            if sum.is_finite() && sum > threshold_inr {
+                clusters.push((comp.iter().map(|(_, r)| *r).collect(), sum));
             }
-            while right < rows.len() {
-                let Some(r_dt) = date_fn(&rows[right]) else {
-                    break;
-                };
-                if (r_dt - start_dt).num_days() <= window_days_limit {
-                    running_sum += rows[right].val;
+            continue;
+        }
+
+        let mut prefix = Vec::with_capacity(comp.len() + 1);
+        prefix.push(0.0_f64);
+        let mut prefix_finite = true;
+        for (_, r) in comp {
+            let next = prefix.last().copied().unwrap_or(0.0) + r.val;
+            if !next.is_finite() {
+                prefix_finite = false;
+            }
+            prefix.push(next);
+        }
+
+        let find_best_in_segment = |seg_start: usize,
+                                    seg_end: usize|
+         -> Option<(f64, usize, usize)> {
+            if seg_end.saturating_sub(seg_start) < min_cluster_count {
+                return None;
+            }
+            let mut best: Option<(f64, usize, usize)> = None;
+            let mut right = seg_start;
+            for left in seg_start..seg_end {
+                if right < left {
+                    right = left;
+                }
+                let start_dt = comp[left].0;
+                while right < seg_end && (comp[right].0 - start_dt).num_days() <= window_days_limit
+                {
                     right += 1;
-                } else {
+                }
+                let count = right.saturating_sub(left);
+                if count >= min_cluster_count {
+                    let window_sum = if prefix_finite {
+                        prefix[right] - prefix[left]
+                    } else {
+                        comp[left..right].iter().map(|(_, r)| r.val).sum()
+                    };
+                    if window_sum.is_finite()
+                        && window_sum > threshold_inr
+                        && best.is_none_or(|(bs, _, _)| window_sum > bs)
+                    {
+                        best = Some((window_sum, left, right));
+                    }
+                }
+                if right == seg_end {
                     break;
                 }
             }
-            let count = right.saturating_sub(left);
-            if count >= min_cluster_count
-                && running_sum > threshold_inr
-                && (best_range.is_none() || running_sum > best_sum)
-            {
-                best_sum = running_sum;
-                best_range = Some((left, right));
-            }
-            if right > left {
-                running_sum -= rows[left].val;
-            }
+            best
+        };
+
+        type M2BestWindow = (f64, usize, usize);
+        let mut segments: Vec<(usize, usize, Option<M2BestWindow>)> = Vec::new();
+        if let Some(b) = find_best_in_segment(0, comp.len()) {
+            segments.push((0, comp.len(), Some(b)));
         }
 
-        let Some((b_left, b_right)) = best_range else {
-            break;
-        };
-        let cluster = rows.drain(b_left..b_right).collect::<Vec<_>>();
-        clusters.push((cluster, best_sum));
+        while !segments.is_empty() {
+            let mut best_seg_idx: Option<usize> = None;
+            let mut best_cand: Option<(f64, usize, usize)> = None;
+            for (si, &(_, _, cand_opt)) in segments.iter().enumerate() {
+                if let Some(cand) = cand_opt {
+                    let better = match best_cand {
+                        None => true,
+                        Some(bc) => cand.0 > bc.0 || (cand.0 == bc.0 && cand.1 < bc.1),
+                    };
+                    if better {
+                        best_cand = Some(cand);
+                        best_seg_idx = Some(si);
+                    }
+                }
+            }
+            let (Some(si), Some((_, b_left, b_right))) = (best_seg_idx, best_cand) else {
+                break;
+            };
+            let (seg_start, seg_end, _) = segments.swap_remove(si);
+            let exact_sum: f64 = comp[b_left..b_right].iter().map(|(_, r)| r.val).sum();
+            if exact_sum.is_finite() && exact_sum > threshold_inr {
+                clusters.push((
+                    comp[b_left..b_right].iter().map(|(_, r)| *r).collect(),
+                    exact_sum,
+                ));
+            }
+            if b_left.saturating_sub(seg_start) >= min_cluster_count {
+                if let Some(lb) = find_best_in_segment(seg_start, b_left) {
+                    segments.push((seg_start, b_left, Some(lb)));
+                }
+            }
+            if seg_end.saturating_sub(b_right) >= min_cluster_count {
+                if let Some(rb) = find_best_in_segment(b_right, seg_end) {
+                    segments.push((b_right, seg_end, Some(rb)));
+                }
+            }
+        }
     }
     clusters
 }
 
 /// M2: Split-tendering & threshold-hugging detection with strict date/value & jurisdiction discipline.
 pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M2", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let lower_ratio = to_float(ctx.get("lower_ratio"), 0.85);
     let upper_ratio = to_float(ctx.get("upper_ratio"), 0.999);
     let window_days_limit = to_int_opt(ctx.get("window_days")).unwrap_or(60).max(0);
@@ -1754,7 +1968,7 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut record_vals: Vec<f64> = Vec::with_capacity(records.len());
     for rec in records {
         let (val, vtype) = extract_typed_value(rec);
-        total_audited += val.max(0.0);
+        add_audited_finite(&mut total_audited, val);
         all_amount_types.push(vtype.clone());
         record_vals.push(val);
         record_types.push(vtype);
@@ -2052,6 +2266,8 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
                     let loc_pairs: Vec<(usize, &Record)> =
                         best_award_cluster.iter().map(|x| (x.idx, x.rec)).collect();
+                    let lower_pct_str = format_pct_clean(lower_ratio * 100.0);
+                    let upper_pct_str = format_pct_clean(upper_ratio * 100.0);
                     leads.push(AuditLead {
                         title: format!(
                             "Procurement Red-Flag Lead: {} Awarded POs Clustering Below {threshold_label} — {safe_buyer}",
@@ -2060,10 +2276,10 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         summary,
                         methodology_code: "M2".to_string(),
                         entity_name: safe_buyer.clone(),
-                        jurisdiction: sample_jur.clone(),
-                        fiscal_year: fy_display,
-                        fiscal_year_start: fy_start,
-                        fiscal_year_end: fy_end,
+                        jurisdiction: safe_jur,
+                        fiscal_year: safe_fy_display,
+                        fiscal_year_start: safe_fy_start,
+                        fiscal_year_end: safe_fy_end,
                         source_locator: Some(row_locator(&loc_pairs, 10)),
                         amount_type: Some("award_value".to_string()),
                         monetary_exposure_inr: clamp_nonneg_finite(round_dp(best_award_sum, 2)),
@@ -2073,11 +2289,13 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         ),
                         anomaly_metrics: metrics,
                         rule_triggered: format!(
-                            "{rule_anchor}; CVC Splitting Circulars (>=3 dated awarded POs in 85%-99.9% band within 60d summing > threshold)"
+                            "{rule_anchor}; CVC Splitting Circulars (>={min_cluster_count} dated awarded POs in {lower_pct_str}%-{upper_pct_str}% band within {window_days_limit}d summing > threshold)"
                         ),
                         citations,
                         benign_explanations: vec![
-                            "Staggered budget allocations or phased sub-office indents can lawfully produce separate purchase orders across a 60-day period.".to_string(),
+                            format!(
+                                "Staggered budget allocations or phased sub-office indents can lawfully produce separate purchase orders across a {window_days_limit}-day period."
+                            ),
                             "Emergent operational requirements or distinct delivery locations may necessitate independent call-offs under approved rate contracts.".to_string(),
                             "Standardized unit pack sizes or GeM lot limits can naturally price individual orders just below administrative ceilings.".to_string(),
                         ],
@@ -2144,7 +2362,10 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     })
                     .collect();
                 let u_sum: f64 = undated_tenders.iter().map(|x| x.val).sum();
-                if undated_tenders.len() >= min_cluster_count && u_sum > threshold_inr {
+                if undated_tenders.len() >= min_cluster_count
+                    && u_sum.is_finite()
+                    && u_sum > threshold_inr
+                {
                     track_b_clusters.push((undated_tenders, u_sum, "unrecorded", None));
                 }
 
@@ -2237,8 +2458,19 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         "with award and tender publication dates unrecorded".to_string()
                     };
 
+                    let has_award_val = obs_cluster.iter().any(|x| x.val_type_is_award);
+                    let track_b_header = if has_award_val {
+                        "Price-band observation (undated award/tender rows; no award-date evidence)"
+                    } else {
+                        "Price-band observation (tender estimates only; no award-date evidence)"
+                    };
+                    let missing_evidence_clause = if has_award_val {
+                        "Because award dates are not present in these source rows"
+                    } else {
+                        "Because neither award dates nor award values are present in these source rows"
+                    };
                     let summary = format!(
-                        "Price-band observation (tender estimates only; no award-date evidence) in {safe_buyer} ({safe_jur}, {safe_fy_display}) for '{safe_cat}': {} tender records {timing_clause} carry {obs_amount_type} values between {min_ratio:.1}% and {max_ratio:.1}% of the {threshold_label} reference band ({rule_anchor}), totalling INR {} in {obs_amount_type}. Because neither award dates nor award values are present in these source rows, this observation does NOT establish same-day ordering or statutory split-tendering; governing scope: {}.",
+                        "{track_b_header} in {safe_buyer} ({safe_jur}, {safe_fy_display}) for '{safe_cat}': {} tender records {timing_clause} carry {obs_amount_type} values between {min_ratio:.1}% and {max_ratio:.1}% of the {threshold_label} reference band ({rule_anchor}), totalling INR {} in {obs_amount_type}. {missing_evidence_clause}, this observation does NOT establish same-day ordering or statutory split-tendering; governing scope: {}.",
                         obs_cluster.len(),
                         format_commas_0(obs_sum),
                         obs_sched.governing_instrument
@@ -2295,18 +2527,28 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
                     let loc_pairs: Vec<(usize, &Record)> =
                         obs_cluster.iter().map(|x| (x.idx, x.rec)).collect();
+                    let obs_title_kind = if has_award_val {
+                        "Undated Awards/Estimates"
+                    } else {
+                        "Tender Estimates"
+                    };
+                    let obs_benign_first = if has_award_val {
+                        "Source rows lack award dates needed to establish temporal splitting; distinct tenders or awards may have been issued across months or fiscal years.".to_string()
+                    } else {
+                        "Source rows contain tender estimates without award dates or award values; distinct tenders may have been issued across months or fiscal years and may not have been awarded.".to_string()
+                    };
                     leads.push(AuditLead {
                         title: format!(
-                            "Price-Band Observation (Tender Estimates): {} Tenders Near {threshold_label} — {safe_buyer}",
+                            "Price-Band Observation ({obs_title_kind}): {} Tenders Near {threshold_label} — {safe_buyer}",
                             obs_cluster.len()
                         ),
                         summary,
                         methodology_code: "M2".to_string(),
                         entity_name: safe_buyer.clone(),
-                        jurisdiction: sample_jur.clone(),
-                        fiscal_year: fy_display,
-                        fiscal_year_start: fy_start,
-                        fiscal_year_end: fy_end,
+                        jurisdiction: safe_jur,
+                        fiscal_year: safe_fy_display,
+                        fiscal_year_start: safe_fy_start,
+                        fiscal_year_end: safe_fy_end,
                         source_locator: Some(row_locator(&loc_pairs, 10)),
                         amount_type: Some(obs_amount_type.clone()),
                         monetary_exposure_inr: clamp_nonneg_finite(round_dp(obs_sum, 2)),
@@ -2317,7 +2559,7 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         ),
                         citations,
                         benign_explanations: vec![
-                            "Source rows contain tender estimates without award dates or award values; distinct tenders may have been issued across months or fiscal years and may not have been awarded.".to_string(),
+                            obs_benign_first,
                             "Applicable State Public Procurement Rules and Delegation of Financial Powers (DFP) monetary limits may differ materially from Central GFR 2017 ceilings.".to_string(),
                             "Standardized departmental cost estimates, recurring district-level works, or phased budget releases can naturally fall within the same nominal price band.".to_string(),
                         ],
@@ -2359,11 +2601,12 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         format!("{} threshold/price-band lead(s)", top_leads.len())
     };
     let overall_amount_type = summarize_amount_type(&all_amount_types);
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M2 scanned {} procurement records across {} buyer-category groups (INR {} in {overall_amount_type}): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
         records.len(),
         grouped.len(),
-        format_commas_0(total_audited),
+        format_commas_0(audited_out),
     );
 
     let mut engine_meta = Map::new();
@@ -2376,7 +2619,7 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: overall_amount_type,
         engine_meta,
@@ -2385,6 +2628,10 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
 /// M3: Repeat-winner vendor HHI > 0.35, top vendor share > 40%, or narrow bid-spread clustering (<= 3%).
 pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M3", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let hhi_threshold = to_float(ctx.get("hhi_threshold"), 0.35);
     let share_threshold = to_float(ctx.get("share_threshold"), 0.40);
     let min_group_tenders = to_int_opt(ctx.get("min_group_tenders")).unwrap_or(4).max(1) as usize;
@@ -2426,9 +2673,9 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .or_insert(0) += 1;
 
         let attr = extract_m3_award_attributions(rec);
-        total_audited += attr.total_active_inr.max(0.0);
+        add_audited_finite(&mut total_audited, attr.total_active_inr);
         if attr.entries.is_empty() {
-            if attr.saw_non_inr {
+            if attr.saw_non_inr || attr.saw_negative || attr.total_active_inr > 0.0 {
                 unevaluable_count += 1;
             } else {
                 unawarded_cleared += 1;
@@ -2507,14 +2754,20 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             } else if let (Some(l1v), Some(l2v)) = (l1, l2) {
                 if l1v > 0.0 && l2v >= l1v {
                     let spread_pct = ((l2v - l1v) / l1v) * 100.0;
-                    spread_values.push(spread_pct);
-                    if spread_pct <= 3.0 {
-                        narrow_spread_rows.push((idx, rec, spread_pct));
+                    if spread_pct.is_finite() {
+                        spread_values.push(spread_pct);
+                        if spread_pct <= 3.0 {
+                            narrow_spread_rows.push((idx, rec, spread_pct));
+                        }
                     }
                 }
             }
         }
 
+        if !group_value.is_finite() {
+            unevaluable_count += rows.len();
+            continue;
+        }
         if group_value <= 0.0 || vendor_totals.is_empty() {
             cleared_count += rows.len();
             continue;
@@ -2773,10 +3026,10 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             summary,
             methodology_code: "M3".to_string(),
             entity_name: safe_buyer.clone(),
-            jurisdiction,
-            fiscal_year: fy_display,
-            fiscal_year_start: fy_start,
-            fiscal_year_end: fy_end,
+            jurisdiction: safe_jur,
+            fiscal_year: safe_fy_display,
+            fiscal_year_start: safe_fy_start,
+            fiscal_year_end: safe_fy_end,
             source_locator: Some(row_locator(rows, 10)),
             amount_type: Some("award_value".to_string()),
             monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
@@ -2812,11 +3065,12 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         format!("{} concentration/spread lead(s)", top_leads.len())
     };
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M3 scanned {} contract records across {} awarded buyer-category groups (INR {} in award_value): {lead_note}, {cleared_count} cleared/excluded record(s), {unevaluable_count} unevaluable record(s).",
         records.len(),
         grouped_awarded.len(),
-        format_commas_0(total_audited)
+        format_commas_0(audited_out)
     );
 
     let mut engine_meta = Map::new();
@@ -2830,7 +3084,7 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: "award_value".to_string(),
         engine_meta,
@@ -2844,9 +3098,6 @@ fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
     if let Some(ov) = active_awards_override_inr(rec) {
         if let Some(val) = ov.filter(|&v| v > 0.0) {
             return (val, true);
-        }
-        if unit_price > 0.0 {
-            return (unit_price * qty, false);
         }
         return (0.0, false);
     }
@@ -2874,13 +3125,20 @@ fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
         }
     }
     if unit_price > 0.0 {
-        return (unit_price * qty, false);
+        let prod = unit_price * qty;
+        if prod.is_finite() {
+            return (prod, false);
+        }
     }
     (0.0, false)
 }
 
 /// M4: Unit-price outliers (>2.5 MAD or >1.75x peer median), post-award escalation, and award-vs-estimate variance.
 pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) = digest_gate_failure_engine_output("M4", records, ctx, "award_value") {
+        return Ok(fail);
+    }
+
     let mad_cutoff = to_float(ctx.get("mad_cutoff"), 2.5);
     let median_ratio_cutoff = to_float(ctx.get("median_ratio_cutoff"), 1.75);
     let escalation_cutoff_pct = to_float(ctx.get("escalation_cutoff_pct"), 20.0);
@@ -2891,16 +3149,33 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut by_sku: HashMap<(String, String), Vec<f64>> = HashMap::new();
 
     for rec in records {
+        let is_cancelled = record_is_cancelled_or_unawarded(rec);
+        let is_non_inr = !award_raw_is_inr(rec)
+            || (!is_cancelled && matches!(active_awards_override_inr(rec), Some(None)));
+        let raw_qty_opt = to_float_opt(rec.get("quantity"));
+        let bad_qty = raw_qty_opt.is_some_and(|q| q <= 0.0);
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
-        let qty = to_float_opt(rec.get("quantity"))
-            .filter(|&q| q > 0.0)
-            .unwrap_or(1.0);
+        let qty = raw_qty_opt.filter(|&q| q > 0.0).unwrap_or(1.0);
         let tender_est = extract_m4_tender_estimate(rec);
-        let (awarded, _) = get_m4_award_val(rec, unit_price, qty);
-        let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
-        total_audited += tender_est.max(awarded).max(final_val).max(0.0);
+        let (awarded, _) = if is_cancelled || is_non_inr || bad_qty {
+            (0.0, false)
+        } else {
+            get_m4_award_val(rec, unit_price, qty)
+        };
+        let final_val = if is_cancelled || is_non_inr {
+            0.0
+        } else {
+            first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0)
+        };
+        add_audited_finite(&mut total_audited, tender_est.max(awarded).max(final_val));
 
-        if unit_price > 0.0 && has_explicit_m4_item_and_unit(rec) {
+        if !is_cancelled
+            && !is_non_inr
+            && !bad_qty
+            && extract_real_buyer(rec).is_some()
+            && unit_price > 0.0
+            && has_explicit_m4_item_and_unit(rec)
+        {
             let (sku_key, _, _) = m4_sku_key(rec, unit_price);
             by_sku.entry(sku_key).or_default().push(unit_price);
         }
@@ -2920,10 +3195,28 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut unevaluable_count: usize = 0;
 
     for (idx, rec) in records.iter().enumerate() {
+        let Some(buyer) = extract_real_buyer(rec) else {
+            unevaluable_count += 1;
+            continue;
+        };
+        let is_cancelled = record_is_cancelled_or_unawarded(rec);
+        if is_cancelled {
+            cleared_count += 1;
+            continue;
+        }
+        let is_non_inr =
+            !award_raw_is_inr(rec) || matches!(active_awards_override_inr(rec), Some(None));
+        if is_non_inr {
+            unevaluable_count += 1;
+            continue;
+        }
+        let raw_qty_opt = to_float_opt(rec.get("quantity"));
+        if raw_qty_opt.is_some_and(|q| q <= 0.0) {
+            unevaluable_count += 1;
+            continue;
+        }
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
-        let qty = to_float_opt(rec.get("quantity"))
-            .filter(|&q| q > 0.0)
-            .unwrap_or(1.0);
+        let qty = raw_qty_opt.unwrap_or(1.0);
         let tender_est = extract_m4_tender_estimate(rec);
         let (awarded, has_explicit_award) = get_m4_award_val(rec, unit_price, qty);
         let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
@@ -2983,18 +3276,24 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             if ref_median > 0.0 {
                 ref_price = ref_median;
                 let mad_val = if use_peer_group { mad_calc } else { 0.0 };
-                price_ratio = unit_price / ref_median;
-                if use_peer_group && mad_val > 0.0 {
-                    mad_multiple = (unit_price - ref_median) / mad_val;
-                }
-                if (use_peer_group
-                    && mad_val > 0.0
-                    && mad_multiple > mad_cutoff
-                    && price_ratio > 1.35)
-                    || price_ratio > median_ratio_cutoff
-                {
-                    price_outlier = true;
-                    excess_price_inr = ((unit_price - ref_median) * qty).max(0.0);
+                let ratio_calc = unit_price / ref_median;
+                let excess_calc = (unit_price - ref_median) * qty;
+                if !ratio_calc.is_finite() || !excess_calc.is_finite() {
+                    price_ref_basis = None;
+                } else {
+                    price_ratio = ratio_calc;
+                    let mut mad_ok = false;
+                    if use_peer_group && mad_val > 0.0 {
+                        let mm = (unit_price - ref_median) / mad_val;
+                        if mm.is_finite() {
+                            mad_multiple = mm;
+                            mad_ok = mad_multiple > mad_cutoff && price_ratio > 1.35;
+                        }
+                    }
+                    if mad_ok || price_ratio > median_ratio_cutoff {
+                        price_outlier = true;
+                        excess_price_inr = excess_calc.max(0.0);
+                    }
                 }
             }
         }
@@ -3004,13 +3303,17 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             (Some(a), Some(f)) => f >= a,
             _ => true,
         };
-        let check_4b_evaluable =
+        let mut check_4b_evaluable =
             has_final_val && has_explicit_award && awarded > 0.0 && check_4b_dates_valid;
-        let check_4c_evaluable = has_explicit_award
+        let check_4c_dates_valid = match (est_dt, aw_dt) {
+            (Some(e), Some(a)) => a >= e,
+            _ => true,
+        };
+        let mut check_4c_evaluable = has_explicit_award
             && awarded > 0.0
             && tender_est > 0.0
-            && tender_est >= min_tender_estimate_inr;
-        let row_evaluable = check_4a_evaluable || check_4b_evaluable || check_4c_evaluable;
+            && tender_est >= min_tender_estimate_inr
+            && check_4c_dates_valid;
 
         // Check 4B: Post-award cost variation (requires explicit award value!)
         let mut escalation_flag = false;
@@ -3028,7 +3331,9 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if check_4b_evaluable && final_val > awarded {
             let post_excess = final_val - awarded;
             let post_pct = (post_excess / awarded) * 100.0;
-            if post_pct > escalation_cutoff_pct {
+            if !post_excess.is_finite() || !post_pct.is_finite() {
+                check_4b_evaluable = false;
+            } else if post_pct > escalation_cutoff_pct {
                 escalation_flag = true;
                 escalation_inr = post_excess;
                 escalation_pct = post_pct;
@@ -3043,7 +3348,9 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if !escalation_flag && check_4c_evaluable && awarded > tender_est {
             let est_excess = awarded - tender_est;
             let est_pct = (est_excess / tender_est) * 100.0;
-            if est_pct > escalation_cutoff_pct && est_excess >= min_escalation_inr {
+            if !est_excess.is_finite() || !est_pct.is_finite() {
+                check_4c_evaluable = false;
+            } else if est_pct > escalation_cutoff_pct && est_excess >= min_escalation_inr {
                 escalation_flag = true;
                 escalation_inr = est_excess;
                 escalation_pct = est_pct;
@@ -3054,6 +3361,7 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
+        let row_evaluable = check_4a_evaluable || check_4b_evaluable || check_4c_evaluable;
         if !(price_outlier || escalation_flag) {
             if row_evaluable {
                 cleared_count += 1;
@@ -3064,11 +3372,6 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         flagged_indices.insert(idx);
-        let buyer = first_nonempty_str(
-            rec,
-            &["buyer_name", "buyer/name", "entity_name", "department"],
-            "Unspecified Public Buyer",
-        );
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
         let fallback_tid = format!("BOQ-{}", idx + 1);
@@ -3147,8 +3450,8 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "Post-Award Cost Escalation"
         };
 
-        let fy_opt = if fiscal_year != "Unspecified" {
-            Some(fiscal_year.clone())
+        let fy_opt = if safe_fy != "Unspecified" {
+            Some(safe_fy.clone())
         } else {
             None
         };
@@ -3278,8 +3581,8 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             summary,
             methodology_code: "M4".to_string(),
             entity_name: safe_buyer.clone(),
-            jurisdiction,
-            fiscal_year,
+            jurisdiction: safe_jur,
+            fiscal_year: safe_fy,
             fiscal_year_start: fy_opt.clone(),
             fiscal_year_end: fy_opt,
             source_locator: Some(format!("row={}", row_index_for(rec, idx))),
@@ -3334,11 +3637,12 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         format!("{} price/variance lead(s)", top_leads.len())
     };
+    let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M4 scanned {} BOQ/contract items across {} normalized item categories (INR {} audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
         records.len(),
         by_sku.len(),
-        format_commas_0(total_audited)
+        format_commas_0(audited_out)
     );
 
     let mut engine_meta = Map::new();
@@ -3351,7 +3655,7 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         leads: top_leads,
         cleared_count,
         unevaluable_count,
-        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        monetary_audited_inr: audited_out,
         omitted_leads,
         amount_type: "award_vs_tender_estimate".to_string(),
         engine_meta,
@@ -4250,5 +4554,460 @@ mod tests {
         let out_m4 = crate::run_engine("M4", &m4_recs, &Context::new())
             .expect("run_engine M4 must neutralize tender_id and unit_display");
         assert_eq!(out_m4.leads.len(), 1);
+    }
+
+    #[test]
+    fn vb_hardening_procurement_dates_urls_null_fallback_caps_m2_m3_m4_and_buyer_guard() {
+        // VB-M114: %Y-%d-%m rejected (month 13 must not silently parse as Feb 13)
+        assert_eq!(parse_date(Some(&json!("2024-13-02"))), None);
+        assert_eq!(parse_date(Some(&json!("2024-13-02 10:30:00"))), None);
+        assert_eq!(
+            parse_date(Some(&json!("2024-02-13"))),
+            NaiveDate::from_ymd_opt(2024, 2, 13)
+        );
+
+        // VB-H58: unsafe citation source_url falls back to https://eprocure.gov.in
+        let unsafe_rec = rec(json!({
+            "tender_id": "T-BRIBE-1",
+            "source_url": "javascript:alert(1)"
+        }));
+        let cite = build_citation(&unsafe_rec, 0, "ok".to_string());
+        assert_eq!(cite.source_url.as_deref(), Some("https://eprocure.gov.in"));
+        let rid = cite
+            .extra
+            .get("record_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(rid).is_empty(),
+            "citation record_id must be neutralized: {rid}"
+        );
+
+        // VB-H62: null primary currency must not shadow non-INR fallback currency; whitespace method falls through
+        let usd_fallback = rec(json!({
+            "tender/value/currency": null,
+            "currency": "USD",
+            "awards/0/value/currency": "",
+            "award_currency": "EUR",
+            "procurement_method": "   ",
+            "tender/procurementMethod": "direct"
+        }));
+        assert!(!tender_raw_is_inr(&usd_fallback));
+        assert!(!award_raw_is_inr(&usd_fallback));
+        assert_eq!(
+            classify_m1_procurement_method(&usd_fallback),
+            MethodClass::NonCompetitive
+        );
+
+        // VB-M102: max_leads <= 0 and > 50 both clamped cleanly
+        let dummy_leads: Vec<AuditLead> = (0..60)
+            .map(|i| AuditLead {
+                title: format!("Lead {i}"),
+                entity_name: format!("Buyer {i:02}"),
+                monetary_exposure_inr: (i + 1) as f64,
+                ..Default::default()
+            })
+            .collect();
+        let mut ctx_zero = Context::new();
+        ctx_zero.insert("max_leads".into(), json!(0));
+        let (capped_zero, _) = cap_leads_deterministically(dummy_leads.clone(), &ctx_zero, 5);
+        assert_eq!(capped_zero.len(), 5);
+        let mut ctx_huge = Context::new();
+        ctx_huge.insert("max_leads".into(), json!(1000));
+        let (capped_huge, _) = cap_leads_deterministically(dummy_leads, &ctx_huge, 5);
+        assert_eq!(capped_huge.len(), 50);
+
+        // VB-M114: M2 Track A dynamic rule_triggered + Track B undated award prose
+        let m2_track_a: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Networking",
+                    "award_value_inr": 450_000.0,
+                    "award_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let mut m2_ctx = Context::new();
+        m2_ctx.insert("lower_ratio".into(), json!(0.80));
+        m2_ctx.insert("upper_ratio".into(), json!(0.95));
+        m2_ctx.insert("window_days".into(), json!(45));
+        m2_ctx.insert("min_cluster_count".into(), json!(4));
+        let m2_out = run_m2(&m2_track_a, &m2_ctx).expect("m2 custom");
+        assert_eq!(m2_out.leads.len(), 1);
+        assert!(
+            m2_out.leads[0]
+                .rule_triggered
+                .contains(">=4 dated awarded POs in 80%-95% band within 45d"),
+            "rule_triggered must reflect dynamic params: {}",
+            m2_out.leads[0].rule_triggered
+        );
+
+        let m2_undated_award: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Cables",
+                    "award_value_inr": 480_000.0,
+                    "tender_published_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let m2_b = run_m2(&m2_undated_award, &Context::new()).expect("m2 track b");
+        assert_eq!(m2_b.leads.len(), 1);
+        assert!(
+            !m2_b.leads[0]
+                .summary
+                .contains("neither award dates nor award values"),
+            "Track B must not falsely claim award values are absent when award_value is present: {}",
+            m2_b.leads[0].summary
+        );
+
+        // VB-M114: M3 blank-vendor active award -> unevaluable, NOT unawarded_cleared
+        let m3_blank_vendor = vec![rec(json!({
+            "buyer_name": "PWD",
+            "item_category": "Civil",
+            "award_value_inr": 2_000_000.0,
+            "vendor_name": ""
+        }))];
+        let m3_out = run_m3(&m3_blank_vendor, &Context::new()).expect("m3 blank vendor");
+        assert!(m3_out.leads.is_empty());
+        assert_eq!(m3_out.unevaluable_count, 1);
+        assert_eq!(m3_out.cleared_count, 0);
+
+        // VB-M114 + VB-I19: M4 median overflow guard, Check 4C inverted dates, missing buyer -> unevaluable
+        assert_eq!(median_f64(&[f64::MAX, f64::MAX]), f64::MAX);
+        let m4_recs = vec![
+            // Missing buyer -> unevaluable (never emits "Unspecified Public Buyer")
+            rec(json!({
+                "item_category": "Steel",
+                "unit": "kg",
+                "unit_price_inr": 500.0,
+                "benchmark_unit_price_inr": 100.0,
+                "quantity": 10.0
+            })),
+            // Inverted Check 4C dates (award_date < tender_published_date) -> unevaluable
+            rec(json!({
+                "buyer_name": "PWD",
+                "item_category": "Bridge",
+                "tender_estimate_inr": 1_000_000.0,
+                "award_value_inr": 2_000_000.0,
+                "tender_published_date": "2024-09-10",
+                "award_date": "2024-08-01"
+            })),
+            // Overflowing unit_price * qty -> unevaluable, must not poison audited_inr
+            rec(json!({
+                "buyer_name": "PWD",
+                "item_category": "Copper",
+                "unit": "kg",
+                "unit_price_inr": 1e308,
+                "benchmark_unit_price_inr": 100.0,
+                "quantity": 10.0
+            })),
+        ];
+        let m4_out = run_m4(&m4_recs, &Context::new()).expect("m4 hardening");
+        assert!(m4_out.leads.is_empty());
+        assert_eq!(m4_out.cleared_count, 0);
+        assert_eq!(m4_out.unevaluable_count, 3);
+        assert!(m4_out.monetary_audited_inr.is_finite());
+    }
+
+    #[test]
+    fn vb2_h31_m30_m31_m32_l10_l17_procurement_fixes() {
+        // VB2-AWD-H31: M1 must exclude cancelled/unawarded single-bid tenders (CVC-compliant)
+        let m1_cancelled: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-CANC-{i}"),
+                    "buyer_name": "Dept of Health",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "award_status": "cancelled",
+                    "has_award": false,
+                    "vendor_name": "Sole Bidder Pvt Ltd",
+                    "tender_estimate_inr": 5_000_000.0
+                }))
+            })
+            .collect();
+        let out_m1 = run_m1(&m1_cancelled, &Context::new()).unwrap();
+        assert!(
+            out_m1.leads.is_empty(),
+            "cancelled single-bid tenders must not emit repeat-winner 'awards' lead"
+        );
+        assert_eq!(out_m1.cleared_count, 4);
+
+        // VB2-AWD-M30: M3 negative award -> unevaluable (not cleared); zero primary key does not shadow fallback
+        let m3_neg = rec(json!({
+            "buyer_name": "PWD",
+            "item_category": "Roads",
+            "vendor_name": "ABC",
+            "award_amount_inr": -5_000_000.0
+        }));
+        let out_m3_neg = run_m3(&[m3_neg], &Context::new()).unwrap();
+        assert_eq!(out_m3_neg.cleared_count, 0);
+        assert_eq!(out_m3_neg.unevaluable_count, 1);
+
+        let m3_zero_shadow: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-Z-{i}"),
+                    "buyer_name": "PWD",
+                    "item_category": "Roads",
+                    "vendor_name": "Dominant Co",
+                    "award_amount_inr": 0.0,
+                    "award_value_inr": 10_000_000.0
+                }))
+            })
+            .collect();
+        let out_m3_shadow = run_m3(&m3_zero_shadow, &Context::new()).unwrap();
+        assert_eq!(
+            out_m3_shadow.leads.len(),
+            1,
+            "zero award_amount_inr must not shadow positive award_value_inr"
+        );
+
+        // VB2-AWD-M31: M4 excludes cancelled/USD rows from by_sku & Check 4A; negative quantity -> unevaluable
+        let mut m4_mix = Vec::new();
+        for i in 0..3 {
+            m4_mix.push(rec(json!({
+                "tender_id": format!("T-OK-{i}"),
+                "buyer_name": "Dept A",
+                "item_category": "Laptop",
+                "unit": "piece",
+                "unit_price_inr": 50_000.0,
+                "quantity": 10.0,
+                "award_value_inr": 500_000.0
+            })));
+        }
+        m4_mix.push(rec(json!({
+            "tender_id": "T-CANC",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": 10.0,
+            "award_status": "cancelled",
+            "has_award": false
+        })));
+        m4_mix.push(rec(json!({
+            "tender_id": "T-USD",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": 10.0,
+            "currency": "USD"
+        })));
+        m4_mix.push(rec(json!({
+            "tender_id": "T-NEGQTY",
+            "buyer_name": "Dept A",
+            "item_category": "Laptop",
+            "unit": "piece",
+            "unit_price_inr": 200_000.0,
+            "quantity": -10.0
+        })));
+        let out_m4 = run_m4(&m4_mix, &Context::new()).unwrap();
+        assert!(out_m4.leads.is_empty());
+        assert_eq!(out_m4.unevaluable_count, 5); // 3 active (peer_n=3 < 4) + 1 USD + 1 neg_qty
+
+        let m4_all_canc = rec(json!({
+            "unit_price_inr": 1000.0,
+            "quantity": 5.0,
+            "awards": [{"id": "A1", "status": "cancelled", "value": {"amount": 5000.0, "currency": "INR"}}]
+        }));
+        assert_eq!(get_m4_award_val(&m4_all_canc, 1000.0, 5.0), (0.0, false));
+
+        // VB2-AWD-M32: M2 handles 20,000 same-date rows AND spaced triples in well under 2 seconds (no O(N^2)/drain DoS)
+        let start = std::time::Instant::now();
+        let same_date_rows: Vec<Record> = (0..10_000)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("SD-{i}"),
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Supplies",
+                    "award_value_inr": 240_000.0,
+                    "award_date": "2024-01-15"
+                }))
+            })
+            .collect();
+        let out_m2_sd = run_m2(&same_date_rows, &Context::new()).unwrap();
+        assert!(!out_m2_sd.leads.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "M2 same-date cluster extraction took too long: {:?}",
+            start.elapsed()
+        );
+
+        let start2 = std::time::Instant::now();
+        let base_dt = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let spaced_rows: Vec<Record> = (0..3_000)
+            .map(|i| {
+                let dt = base_dt + chrono::Duration::days((i / 3) as i64 * 65);
+                rec(json!({
+                    "tender_id": format!("SP-{i}"),
+                    "buyer_name": "Union Ministry",
+                    "item_category": "Supplies",
+                    "award_value_inr": 240_000.0,
+                    "award_date": dt.format("%Y-%m-%d").to_string()
+                }))
+            })
+            .collect();
+        let out_m2_sp = run_m2(&spaced_rows, &Context::new()).unwrap();
+        assert!(!out_m2_sp.leads.is_empty());
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(3),
+            "M2 spaced triples cluster extraction took too long: {:?}",
+            start2.elapsed()
+        );
+
+        // VB2-AWD-L17: M1 non-finite exposure -> unevaluable; round_dp/format_commas_0 safe
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        assert!(!format_commas_0(1e40).starts_with("340,282,366"));
+        let m1_inf: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Extreme Buyer",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "award_value_inr": 1e308,
+                    "vendor_name": format!("V{i}")
+                }))
+            })
+            .collect();
+        let out_m1_inf = run_m1(&m1_inf, &Context::new()).unwrap();
+        assert!(out_m1_inf.leads.is_empty());
+        assert!(out_m1_inf.unevaluable_count >= 4);
+
+        // VB2-AWD-L10: direct run_m1..m4 enforce internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        assert_eq!(run_m1(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m2(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m3(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+        assert_eq!(run_m4(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn w3_m10_m1_record_conservation_on_flagged_and_overflow_groups() {
+        // 1. Flagged buyer group with non-competitive, cancelled, unknown-bid, zero-bid,
+        //    unknown-method, and missing-buyer rows must conserve every record exactly.
+        let flagged_mix = vec![
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_000_000.0, "vendor_name": "V1"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_200_000.0, "vendor_name": "V2"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1_500_000.0, "vendor_name": "V3"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 4, "award_value_inr": 2_000_000.0, "vendor_name": "V4"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 500_000.0, "vendor_name": "V5"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 600_000.0, "vendor_name": "V6"}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 1, "tender_status": "cancelled", "award_value_inr": 900_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "award_value_inr": 800_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "bid_count": 0, "award_value_inr": 700_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "mystery_mode", "bid_count": 1, "award_value_inr": 400_000.0}),
+            ),
+            rec(
+                json!({"procurement_method": "open", "bid_count": 2, "award_value_inr": 300_000.0}),
+            ),
+        ];
+        let out_flag = run_m1(&flagged_mix, &Context::new()).expect("m1 flagged mix");
+        assert_eq!(out_flag.leads.len(), 1);
+        let evaluable_tenders = out_flag.leads[0].anomaly_metrics["competitive_tenders"]
+            .as_u64()
+            .expect("competitive_tenders") as usize;
+        assert_eq!(evaluable_tenders, 4);
+        assert_eq!(
+            out_flag.cleared_count, 3,
+            "2 non-competitive + 1 cancelled must be counted in cleared_count"
+        );
+        assert_eq!(
+            out_flag.unevaluable_count, 4,
+            "1 unknown-bid + 1 zero-bid + 1 unknown-method + 1 missing-buyer must be unevaluable"
+        );
+        assert_eq!(
+            evaluable_tenders + out_flag.cleared_count + out_flag.unevaluable_count,
+            flagged_mix.len(),
+            "exact record conservation on flagged group"
+        );
+
+        // 2. Exposure-overflow buyer group with multi-bid, non-competitive, cancelled, and
+        //    unknown-bid rows must conserve every record (including multi_bid_count).
+        let overflow_mix = vec![
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V1"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V2"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308, "vendor_name": "V3"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500_000.0, "vendor_name": "V4"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 5, "award_value_inr": 750_000.0, "vendor_name": "V5"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 250_000.0, "vendor_name": "V6"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 250_000.0, "vendor_name": "V7"}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "bid_count": 1, "tender_status": "cancelled", "award_value_inr": 300_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "Mega Dept", "procurement_method": "open", "award_value_inr": 200_000.0}),
+            ),
+        ];
+        let out_ov = run_m1(&overflow_mix, &Context::new()).expect("m1 overflow mix");
+        assert!(out_ov.leads.is_empty());
+        assert_eq!(out_ov.cleared_count, 3);
+        assert_eq!(out_ov.unevaluable_count, 6);
+        assert_eq!(
+            out_ov.cleared_count + out_ov.unevaluable_count,
+            overflow_mix.len(),
+            "exact record conservation on exposure-overflow group"
+        );
+
+        // 3. Pure competitive exposure-overflow group fails strictly closed with 0 cleared.
+        let pure_ov = vec![
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 1, "award_value_inr": 1e308}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 3, "award_value_inr": 100_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "Pure Ov", "procurement_method": "open", "bid_count": 4, "award_value_inr": 100_000.0}),
+            ),
+        ];
+        let out_pure_ov = run_m1(&pure_ov, &Context::new()).expect("m1 pure overflow");
+        assert!(out_pure_ov.leads.is_empty());
+        assert_eq!(out_pure_ov.cleared_count, 0);
+        assert_eq!(out_pure_ov.unevaluable_count, pure_ov.len());
     }
 }

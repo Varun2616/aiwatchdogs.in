@@ -1,40 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import esbuild from 'esbuild';
+import { loadWebModules, webDir } from './helpers/renderHarness.mjs';
 
-const webDir = path.resolve(import.meta.dirname, '..');
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'awd-intake-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-const tagsOut = path.join(tmpDir, 'tags.mjs');
-
-await esbuild.build({
-  entryPoints: [path.join(webDir, 'src/utils.ts')],
-  bundle: true,
-  format: 'esm',
-  platform: 'neutral',
-  define: { 'import.meta.env.DEV': 'false' },
-  outfile: utilsOut,
-});
-
-await esbuild.build({
-  entryPoints: [path.join(webDir, 'src/lib/tags.ts')],
-  bundle: true,
-  format: 'esm',
-  platform: 'neutral',
-  define: { 'import.meta.env.DEV': 'false' },
-  outfile: tagsOut,
-});
-
-const utils = await import(pathToFileURL(utilsOut).href);
-const tags = await import(pathToFileURL(tagsOut).href);
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const mods = await loadWebModules(['src/utils.ts', 'src/lib/tags.ts'], { env: { DEV: false } });
+const utils = mods['src/utils.ts'];
+const tags = mods['src/lib/tags.ts'];
 
 test('pillarLabel formats infra cleanly and never shows raw lowercase infra', () => {
   assert.equal(utils.pillarLabel('infra'), 'Infrastructure & Works');

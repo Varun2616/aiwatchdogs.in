@@ -46,6 +46,13 @@ pg_dump*
 !.env.example
 !**/.env.example
 
+# TLS certificates & private keys (never commit Origin CA keys)
+ops/certs/
+*.pem
+*.key
+*.p12
+*.pfx
+
 # Testing / browser screenshots
 playwright-report/
 test-results/

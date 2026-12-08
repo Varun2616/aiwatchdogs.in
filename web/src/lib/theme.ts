@@ -14,7 +14,7 @@ export type Theme = 'light' | 'dark';
 export type ThemePreference = 'system' | Theme;
 
 const STORAGE_KEY = 'aw.theme';
-const THEME_COLOR: Record<Theme, string> = { light: '#FFFFFF', dark: '#000000' };
+const THEME_COLOR: Record<Theme, string> = { light: '#F5F2EA', dark: '#0E1014' };
 const listeners = new Set<() => void>();
 /** The choice made on this page, for browsers that refuse to store it. */
 let pagePreference: ThemePreference | null = null;

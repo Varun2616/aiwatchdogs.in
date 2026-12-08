@@ -742,7 +742,16 @@ test('WV-06, WV-07, WV-19, WV-20: WebsiteAuditVisualizer enriches metadata, join
       contactBtn.click();
     });
     assert.equal(contactBtn.getAttribute('aria-pressed'), 'true');
-    const pillTip = contactBtn.querySelector('.pv-tooltip--pill')?.textContent || '';
+    assert.equal(
+      contactBtn.querySelector('[role="tooltip"]'),
+      null,
+      'VF-H08: role="tooltip" must be a sibling of <button>, never nested inside it',
+    );
+    const tipId = contactBtn.getAttribute('aria-describedby');
+    assert.ok(tipId, 'Active reason button must reference sibling tooltip via aria-describedby');
+    const pillTipEl = contactBtn.parentElement?.querySelector('.pv-tooltip--pill');
+    assert.equal(pillTipEl?.id, tipId);
+    const pillTip = pillTipEl?.textContent || '';
     assert.match(pillTip, /12\.0% of total/);
     assert.doesNotMatch(pillTip, /of unreachable/i);
     // Second click unpins & hides reason tooltip cleanly under <StrictMode>
@@ -750,7 +759,7 @@ test('WV-06, WV-07, WV-19, WV-20: WebsiteAuditVisualizer enriches metadata, join
       contactBtn.click();
     });
     assert.equal(contactBtn.getAttribute('aria-pressed'), 'false');
-    assert.equal(contactBtn.querySelector('.pv-tooltip--pill'), null);
+    assert.equal(contactBtn.parentElement?.querySelector('.pv-tooltip--pill'), null);
 
     // WV-06 & WV-20: click RTI Act 2005 framework tab -> filters Panel B to RTI link only;
     // then click dimmed GIGW 3.0 section card -> reconciles frameworkFilter so Panel C is NOT 0 of 2!
@@ -983,14 +992,15 @@ test('WV-18, WV-11, WV-13, WV-23: P6 status normalization, ministry sort, empty 
     not_fulfilled: 2,
     dropped_without_fulfillment: 4,
     fulfilled: 12,
+    archived_unclassified: 1,
   });
   assert.deepEqual(norm, {
-    pending: 10,
+    pending: 12,
     fulfilled: 12,
     partly: 8,
     dropped: 4,
-    other: 2,
-    total: 36,
+    other: 1,
+    total: 37,
   });
 
   const html = renderHtml(

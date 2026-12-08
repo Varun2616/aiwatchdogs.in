@@ -4,6 +4,7 @@ import type {
   VisualInnocentButLockedUpLead,
   VisualInnocentButLockedUpMechanismCounts,
   VisualInnocentButLockedUpPortal,
+  VisualInnocentButLockedUpPrison,
   VisualInnocentButLockedUpState,
   VisualInnocentButLockedUpYear,
 } from '../../types';
@@ -15,7 +16,7 @@ import {
   formatInr,
   formatPortalCategory,
 } from '../../utils';
-import { safeArr, safeStr, calcPct } from './shared';
+import { safeArr, safeNum, safeStr, calcPct } from './shared';
 
 /* ---------- 3I. P10 Innocent But Locked Up: post-acquittal custody overruns & contempt compliance ---------- */
 
@@ -147,17 +148,29 @@ export function p10ChainStatusLabel(status: string): string {
   return formatChainStatus(status).label;
 }
 
+export function p10StateDisplayKey(
+  stateUt?: string | null,
+  jurisdiction?: string | null,
+): string {
+  const stripPrefix = (raw: string): string => {
+    const trimmed = raw.trim().replace(/\s*·\s*$/, '');
+    if (!trimmed) return '';
+    if (/^state:/i.test(trimmed)) return trimmed.slice(6).trim();
+    if (/^ut:/i.test(trimmed)) return trimmed.slice(3).trim();
+    return trimmed;
+  };
+  const cleanState = stripPrefix(safeStr(stateUt));
+  if (cleanState) return cleanState;
+  return stripPrefix(safeStr(jurisdiction));
+}
+
 export function p10StateFilterQuery(
   stateUt?: string | null,
   jurisdiction?: string | null,
 ): string {
-  const cleanState = (stateUt || '').trim();
-  if (cleanState) return cleanState;
-  const cleanJur = (jurisdiction || '').trim();
-  if (!cleanJur) return '';
-  if (/^state:/i.test(cleanJur)) return cleanJur.slice(6).trim();
-  if (/^ut:/i.test(cleanJur)) return cleanJur.slice(3).trim();
-  return cleanJur;
+  const base = p10StateDisplayKey(stateUt, jurisdiction);
+  if (!base) return '';
+  return `${base} ·`;
 }
 
 export function p10NormalizePortals(
@@ -198,7 +211,7 @@ export function p10NormalizePortals(
     const raw = lookup.get(key);
     const meta = formatPortalCategory(key);
     if (typeof raw === 'number') {
-      const tasks = Math.max(0, raw);
+      const tasks = Number.isFinite(raw) ? Math.max(0, raw) : 0;
       return {
         portal_category: key,
         label: meta.label,
@@ -215,15 +228,15 @@ export function p10NormalizePortals(
       };
     }
     const obj = raw && typeof raw === 'object' ? raw : null;
-    const tasks = Math.max(0, Number(obj?.tasks) || 0);
-    const done = Math.max(0, Number(obj?.done) || 0);
-    const claimed = Math.max(0, Number(obj?.claimed) || 0);
+    const tasks = Math.max(0, safeNum(obj?.tasks));
+    const done = Math.max(0, safeNum(obj?.done));
+    const claimed = Math.max(0, safeNum(obj?.claimed));
     const open =
-      obj?.open != null ? Math.max(0, Number(obj.open) || 0) : Math.max(0, tasks - done - claimed);
-    const pct =
-      obj?.pct != null && Number.isFinite(Number(obj.pct))
-        ? Math.max(0, Number(obj.pct))
-        : calcPct(done, tasks);
+      obj?.open != null ? Math.max(0, safeNum(obj.open)) : Math.max(0, tasks - done - claimed);
+    const rawPct = obj?.pct != null ? Number(obj.pct) : Number.NaN;
+    const pct = Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(100, rawPct))
+      : calcPct(done, tasks);
     return {
       portal_category: key,
       label: obj?.label?.trim() || meta.label,
@@ -235,8 +248,8 @@ export function p10NormalizePortals(
       claimed,
       open,
       pct,
-      leads: Math.max(0, Number(obj?.leads) || 0),
-      cleared: Math.max(0, Number(obj?.cleared) || 0),
+      leads: Math.max(0, safeNum(obj?.leads)),
+      cleared: Math.max(0, safeNum(obj?.cleared)),
     };
   });
 
@@ -262,15 +275,15 @@ export function p10NormalizeYears(
     .map((y) => {
       const yr = Number(y.year);
       if (!Number.isFinite(yr) || yr < 2000) return null;
-      const tasks = Math.max(0, Number(y.tasks) || 0);
-      const done = Math.max(0, Number(y.done) || 0);
-      const claimed = Math.max(0, Number(y.claimed) || 0);
+      const tasks = Math.max(0, safeNum(y.tasks));
+      const done = Math.max(0, safeNum(y.done));
+      const claimed = Math.max(0, safeNum(y.claimed));
       const open =
-        y.open != null ? Math.max(0, Number(y.open) || 0) : Math.max(0, tasks - done - claimed);
-      const pct =
-        y.pct != null && Number.isFinite(Number(y.pct))
-          ? Math.max(0, Number(y.pct))
-          : calcPct(done, tasks);
+        y.open != null ? Math.max(0, safeNum(y.open)) : Math.max(0, tasks - done - claimed);
+      const rawPct = y.pct != null ? Number(y.pct) : Number.NaN;
+      const pct = Number.isFinite(rawPct)
+        ? Math.max(0, Math.min(100, rawPct))
+        : calcPct(done, tasks);
       return {
         year: yr,
         tasks,
@@ -278,10 +291,10 @@ export function p10NormalizeYears(
         claimed,
         open,
         pct,
-        leads: Math.max(0, Number(y.leads) || 0),
-        cleared: Math.max(0, Number(y.cleared) || 0),
-        full_4_stage: Math.max(0, Number(y.full_4_stage) || 0),
-        overrun_days: Math.max(0, Number(y.overrun_days) || 0),
+        leads: Math.max(0, safeNum(y.leads)),
+        cleared: Math.max(0, safeNum(y.cleared)),
+        full_4_stage: Math.max(0, safeNum(y.full_4_stage)),
+        overrun_days: Math.max(0, safeNum(y.overrun_days)),
       };
     })
     .filter((item): item is P10NormalizedYear => item !== null)
@@ -309,7 +322,7 @@ export function p10NormalizeCourtTiers(
         label: meta.label,
         shortLabel: meta.shortLabel,
         chipClass: meta.chipClass,
-        tasks: Math.max(0, raw),
+        tasks: Number.isFinite(raw) ? Math.max(0, raw) : 0,
         done: 0,
         leads: 0,
         cleared: 0,
@@ -321,10 +334,10 @@ export function p10NormalizeCourtTiers(
       label: meta.label,
       shortLabel: meta.shortLabel,
       chipClass: meta.chipClass,
-      tasks: Math.max(0, Number(obj?.tasks) || 0),
-      done: Math.max(0, Number(obj?.done) || 0),
-      leads: Math.max(0, Number(obj?.leads) || 0),
-      cleared: Math.max(0, Number(obj?.cleared) || 0),
+      tasks: Math.max(0, safeNum(obj?.tasks)),
+      done: Math.max(0, safeNum(obj?.done)),
+      leads: Math.max(0, safeNum(obj?.leads)),
+      cleared: Math.max(0, safeNum(obj?.cleared)),
     };
   });
   const totalTasks = rows.reduce((acc, r) => acc + r.tasks, 0);
@@ -385,15 +398,15 @@ export function p10NormalizeMechanisms(
     let tasks = 0;
     let leads = 0;
     if (typeof rawMech === 'number') {
-      tasks = Math.max(0, rawMech);
+      tasks = Number.isFinite(rawMech) ? Math.max(0, rawMech) : 0;
     } else if (rawMech && typeof rawMech === 'object') {
-      tasks = Math.max(0, Number(rawMech.tasks) || 0);
-      leads = Math.max(0, Number(rawMech.leads) || 0);
+      tasks = Math.max(0, safeNum(rawMech.tasks));
+      leads = Math.max(0, safeNum(rawMech.leads));
     }
     if (leads === 0 && bySignal) {
       const sigVal = bySignal[key] ?? bySignal[ruleKey] ?? bySignal[ruleKey.toLowerCase()];
       if (sigVal != null) {
-        leads = Math.max(0, Number(sigVal) || 0);
+        leads = Math.max(0, safeNum(sigVal));
       }
     }
     const meta = formatCustodyOverrunMechanism(key);
@@ -433,7 +446,7 @@ export function p10NormalizeChainStatuses(
     'institutional_record',
     'compliant_control',
   ];
-  const counts = keys.map((k) => Math.max(0, Number(byChain?.[k]) || 0));
+  const counts = keys.map((k) => Math.max(0, safeNum(byChain?.[k])));
   const total = counts.reduce((acc, n) => acc + n, 0);
   const items: P10NormalizedChainStatus[] = keys.map((k, idx) => {
     const meta = formatChainStatus(k);
@@ -451,7 +464,7 @@ export function p10NormalizeChainStatuses(
 }
 
 export function p10NormalizeStateFilterKey(raw?: string | null): string {
-  const stripped = p10StateFilterQuery(undefined, raw).trim().toLowerCase();
+  const stripped = p10StateDisplayKey(undefined, raw).trim().toLowerCase();
   if (
     stripped === 'union' ||
     stripped === 'union of india' ||
@@ -462,6 +475,24 @@ export function p10NormalizeStateFilterKey(raw?: string | null): string {
     return 'union of india';
   }
   return stripped;
+}
+
+export function p10FilterPrisons(
+  prisons: VisualInnocentButLockedUpPrison[],
+  stateFilter = 'all',
+): VisualInnocentButLockedUpPrison[] {
+  const st = p10NormalizeStateFilterKey(stateFilter);
+  const list = safeArr<VisualInnocentButLockedUpPrison>(prisons).filter(
+    (p): p is VisualInnocentButLockedUpPrison => Boolean(p && typeof p === 'object'),
+  );
+  if (!st || st === 'all') return list;
+  return list.filter((p) => {
+    const prisonState = p10NormalizeStateFilterKey(p.state_ut);
+    if (st === 'union of india') {
+      return !prisonState || prisonState === 'union of india';
+    }
+    return prisonState === st;
+  });
 }
 
 export function p10FilterStates(
@@ -490,7 +521,7 @@ export function p10FilterCourts(
   const st = p10NormalizeStateFilterKey(stateFilter);
   return safeArr<VisualInnocentButLockedUpCourt>(courts).filter((c) => {
     if (!c || typeof c !== 'object') return false;
-    const tier = safeStr(c.court_tier).trim().toLowerCase();
+    const tier = safeStr(c.court_tier).trim().toLowerCase().replace(/[\s-]+/g, '_');
     if (tierFilter !== 'all' && tier !== tierFilter) return false;
     if (st && st !== 'all') {
       const courtState = p10NormalizeStateFilterKey(c.state_ut);
@@ -524,7 +555,7 @@ export function p10FilterLeads(
     if (yearFilter !== 'all' && Number(l.year) !== yearFilter) return false;
     if (st && st !== 'all') {
       const leadState = p10NormalizeStateFilterKey(l.state_ut);
-      const leadJur = p10NormalizeStateFilterKey(p10StateFilterQuery(l.state_ut, l.jurisdiction));
+      const leadJur = p10NormalizeStateFilterKey(l.jurisdiction);
       if (st === 'union of india') {
         if (
           (leadState && leadState !== 'union of india') ||
@@ -625,15 +656,24 @@ export function p10BuildFourStageChain(rec: {
       ? rec.stage_4_release_verified
       : isFull4Stage || Boolean(rec.release_verified || rec.release_date);
 
+  const overrunDays =
+    rec.overrun_days != null && Number.isFinite(Number(rec.overrun_days))
+      ? Number(rec.overrun_days)
+      : null;
+  const compInr =
+    rec.compensation_inr != null && Number.isFinite(Number(rec.compensation_inr))
+      ? Number(rec.compensation_inr)
+      : null;
+
   const overrunBadge =
-    rec.overrun_days != null && rec.overrun_days > 0
-      ? `+${rec.overrun_days.toLocaleString('en-IN')} ${rec.overrun_days === 1 ? 'day' : 'days'} overrun`
-      : rec.overrun_days === 0
+    overrunDays != null && overrunDays > 0
+      ? `+${overrunDays.toLocaleString('en-IN')} ${overrunDays === 1 ? 'day' : 'days'} overrun`
+      : overrunDays === 0
         ? '0 days overrun'
         : null;
   const compBadge =
-    rec.compensation_inr != null && rec.compensation_inr > 0
-      ? `${formatInr(rec.compensation_inr)} compensation`
+    compInr != null && compInr > 0
+      ? `${formatInr(compInr)} compensation`
       : null;
 
   return [

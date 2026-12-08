@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::constants::EDITORIAL_HOLD_STATUSES;
 use crate::safety::{scan_forbidden_terms, scrub_pii, truncate_preserving_redaction_tokens};
 
 pub const RTI_PORTAL_URL: &str = "https://rtionline.gov.in";
@@ -580,9 +581,11 @@ const CENTRAL_AUTHORITY_CUES: &[&str] = &[
     "central electricity authority",
     "central water commission",
     // Unambiguous Central institute, PSU, regulator, and commission acronyms
+    // Note: bare "nit" is intentionally excluded because Indian state PWD/municipal tenders use
+    // "NIT" for "Notice Inviting Tender"; National Institute of Technology campuses are matched
+    // via `is_nit_institute_text`.
     "iit",
     "iim",
-    "nit",
     "bhel",
     "nhai",
     "ongc",
@@ -718,13 +721,22 @@ fn clean_single_line(raw: Option<&str>, max_len: usize, default: &str) -> String
     if trimmed.is_empty() {
         return default.to_string();
     }
-    let scrubbed = scrub_pii(trimmed);
-    let rescanned = ws_re().replace_all(&scrubbed, " ");
-    let out = truncate_preserving_redaction_tokens(rescanned.trim(), max_len);
-    if out.is_empty() {
+    let mut cur = trimmed.to_string();
+    for _ in 0..16 {
+        let scrubbed = scrub_pii(&cur);
+        let rescanned = ws_re().replace_all(&scrubbed, " ");
+        let next = truncate_preserving_redaction_tokens(rescanned.trim(), max_len)
+            .trim_end()
+            .to_string();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    if cur.is_empty() || crate::safety::contains_pii(&cur) {
         default.to_string()
     } else {
-        out
+        cur
     }
 }
 
@@ -903,6 +915,36 @@ fn match_region_single(text: &str) -> Option<MatchedRegion> {
     }
 }
 
+fn nit_procurement_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:notice\s+inviting\s+tender|\b(?:e|re)[\s-]?nit\b|\bnit[\s/.-]*(?:cell|division|branch|section|wing|unit|circle|sub[\s-]?division|no\.?|number|ref\.?|reference|date|dated|id|tender|tenders|bid|bids|procurement|notice|work|works)\b|\b(?:pwd|public\s+works|municipal|panchayat|zilla|zila|state\s+govt|state\s+government|tender)\b)",
+        )
+        .expect("valid nit_procurement_re")
+    })
+}
+
+fn nit_campus_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bnit[\s,./-]+(?:agartala|allahabad|andhra\s+pradesh|arunachal\s+pradesh|bhopal|calicut|delhi|durgapur|goa|hamirpur|jaipur|jalandhar|jamshedpur|karnataka|kurukshetra|manipur|meghalaya|mizoram|nagaland|nagpur|patna|puducherry|raipur|rourkela|sikkim|silchar|srinagar|surat|surathkal|tiruchirappalli|trichy|uttarakhand|warangal|campus|hostel|institute|engineering|technology|registrar|director|dean)\b|\b(?:registrar|director|dean|hostel|campus|institute|engineering|technology)\b.*\bnit\b)",
+        )
+        .expect("valid nit_campus_re")
+    })
+}
+
+fn is_nit_institute_text(lower: &str) -> bool {
+    if !contains_letter_bounded(lower, "nit") {
+        return false;
+    }
+    if nit_procurement_re().is_match(lower) {
+        return false;
+    }
+    nit_campus_re().is_match(lower)
+}
+
 fn is_central_authority_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     CENTRAL_AUTHORITY_CUES.iter().any(|&cue| {
@@ -911,7 +953,7 @@ fn is_central_authority_text(text: &str) -> bool {
         } else {
             contains_letter_bounded(&lower, cue)
         }
-    })
+    }) || is_nit_institute_text(&lower)
 }
 
 fn is_local_or_state_authority_text(text: &str) -> bool {
@@ -943,19 +985,11 @@ pub fn is_finding_under_editorial_hold(finding: &Value) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    matches!(
-        status_low.as_str(),
-        "editorial_hold"
-            | "under_review"
-            | "under_editorial_review"
-            | "retracted"
-            | "retracted_false_positive"
-            | "disputed"
-            | "quarantined"
-    ) || matches!(
-        ed_low.as_str(),
-        "editorial_hold" | "under_review" | "retracted" | "quarantined"
-    )
+    EDITORIAL_HOLD_STATUSES.contains(&status_low.as_str())
+        || matches!(
+            ed_low.as_str(),
+            "editorial_hold" | "under_review" | "editorial_review" | "retracted" | "quarantined"
+        )
 }
 
 /// Idempotently prepend a prominent editorial-hold notice banner to an RTI draft body so
@@ -2648,5 +2682,65 @@ mod tests {
         assert!(held.contains(DEFAULT_EDITORIAL_HOLD_NOTICE));
         assert!(!held.to_ascii_lowercase().contains("fraud"));
         assert!(scan_forbidden_terms(&held).is_empty());
+    }
+
+    #[test]
+    fn stack01_vb_h29_nit_procurement_stays_state_while_nit_campus_stays_union() {
+        let assam_nit = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "State:Assam",
+            "suggested_authority": "Executive Engineer, NIT Cell, PWD Assam",
+            "entity_name": "Assam Public Works Department"
+        }));
+        assert_eq!(assam_nit.jurisdiction_level, "state");
+        assert_eq!(assam_nit.state_name.as_deref(), Some("Assam"));
+        assert_ne!(assam_nit.portal_url, CENTRAL_RTI_PORTAL_URL);
+
+        let goa_nit = resolve_rti_jurisdiction_with_authority(
+            &json!({"jurisdiction": "State:Goa", "entity_name": "Goa PWD"}),
+            Some("Goa PWD NIT Division"),
+        );
+        assert_eq!(goa_nit.jurisdiction_level, "state");
+        assert_eq!(goa_nit.state_name.as_deref(), Some("Goa"));
+
+        // Real National Institute of Technology campuses stay Union of India
+        for campus in [
+            "NIT Trichy",
+            "NIT Surathkal",
+            "NIT Warangal",
+            "National Institute of Technology Calicut",
+        ] {
+            let res = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": "State:Tamil Nadu",
+                "entity_name": campus
+            }));
+            assert_eq!(res.jurisdiction_level, "union", "campus={campus}");
+            assert_eq!(res.portal_url, CENTRAL_RTI_PORTAL_URL, "campus={campus}");
+        }
+
+        // Canonical editorial_review hold status recognized
+        assert!(is_finding_under_editorial_hold(
+            &json!({"status": "editorial_review"})
+        ));
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h15_rti_clean_single_line_post_truncation_pii_guard() {
+        for payload in [
+            "my-custom-agent-v1-build-refx-98765432101",
+            "my-agent-prefix-padded-to-30x-ABCDE1234FX",
+            "my-agent-prefix-padded-to-28x-2345678901249",
+        ] {
+            let cleaned = clean_single_line(Some(payload), 40, "fallback");
+            assert!(
+                !crate::safety::contains_pii(&cleaned),
+                "VB2-AWD-H15 rti::clean_single_line leaked PII: {payload:?} -> {cleaned:?}"
+            );
+            assert!(cleaned.chars().count() <= 40, "exceeded 40: {cleaned:?}");
+            assert_eq!(
+                clean_single_line(Some(&cleaned), 40, "fallback"),
+                cleaned,
+                "clean_single_line not idempotent: {cleaned:?}"
+            );
+        }
     }
 }

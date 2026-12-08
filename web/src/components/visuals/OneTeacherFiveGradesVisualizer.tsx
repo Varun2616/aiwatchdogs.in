@@ -57,25 +57,23 @@ export function OneTeacherFiveGradesVisualizer({
     [rawTopStates],
   );
   const base = p5?.national_baseline;
-  const baseExt = base as
-    | (NonNullable<typeof base> & {
-        academic_year?: string;
-        is_flagged_subset?: boolean;
-        scope?: string;
-      })
-    | undefined;
-  const leads = p5?.leads ?? 0;
-  const statesCovered = p5?.states_covered ?? 36;
+  const leads = Math.max(0, safeNum(p5?.leads, 0));
+  const statesCovered =
+    p5?.states_covered != null && Number.isFinite(Number(p5.states_covered))
+      ? Math.max(0, Number(p5.states_covered))
+      : topStates.length;
   const baselineYear =
-    baseExt?.academic_year ||
+    base?.academic_year ||
     p5?.academic_years?.[p5.academic_years.length - 1] ||
     years[years.length - 1]?.year ||
     '';
   const isFlaggedSubsetBaseline = Boolean(
-    baseExt?.is_flagged_subset ||
-      baseExt?.scope === 'flagged_states' ||
-      (base?.total_schools == null && leads > 0 && leads < statesCovered),
+    base?.is_flagged_subset ||
+      base?.scope === 'flagged_states' ||
+      (base?.total_schools == null && leads > 0 && statesCovered > 0 && leads < statesCovered),
   );
+  const allYearsFallbackOnly =
+    years.length > 0 && years.every((y) => y.has_official_all_india_baseline === false);
   const baselineScopeLabel = isFlaggedSubsetBaseline
     ? baselineYear
       ? `${baselineYear} flagged states`
@@ -83,8 +81,8 @@ export function OneTeacherFiveGradesVisualizer({
     : baselineYear
       ? `${baselineYear} All-India`
       : 'All-India';
-  const verified = p5?.verified ?? mission.verified_findings_count ?? 0;
-  const inReview = p5?.peer_review ?? mission.peer_review_count ?? 0;
+  const verified = Math.max(0, safeNum(p5?.verified ?? mission.verified_findings_count, 0));
+  const inReview = Math.max(0, safeNum(p5?.peer_review ?? mission.peer_review_count, 0));
   const documentsUrl = resolveMissionDataUrl(
     safeInternalPath(p5?.documents_url),
     `/api/missions/${slugPath}/documents.csv`,
@@ -95,7 +93,7 @@ export function OneTeacherFiveGradesVisualizer({
   );
   const maxShare = Math.max(
     10,
-    ...topStates.map((s) => safeNum(s.single_teacher_share_pct)),
+    ...topStates.map((s) => Math.max(0, safeNum(s.single_teacher_share_pct, 0))),
   );
 
   return (
@@ -110,7 +108,9 @@ export function OneTeacherFiveGradesVisualizer({
         </div>
 
         <div className="pv-summary-pills tabular">
-          <span className="tag-mono">{fmtCount(statesCovered)} States &amp; UTs</span>
+          {statesCovered > 0 ? (
+            <span className="tag-mono">{fmtCount(statesCovered)} States &amp; UTs</span>
+          ) : null}
           {base?.single_teacher_schools ? (
             <span className="tag-mono">
               {fmtCount(base.single_teacher_schools)} single-teacher schools ({baselineScopeLabel})
@@ -164,7 +164,7 @@ export function OneTeacherFiveGradesVisualizer({
                     <th scope="col">Year</th>
                     <th scope="col">Checked</th>
                     <th scope="col" className="num">
-                      All-India single-teacher
+                      {allYearsFallbackOnly ? 'Flagged-states single-teacher' : 'All-India single-teacher'}
                     </th>
                     <th scope="col" className="num">
                       Flagged States/UTs
@@ -173,9 +173,11 @@ export function OneTeacherFiveGradesVisualizer({
                 </thead>
                 <tbody>
                   {years.map((y) => {
-                    const total = Math.max(0, y.tasks);
+                    const total = Math.max(0, safeNum(y.tasks, 0));
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
+                    const openPct = Math.max(0, 100 - donePct - claimedPct);
+                    const isYearSubsetOnly = y.has_official_all_india_baseline === false;
                     return (
                       <tr key={y.year}>
                         <th scope="row" className="pv-ub-year">
@@ -201,13 +203,20 @@ export function OneTeacherFiveGradesVisualizer({
                             {donePct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--done"
-                                style={{ width: `${Math.max(donePct, 1.5)}%` }}
+                                style={{ flex: `${donePct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                             {claimedPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--claimed"
-                                style={{ width: `${Math.max(claimedPct, 1.5)}%` }}
+                                style={{ flex: `${claimedPct} 1 0%`, minWidth: '2px' }}
+                              />
+                            ) : null}
+                            {openPct > 0 ? (
+                              <span
+                                className="pv-ub-bar-seg pv-ub-bar-seg--spacer"
+                                style={{ flex: `${openPct} 1 0%` }}
+                                aria-hidden="true"
                               />
                             ) : null}
                           </span>
@@ -216,7 +225,10 @@ export function OneTeacherFiveGradesVisualizer({
                             {y.claimed > 0 ? ` · ${fmtCount(y.claimed)} running` : ''}
                           </span>
                         </td>
-                        <td className="num pv-ub-years-lines" data-label="All-India single-teacher">
+                        <td
+                          className="num pv-ub-years-lines"
+                          data-label={isYearSubsetOnly ? 'Flagged-states single-teacher' : 'All-India single-teacher'}
+                        >
                           {safeNum(y.all_india_single_teacher_schools) > 0 ||
                           safeNum(y.all_india_single_teacher_enrolments) > 0 ? (
                             <>
@@ -225,6 +237,7 @@ export function OneTeacherFiveGradesVisualizer({
                               </span>
                               <span className="pv-ub-sub">
                                 {fmtCount(y.all_india_single_teacher_enrolments)} students
+                                {isYearSubsetOnly ? ' (flagged states only)' : ''}
                               </span>
                             </>
                           ) : (
@@ -342,13 +355,23 @@ export function OneTeacherFiveGradesVisualizer({
                         <span className="pv-ub-sub">{fmtCount(st.single_teacher_enrolments)} pupils</span>
                       </td>
                       <td className="num pv-ub-lead-below" data-label="Share (%)">
-                        <strong>{fmtFixed(st.single_teacher_share_pct, 1)}%</strong>
-                        <span className="pv-ub-mini-track" aria-hidden="true">
-                          <span className="pv-ub-mini-fill" style={{ width: `${barPct}%` }} />
-                        </span>
+                        {st.single_teacher_share_pct != null &&
+                        Number.isFinite(Number(st.single_teacher_share_pct)) ? (
+                          <>
+                            <strong>{fmtFixed(st.single_teacher_share_pct, 1)}%</strong>
+                            <span className="pv-ub-mini-track" aria-hidden="true">
+                              <span className="pv-ub-mini-fill" style={{ width: `${barPct}%` }} />
+                            </span>
+                          </>
+                        ) : (
+                          <span>—</span>
+                        )}
                       </td>
                       <td className="num tabular" data-label="Students / school">
-                        {fmtFixed(st.students_per_single_teacher, 1)}
+                        {st.students_per_single_teacher != null &&
+                        Number.isFinite(Number(st.students_per_single_teacher))
+                          ? fmtFixed(st.students_per_single_teacher, 1)
+                          : '—'}
                       </td>
                       <td className="num tabular" data-label="Gov Primary avg teachers">
                         {st.gov_primary_teachers_per_school != null && Number.isFinite(Number(st.gov_primary_teachers_per_school))

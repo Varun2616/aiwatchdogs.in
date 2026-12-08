@@ -1,0 +1,42 @@
+# Litestream v0.5.19+ continuous SQLite WAL replication to Cloudflare R2
+#
+# Cost guardrails (R2 Free Tier: 10 GB storage, 1,000,000 Class A ops/mo, $0 egress):
+#   - `sync-interval: 15s` bounds worst-case continuous-write L0 PUTs to <= 172.8K/month (15s RPO).
+#   - Explicit v0.5 `levels:` (`5m`, `1h`) + `l0-retention-check-interval: 5m` avoid Litestream
+#     v0.5's aggressive defaults (`30s` L1 compaction + `15s` L0 retention LIST checks = ~537K+
+#     Class A ops/mo), bringing worst-case Class A ops (L0 PUT + L1/L2 compaction LIST/PUT +
+#     L0 sweep LIST + daily multipart L9 snapshot PUT) to ~205K/month (~20.5% of Free Tier).
+#   - Top-level `snapshot:` (native v0.5 config) takes one daily L9 snapshot (~1.2 GB compressed
+#     for a 2.5 GB DB) and retains 72h (~3.6 GB total, comfortably within the 10 GB Free Tier).
+#   - `checkpoint-interval: 5m` pairs with `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT=0` /
+#     `CSC_SQLITE_WAL_AUTOCHECKPOINT=0` on `hub` so Litestream owns WAL checkpoints cleanly
+#     without SQLite's default 1000-page auto-checkpoint contending on WAL frames.
+#   - Loopback Prometheus metrics (`127.0.0.1:9090/metrics`) back the container healthcheck.
+
+addr: "127.0.0.1:9090"
+
+snapshot:
+  interval: 24h
+  retention: 72h
+
+levels:
+  - interval: 5m
+  - interval: 1h
+
+l0-retention: 5m
+l0-retention-check-interval: 5m
+
+dbs:
+  - path: /app/data/aiwatchdogs.db
+    monitor-interval: 1s
+    checkpoint-interval: 5m
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PATH}
+      endpoint: ${LITESTREAM_R2_ENDPOINT}
+      region: auto
+      force-path-style: true
+      access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+      secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+      sync-interval: 15s

@@ -1,70 +1,8 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModule } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-const entryPath = path.join(webDir, 'src/components/LiveSwarmViewer.tsx');
-
-// Bundle LiveSwarmViewer.tsx with CSS stubbed out so Node's built-in test runner
-// executes the exact exported TypeScript helpers directly.
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lsv-test-'));
-const outFile = path.join(tmpDir, 'LiveSwarmViewer.mjs');
-
-await esbuild.build({
-  entryPoints: [entryPath],
-  bundle: true,
-  format: 'esm',
-  platform: 'neutral',
-  jsx: 'automatic',
-  outfile: outFile,
-  plugins: [
-    {
-      name: 'stub-ui-deps',
-      setup(build) {
-        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-        build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-          path: args.path,
-          namespace: 'ui-stub',
-        }));
-        build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, () => ({
-          contents: `
-            const noop = () => null;
-            export const jsx = noop;
-            export const jsxs = noop;
-            export const Fragment = noop;
-            export const useEffect = noop;
-            export const useCallback = (fn) => fn;
-            export const useMemo = (fn) => fn();
-            export const useRef = (v) => ({ current: v });
-            export const useState = (v) => [v, noop];
-            export const useId = () => 'id';
-            export const createContext = () => ({ Provider: noop });
-            export const useContext = () => ({});
-            export const ArrowRight = noop;
-            export const Check = noop;
-            export const ChevronDown = noop;
-            export const ChevronUp = noop;
-            export const Copy = noop;
-            export const ExternalLink = noop;
-            export const Radio = noop;
-            export const Sparkles = noop;
-            export const Users = noop;
-            export const X = noop;
-            export default {};
-          `,
-          loader: 'js',
-        }));
-      },
-    },
-  ],
-});
-
-const mod = await import(pathToFileURL(outFile).href);
+const mod = await loadWebModule('src/components/LiveSwarmViewer.tsx');
 const {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
@@ -78,10 +16,6 @@ const {
   computeRadialLayout,
   githubProfileUrl,
 } = mod;
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
 
 const BASE_NOW = Date.parse('2026-11-27T10:00:00.000Z');
 const isoAgo = (sec) => new Date(BASE_NOW - sec * 1000).toISOString();

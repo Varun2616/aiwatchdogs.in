@@ -14,6 +14,7 @@ import {
   fmtPct,
   plainFiscalYear,
   resolveMissionDataUrl,
+  safeNum,
 } from './shared';
 
 /* ---------- 3C. UB1 Union Budget lines: budget estimate vs revised estimate vs actual ---------- */
@@ -54,7 +55,13 @@ export function UnionBudgetVisualizer({
     safeInternalPath(ub?.coverage_url),
     `/api/missions/${slugPath}/coverage.json`,
   );
-  const maxYearBelow = Math.max(1, ...years.map((y) => y.below_estimate_cr || 0));
+  const maxYearBelow = Math.max(
+    1,
+    ...years.map((y) => Math.max(0, safeNum(y.below_estimate_cr, 0))),
+  );
+  const generatedOnDisplay = ub?.generated_on
+    ? String(ub.generated_on).trim().replace(/T.*$/, '')
+    : '';
 
   return (
     <section className="card card-pad pv-results" aria-label="Union Budget results">
@@ -69,11 +76,15 @@ export function UnionBudgetVisualizer({
 
         <div className="pv-summary-pills tabular">
           <span className="tag-mono">{fmtCount(ub?.lines)} budget lines</span>
-          <span className="tag-mono">{fmtCount(ub?.statements)} statements read</span>
+          <span className="tag-mono">{fmtCount(ub?.statements)} statements indexed</span>
           {yearCount > 0 ? (
             <span className="tag-mono">
-              {yearCount} financial years
-              {firstYear && lastYear ? ` (${firstYear} to ${lastYear})` : ''}
+              {yearCount} financial {yearCount === 1 ? 'year' : 'years'}
+              {firstYear && lastYear
+                ? firstYear === lastYear
+                  ? ` (${firstYear})`
+                  : ` (${firstYear} to ${lastYear})`
+                : ''}
             </span>
           ) : null}
           <span className="tag-mono">
@@ -116,7 +127,7 @@ export function UnionBudgetVisualizer({
             <div className="pv-ub-years-wrap">
               <table className="pv-ub-table pv-ub-years">
                 <caption className="pv-ub-caption">
-                  Checks done per financial year, budget lines read and the amount reported below the
+                  Checks done per financial year, budget lines indexed and the amount reported below the
                   budget estimate so far.
                   {onFilterTasks ? ' Choose a year to list its tasks.' : ''}
                 </caption>
@@ -134,9 +145,10 @@ export function UnionBudgetVisualizer({
                 </thead>
                 <tbody>
                   {years.map((y) => {
-                    const total = Math.max(0, y.tasks);
+                    const total = Math.max(0, safeNum(y.tasks, 0));
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
+                    const openPct = Math.max(0, 100 - donePct - claimedPct);
                     const comparesStr = String(y.compares || '').trim().toLowerCase();
                     const isRevised = comparesStr === 'revised' || comparesStr === 're_only';
                     return (
@@ -173,13 +185,20 @@ export function UnionBudgetVisualizer({
                             {donePct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--done"
-                                style={{ width: `${Math.max(donePct, 1.5)}%` }}
+                                style={{ flex: `${donePct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                             {claimedPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-ub-bar-seg--claimed"
-                                style={{ width: `${Math.max(claimedPct, 1.5)}%` }}
+                                style={{ flex: `${claimedPct} 1 0%`, minWidth: '2px' }}
+                              />
+                            ) : null}
+                            {openPct > 0 ? (
+                              <span
+                                className="pv-ub-bar-seg pv-ub-bar-seg--spacer"
+                                style={{ flex: `${openPct} 1 0%` }}
+                                aria-hidden="true"
                               />
                             ) : null}
                           </span>
@@ -258,8 +277,8 @@ export function UnionBudgetVisualizer({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {ub?.generated_on ? (
-            <p className="pv-chart-note">Statement index built {ub.generated_on}.</p>
+          {generatedOnDisplay ? (
+            <p className="pv-chart-note">Statement index built {generatedOnDisplay}.</p>
           ) : null}
         </div>
       </div>
@@ -313,7 +332,7 @@ export function UnionBudgetVisualizer({
                     (lead.actual_cr == null && lead.revised_estimate_cr != null);
                   const rawLeadPct =
                     lead.below_estimate_pct ??
-                    (lead as { revised_cut_pct?: number | null }).revised_cut_pct ??
+                    lead.revised_cut_pct ??
                     (lead.budget_estimate_cr != null &&
                     lead.budget_estimate_cr > 0 &&
                     noActuals &&

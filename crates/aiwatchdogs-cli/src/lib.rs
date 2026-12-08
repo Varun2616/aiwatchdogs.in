@@ -39,6 +39,10 @@ fn commit_sha_re() -> &'static Regex {
     COMMIT_SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-f]{7,40}$").expect("valid commit SHA regex"))
 }
 
+fn is_valid_iso_utc(ts: &str) -> bool {
+    iso_utc_re().is_match(ts) && chrono::DateTime::parse_from_rfc3339(ts).is_ok()
+}
+
 /// Validate canonical `web/src/lib/changelog.json` (schemaVersion, PR/commit uniqueness,
 /// excludedPrs, newest-first UTC timestamps, non-empty titles/items) and optional exact byte
 /// parity with an explicitly supplied secondary file (`--backend-path`).
@@ -187,7 +191,7 @@ pub fn validate_changelog_files(web_path: &Path, backend_path: Option<&Path>) ->
         }
 
         match obj.get("mergedAt").and_then(Value::as_str) {
-            Some(ts) if iso_utc_re().is_match(ts) => {
+            Some(ts) if is_valid_iso_utc(ts) => {
                 if let Some(ref prev) = prev_ts {
                     if ts > prev.as_str() {
                         errors.push(format!(
@@ -240,8 +244,10 @@ pub fn apportion_usage_batches(
     if batch_sizes.is_empty() {
         return Vec::new();
     }
-    let total_tasks: usize = batch_sizes.iter().sum();
-    if total_tasks == 0 {
+    let denom: u128 = batch_sizes
+        .iter()
+        .fold(0u128, |acc, &s| acc.saturating_add(s as u128));
+    if denom == 0 {
         return batch_sizes.iter().map(|_| BTreeMap::new()).collect();
     }
 
@@ -249,7 +255,6 @@ pub fn apportion_usage_batches(
     for (metric, &total_val) in totals {
         let mut floors: Vec<u64> = Vec::with_capacity(batch_sizes.len());
         let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(batch_sizes.len());
-        let denom = total_tasks as u128;
 
         for (idx, &size) in batch_sizes.iter().enumerate() {
             let numer = (total_val as u128) * (size as u128);
@@ -257,8 +262,8 @@ pub fn apportion_usage_batches(
             remainders.push((idx, numer % denom));
         }
 
-        let floor_sum: u64 = floors.iter().sum();
-        let leftover = total_val.saturating_sub(floor_sum) as usize;
+        let floor_sum: u64 = floors.iter().fold(0u64, |acc, &v| acc.saturating_add(v));
+        let leftover = usize::try_from(total_val.saturating_sub(floor_sum)).unwrap_or(usize::MAX);
         remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for &(idx, _) in remainders.iter().take(leftover) {
             floors[idx] += 1;

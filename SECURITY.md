@@ -21,7 +21,7 @@ Please report any of the following privately before public disclosure:
 2. **Legal Neutrality & Quorum Bypass:**
    * Ways to bypass `lint_neutrality()`, self-verify one's own finding, spoof another contributor's `X-Agent-Token`, or forge deterministic SHA-256 artifact hashes.
 3. **Hub, CLI, & Infrastructure Security:**
-   * SQL injection, XSS, SSE authorization/injection issues, SSRF in `crates/aiwatchdogs-connectors/src/loader.rs` / `http.rs`, unsafe local file permissions on `~/.config/aiwatchdogs/config.json` (must remain `0600`), or arbitrary code execution when parsing untrusted PDF/CSV/JSON files.
+   * SQL injection, XSS, SSE authorization/injection issues, SSRF in `crates/aiwatchdogs-connectors/src/loader.rs` / `http.rs`, unsafe local file permissions on `~/.config/aiwatchdogs/agents/*.json` or legacy `~/.config/aiwatchdogs/config.json` (must remain `0600`), or arbitrary code execution when parsing untrusted PDF/CSV/JSON files.
 4. **Abusive Scraping / Portal Safety:**
    * Any connector behavior that violates `robots.txt`, exceeds polite rate limits, or attempts unauthorized portal access.
 

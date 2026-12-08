@@ -650,15 +650,28 @@ pub async fn fetch_portal_documents_from_url(
         )));
     }
 
-    let html = decode_text_bytes(&fetched.bytes);
-    parse_portal_documents_unchecked_base(
-        &html,
-        cfg,
-        &fetched.final_url,
-        enforce_allowed_hosts,
-        opts.require_https,
-        opts.allow_private,
-    )
+    let raw_bytes = fetched.bytes;
+    let final_url = fetched.final_url;
+    let cfg_owned = cfg.clone();
+    let require_https = opts.require_https;
+    let allow_private = opts.allow_private;
+    tokio::task::spawn_blocking(move || {
+        let html = decode_text_bytes(&raw_bytes);
+        parse_portal_documents_unchecked_base(
+            &html,
+            &cfg_owned,
+            &final_url,
+            enforce_allowed_hosts,
+            require_https,
+            allow_private,
+        )
+    })
+    .await
+    .map_err(|e| {
+        ConnectorError::Parse(format!(
+            "Portal document HTML parse task panicked or cancelled: {e}"
+        ))
+    })?
 }
 
 /// Load one document from a configured portal through the fail-closed dataset loader
@@ -1001,5 +1014,50 @@ mod tests {
             parse_portal_date("15.08.2024").as_deref(),
             Some("2024-08-15")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_portal_documents_from_url_offloads_html_parse_vb_m79() {
+        let html_body = r#"<!doctype html><html><body><table>
+            <tr><th>Document</th><th>Date</th><th>FY</th></tr>
+            <tr><td><a href="includeWeb/fileViewer.jsp?dId=OFFLD1234">Offloaded Budget 2024-25</a></td><td>15/08/2024</td><td>2024-25</td></tr>
+        </table></body></html>"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body_owned = html_body.to_string();
+        let _server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_owned.len(),
+                    body_owned
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = sample_state_a_config();
+        cfg.onclick_fn_name = None;
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let docs = fetch_portal_documents_from_url(
+            &format!("http://{addr}/portal/index.html"),
+            &cfg,
+            &opts,
+            false,
+        )
+        .await
+        .expect("spawn_blocking portal parse must succeed");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].doc_id, "OFFLD1234");
+        assert_eq!(docs[0].title, "Offloaded Budget 2024-25");
     }
 }

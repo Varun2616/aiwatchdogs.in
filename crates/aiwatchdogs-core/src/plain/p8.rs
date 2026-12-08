@@ -763,9 +763,17 @@ fn crore_str(raw: &str) -> String {
         if round_to(n * 100.0, 2) >= 100.0 {
             return "₹1 crore".to_string();
         }
-        return format!("₹{} lakh", fmt_num_f64(n * 100.0, 2));
+        let num_s = fmt_num_f64(n * 100.0, 2);
+        if num_s.is_empty() {
+            return String::new();
+        }
+        return format!("₹{num_s} lakh");
     }
-    format!("₹{} crore", fmt_num_f64(n, 2))
+    let num_s = fmt_num_f64(n, 2);
+    if num_s.is_empty() {
+        return String::new();
+    }
+    format!("₹{num_s} crore")
 }
 
 fn int_str(raw: &str) -> String {
@@ -1131,7 +1139,12 @@ fn family_cag(finding: &Value, m: &Map<String, Value>) -> Option<(String, String
                     .collect::<Vec<_>>()
                     .join(" ")
                     .to_ascii_lowercase();
-                format!("₹{} {unit_norm}", fmt_num_f64(v, 2))
+                let num_s = fmt_num_f64(v, 2);
+                if num_s.is_empty() {
+                    fmt_inr(finding.get("monetary_exposure_inr"))
+                } else {
+                    format!("₹{num_s} {unit_norm}")
+                }
             } else {
                 fmt_inr(finding.get("monetary_exposure_inr"))
             }

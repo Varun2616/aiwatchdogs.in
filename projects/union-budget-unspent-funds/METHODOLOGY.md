@@ -36,9 +36,12 @@ needed. Three other volunteers repeat every lead independently before it is show
 
 ## Keeping the comparison honest
 
-* **The table must add up.** A statement is used only if its numbered lines add up to its printed
-  Grand Total in all four periods. 1,173 of the 1,218 statements of Union Budgets 2015-16 to
-  2026-27 pass; the rest are listed in `documents.csv` with the reason.
+* **The table must add up.** A statement is used in `UB1` only if its numbered lines add up to its
+  printed Grand Total in all four periods. Of the 1,218 statements of Union Budgets 2015-16 to
+  2026-27, **1,201** pass Grand Total closure (**1,162** of which are used in `UB1` tasks), **11**
+  do not add up to the Grand Total and are routed separately to `R1` reading tasks (`1,162 + 11 =
+  1,173` unique pinned statements across all `10,018` tasks), and **6** are unreadable PDFs; every
+  statement and its status/reason is listed in `documents.csv`.
 * **The two budgets must agree on the line.** The estimates row and the actuals row must carry the
   same printed name, and both budgets must print the same budget estimate for the year in between.
   Lines where neither prints that figure are matched by name only, and only inside statements that
@@ -86,4 +89,4 @@ that the statements cannot show are listed under "What a lead does not say".
 * `documents.csv`: every statement read, with its URL, SHA-256, page count and status
   (also served at `/api/missions/union-budget-unspent-funds/documents.csv`).
 * `coverage.json`: lines, tasks and budget estimates per financial year, and what was left out.
-* Validate and reproduce via the native Rust CLI (`cargo run --release --bin aiwatchdogs -- project validate projects/union-budget-unspent-funds.json` and `cargo run --release --bin aiwatchdogs -- reproduce --project union-budget-unspent-funds`). When a new Union Budget is published, the current budget moves from `/doc/eb/` into its own annual folder and tasks pinning it fail their checksum (handed back, never misread) until their URLs/pins are refreshed.
+* Validate and reproduce via the native Rust CLI (`cargo run --release --bin aiwatchdogs -- project validate projects/union-budget-unspent-funds.json` and `cargo run --release --bin aiwatchdogs -- reproduce --project union-budget-unspent-funds`). When a new Union Budget is presented, the active budget served from `/doc/eb/` moves into its archived folder (`/budget<YYYY-YY>/doc/eb/`). The Rust CLI automatically derives checksum-pinned archival fallback URLs (`crates/aiwatchdogs-cli/src/runner.rs`) so existing SHA-256-verified tasks continue resolving safely without accepting mismatched bytes (any byte mismatch still fails closed with `ConnectorError::DigestMismatch`).

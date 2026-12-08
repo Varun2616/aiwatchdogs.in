@@ -22,7 +22,8 @@ pub use constants::{
     canonical_handle_key, is_ai_agent_derived_handle, is_deterministic_skip_release_reason,
     is_generic_agent_handle, is_poison_pill_release_reason, is_reserved_handle,
     is_skip_reason_excluding_releaser, is_transient_cooldown_release_reason, is_valid_handle,
-    is_valid_handle_syntax, GENERIC_AGENT_HANDLES, HANDLE_RE, RESERVED_HANDLES,
+    is_valid_handle_syntax, EDITORIAL_HOLD_STATUSES, GENERIC_AGENT_HANDLES, GRAVEYARD_STATUSES,
+    HANDLE_RE, PUBLISHED_FINDING_STATUSES, RESERVED_HANDLES, SETTLED_EDITORIAL_STATUSES,
     TASK_CAPABILITY_SKIP_REASONS, TASK_POISON_PILL_RELEASE_REASONS,
     TASK_RELEASE_REASONS_NON_EXCLUDING, TASK_SKIP_REASONS_EXCLUDE_RELEASER,
     TASK_TRANSIENT_COOLDOWN_REASONS,
@@ -66,6 +67,11 @@ pub fn source_fingerprint() -> &'static str {
     FP.get_or_init(|| {
         let mut hasher = Sha256::new();
         for (path, src) in [
+            ("Cargo.toml", include_str!("../Cargo.toml")),
+            (
+                "crowdsourcecompute:protocol_id",
+                crowdsourcecompute::PROTOCOL_ID,
+            ),
             ("models.rs", include_str!("models.rs")),
             ("safety.rs", include_str!("safety.rs")),
             ("plain/mod.rs", include_str!("plain/mod.rs")),

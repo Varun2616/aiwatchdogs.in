@@ -791,7 +791,7 @@ async fn d15_d17_d21_d22_d23_d74_c_m4_submit_gates_cleared_findings_and_plain_fi
     // C-M4: Submit a schema-valid W1 observation so gigw_matrix validation passes and
     // validate_w1_assignment_coverage itself fails closed with 500 when batch CSV cannot be loaded!
     let mut valid_checks = serde_json::Map::new();
-    for &k in aiwatchdogs_engines::gigw_matrix::W1_CHECKS {
+    for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
         valid_checks.insert(k.to_string(), json!("not_observed"));
     }
     valid_checks.insert("contact_link".into(), json!("observed"));
@@ -3983,7 +3983,7 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let p = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         m1["formerly"] = json!(["old-cat-alias"]);
         std::fs::write(&p, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
     }
@@ -4029,11 +4029,11 @@ async fn m5_f014_f046_f051_f052_f053_f054_f056_f057_f058_f061_f062() {
     {
         let pa = pdir.join("cat-a.json");
         let mut m1: Value = serde_json::from_slice(&std::fs::read(&pa).unwrap()).unwrap();
-        m1["project_code"] = json!("P20");
+        m1["project_code"] = json!("P91");
         std::fs::write(&pa, serde_json::to_vec_pretty(&m1).unwrap()).unwrap();
         let pb = pdir.join("cat-b.json");
         let mut m2: Value = serde_json::from_slice(&std::fs::read(&pb).unwrap()).unwrap();
-        m2["project_code"] = json!("P21");
+        m2["project_code"] = json!("P92");
         std::fs::write(&pb, serde_json::to_vec_pretty(&m2).unwrap()).unwrap();
     }
     // F014: set pending_sync_json to verify it clears upon re-sync once un-claimed!
@@ -9656,6 +9656,12 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         vec![
             sample_task("af09-claimed", "Claimed v1", 10_000, json!({})),
             sample_task("af09-completed", "Completed v1", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v1",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v1", 10_000, json!({})),
         ],
     );
@@ -9691,6 +9697,26 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
     )
     .await
     .expect("complete task");
+    let c_done_kept = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af09-completed-kept".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    desk.submit_task(
+        &json!({
+            "lease_id": c_done_kept["lease_id"].as_str().unwrap(),
+            "outcome": "cleared",
+            "summary": "All public figures reconciled cleanly."
+        }),
+        Some(&tok_a),
+        None,
+    )
+    .await
+    .expect("complete kept task");
     let c_cl = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
@@ -9713,13 +9739,23 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
         tx.commit().await.unwrap();
     }
 
-    // Update titles for claimed & quarantined, remove completed from manifest -> sync must preserve all statuses
+    // Update titles for claimed, kept-completed & quarantined, and remove af09-completed from manifest:
+    // - claimed stays 'claimed' with deferred pending_sync_json
+    // - kept completed stays 'completed' while syncing updated manifest metadata
+    // - removed completed manifest task is retired (VB2-AWD-C02) while preserving completion attribution
+    // - quarantined stays 'quarantined'
     write_manifest(
         &pdir,
         "af09-proj",
         "M5",
         vec![
             sample_task("af09-claimed", "Claimed v2", 10_000, json!({})),
+            sample_task(
+                "af09-completed-kept",
+                "Completed Kept v2",
+                10_000,
+                json!({}),
+            ),
             sample_task("af09-quar", "Quarantined v2", 10_000, json!({})),
         ],
     );
@@ -9745,13 +9781,30 @@ async fn audit_fix_09_catalog_sync_status_guards_preserve_claimed_completed_and_
 
     let r_done = read
         .query_opt(
-            "SELECT status FROM tasks WHERE id = ?",
+            "SELECT status, completed_at, claimed_by_handle FROM tasks WHERE id = ?",
             &[DbValue::from(project_task_id("af09-completed"))],
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r_done.get_str("status"), "completed");
+    assert_eq!(r_done.get_str("status"), "retired");
+    assert!(r_done.get_opt_str("completed_at").is_some());
+    assert_eq!(
+        r_done.get_opt_str("claimed_by_handle").as_deref(),
+        Some("af09_a")
+    );
+
+    let r_done_kept = read
+        .query_opt(
+            "SELECT status, title, completed_at FROM tasks WHERE id = ?",
+            &[DbValue::from(project_task_id("af09-completed-kept"))],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_done_kept.get_str("status"), "completed");
+    assert_eq!(r_done_kept.get_str("title"), "Completed Kept v2");
+    assert!(r_done_kept.get_opt_str("completed_at").is_some());
 
     let r_quar = read
         .query_opt(
@@ -10146,6 +10199,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
             sample_task("af14-2", "Task 2", 10_000, json!({})),
             sample_task("af14-3", "Task 3", 10_000, json!({})),
             sample_task("af14-4", "Task 4", 10_000, json!({})),
+            sample_task("af14-5", "Task 5", 10_000, json!({})),
         ],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
@@ -10274,10 +10328,24 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
         .unwrap();
     let b_tid = cb["task"]["id"].as_str().unwrap().to_string();
 
+    // VB-H14: disconnect(release_active_leases=true) applies transient cooldown so the same agent
+    // cannot immediately reclaim af14-2 to bypass lease caps.
+    assert!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("af14-2".into()),
+            instance_id: Some("inst-multi".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err(),
+        "VB-H14: disconnect(release_active_leases=true) must apply cooldown on released tasks"
+    );
+
     let cm1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-2".into()),
+            task_id: Some("af14-4".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
@@ -10287,7 +10355,7 @@ async fn audit_fix_14_and_15_heartbeat_rebind_disconnect_and_retire_superseded_i
     let cm2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
-            task_id: Some("af14-3".into()),
+            task_id: Some("af14-5".into()),
             instance_id: Some("inst-multi".into()),
             ..Default::default()
         })
@@ -10855,7 +10923,7 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
             "re": 200.0,
             "actual": 120.0,
             "amount_crore": 130.0,
-            "quote": "Unspent ULB Grants 250.00 200.00 120.00"
+            "verbatim_quote": "Unspent ULB Grants 250.00 200.00 120.00"
         }]
     });
     desk.submit_task(
