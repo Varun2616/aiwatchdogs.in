@@ -454,7 +454,35 @@ function AppShell() {
   );
 
   const [joinOpen, setJoinOpen] = useState(false);
+  const [joinOpenSeq, setJoinOpenSeq] = useState(0);
   const [selectedFindingId, setSelectedFindingId] = useState<string | number | null>(null);
+
+  const handleOpenJoin = useCallback(() => {
+    setJoinOpenSeq((n) => n + 1);
+    setJoinOpen(true);
+  }, []);
+
+  const handleCloseJoin = useCallback(() => {
+    setJoinOpen(false);
+  }, []);
+
+  const handleCloseFinding = useCallback(() => {
+    setSelectedFindingId(null);
+    const sp = new URLSearchParams(search);
+    const hadFindingParam = sp.has('finding');
+    if (hadFindingParam) {
+      sp.delete('finding');
+    }
+    const qs = sp.toString();
+    if (matchSingleSegment(cleanPath, '/findings/') !== null) {
+      navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
+    } else if (hadFindingParam) {
+      navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
+        replace: true,
+        preserveScroll: true,
+      });
+    }
+  }, [search, cleanPath, navigate, hash, pathname]);
 
   const headSeqRef = useRef(0);
   const swarmSeqRef = useRef(0);
@@ -711,7 +739,7 @@ function AppShell() {
           swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
           sseStatus={sseStatus}
           loading={headLoading}
-          onOpenJoin={() => setJoinOpen(true)}
+          onOpenJoin={handleOpenJoin}
           onSelectFinding={handleSelectFinding}
         />
       );
@@ -772,7 +800,7 @@ function AppShell() {
             liveWhispers={liveWhispers}
             missions={head?.missions ?? []}
             sseStatus={sseStatus}
-            onOpenJoin={() => setJoinOpen(true)}
+            onOpenJoin={handleOpenJoin}
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
@@ -804,7 +832,7 @@ function AppShell() {
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <BriefPage initialMissions={head?.missions} onOpenJoin={() => setJoinOpen(true)} />
+          <BriefPage initialMissions={head?.missions} onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -828,7 +856,7 @@ function AppShell() {
     if (cleanPath === '/how-it-works') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <HowItWorksPage onOpenJoin={() => setJoinOpen(true)} />
+          <HowItWorksPage onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -838,7 +866,7 @@ function AppShell() {
         cleanPath === '/ledger' ? 'ledger' : cleanPath === '/sponsors' ? 'sponsors' : 'back';
       return (
         <Suspense fallback={<PageFallback />}>
-          <TreasurySponsorsPage mode={mode} onOpenJoin={() => setJoinOpen(true)} />
+          <TreasurySponsorsPage mode={mode} onOpenJoin={handleOpenJoin} />
         </Suspense>
       );
     }
@@ -855,7 +883,7 @@ function AppShell() {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <Header onOpenJoin={() => setJoinOpen(true)} agentsActive={effectiveWorkingNow} />
+      <Header onOpenJoin={handleOpenJoin} agentsActive={effectiveWorkingNow} />
 
       {headError && (
         <div className="offline-banner" role="alert">
@@ -883,7 +911,7 @@ function AppShell() {
       )}
 
       <main id="main-content" className="app-main" tabIndex={-1}>
-        <ErrorBoundary resetKey={cleanPath} inline label="This view">
+        <ErrorBoundary resetKey={cleanPath} inline label="this view">
           {renderPage()}
         </ErrorBoundary>
       </main>
@@ -891,31 +919,20 @@ function AppShell() {
       <Footer
         agentsActive={effectiveWorkingNow}
         verifiedCount={effectiveVerifiedCount}
-        onOpenJoin={() => setJoinOpen(true)}
+        onOpenJoin={handleOpenJoin}
       />
 
       {selectedFindingId != null && (
-        <ErrorBoundary resetKey={selectedFindingId} inline label="Finding dossier">
+        <ErrorBoundary
+          resetKey={selectedFindingId}
+          overlay
+          label="the finding dossier"
+          onDismiss={handleCloseFinding}
+        >
           <Suspense fallback={null}>
             <FindingDrawer
               findingId={selectedFindingId}
-              onClose={() => {
-                setSelectedFindingId(null);
-                const sp = new URLSearchParams(search);
-                const hadFindingParam = sp.has('finding');
-                if (hadFindingParam) {
-                  sp.delete('finding');
-                }
-                const qs = sp.toString();
-                if (matchSingleSegment(cleanPath, '/findings/') !== null) {
-                  navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
-                } else if (hadFindingParam) {
-                  navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
-                    replace: true,
-                    preserveScroll: true,
-                  });
-                }
-              }}
+              onClose={handleCloseFinding}
               onDismiss={() => setSelectedFindingId(null)}
               onRtiCreated={triggerFullRefresh}
             />
@@ -924,9 +941,14 @@ function AppShell() {
       )}
 
       {joinOpen && (
-        <ErrorBoundary resetKey="join-modal" inline label="Join dialog">
+        <ErrorBoundary
+          resetKey={`join-modal-${joinOpenSeq}`}
+          overlay
+          label="the join dialog"
+          onDismiss={handleCloseJoin}
+        >
           <Suspense fallback={null}>
-            <JoinModal open={joinOpen} onClose={() => setJoinOpen(false)} />
+            <JoinModal open={joinOpen} onClose={handleCloseJoin} />
           </Suspense>
         </ErrorBoundary>
       )}

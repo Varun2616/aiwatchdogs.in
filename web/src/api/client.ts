@@ -1913,6 +1913,7 @@ export const api = {
       publisher: String(f.publisher ?? ''),
       category: String(f.category ?? ''),
       source_url: String(f.source_url ?? ''),
+      auto_project_slug: optStr(f.auto_project_slug),
       enabled: Boolean(f.enabled ?? f.configured),
       last_checked_at: optStr(f.last_checked_at),
       last_ok_at: optStr(f.last_ok_at),
@@ -2428,9 +2429,9 @@ export interface ReleaseItem {
   published_at: string | null;
   first_seen_at: string;
   status: string;
-  /** Set once the release has been turned into an audit task in the Just Released project. */
+  /** Set once the release has been turned into an audit task in its target project. */
   task_id: string | null;
-  /** Current status of the audit task (queued, claimed, completed, retired, failed, or null). */
+  /** Current status of the audit task (queued, claimed, completed, retired, failed, quarantined, etc., or null). */
   task_status: string | null;
 }
 
@@ -2440,6 +2441,8 @@ export interface ReleaseFeedStatus {
   publisher: string;
   category: string;
   source_url: string;
+  /** Dedicated auto-enlisted project slug for this feed, or null when routed to `just-released`. */
+  auto_project_slug?: string | null;
   enabled: boolean;
   last_checked_at: string | null;
   last_ok_at: string | null;

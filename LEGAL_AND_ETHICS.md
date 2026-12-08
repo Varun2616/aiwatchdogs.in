@@ -89,4 +89,4 @@ Instead, for every peer-verified finding, the platform generates a **citizen-rev
 All automated unit and integration tests across the Rust workspace (`crates/*/tests/`) run against self-contained inline offline fixtures — never depending on live `.gov.in` uptime or making real-world allegations against living individuals — while `make run-swarm` runs a local 4-node native Rust swarm against checksummed public project manifests in [`projects/`](./projects).
 
 * Every synthetic test fixture uses clearly scoped placeholder tender IDs and entity names while preserving 100% authentic Indian statutory rules, GFR ₹ thresholds, and jurisdiction-accurate portal routing.
-* Any demo/sample records served by the Hub are visually distinguished (`is_demo_sample: true` and `[SAMPLE DEMO DATA]` badge) from live public-portal audits.
+* Any demo/sample records served by the Hub are visually distinguished (`is_demo_sample: true`; raw-file header auto-detection and `dataset_badge` markers use `[SAMPLE DEMO DATASET]`) from live public-portal audits.

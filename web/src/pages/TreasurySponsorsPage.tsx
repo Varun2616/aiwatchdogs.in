@@ -556,6 +556,15 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
                       </td>
                       <td>
                         <span className="tag-mono">{entry.settlement_status}</span>
+                        {entry.is_demo_entry && (
+                          <span
+                            className="badge badge-demo-sample"
+                            style={{ marginLeft: 6 }}
+                            title="Sample demonstration ledger entry ([SAMPLE DEMO DATA]) — not a live treasury transaction"
+                          >
+                            Demo / sample
+                          </span>
+                        )}
                       </td>
                       <td className="num font-mono tabular" style={{ whiteSpace: 'nowrap' }}>
                         {formatInrExact(entry.signed_amount_inr)}

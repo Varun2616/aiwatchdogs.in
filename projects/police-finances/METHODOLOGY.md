@@ -6,7 +6,7 @@ Audit **100 SHA-256-pinned police budget checks** across **26 unique official Un
 ## Deterministic Engine (`P1`)
 - **Implementation:** `crates/aiwatchdogs-engines/src/police.rs` (ruleset `P1-2026.12-v4`)
 - **Statutory Anchors:** Constitution Articles 202–203 (Annual Financial Statement and Demands for Grants); General Financial Rules (GFR) 2017 Rule 62; List of Major and Minor Heads — Major Head **2055 (Police)** and **4055 (Capital Outlay on Police)**.
-- **Input Pinning:** Every task pins an exact official budget PDF (`payload.retrieval_url` and `payload.expected_sha256`, plus optional prior-edition `secondary_url`/`secondary_expected_sha256`), failing closed with `ConnectorError::DigestMismatch` on any byte drift.
+- **Input Pinning:** Every task pins an exact official budget PDF (`payload.retrieval_url` and `payload.expected_sha256`), while optional prior-edition BE-of-actual-year reference PDFs are pinned per line under `payload.context.budget_lines[*].references.be_of_actual_year.{source_url,sha256}` (`3` unique prior-edition PDFs, all indexed alongside the `23` primary PDFs in `documents.csv`), failing closed with `ConnectorError::DigestMismatch` on any byte drift.
 - **Line & Column Verification:** `payload.context.budget_lines` specifies the exact PDF page, printed head pattern, column value positions (verified against visual page layout using `pdftotext -layout` with pure-Rust `lopdf` fallback), unit (`crore`, `lakh`, or `thousand`), and fiscal year.
 - **Deterministic Comparisons:**
   1. Revised Estimate (RE) vs. Budget Estimate (BE) of the same year (`>= 10%` divergence).

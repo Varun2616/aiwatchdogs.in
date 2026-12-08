@@ -192,6 +192,14 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
           <span className={workTag.badgeClass} title={`${finding.methodology_code}: ${workTag.description}`}>
             {workTag.label}
           </span>
+          {finding.is_demo_sample && (
+            <span
+              className="badge badge-demo-sample"
+              title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+            >
+              Demo / sample
+            </span>
+          )}
           {p7Signal && (
             <span className={p7Signal.chipClass} title={`Procurement signal: ${p7Signal.label}`}>
               {p7Signal.shortLabel}
@@ -302,6 +310,12 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
           {finding.headline || finding.title}
         </button>
       </h3>
+
+      {finding.is_demo_sample && (
+        <div className="finding-demo-notice" role="note">
+          <strong>[SAMPLE DEMO DATA]</strong> Demo / sample record — not a live public-portal audit finding.
+        </div>
+      )}
 
       {!compact && (
         <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.55, overflowWrap: 'break-word' }}>

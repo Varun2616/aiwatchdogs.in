@@ -50,7 +50,7 @@ function VisualizerFallback({ label = 'Loading project visualiser…' }: { label
 export function ProjectProgressWidget(props: ProjectProgressWidgetProps) {
   const slugKey = props.mission?.slug || 'project';
   return (
-    <ErrorBoundary key={slugKey} resetKey={slugKey} inline label="progress widget">
+    <ErrorBoundary key={slugKey} resetKey={slugKey} inline label="the progress widget">
       <Suspense fallback={<VisualizerFallback label="Loading progress overview…" />}>
         <LazyProjectProgressWidget key={slugKey} {...props} />
       </Suspense>
@@ -182,7 +182,7 @@ export function ProjectResultsVisualizer({
   }
 
   return (
-    <ErrorBoundary key={`${slugKey}:${code}`} resetKey={`${slugKey}:${code}`} inline label="project visualiser">
+    <ErrorBoundary key={`${slugKey}:${code}`} resetKey={`${slugKey}:${code}`} inline label="the project visualiser">
       <Suspense fallback={<VisualizerFallback />}>{content}</Suspense>
     </ErrorBoundary>
   );

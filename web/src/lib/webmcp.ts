@@ -394,43 +394,60 @@ let runtimeState: WebMcpRuntimeInfo = {
 const WEBMCP_FETCH_TIMEOUT_MS = 15000;
 const HTML_FALLBACK_RE = /^\s*(?:<!doctype\s+html|<html\b)/i;
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout<T>(
   url: string,
   init: RequestInit,
+  consume: (res: Response) => Promise<T>,
   timeoutMs: number = WEBMCP_FETCH_TIMEOUT_MS,
-): Promise<Response> {
+): Promise<T> {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(`Request timed out after ${timeoutMs}ms fetching ${url}`));
+    }, timeoutMs);
+  });
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const workPromise = (async () => {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      return await consume(res);
+    })();
+    workPromise.catch(() => {});
+    return await Promise.race([workPromise, timeoutPromise]);
   } catch (err) {
-    if (controller.signal.aborted) {
+    if (timedOut || controller.signal.aborted) {
       throw new Error(`Request timed out after ${timeoutMs}ms fetching ${url}`);
     }
     throw err;
   } finally {
-    globalThis.clearTimeout(timer);
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+    }
   }
 }
 
 async function fetchJsonResult(url: string): Promise<unknown> {
-  const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${url}`);
-  }
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/html')) {
-    throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
-  }
-  if (typeof res.text === 'function') {
-    const bodyText = await res.text();
-    if (HTML_FALLBACK_RE.test(bodyText)) {
+  return fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, async (res) => {
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from ${url}`);
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
       throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
     }
-    if (!bodyText.trim()) return {};
-    return JSON.parse(bodyText);
-  }
-  return res.json();
+    if (typeof res.text === 'function') {
+      const bodyText = await res.text();
+      if (HTML_FALLBACK_RE.test(bodyText)) {
+        throw new Error(`Endpoint ${url} returned an HTML fallback instead of JSON.`);
+      }
+      if (!bodyText.trim()) return {};
+      return JSON.parse(bodyText);
+    }
+    return await res.json();
+  });
 }
 
 function asString(val: unknown): string {
@@ -527,21 +544,28 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
         ? `${window.location.pathname}${window.location.search || ''}`
         : '/');
     const mdPath = routeToMarkdownPath(requestedPath);
-    const res = await fetchWithTimeout(mdPath, {
-      headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching ${mdPath}`);
-    }
-    const contentType = res.headers.get('content-type') || 'text/markdown';
-    const markdown = await res.text();
+    const { contentType, markdown, tokenHeader } = await fetchWithTimeout(
+      mdPath,
+      { headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' } },
+      async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} fetching ${mdPath}`);
+        }
+        const ct = res.headers.get('content-type') || 'text/markdown';
+        const text = await res.text();
+        return {
+          contentType: ct,
+          markdown: text,
+          tokenHeader: res.headers.get('x-markdown-tokens'),
+        };
+      },
+    );
     if (
       contentType.toLowerCase().includes('text/html') ||
       /^\s*(?:<!doctype\s+html|<html\b)/i.test(markdown)
     ) {
       throw new Error(`Markdown endpoint ${mdPath} returned an HTML fallback instead of Markdown.`);
     }
-    const tokenHeader = res.headers.get('x-markdown-tokens');
     const parsedTokens = tokenHeader != null && tokenHeader.trim() !== '' ? Number(tokenHeader) : Number.NaN;
     const estimatedTokens =
       Number.isFinite(parsedTokens) && parsedTokens >= 0

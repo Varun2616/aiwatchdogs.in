@@ -9,6 +9,7 @@ import { FINDING_TAGS, getWorkTypeTag } from '../../lib/tags';
 import type {
   MissionItem,
   ProjectVisualSummary,
+  VisualAuditingGovernmentExams,
   VisualExamAnchorCase,
   VisualExamAuthority,
   VisualExamJurisdiction,
@@ -64,6 +65,39 @@ import type {
   P9JurisdictionSortKey,
   P9NormalizedTier,
 } from './p9Helpers';
+
+export function resolveP9LeadsPreviewState(
+  p9: VisualAuditingGovernmentExams | undefined,
+  allLeadsCount: number,
+  notFlawlessCount: number,
+  isCorpusFallback: boolean,
+): { isTruncated: boolean; totalCount: number } {
+  if (allLeadsCount <= 0) {
+    return { isTruncated: false, totalCount: 0 };
+  }
+  const sampleTotal =
+    typeof p9?.sample_leads_total === 'number' && Number.isFinite(p9.sample_leads_total)
+      ? Math.max(0, Math.round(p9.sample_leads_total))
+      : null;
+  if (isCorpusFallback) {
+    const totalCount = Math.max(sampleTotal ?? 0, notFlawlessCount);
+    const isTruncated = Boolean(p9?.preview_capped) || totalCount > allLeadsCount;
+    return {
+      isTruncated,
+      totalCount: isTruncated ? Math.max(totalCount, allLeadsCount) : allLeadsCount,
+    };
+  }
+  const isTruncated =
+    typeof p9?.preview_capped === 'boolean'
+      ? p9.preview_capped
+      : sampleTotal !== null
+        ? sampleTotal > allLeadsCount
+        : false;
+  const totalCount = isTruncated
+    ? Math.max(sampleTotal ?? allLeadsCount, allLeadsCount)
+    : allLeadsCount;
+  return { isTruncated, totalCount };
+}
 
 export function AuditingGovernmentExamsVisualiser({
   mission,
@@ -167,8 +201,14 @@ export function AuditingGovernmentExamsVisualiser({
         ? years[0].year
         : '2023 – 2026';
   const yearRangeCompact = yearRangeLabel.replace(/\s*–\s*/, '–');
-  const isLeadsPreviewTruncated =
-    allLeads.length > 0 && headline.notFlawlessCount > allLeads.length;
+  const leadsPreviewState = resolveP9LeadsPreviewState(
+    p9,
+    allLeads.length,
+    headline.notFlawlessCount,
+    isCorpusFallback,
+  );
+  const isLeadsPreviewTruncated = leadsPreviewState.isTruncated;
+  const leadsPreviewTotal = leadsPreviewState.totalCount;
 
   const filteredJurisdictions = useMemo(
     () =>
@@ -1477,7 +1517,7 @@ export function AuditingGovernmentExamsVisualiser({
             Exam Audit Ledger ({fmtCount(filteredLeads.length)}
             {filteredLeads.length !== allLeads.length ? ` of ${fmtCount(allLeads.length)}` : ''}
             {isLeadsPreviewTruncated
-              ? ` · ${fmtCount(allLeads.length)}-row preview of ${fmtCount(headline.notFlawlessCount)} disrupted`
+              ? ` · ${fmtCount(allLeads.length)}-row preview of ${fmtCount(leadsPreviewTotal)} ${isCorpusFallback ? 'disrupted' : 'published'}`
               : ''}
             )
           </h3>
@@ -1493,7 +1533,7 @@ export function AuditingGovernmentExamsVisualiser({
             <strong>Corpus preview ledger:</strong> Live volunteer submissions have not been logged
             for these tasks yet. Showing{' '}
             {isLeadsPreviewTruncated
-              ? `a ${fmtCount(allLeads.length)}-row preview out of ${fmtCount(headline.notFlawlessCount)} non-flawless exam records`
+              ? `a ${fmtCount(allLeads.length)}-row preview out of ${fmtCount(leadsPreviewTotal)} non-flawless exam records`
               : 'SHA-256-pinned non-flawless exam records'}{' '}
             from the indexed{' '}
             {totalTasks > 0 ? `${fmtCount(totalTasks)}-exam corpus` : 'audited exam corpus'} so
@@ -1786,7 +1826,7 @@ export function AuditingGovernmentExamsVisualiser({
               ? `${p9Plural(headline.flawlessCount, 'audited exam')} in the 3-year corpus passed as Conducted Flawlessly (Cleared). This ledger lists non-flawless disruption notices; reset filters above to view disruption records or browse the full task queue below.`
               : hasActiveFilters && allLeads.length > 0
                 ? isLeadsPreviewTruncated
-                  ? `No records in this ${fmtCount(allLeads.length)}-row preview slice match your active filter combination (${fmtCount(headline.notFlawlessCount)} disrupted exams exist in the full corpus). Reset filters above to view the preview rows or search the complete task queue below.`
+                  ? `No records in this ${fmtCount(allLeads.length)}-row preview slice match your active filter combination (${fmtCount(leadsPreviewTotal)} ${isCorpusFallback ? 'disrupted exams exist in the full corpus' : 'published findings exist'}). Reset filters above to view the preview rows or search the complete task queue below.`
                   : 'No audited exams match your active filter combination. Reset filters above to view all records.'
                 : 'Audited Indian government exam records appear here once the hub loads the P9 corpus or contributor agents submit verified results.'}
           </div>

@@ -472,23 +472,7 @@
   min-width: 0;
 }
 
-.lsv-instance-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  padding: 0 5px;
-  min-height: 17px;
-  border-radius: var(--r-999, 999px);
-  background: var(--sunk);
-  border: 1px solid var(--rule-strong);
-  font-family: var(--font-code);
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--ink-2);
-}
-
+/* Base .lsv-instance-badge pill styles live in avatar-strip.css so /a/:handle renders identically. */
 .lsv-root .lsv-stage.is-density-compact .lsv-instance-badge {
   font-size: 11px;
   min-height: 15px;
@@ -998,7 +982,7 @@
    ------------------------------------------------------------------------- */
 .container.lsv-page {
   padding-top: clamp(30px, 4.2vw, 60px);
-  padding-bottom: 56px;
+  padding-bottom: 0;
 }
 
 .lsv-page-header-text {
@@ -1595,7 +1579,7 @@
   /* LiveSwarmPage mobile layout */
   .container.lsv-page {
     padding-top: 20px;
-    padding-bottom: 44px;
+    padding-bottom: 0;
   }
 
   .lsv-page .lsv-page-title {

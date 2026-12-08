@@ -208,6 +208,14 @@ function PulseItem({
           {status.label}
           {checks}
         </span>
+        {finding.is_demo_sample && (
+          <span
+            className="badge badge-demo-sample"
+            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+          >
+            Demo / sample
+          </span>
+        )}
         <span className="pulse-when">
           {formatRelativeTime(finding.verified_at || finding.created_at)}
         </span>
