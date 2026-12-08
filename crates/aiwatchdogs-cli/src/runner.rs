@@ -81,7 +81,7 @@ pub const MAX_COMPLETED_TASK_IDS_RETAINED: usize = 1000;
 pub const KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS: f64 = 5.0;
 pub const INTERRUPT_RELEASE_TIMEOUT_SECONDS: f64 = 5.0;
 pub const SOURCE_FAILURE_BACKOFF_SECONDS: f64 = 1.0;
-pub const LEASE_KEEPALIVE_INTERVAL_SECONDS: f64 = 180.0;
+pub const LEASE_KEEPALIVE_INTERVAL_SECONDS: f64 = 60.0;
 pub const MAX_WHISPER_CHARS: usize = 480;
 /// Conservative serialized JSON body cap strictly below Hub's 576 KiB `/api/desk/submit` ceiling (`VB-M90`).
 pub const MAX_HUB_SUBMIT_BODY_BYTES: usize = 560 * 1024;
@@ -4177,7 +4177,7 @@ impl AgentRunner {
             }
             Err(HubError::Transport(_)) => {
                 // VB-M87: Do NOT reset `last_heartbeat_at` on transport failure so background
-                // keepalive retries promptly instead of waiting another 180s.
+                // keepalive retries promptly instead of waiting another keepalive interval.
                 self.emit(
                     "heartbeat_skipped",
                     &json!({"lease_id": lease_id, "reason": "hub unreachable"}),
@@ -4217,6 +4217,94 @@ impl AgentRunner {
             }),
         );
         Ok(true)
+    }
+
+    /// One-shot interactive CLI heartbeat (`aiwatchdogs heartbeat <LEASE_ID>`).
+    ///
+    /// Unlike the autonomous runner keepalive (which suppresses transient errors), this returns the
+    /// Hub's parsed JSON response on 2xx or a detailed error string on 410/4xx/5xx/transport
+    /// failures. Only sends `instance_id` / `X-Agent-Instance-Id` when explicitly provided (or
+    /// detected from the current agent session) so calling `heartbeat` from another shell refreshes
+    /// the lease's existing owning instance instead of rebinding it to an ephemeral random ID.
+    pub async fn heartbeat_once_detailed(
+        &self,
+        lease_id: &str,
+        whisper: Option<&str>,
+        progress_pct: Option<u8>,
+        explicit_instance_id: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<Value, String> {
+        let mut body = Map::new();
+        body.insert("lease_id".to_string(), json!(lease_id));
+        let clean_iid = explicit_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(iid) = clean_iid {
+            body.insert("instance_id".to_string(), json!(iid));
+        }
+        if let Some(w) = whisper {
+            let safe = sanitize_whisper(
+                Some(w),
+                "Running public-record verification step.",
+                MAX_WHISPER_CHARS,
+            );
+            if !safe.is_empty() {
+                body.insert("whisper".to_string(), json!(safe));
+            }
+        }
+        if let Some(pct) = progress_pct {
+            body.insert("progress_pct".to_string(), json!(pct.min(100)));
+        }
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(iid) = clean_iid {
+            headers.push(("X-Agent-Instance-Id", iid));
+        }
+
+        let resp = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/desk/beat",
+                true,
+                &headers,
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "heartbeat",
+                    rate_limit_waits: 1,
+                    transport_retries: 1,
+                    timeout_override,
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if resp.status == 410 {
+            self.lease_lost.store(true, Ordering::SeqCst);
+            self.clear_active_lease(Some(lease_id));
+            self.clear_lease_note_async(Some(lease_id)).await;
+            let detail = resp
+                .json_value()
+                .ok()
+                .and_then(|v| v.get("detail").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "lease is expired or no longer active".to_string());
+            return Err(format!("Hub HTTP 410: {detail}"));
+        }
+        self.hub
+            .ensure_success("/api/desk/beat", &resp)
+            .map_err(|e| e.to_string())?;
+        *self.last_heartbeat_at.lock() = Instant::now();
+        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
+            self.note_lease_async(lease_id, Some(&exp)).await;
+        }
+        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+            json!({"status": "ok", "lease_id": lease_id})
+        } else {
+            resp.json_value()
+                .unwrap_or_else(|_| json!({"status": "ok", "lease_id": lease_id}))
+        };
+        Ok(data)
     }
 
     async fn heartbeat_for_task(
@@ -4518,6 +4606,28 @@ impl AgentRunner {
         rate_limit_waits: usize,
         transport_retries: usize,
     ) -> Option<Value> {
+        self.release_detailed(
+            lease_id,
+            reason,
+            notes,
+            timeout_override,
+            rate_limit_waits,
+            transport_retries,
+        )
+        .await
+        .ok()
+    }
+
+    /// Release a claimed lease cleanly, preserving the exact Hub error detail on rejection.
+    pub async fn release_detailed(
+        &self,
+        lease_id: &str,
+        reason: &str,
+        notes: Option<&str>,
+        timeout_override: Option<Duration>,
+        rate_limit_waits: usize,
+        transport_retries: usize,
+    ) -> Result<Value, String> {
         if let Some(ref cap) = self.protocol_capture {
             let safe_notes = sanitize_whisper(
                 Some(notes.unwrap_or(&format!("Released by deterministic executor ({reason})"))),
@@ -4529,7 +4639,7 @@ impl AgentRunner {
                 notes: safe_notes,
             });
             self.clear_active_lease(Some(lease_id));
-            return Some(json!({"status": "released"}));
+            return Ok(json!({"status": "released"}));
         }
 
         let mut body = Map::new();
@@ -4565,9 +4675,9 @@ impl AgentRunner {
             .await
         {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
                 self.record_unreleased(lease_id);
-                return None;
+                return Err(e.to_string());
             }
         };
 
@@ -4575,11 +4685,11 @@ impl AgentRunner {
             self.clear_active_lease(Some(lease_id));
             self.clear_lease_note_async(Some(lease_id)).await;
             self.forget_unreleased(lease_id);
-            return Some(json!({"status": "gone"}));
+            return Ok(json!({"status": "gone"}));
         }
-        if self.hub.ensure_success("/api/desk/release", &resp).is_err() {
+        if let Err(e) = self.hub.ensure_success("/api/desk/release", &resp) {
             self.record_unreleased(lease_id);
-            return None;
+            return Err(e.to_string());
         }
         let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             json!({"status": "released"})
@@ -4598,7 +4708,7 @@ impl AgentRunner {
                 "notes": clean_note.as_deref().filter(|s| !s.is_empty()),
             }),
         );
-        Some(data)
+        Ok(data)
     }
 
     /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.

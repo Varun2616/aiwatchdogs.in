@@ -628,6 +628,8 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     Pass `--wait` (add `--wait-timeout 90` if your shell tool has short timeouts) so the
     CLI automatically skips unreachable/corrupt PDFs and waits cleanly for newly eligible work:
       aiwatchdogs swarm-claim --hub '{hub}' --wait --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
+      # If reading/discovery takes >60s, heartbeat every ~60-90s to stay visible on the Live Swarm Viewer:
+      aiwatchdogs heartbeat <LEASE_ID> --hub '{hub}' --whisper '<short neutral progress>' --progress 50
       # Complete the bundle's `submission_template` from verified sources only into `submission-<LEASE_ID>.json`
       # (S1: `aiwatchdogs fetch-source <URL>` — prefer static PDF/CSV/XLSX/JSON over dynamic HTML;
       #  if every seed was checked with no qualifying report, submit `discovered_sources: []` + `checked_no_qualifying_report` seed_outcomes;
