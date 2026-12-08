@@ -15,6 +15,7 @@ import type {
 import {
   formatInr,
   formatInrCr,
+  formatJurisdictionLabel,
   formatProcurementAmountType,
   formatProcurementSignal,
   formatSingleBidMechanism,
@@ -23,6 +24,8 @@ import {
 } from '../../utils';
 import {
   safeArr,
+  safeNum,
+  safeStr,
   fmtFixed,
   fmtCount,
   calcPct,
@@ -108,29 +111,69 @@ export function OnlyOneBidVisualiser({
     () => p7FilterAuthorities(authorities, authorityQuery, selectedCohort, selectedJurisdiction),
     [authorities, authorityQuery, selectedCohort, selectedJurisdiction],
   );
-  const visibleAuthorities =
-    showAllAuthorities ||
-    authorityQuery.trim().length > 0 ||
-    selectedCohort !== 'all' ||
-    selectedJurisdiction !== 'all'
-      ? filteredAuthorities
-      : filteredAuthorities.slice(0, P7_INITIAL_AUTHORITIES);
+  const visibleAuthorities = showAllAuthorities
+    ? filteredAuthorities
+    : filteredAuthorities.slice(0, P7_INITIAL_AUTHORITIES);
 
   const filteredWinners = useMemo(
     () => p7FilterRepeatWinners(repeatWinners, winnerQuery, selectedJurisdiction),
     [repeatWinners, winnerQuery, selectedJurisdiction],
   );
-  const visibleWinners =
-    showAllWinners || winnerQuery.trim().length > 0 || selectedJurisdiction !== 'all'
-      ? filteredWinners
-      : filteredWinners.slice(0, P7_INITIAL_WINNERS);
+  const visibleWinners = showAllWinners
+    ? filteredWinners
+    : filteredWinners.slice(0, P7_INITIAL_WINNERS);
+
+  const filteredTopLeads = useMemo(() => {
+    const jurFilter = safeStr(selectedJurisdiction).trim().toLowerCase();
+    return topLeads.filter((lead) => {
+      if (jurFilter && jurFilter !== 'all') {
+        const leadJur = safeStr(lead.jurisdiction).trim().toLowerCase();
+        if (leadJur !== jurFilter) return false;
+      }
+      if (selectedCohort !== 'all') {
+        const sig = safeStr(lead.signal_category).trim().toLowerCase();
+        const mode = safeStr(lead.audit_mode).trim().toLowerCase();
+        if (selectedCohort === 'both') {
+          if (sig !== 'single_bidder_repeat_winner' && mode !== 'both') return false;
+        } else if (selectedCohort === 'single_bidder') {
+          if (
+            sig !== 'unexplained_single_bidder' &&
+            sig !== 'single_bidder_repeat_winner' &&
+            mode !== 'single_bidder' &&
+            mode !== 'both'
+          ) {
+            return false;
+          }
+        } else if (selectedCohort === 'repeat_winner') {
+          if (
+            sig !== 'repeat_winner_concentration' &&
+            sig !== 'single_bidder_repeat_winner' &&
+            mode !== 'repeat_winner' &&
+            mode !== 'both'
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+  }, [topLeads, selectedJurisdiction, selectedCohort]);
+
+  const hasSharedFilters = selectedCohort !== 'all' || selectedJurisdiction !== 'all';
+  const resetSharedFilters = () => {
+    setSelectedCohort('all');
+    setSelectedJurisdiction('all');
+  };
 
   const cohortDenominator = cohorts.totalTasks || totalTasks;
   const singleCohortPct = calcPct(cohorts.singleBidder.tasks, cohortDenominator);
   const repeatCohortPct = calcPct(cohorts.repeatWinner.tasks, cohortDenominator);
   const bothCohortPct = calcPct(cohorts.both.tasks, cohortDenominator);
 
-  const maxYearFlagged = Math.max(1, ...years.map((y) => y.flagged_inr_cr || 0));
+  const maxYearFlagged = Math.max(
+    1,
+    ...years.map((y) => Math.max(0, safeNum(y.flagged_inr_cr, 0))),
+  );
 
   const anchorSignal = anchor?.signal_category
     ? formatProcurementSignal(anchor.signal_category)
@@ -392,7 +435,11 @@ export function OnlyOneBidVisualiser({
             <div className="pv-p6-anchor-meta">
               <span className="pv-p6-anchor-eyebrow">Featured case · Official procurement record</span>
               {anchor.portal ? <span className="tag-mono">{anchor.portal}</span> : null}
-              {anchor.jurisdiction ? <span className="tag-mono">{anchor.jurisdiction}</span> : null}
+              {anchor.jurisdiction ? (
+                <span className="tag-mono">
+                  {formatJurisdictionLabel(anchor.jurisdiction, null, anchor.jurisdiction_level)}
+                </span>
+              ) : null}
               <span className="tag-mono">{anchor.authority}</span>
               {anchor.fiscal_year ? (
                 <span className="tag-mono tabular">{anchor.fiscal_year}</span>
@@ -596,19 +643,19 @@ export function OnlyOneBidVisualiser({
                             {sbPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-p7-seg--single"
-                                style={{ width: `${Math.max(sbPct, 2)}%` }}
+                                style={{ flex: `${sbPct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                             {rwPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-p7-seg--repeat"
-                                style={{ width: `${Math.max(rwPct, 2)}%` }}
+                                style={{ flex: `${rwPct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                             {boPct > 0 ? (
                               <span
                                 className="pv-ub-bar-seg pv-p7-seg--both"
-                                style={{ width: `${Math.max(boPct, 2)}%` }}
+                                style={{ flex: `${boPct} 1 0%`, minWidth: '2px' }}
                               />
                             ) : null}
                           </span>
@@ -678,7 +725,7 @@ export function OnlyOneBidVisualiser({
                       )
                     }
                   >
-                    {j.jurisdiction} ({fmtCount(j.tasks)})
+                    {formatJurisdictionLabel(j.jurisdiction, null, j.jurisdiction_level)} ({fmtCount(j.tasks)})
                   </button>
                 );
               })}
@@ -843,7 +890,14 @@ export function OnlyOneBidVisualiser({
                             )}
                             {a.jurisdiction || a.portal ? (
                               <span className="pv-ub-sub">
-                                {[a.jurisdiction, a.portal].filter(Boolean).join(' · ')}
+                                {[
+                                  a.jurisdiction
+                                    ? formatJurisdictionLabel(a.jurisdiction, null, a.jurisdiction_level)
+                                    : null,
+                                  a.portal,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
                               </span>
                             ) : null}
                           </th>
@@ -856,19 +910,19 @@ export function OnlyOneBidVisualiser({
                               {sbPct > 0 ? (
                                 <span
                                   className="pv-ub-bar-seg pv-p7-seg--single"
-                                  style={{ width: `${Math.max(sbPct, 2)}%` }}
+                                  style={{ flex: `${sbPct} 1 0%`, minWidth: '2px' }}
                                 />
                               ) : null}
                               {rwPct > 0 ? (
                                 <span
                                   className="pv-ub-bar-seg pv-p7-seg--repeat"
-                                  style={{ width: `${Math.max(rwPct, 2)}%` }}
+                                  style={{ flex: `${rwPct} 1 0%`, minWidth: '2px' }}
                                 />
                               ) : null}
                               {boPct > 0 ? (
                                 <span
                                   className="pv-ub-bar-seg pv-p7-seg--both"
-                                  style={{ width: `${Math.max(boPct, 2)}%` }}
+                                  style={{ flex: `${boPct} 1 0%`, minWidth: '2px' }}
                                 />
                               ) : null}
                             </span>
@@ -915,10 +969,7 @@ export function OnlyOneBidVisualiser({
               </div>
             )}
 
-            {authorityQuery.trim().length === 0 &&
-            selectedCohort === 'all' &&
-            selectedJurisdiction === 'all' &&
-            filteredAuthorities.length > P7_INITIAL_AUTHORITIES ? (
+            {filteredAuthorities.length > P7_INITIAL_AUTHORITIES ? (
               <div className="pv-list-more">
                 <button
                   type="button"
@@ -974,6 +1025,23 @@ export function OnlyOneBidVisualiser({
                   aria-label="Filter repeat-winner concentration clusters"
                 />
               </div>
+              {selectedJurisdiction !== 'all' || winnerQuery.trim().length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => {
+                    setSelectedJurisdiction('all');
+                    setWinnerQuery('');
+                  }}
+                >
+                  <RotateCcw size={11} aria-hidden="true" />
+                  <span>
+                    {selectedJurisdiction !== 'all'
+                      ? `Clear ${formatJurisdictionLabel(selectedJurisdiction)}`
+                      : 'Reset'}
+                  </span>
+                </button>
+              ) : null}
             </div>
 
             {visibleWinners.length > 0 ? (
@@ -1031,7 +1099,12 @@ export function OnlyOneBidVisualiser({
                                 w.authority
                               )}
                               {w.jurisdiction || w.portal
-                                ? ` · ${[w.jurisdiction, w.portal].filter(Boolean).join(' · ')}`
+                                ? ` · ${[
+                                    w.jurisdiction ? formatJurisdictionLabel(w.jurisdiction) : null,
+                                    w.portal,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}`
                                 : ''}
                             </span>
                             {sampleIds.length > 0 ? (
@@ -1095,7 +1168,17 @@ export function OnlyOneBidVisualiser({
                 {winnerQuery.trim().length > 0 ? (
                   <>No repeat-winner clusters match &ldquo;{winnerQuery.trim()}&rdquo;.</>
                 ) : (
-                  'No repeat-winner clusters match the selected jurisdiction filter.'
+                  <>
+                    No repeat-winner clusters match{' '}
+                    {formatJurisdictionLabel(selectedJurisdiction)}.{' '}
+                    <button
+                      type="button"
+                      className="pv-ub-link"
+                      onClick={() => setSelectedJurisdiction('all')}
+                    >
+                      Show all jurisdictions
+                    </button>
+                  </>
                 )}
                 {isWinnersTruncated
                   ? ` Showing top ${fmtCount(repeatWinners.length)} of ${fmtCount(distinctRepeatWinners)} clusters in this summary.`
@@ -1103,9 +1186,7 @@ export function OnlyOneBidVisualiser({
               </div>
             )}
 
-            {winnerQuery.trim().length === 0 &&
-            selectedJurisdiction === 'all' &&
-            filteredWinners.length > P7_INITIAL_WINNERS ? (
+            {filteredWinners.length > P7_INITIAL_WINNERS ? (
               <div className="pv-list-more">
                 <button
                   type="button"
@@ -1129,14 +1210,38 @@ export function OnlyOneBidVisualiser({
       {/* Reported Procurement Pattern Leads Table */}
       <div className="pv-ub-leads">
         <div className="pv-chart-subhead">
-          <h3>Procurement pattern leads reported so far</h3>
-          {topLeads.length > 0 ? (
+          <h3>
+            Procurement pattern leads reported so far
+            {hasSharedFilters && topLeads.length > 0
+              ? ` (${fmtCount(filteredTopLeads.length)} of ${fmtCount(topLeads.length)})`
+              : ''}
+          </h3>
+          {filteredTopLeads.length > 0 ? (
             <span className="pv-chart-note">
               Target tender value separated from repeat-winner cohort total
             </span>
           ) : null}
         </div>
-        {topLeads.length > 0 ? (
+        {hasSharedFilters ? (
+          <div className="pv-p8-active-filters" style={{ marginBottom: 10 }}>
+            <span>
+              Active filters:{' '}
+              {[
+                selectedCohort !== 'all' ? selectedCohort.replace(/_/g, ' ') : null,
+                selectedJurisdiction !== 'all'
+                  ? formatJurisdictionLabel(selectedJurisdiction)
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={resetSharedFilters}>
+              <RotateCcw size={11} aria-hidden="true" />
+              <span>Reset filters</span>
+            </button>
+          </div>
+        ) : null}
+        {filteredTopLeads.length > 0 ? (
           <div className="table-wrap pv-ub-leads-wrap">
             <table className="ledger-table pv-ub-table pv-ub-leads-table">
               <caption className="pv-ub-caption">
@@ -1155,7 +1260,7 @@ export function OnlyOneBidVisualiser({
                 </tr>
               </thead>
               <tbody>
-                {topLeads.map((lead) => {
+                {filteredTopLeads.map((lead) => {
                   const tag = getFindingTag(lead.status);
                   const sig = formatProcurementSignal(lead.signal_category);
                   const authLabel = lead.authority || lead.entity_name || 'Public Authority';
@@ -1244,9 +1349,9 @@ export function OnlyOneBidVisualiser({
           </div>
         ) : (
           <div className="pv-empty-box">
-            Procurement pattern leads appear here as contributor agents verify tasks. Every entry
-            cites the official tender record, repeat-winner cohort (where applicable), and
-            jurisdiction-matched statutory benchmark with SHA-256 provenance.
+            {hasSharedFilters && topLeads.length > 0
+              ? 'No reported procurement pattern leads match the selected cohort or jurisdiction filter. Reset filters above to see all leads.'
+              : 'Procurement pattern leads appear here as contributor agents verify tasks. Every entry cites the official tender record, repeat-winner cohort (where applicable), and jurisdiction-matched statutory benchmark with SHA-256 provenance.'}
           </div>
         )}
       </div>

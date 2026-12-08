@@ -419,8 +419,7 @@ fn write_mini_r1_project(dir: &std::path::Path, slug: &str, expected_sha: &str) 
                     "reading": {
                         "document_type": "district_tender_value_table",
                         "page_count": 3,
-                        "min_rows": 2,
-                        "discovered_by_task_id": format!("{slug}-s1-seed")
+                        "min_rows": 2
                     }
                 }
             }

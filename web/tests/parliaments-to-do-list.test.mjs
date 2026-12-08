@@ -1,86 +1,18 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import { loadWebModules, webDir } from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p6-web-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-const visualsOut = path.join(tmpDir, 'ProjectVisuals.mjs');
-const clientOut = path.join(tmpDir, 'client.mjs');
-
-const uiStubPlugin = {
-  name: 'stub-ui-deps',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'ui-stub',
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, () => ({
-      contents: `
-        const noop = () => null;
-        export const jsx = noop;
-        export const jsxs = noop;
-        export const Fragment = noop;
-        export const useEffect = noop;
-        export const useCallback = (fn) => fn;
-        export const useMemo = (fn) => fn();
-        export const useRef = (v) => ({ current: v });
-        export const useState = (v) => [v, noop];
-        export const BarChart3 = noop;
-        export const Check = noop;
-        export const Copy = noop;
-        export const ExternalLink = noop;
-        export const Globe = noop;
-        export const Layers = noop;
-        export const RotateCcw = noop;
-        export const Search = noop;
-        export default {};
-      `,
-      loader: 'js',
-    }));
-  },
-};
-
-await Promise.all([
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/utils.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: utilsOut,
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/visuals/p6Helpers.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    jsx: 'automatic',
-    outfile: visualsOut,
-    plugins: [uiStubPlugin],
-  }),
-  esbuild.build({
-    entryPoints: [path.join(webDir, 'src/api/client.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    outfile: clientOut,
-  }),
+const mods = await loadWebModules([
+  'src/utils.ts',
+  'src/components/visuals/p6Helpers.ts',
+  'src/api/client.ts',
 ]);
 
-const utilsMod = await import(pathToFileURL(utilsOut).href);
-const visualsMod = await import(pathToFileURL(visualsOut).href);
-const clientMod = await import(pathToFileURL(clientOut).href);
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+const utilsMod = mods['src/utils.ts'];
+const visualsMod = mods['src/components/visuals/p6Helpers.ts'];
+const clientMod = mods['src/api/client.ts'];
 
 test('P6 project metadata helpers resolve slug, code, work type, pillar, and official Digital Sansad hosts', () => {
   assert.equal(utilsMod.projectCodeFor({ slug: 'parliaments-to-do-list' }), 'P6');

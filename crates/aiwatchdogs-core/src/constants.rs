@@ -163,6 +163,7 @@ pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "unsupported_methodology",
     "out_of_time",
     "network_error",
+    "network_timeout",
     "execution_error",
     "protocol_other",
     "missing_prerequisite",
@@ -218,6 +219,46 @@ pub const TASK_CAPABILITY_SKIP_REASONS: &[&str] = &[
 /// Canonical task release reasons that do NOT exclude the releasing handle from
 /// reclaiming the task later (transient interruptions or agent token/cost budget limits).
 pub const TASK_RELEASE_REASONS_NON_EXCLUDING: &[&str] = &["interrupted", "budget_exhausted"];
+
+/// Editorial statuses representing a settled human adjudication that automated quorum
+/// reconciliation must not overwrite or demote.
+pub const SETTLED_EDITORIAL_STATUSES: &[&str] = &[
+    "editorially_verified",
+    "restored",
+    "retracted",
+    "quarantined",
+];
+
+/// Finding lifecycle statuses counted as published / verified civic leads.
+pub const PUBLISHED_FINDING_STATUSES: &[&str] = &[
+    "verified",
+    "rti_filed",
+    "corrected",
+    "official_response_logged",
+];
+
+/// Finding lifecycle statuses under active editorial hold, review, dispute, retraction, or quarantine
+/// where RTI filing and public exposure must be gated.
+pub const EDITORIAL_HOLD_STATUSES: &[&str] = &[
+    "editorial_hold",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+    "retracted",
+    "retracted_false_positive",
+    "disputed",
+    "quarantined",
+];
+
+/// Finding lifecycle statuses surfaced in the public graveyard / accountability log.
+pub const GRAVEYARD_STATUSES: &[&str] = &[
+    "retracted_false_positive",
+    "retracted",
+    "disputed",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+];
 
 /// Compiled canonical handle syntax pattern: `\A[a-z0-9][a-z0-9_-]{1,31}\z`.
 pub static HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -525,7 +566,8 @@ mod tests {
         assert!(is_skip_reason_excluding_releaser("network_error"));
         assert!(!is_skip_reason_excluding_releaser("interrupted"));
         assert!(!is_skip_reason_excluding_releaser("budget_exhausted"));
-        assert!(!is_skip_reason_excluding_releaser("network_timeout"));
+        assert!(is_skip_reason_excluding_releaser("network_timeout"));
+        assert!(is_transient_cooldown_release_reason("network_timeout"));
         assert!(!is_skip_reason_excluding_releaser(""));
         for &r in TASK_RELEASE_REASONS_NON_EXCLUDING {
             assert!(!is_skip_reason_excluding_releaser(r));

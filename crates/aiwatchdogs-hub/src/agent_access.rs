@@ -1,7 +1,9 @@
 //! Agent-ready Markdown page renderers, content negotiation, RFC 8288 Link discovery,
 //! and strictly read-only Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`/mcp`, `/.well-known/mcp.json`).
 
-use crate::cache::ReadCache;
+use crate::cache::{
+    ReadCache, LIVE_SWR_FRESH_TTL, LIVE_SWR_STALE_TTL, PUBLIC_SWR_FRESH_TTL, PUBLIC_SWR_STALE_TTL,
+};
 use crate::db::utc_now_iso;
 use crate::desk::{DeskService, FindingListParams, LIVE_AGENT_WINDOW_SECONDS};
 use crate::quorum::DEFAULT_REQUIRED_QUORUM;
@@ -19,6 +21,7 @@ use std::sync::OnceLock;
 pub const MCP_SUPPORTED_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MCP_DEFAULT_VERSION: &str = "2025-11-25";
+pub const MCP_MAX_BATCH_SIZE: usize = 5;
 
 const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -42,14 +45,7 @@ fn safe_id_re() -> &'static Regex {
 
 pub fn is_mcp_http_enabled() -> bool {
     if crate::is_vercel_runtime() {
-        return matches!(
-            std::env::var("AIWATCHDOGS_ENABLE_MCP")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        );
+        return crate::env_truthy("AIWATCHDOGS_ENABLE_MCP");
     }
     true
 }
@@ -107,6 +103,26 @@ pub fn prefers_markdown(accept_header: Option<&str>) -> bool {
     (mq - hq).abs() < f64::EPSILON && mi < hi
 }
 
+/// Return `true` when the raw URL query string explicitly requests Markdown via `?_fmt=md`
+/// (or `?_fmt=markdown`), enabling separate CDN cache keys for Markdown content negotiation
+/// alongside `Accept: text/markdown` / `text/x-markdown` (`VB2-AWD-C03`).
+pub fn query_requests_markdown(raw_query: Option<&str>) -> bool {
+    let Some(q) = raw_query else {
+        return false;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("_fmt") {
+                let val = v.trim();
+                if val.eq_ignore_ascii_case("md") || val.eq_ignore_ascii_case("markdown") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn build_link_header(md_path: Option<&str>) -> String {
     let mut parts = vec!["</llms.txt>; rel=\"describedby\"; type=\"text/plain\"".to_string()];
     if let Some(mp) = md_path {
@@ -127,6 +143,20 @@ pub fn build_link_header(md_path: Option<&str>) -> String {
 }
 
 pub fn markdown_response(content: String, md_path: &str) -> Response {
+    markdown_response_with_cdn_policy(content, md_path, true)
+}
+
+/// Build a Markdown response with explicit CDN caching control.
+///
+/// Direct `*.md` paths and `?_fmt=md` URLs occupy distinct edge cache keys (`allow_cdn_cache = true`).
+/// Header-only `Accept: text/markdown` responses on shared HTML/JSON URLs MUST disable shared CDN
+/// caching (`allow_cdn_cache = false`) so CDNs that ignore `Vary: Accept` (e.g. Cloudflare Free)
+/// can never poison human HTML routes with raw Markdown (`VB2-AWD-C03`).
+pub fn markdown_response_with_cdn_policy(
+    content: String,
+    md_path: &str,
+    allow_cdn_cache: bool,
+) -> Response {
     let tokens = estimate_markdown_tokens(&content).to_string();
     let link = build_link_header(Some(md_path));
     let mut headers = HeaderMap::new();
@@ -141,10 +171,30 @@ pub fn markdown_response(content: String, md_path: &str) -> Response {
     if let Ok(v) = HeaderValue::from_str(&link) {
         headers.insert(header::LINK, v);
     }
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"),
-    );
+    if allow_cdn_cache {
+        let cache_control = if md_path == "/live.md" {
+            "public, max-age=5, s-maxage=10, stale-while-revalidate=30"
+        } else {
+            "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+        };
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+    } else {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache, no-store, must-revalidate"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("cdn-cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("cloudflare-cdn-cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+    }
     (StatusCode::OK, headers, content).into_response()
 }
 
@@ -842,7 +892,35 @@ pub fn render_how_it_works_md(base_url: &str) -> String {
     out
 }
 
-const CANONICAL_CHANGELOG_JSON: &str = include_str!("../../../web/src/lib/changelog.json");
+/// Load `changelog.json` at runtime from `AIWATCHDOGS_WEB_DIST/changelog.json` (with container
+/// and repo-checkout fallbacks) so changelog updates never invalidate the Rust binary build cache.
+fn canonical_changelog_json() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+            let trimmed = dist.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed).join("changelog.json"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from("/app/web/dist/changelog.json"));
+        candidates.push(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/src/lib/changelog.json"),
+        );
+        candidates.push(std::path::PathBuf::from("web/dist/changelog.json"));
+        candidates.push(std::path::PathBuf::from("web/src/lib/changelog.json"));
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.trim().is_empty() {
+                    return content;
+                }
+            }
+        }
+        "{\"entries\":[]}".to_string()
+    })
+}
 
 pub fn render_changelog_md(base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
@@ -856,7 +934,7 @@ pub fn render_changelog_md(base_url: &str) -> String {
     out.push_str(
         "Public changelog for AI Watchdogs India (native Rust Hub & CLI + React dashboard).\n\n",
     );
-    if let Ok(doc) = serde_json::from_str::<Value>(CANONICAL_CHANGELOG_JSON) {
+    if let Ok(doc) = serde_json::from_str::<Value>(canonical_changelog_json()) {
         if let Some(entries) = doc.get("entries").and_then(Value::as_array) {
             for entry in entries.iter().take(60) {
                 let title = entry
@@ -973,6 +1051,163 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
         sp.get("committed_compute_inr").and_then(Value::as_f64).unwrap_or(0.0),
     ));
     Ok(out)
+}
+
+fn is_cacheable_md_token(tok: &str, max_len: usize) -> bool {
+    let t = tok.trim();
+    !t.is_empty()
+        && t.len() <= max_len
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// W3-AWD-M02: Render `/findings/{fid}.md` through `ReadCache` when `finding_id` is a valid
+/// cacheable token so direct `.md` requests and `Accept: text/markdown` share the same entry.
+pub async fn render_finding_detail_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    finding_id: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let fid = finding_id.trim();
+    if is_cacheable_md_token(fid, 96) {
+        let key = format!("{origin}|{fid}");
+        let origin_c = origin.clone();
+        let fid_c = fid.to_string();
+        let val = read_cache
+            .get_or_compute("/md/finding", &key, || async move {
+                let text = render_finding_detail_md(desk, &origin_c, &fid_c).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        return Ok(val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string());
+    }
+    render_finding_detail_md(desk, &origin, fid).await
+}
+
+/// W3-AWD-M02: Render `/a/{handle}.md` through `ReadCache` with canonicalized lowercase handle
+/// when `handle` is a valid cacheable token so direct `.md` and content-negotiated routes share one entry.
+pub async fn render_contributor_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    handle: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let clean = handle.trim();
+    let canon = clean.to_ascii_lowercase();
+    if is_cacheable_md_token(&canon, 64) {
+        let key = format!("{origin}|{canon}");
+        let origin_c = origin.clone();
+        let handle_c = canon.clone();
+        let val = read_cache
+            .get_or_compute("/md/contributor", &key, || async move {
+                let text = render_contributor_md(desk, &origin_c, &handle_c).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        return Ok(val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string());
+    }
+    render_contributor_md(desk, &origin, clean).await
+}
+
+/// Render a Markdown page for `path`, routing static and validated project/finding/contributor
+/// Markdown pages through `ReadCache` so repeated crawls and MCP reads do not hammer the DB (VB-M16, W3-AWD-M02).
+pub async fn render_markdown_for_path_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    path: &str,
+) -> Result<Option<(String, String)>, HubError> {
+    let norm = path.trim().trim_matches('/');
+    let Some(md_alt) = resolve_spa_markdown_path(norm) else {
+        return Ok(None);
+    };
+    let origin = normalize_base_url(base_url);
+    let cache_key = format!("{origin}|{md_alt}");
+    let is_cacheable_static = matches!(
+        md_alt.as_str(),
+        "/index.md"
+            | "/brief.md"
+            | "/projects.md"
+            | "/findings.md"
+            | "/live.md"
+            | "/leaderboard.md"
+            | "/graveyard.md"
+            | "/releases.md"
+            | "/back.md"
+    );
+    if is_cacheable_static {
+        let md_alt_c = md_alt.clone();
+        let origin_c = origin.clone();
+        let val = read_cache
+            .get_or_compute("/md/static", &cache_key, || async move {
+                let text = match md_alt_c.as_str() {
+                    "/index.md" => render_index_md(desk, &origin_c).await?,
+                    "/brief.md" => render_brief_md(desk, &origin_c).await?,
+                    "/projects.md" => render_projects_md(desk, &origin_c).await?,
+                    "/findings.md" => render_findings_md(desk, &origin_c).await?,
+                    "/live.md" => render_live_md(desk, &origin_c).await?,
+                    "/leaderboard.md" => render_leaderboard_md(desk, &origin_c).await?,
+                    "/graveyard.md" => render_graveyard_md(desk, &origin_c).await?,
+                    "/releases.md" => render_releases_md(desk, &origin_c).await?,
+                    "/back.md" => render_back_md(desk, &origin_c).await?,
+                    _ => unreachable!(),
+                };
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        let text = val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(rest) = md_alt
+        .strip_prefix("/projects/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let canon = desk.resolve_slug(rest);
+        let p_key = format!("{origin}|{canon}");
+        let origin_c = origin.clone();
+        let val = read_cache
+            .get_or_compute("/md/project", &p_key, || async move {
+                let text = render_project_detail_md(desk, &origin_c, &canon).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        let text = val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(fid) = md_alt
+        .strip_prefix("/findings/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let text = render_finding_detail_md_cached(desk, read_cache, &origin, fid).await?;
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(handle) = md_alt
+        .strip_prefix("/a/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let text = render_contributor_md_cached(desk, read_cache, &origin, handle).await?;
+        return Ok(Some((text, md_alt)));
+    }
+    render_markdown_for_path(desk, &origin, path).await
 }
 
 pub async fn render_markdown_for_path(
@@ -1224,8 +1459,15 @@ async fn call_mcp_tool(
 
     match name {
         "list_projects" => {
+            let desk_c = desk.clone();
             let data = read_cache
-                .get_or_compute("/api/missions", "", || desk.list_missions())
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
                 .await
                 .map_err(|e| e.message)?;
             let projects: Vec<Value> = data
@@ -1264,8 +1506,14 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
-            match desk
-                .get_mission_detail(slug, Some(50), 0, Some(50), 0)
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
+            let canon = desk.resolve_slug(slug);
+            match read_cache
+                .get_or_compute("/mcp/project", &canon, || {
+                    desk.get_mission_detail(&canon, Some(50), 0, Some(50), 0)
+                })
                 .await
             {
                 Ok(detail) => Ok(Some(ok(detail, None))),
@@ -1281,10 +1529,21 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
             let st = args.get("status").and_then(Value::as_str).unwrap_or("all");
             let q = args.get("search").and_then(Value::as_str).unwrap_or("");
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100) as usize;
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(50_000) as usize;
             match desk
                 .list_mission_tasks(slug, st, q, "all", offset, limit)
                 .await
@@ -1302,11 +1561,17 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
+            if !safe_id_re().is_match(slug) {
+                return Ok(Some(tool_err(format!("Invalid project slug: '{slug}'"))));
+            }
             let tid = args
                 .get("task_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+            if !tid.is_empty() && !safe_id_re().is_match(tid) {
+                return Ok(Some(tool_err(format!("Invalid task_id: '{tid}'"))));
+            }
             let prompt = if tid.is_empty() {
                 format!("Fetch and follow {origin}/join.txt and start auditing project {slug} now")
             } else {
@@ -1318,61 +1583,172 @@ async fn call_mcp_tool(
             )))
         }
         "list_findings" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(25)
+                .clamp(1, 100) as usize;
+            let norm_lower = |key: &str| -> Option<String> {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            };
             let params = FindingListParams {
-                status: args
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                pillar: args
-                    .get("pillar")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                status: norm_lower("status"),
+                pillar: norm_lower("pillar"),
                 methodology: args
                     .get("methodology")
                     .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                mission: args
-                    .get("mission")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty()),
+                mission: norm_lower("mission"),
                 search: args
                     .get("search")
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
-                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize,
+                limit,
                 ..Default::default()
             };
-            match desk.list_findings(&params).await {
+            let has_search = params
+                .search
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            // VB2-AWD-M03: Enforce canonical ASCII token bounds before caching in ReadCache so
+            // arbitrarily large or unvalidated MCP filter strings cannot cause heap amplification
+            // or dynamic-partition cache eviction (matching router.rs::api_findings).
+            let is_cacheable_token = |opt: &Option<String>, max_len: usize| -> bool {
+                opt.as_deref().is_none_or(|s| {
+                    let t = s.trim();
+                    t.len() <= max_len
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            };
+            let cacheable = !has_search
+                && is_cacheable_token(&params.status, 32)
+                && is_cacheable_token(&params.pillar, 32)
+                && is_cacheable_token(&params.methodology, 16)
+                && is_cacheable_token(&params.mission, 96);
+            let res = if !cacheable {
+                desk.list_findings(&params).await
+            } else {
+                let cache_key = format!(
+                    "s={}|p={}|m={}|ms={}|l={}",
+                    params.status.as_deref().unwrap_or(""),
+                    params.pillar.as_deref().unwrap_or(""),
+                    params
+                        .methodology
+                        .as_deref()
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    params.mission.as_deref().unwrap_or(""),
+                    params.limit,
+                );
+                read_cache
+                    .get_or_compute("/mcp/findings", &cache_key, || desk.list_findings(&params))
+                    .await
+            };
+            match res {
                 Ok(res) => Ok(Some(ok(res, None))),
                 Err(e) => Ok(Some(tool_err(e.message))),
             }
         }
         "get_leaderboard" => {
-            let win = args.get("window").and_then(Value::as_str).unwrap_or("all");
+            let win_owned = args
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let win = match win_owned.as_str() {
+                "all" | "" => "all",
+                "hour" | "1h" => "hour",
+                "today" => "today",
+                "week" | "7d" => "week",
+                "10m" => "10m",
+                "24h" => "24h",
+                _ => {
+                    return Ok(Some(tool_err(format!(
+                        "Invalid leaderboard window: '{win_owned}'"
+                    ))));
+                }
+            };
             if let Some(pslug) = args
                 .get("project_slug")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match desk.get_project_leaderboard(pslug, win, 50).await {
-                    Ok(res) => Ok(Some(ok(res, None))),
+                if !safe_id_re().is_match(pslug) {
+                    return Ok(Some(tool_err(format!("Invalid project_slug: '{pslug}'"))));
+                }
+                let canon = desk.resolve_slug(pslug);
+                let cache_key = format!("{win}:{canon}");
+                // VB2-AWD-M02: Compute limit=200 matching `/v1/leaderboard?project=...` so MCP
+                // calls never poison the shared ReadCache entry with a 50-row truncated slice,
+                // then slice `contributors` to 50 in-memory for the MCP response.
+                let desk_c = desk.clone();
+                let canon_c = canon.clone();
+                let win_c = win.to_string();
+                match read_cache
+                    .get_or_compute_swr(
+                        "/v1/leaderboard/project",
+                        &cache_key,
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move {
+                            desk_c.get_project_leaderboard(&canon_c, &win_c, 200).await
+                        },
+                    )
+                    .await
+                {
+                    Ok(mut res) => {
+                        if let Some(arr) = res.get_mut("contributors").and_then(Value::as_array_mut)
+                        {
+                            arr.truncate(50);
+                        }
+                        Ok(Some(ok(res, None)))
+                    }
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             } else {
-                match desk.list_contributors(win).await {
+                let desk_c = desk.clone();
+                let win_c = win.to_string();
+                match read_cache
+                    .get_or_compute_swr(
+                        "/api/contributors",
+                        win,
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move { desk_c.list_contributors(&win_c).await },
+                    )
+                    .await
+                {
                     Ok(res) => Ok(Some(ok(res, None))),
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             }
         }
-        "get_live_telemetry" => match desk.get_live().await {
-            Ok(live) => Ok(Some(ok(live, None))),
-            Err(e) => Ok(Some(tool_err(e.message))),
-        },
+        "get_live_telemetry" => {
+            let desk_c = desk.clone();
+            match read_cache
+                .get_or_compute_swr(
+                    "/api/live",
+                    "",
+                    LIVE_SWR_FRESH_TTL,
+                    LIVE_SWR_STALE_TTL,
+                    move || async move { desk_c.get_live().await },
+                )
+                .await
+            {
+                Ok(live) => Ok(Some(ok(live, None))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
         "get_page_markdown" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
-            match render_markdown_for_path(desk, &origin, path).await {
+            match render_markdown_for_path_cached(desk, read_cache, &origin, path).await {
                 Ok(Some((md, canon_md))) => Ok(Some(ok(
                     json!({"path": canon_md, "tokens": estimate_markdown_tokens(&md), "markdown": md}),
                     Some(md),
@@ -1505,7 +1881,17 @@ async fn handle_single_mcp_message(
                 json!({"uri": "aiwatchdogs://llms.txt", "name": "llms.txt", "mimeType": "text/plain"}),
                 json!({"uri": "aiwatchdogs://projects", "name": "projects", "mimeType": "text/markdown"}),
             ];
-            if let Ok(mdata) = desk.list_missions().await {
+            let desk_c = desk.clone();
+            if let Ok(mdata) = read_cache
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
+                .await
+            {
                 if let Some(arr) = mdata.get("missions").and_then(Value::as_array) {
                     for m in arr {
                         if let Some(slug) = m.get("slug").and_then(Value::as_str) {
@@ -1544,8 +1930,15 @@ async fn handle_single_mcp_message(
                 .unwrap_or("")
                 .trim();
             if uri == "aiwatchdogs://llms.txt" {
-                let missions = desk
-                    .list_missions()
+                let desk_c = desk.clone();
+                let missions = read_cache
+                    .get_or_compute_swr(
+                        "/api/missions",
+                        "",
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move { desk_c.list_missions().await },
+                    )
                     .await
                     .ok()
                     .and_then(|v| v.get("missions").and_then(Value::as_array).cloned())
@@ -1560,8 +1953,9 @@ async fn handle_single_mcp_message(
                 );
             }
             if uri == "aiwatchdogs://projects" {
-                match render_projects_md(desk, base_url).await {
-                    Ok(txt) => {
+                match render_markdown_for_path_cached(desk, read_cache, base_url, "/projects").await
+                {
+                    Ok(Some((txt, _))) => {
                         return (
                             Some(jsonrpc_ok(
                                 req_id,
@@ -1570,6 +1964,7 @@ async fn handle_single_mcp_message(
                             None,
                         );
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                     }
@@ -1578,8 +1973,15 @@ async fn handle_single_mcp_message(
             if let Some(slug) = uri.strip_prefix("aiwatchdogs://projects/") {
                 let clean = slug.trim_matches('/');
                 if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
-                    match render_project_detail_md(desk, base_url, clean).await {
-                        Ok(txt) => {
+                    match render_markdown_for_path_cached(
+                        desk,
+                        read_cache,
+                        base_url,
+                        &format!("/projects/{clean}"),
+                    )
+                    .await
+                    {
+                        Ok(Some((txt, _))) => {
                             return (
                                 Some(jsonrpc_ok(
                                     req_id,
@@ -1588,6 +1990,7 @@ async fn handle_single_mcp_message(
                                 None,
                             );
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             return (Some(jsonrpc_err(req_id, -32002, &e.message)), None);
                         }
@@ -1644,7 +2047,7 @@ pub async fn handle_mcp_post(
     };
 
     if let Some(arr) = parsed.as_array() {
-        if arr.is_empty() || arr.len() > 20 {
+        if arr.is_empty() || arr.len() > MCP_MAX_BATCH_SIZE {
             let mut h = HeaderMap::new();
             h.insert(
                 "mcp-protocol-version",
@@ -1654,7 +2057,7 @@ pub async fn handle_mcp_post(
             let msg = if arr.is_empty() {
                 "Invalid Request: empty JSON-RPC batch."
             } else {
-                "Invalid Request: JSON-RPC batch exceeds maximum size of 20."
+                "Invalid Request: JSON-RPC batch exceeds maximum size of 5."
             };
             return (
                 StatusCode::BAD_REQUEST,
@@ -1814,8 +2217,8 @@ mod tests {
             handle_mcp_post(&desk, &cache, "https://aiwatchdogs.in", custom_notif).await;
         assert_eq!(resp_custom.status(), StatusCode::ACCEPTED);
 
-        // 2. Batch > 20 items must be rejected with HTTP 400 + JSON-RPC -32600 (never silently truncated)
-        let huge_batch: Vec<Value> = (0..21)
+        // 2. Batch > MCP_MAX_BATCH_SIZE (5) items must be rejected with HTTP 400 + JSON-RPC -32600
+        let huge_batch: Vec<Value> = (0..6)
             .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
             .collect();
         let huge_bytes = serde_json::to_vec(&huge_batch).expect("json");

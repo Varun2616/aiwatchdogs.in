@@ -4,13 +4,14 @@ members = [
     "crates/aiwatchdogs-core",
     "crates/aiwatchdogs-connectors",
     "crates/aiwatchdogs-projects",
+    "crates/aiwatchdogs-verifiers",
     "crates/aiwatchdogs-engines",
     "crates/aiwatchdogs-hub",
     "crates/aiwatchdogs-cli",
 ]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 license = "MIT"
 
@@ -18,11 +19,12 @@ license = "MIT"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecompute.git", rev = "fb4486b53564904c25400ebc54301f625fb6b3f6" }
+crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecompute.git", rev = "8da2f723d163c23f3b8f02ecd591ea4d7dcf0732", default-features = false }
 
 aiwatchdogs-core = { path = "crates/aiwatchdogs-core" }
 aiwatchdogs-connectors = { path = "crates/aiwatchdogs-connectors" }
 aiwatchdogs-projects = { path = "crates/aiwatchdogs-projects" }
+aiwatchdogs-verifiers = { path = "crates/aiwatchdogs-verifiers" }
 aiwatchdogs-engines = { path = "crates/aiwatchdogs-engines" }
 aiwatchdogs-hub = { path = "crates/aiwatchdogs-hub" }
 

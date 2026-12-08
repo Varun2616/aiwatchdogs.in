@@ -8,9 +8,10 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
 
 use crowdsourcecompute::sse::GapTracker;
@@ -26,8 +27,51 @@ pub const MAX_PUBLIC_LIMIT: usize = 500;
 const MAX_FETCH_LIMIT: usize = MAX_PUBLIC_LIMIT + 1; // 501 internal lookahead
 const MAX_REDACT_OVERFETCH_PAGES: usize = 25;
 const MAX_SEEN_IDS: usize = 2000;
-const DEFAULT_GAP_TTL_SECONDS: f64 = 360.0;
+const DEFAULT_GAP_TTL_SECONDS: f64 = 20.0;
+const MAX_GAP_TTL_SECONDS: u64 = 30;
 const MAX_CONNECT_TRACKER_KEYS: usize = 4096;
+const MAX_QUARANTINE_CACHE_ENTRIES: usize = 1024;
+const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+const INTERNAL_SUPPRESSED_KEY: &str = "_sse_suppressed";
+
+/// Return `true` when a live SSE envelope carries redaction or quarantine markers and MUST NOT
+/// be broadcast to public subscribers (`VB2-AWD-H07`).
+fn is_suppressed_live_envelope(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get(INTERNAL_SUPPRESSED_KEY).and_then(Value::as_bool) == Some(true)
+        || obj.get("redacted").and_then(Value::as_bool) == Some(true)
+        || obj.get("quarantined").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    for key in ["finding_status", "editorial_status"] {
+        if obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("quarantined"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_envelope_finding_id(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+    for key in ["finding_id", "target_finding_id"] {
+        if let Some(fid) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(fid.to_string());
+        }
+    }
+    None
+}
 
 static SAFE_EVENT_TYPE_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -50,6 +94,64 @@ pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
     crowdsourcecompute::net::collapse_client_ip_for_sse(raw_ip)
 }
 
+#[derive(Clone, Copy)]
+enum QuarantineFlightState {
+    Pending,
+    Resolved(bool),
+    Aborted,
+}
+
+#[derive(Default)]
+struct QuarantineCacheState {
+    generation: u64,
+    entries: HashMap<String, bool>,
+    in_flight: HashMap<(String, u64), Arc<watch::Sender<QuarantineFlightState>>>,
+}
+
+struct QuarantineFlightGuard {
+    state: Arc<Mutex<BrokerState>>,
+    key: (String, u64),
+    tx: Arc<watch::Sender<QuarantineFlightState>>,
+    completed: bool,
+}
+
+impl QuarantineFlightGuard {
+    fn complete(mut self, quarantined: bool) {
+        self.completed = true;
+        {
+            let mut st = self.state.lock();
+            if st
+                .quarantine_cache
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            {
+                st.quarantine_cache.in_flight.remove(&self.key);
+            }
+        }
+        let _ = self.tx.send(QuarantineFlightState::Resolved(quarantined));
+    }
+}
+
+impl Drop for QuarantineFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut st = self.state.lock();
+                if st
+                    .quarantine_cache
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+                {
+                    st.quarantine_cache.in_flight.remove(&self.key);
+                }
+            }
+            let _ = self.tx.send(QuarantineFlightState::Aborted);
+        }
+    }
+}
+
 struct BrokerState {
     client_counts: HashMap<String, usize>,
     reserved_slots: usize,
@@ -63,6 +165,8 @@ struct BrokerState {
     last_db_tail_id: i64,
     /// Per-collapsed-IP connection open window `(window_start_sec, open_count, rejection_strikes)`.
     connect_windows: HashMap<String, (i64, usize, u32)>,
+    /// Bounded generation-scoped quarantine cache + single-flight coalescer (`W3-AWD-H02`).
+    quarantine_cache: QuarantineCacheState,
 }
 
 #[derive(Clone)]
@@ -71,6 +175,8 @@ pub struct SSEBroker {
     tx: broadcast::Sender<Value>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     state: Arc<Mutex<BrokerState>>,
+    db_tail_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    quarantine_db_queries: Arc<AtomicU64>,
     max_subscribers: usize,
     reserved_auth_slots: usize,
     max_per_client: usize,
@@ -78,6 +184,7 @@ pub struct SSEBroker {
     max_opens_per_min: usize,
     gap_ttl: Duration,
     db_poll_interval: Duration,
+    db_poll_enabled: bool,
 }
 
 /// RAII slot guard guaranteeing per-client and global SSE slot release even on abrupt disconnect.
@@ -133,17 +240,23 @@ impl SSEBroker {
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_MAX_OPENS_PER_MIN)
             .max(1);
-        let db_poll_secs = std::env::var("AIWATCHDOGS_SSE_DB_POLL_SECONDS")
+        let explicit_poll_env = std::env::var("AIWATCHDOGS_SSE_DB_POLL_SECONDS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
+            .filter(|v| v.is_finite());
+        let db_poll_secs = explicit_poll_env
             .unwrap_or(DEFAULT_DB_POLL_SECONDS)
             .clamp(0.25, 30.0);
+        // In single-node VPS mode (`AIWATCHDOGS_SINGLE_NODE=1`), all DB mutations execute in-process
+        // and publish directly to `self.tx`, so periodic DB tail polling is disabled unless the
+        // operator explicitly sets `AIWATCHDOGS_SSE_DB_POLL_SECONDS`.
+        let db_poll_enabled = !crate::is_single_node_mode() || explicit_poll_env.is_some();
         let mut broker = Self::with_limits(db, max_subscribers, max_per_client);
         broker.reserved_auth_slots = compute_reserved_auth_slots(max_subscribers);
         broker.auth_max_per_client = auth_max_per_client;
         broker.max_opens_per_min = max_opens_per_min;
         broker.db_poll_interval = Duration::from_secs_f64(db_poll_secs);
+        broker.db_poll_enabled = db_poll_enabled;
         broker
     }
 
@@ -173,7 +286,10 @@ impl SSEBroker {
                 last_db_tail_check: None,
                 last_db_tail_id: 0,
                 connect_windows: HashMap::new(),
+                quarantine_cache: QuarantineCacheState::default(),
             })),
+            db_tail_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            quarantine_db_queries: Arc::new(AtomicU64::new(0)),
             max_subscribers: eff_max,
             reserved_auth_slots,
             max_per_client: eff_per,
@@ -181,7 +297,22 @@ impl SSEBroker {
             max_opens_per_min: DEFAULT_MAX_OPENS_PER_MIN,
             gap_ttl: Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
             db_poll_interval: Duration::from_secs_f64(DEFAULT_DB_POLL_SECONDS),
+            db_poll_enabled: true,
         }
+    }
+
+    pub fn with_db_poll_enabled(mut self, enabled: bool) -> Self {
+        self.db_poll_enabled = enabled;
+        self
+    }
+
+    pub fn is_db_poll_enabled(&self) -> bool {
+        self.db_poll_enabled
+    }
+
+    /// Total DB quarantine lookups executed by the live-path coalescer (diagnostic / test hook).
+    pub fn quarantine_db_query_count(&self) -> u64 {
+        self.quarantine_db_queries.load(Ordering::Relaxed)
     }
 
     /// Signal all active SSE streams to emit a final `reconnect` frame and exit promptly so
@@ -197,6 +328,15 @@ impl SSEBroker {
     /// Override the DB tailing poll interval (primarily for fast deterministic testing).
     pub fn with_db_poll_interval(mut self, interval: Duration) -> Self {
         self.db_poll_interval = interval.max(Duration::from_millis(20));
+        self
+    }
+
+    /// Override the open-gap expiry TTL (primarily for deterministic testing).
+    pub fn with_gap_ttl(mut self, ttl: Duration) -> Self {
+        self.gap_ttl = ttl.clamp(
+            Duration::from_millis(20),
+            Duration::from_secs(MAX_GAP_TTL_SECONDS),
+        );
         self
     }
 
@@ -456,6 +596,7 @@ impl SSEBroker {
             .or_else(|| {
                 clean_map
                     .get("finding_id")
+                    .or_else(|| clean_map.get("target_finding_id"))
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -473,23 +614,162 @@ impl SSEBroker {
             )
             .await?;
         let event_id = row.map(|r| r.get_i64("id")).unwrap_or(0);
+        // VB2-AWD-H07: Check finding quarantine status inside the same transaction so live
+        // broadcast never leaks events (including finding-linked whispers) for quarantined findings.
+        let suppressed_for_quarantine = if let Some(ref fid) = resolved_fid {
+            tx.query_opt(
+                "SELECT 1 AS q FROM findings WHERE id = ? \
+                 AND (COALESCE(quarantined, 0) = 1 OR status = 'quarantined' \
+                      OR COALESCE(editorial_status, 'none') = 'quarantined')",
+                &[DbValue::from(fid.as_str())],
+            )
+            .await?
+            .is_some()
+        } else {
+            false
+        };
         let mut envelope = clean_map;
         envelope.insert("id".to_string(), json!(event_id));
         envelope.insert("type".to_string(), json!(safe_type));
         envelope.insert("timestamp".to_string(), json!(ts));
+        if suppressed_for_quarantine {
+            envelope.insert(INTERNAL_SUPPRESSED_KEY.to_string(), json!(true));
+        }
         Ok(Value::Object(envelope))
     }
 
     /// Broadcast an already-persisted event envelope to all connected subscribers.
+    ///
+    /// Redacted or quarantined envelopes are stripped down to a minimal internal ID tombstone
+    /// (never carrying payload fields onto the broadcast ring) so live subscribers advance their
+    /// contiguous cursor past suppressed IDs without emitting leaked events or opening gaps.
     pub fn publish_envelope(&self, envelope: Value) {
         let clean = sanitize_json_value(envelope);
-        if let Some(ev_id) = clean.get("id").and_then(Value::as_i64) {
+        let ev_id_opt = clean.get("id").and_then(Value::as_i64);
+        if let Some(ev_id) = ev_id_opt {
             let mut st = self.state.lock();
             if st.cursor_initialized && ev_id == st.global_cursor_id + 1 {
                 st.global_cursor_id = ev_id;
             }
         }
+        if is_suppressed_live_envelope(&clean) {
+            if let Some(ev_id) = ev_id_opt.filter(|&id| id > 0) {
+                let _ = self.tx.send(json!({
+                    "id": ev_id,
+                    INTERNAL_SUPPRESSED_KEY: true,
+                }));
+            }
+            return;
+        }
         let _ = self.tx.send(clean);
+    }
+
+    async fn query_finding_quarantined_db(&self, finding_id: &str) -> Result<bool, DbError> {
+        self.quarantine_db_queries.fetch_add(1, Ordering::Relaxed);
+        let read = self.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT 1 AS q FROM findings WHERE id = ? \
+                 AND (COALESCE(quarantined, 0) = 1 OR status = 'quarantined' \
+                      OR COALESCE(editorial_status, 'none') = 'quarantined')",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// W3-AWD-H02: Broker-level bounded `(finding_id, write_generation)` quarantine lookup with
+    /// single-flight coalescing (`O(1)` DB query across `N` concurrent SSE subscribers) and
+    /// fail-closed semantics (`true`) on any `DbError`.
+    pub async fn is_finding_quarantined(&self, finding_id: &str) -> bool {
+        enum LookupAction {
+            Cached(bool),
+            Wait(watch::Receiver<QuarantineFlightState>),
+            Lead {
+                guard: QuarantineFlightGuard,
+                start_gen: u64,
+            },
+        }
+
+        loop {
+            let action = {
+                let mut st = self.state.lock();
+                let cur_gen = self.db.write_generation();
+                if st.quarantine_cache.generation != cur_gen {
+                    st.quarantine_cache.generation = cur_gen;
+                    st.quarantine_cache.entries.clear();
+                }
+                if let Some(&cached) = st.quarantine_cache.entries.get(finding_id) {
+                    LookupAction::Cached(cached)
+                } else {
+                    let key = (finding_id.to_string(), cur_gen);
+                    if let Some(tx) = st.quarantine_cache.in_flight.get(&key) {
+                        LookupAction::Wait(tx.subscribe())
+                    } else {
+                        let (tx, _rx) = watch::channel(QuarantineFlightState::Pending);
+                        let tx = Arc::new(tx);
+                        st.quarantine_cache
+                            .in_flight
+                            .insert(key.clone(), Arc::clone(&tx));
+                        LookupAction::Lead {
+                            guard: QuarantineFlightGuard {
+                                state: Arc::clone(&self.state),
+                                key,
+                                tx,
+                                completed: false,
+                            },
+                            start_gen: cur_gen,
+                        }
+                    }
+                }
+            };
+
+            match action {
+                LookupAction::Cached(q) => return q,
+                LookupAction::Wait(mut rx) => {
+                    if let Ok(state_ref) = rx
+                        .wait_for(|s| !matches!(s, QuarantineFlightState::Pending))
+                        .await
+                    {
+                        if let QuarantineFlightState::Resolved(q) = *state_ref {
+                            return q;
+                        }
+                    }
+                    // Leader was cancelled/aborted (e.g., disconnected subscriber); retry.
+                }
+                LookupAction::Lead { guard, start_gen } => {
+                    match self.query_finding_quarantined_db(finding_id).await {
+                        Ok(is_quar) => {
+                            {
+                                let mut st = self.state.lock();
+                                if st.quarantine_cache.generation == start_gen {
+                                    if st.quarantine_cache.entries.len()
+                                        >= MAX_QUARANTINE_CACHE_ENTRIES
+                                    {
+                                        st.quarantine_cache.entries.clear();
+                                    }
+                                    st.quarantine_cache
+                                        .entries
+                                        .insert(finding_id.to_string(), is_quar);
+                                }
+                            }
+                            guard.complete(is_quar);
+                            return is_quar;
+                        }
+                        Err(err) => {
+                            // Fail closed on any DB error without poisoning the positive cache.
+                            tracing::warn!(
+                                finding_id,
+                                error = %err,
+                                "SSE quarantine recheck failed; suppressing event fail-closed"
+                            );
+                            guard.complete(true);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub async fn latest_event_id(&self) -> i64 {
@@ -502,14 +782,24 @@ impl SSEBroker {
             .unwrap_or(0)
     }
 
-    /// Debounced DB tail check shared across all subscribers so multi-instance events are noticed
-    /// within `db_poll_interval` without multiplying `MAX(id)` queries by subscriber count.
+    /// Debounced DB tail check shared across all subscribers with single-flight coalescing so
+    /// concurrent subscribers share one `MAX(id)` query per `db_poll_interval`.
     async fn latest_event_id_debounced(&self) -> i64 {
         let now = Instant::now();
         {
             let st = self.state.lock();
             if let Some(last) = st.last_db_tail_check {
                 if now.saturating_duration_since(last) < self.db_poll_interval {
+                    return st.last_db_tail_id;
+                }
+            }
+        }
+        let _refresh_guard = self.db_tail_refresh_lock.lock().await;
+        let now_locked = Instant::now();
+        {
+            let st = self.state.lock();
+            if let Some(last) = st.last_db_tail_check {
+                if now_locked.saturating_duration_since(last) < self.db_poll_interval {
                     return st.last_db_tail_id;
                 }
             }
@@ -529,6 +819,7 @@ impl SSEBroker {
     async fn fetch_events_page_on_read(
         read: &DbRead<'_>,
         since_id: i64,
+        max_id: Option<i64>,
         limit: usize,
         event_type: Option<&str>,
         include_suppressed: bool,
@@ -536,38 +827,50 @@ impl SSEBroker {
         let capped = limit.clamp(1, MAX_FETCH_LIMIT) as i64;
         let quarantine_guard = "(e.finding_id IS NULL OR NOT EXISTS (\
             SELECT 1 FROM findings f WHERE f.id = e.finding_id \
-            AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined')))";
+            AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined' \
+                 OR COALESCE(f.editorial_status, 'none') = 'quarantined')))";
+        let upper_sql = if max_id.is_some() {
+            " AND e.id <= ?"
+        } else {
+            ""
+        };
         let rows = if let Some(et) = event_type.filter(|s| !s.trim().is_empty()) {
             let sql = format!(
                 "SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible \
-                 FROM events e WHERE e.id > ? AND e.event_type = ? AND {quarantine_guard} \
+                 FROM events e WHERE e.id > ?{upper_sql} AND e.event_type = ? AND {quarantine_guard} \
                  ORDER BY e.id ASC LIMIT ?"
             );
-            read.query_all(
-                &sql,
-                &[
-                    DbValue::Int(since_id),
-                    DbValue::from(et.trim()),
-                    DbValue::Int(capped),
-                ],
-            )
-            .await?
+            let mut params = vec![DbValue::Int(since_id)];
+            if let Some(hi) = max_id {
+                params.push(DbValue::Int(hi));
+            }
+            params.push(DbValue::from(et.trim()));
+            params.push(DbValue::Int(capped));
+            read.query_all(&sql, &params).await?
         } else if include_suppressed {
             let sql = format!(
                 "SELECT e.id, e.event_type, e.payload_json, e.created_at, \
                  CASE WHEN {quarantine_guard} THEN 1 ELSE 0 END AS is_visible \
-                 FROM events e WHERE e.id > ? ORDER BY e.id ASC LIMIT ?"
+                 FROM events e WHERE e.id > ?{upper_sql} ORDER BY e.id ASC LIMIT ?"
             );
-            read.query_all(&sql, &[DbValue::Int(since_id), DbValue::Int(capped)])
-                .await?
+            let mut params = vec![DbValue::Int(since_id)];
+            if let Some(hi) = max_id {
+                params.push(DbValue::Int(hi));
+            }
+            params.push(DbValue::Int(capped));
+            read.query_all(&sql, &params).await?
         } else {
             let sql = format!(
                 "SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible \
-                 FROM events e WHERE e.id > ? AND {quarantine_guard} \
+                 FROM events e WHERE e.id > ?{upper_sql} AND {quarantine_guard} \
                  ORDER BY e.id ASC LIMIT ?"
             );
-            read.query_all(&sql, &[DbValue::Int(since_id), DbValue::Int(capped)])
-                .await?
+            let mut params = vec![DbValue::Int(since_id)];
+            if let Some(hi) = max_id {
+                params.push(DbValue::Int(hi));
+            }
+            params.push(DbValue::Int(capped));
+            read.query_all(&sql, &params).await?
         };
 
         let raw_count = rows.len();
@@ -618,8 +921,9 @@ impl SSEBroker {
 
         let mut collected: Vec<Value> = Vec::new();
         let mut cursor = eff_since;
+        let mut hit_page_cap_with_more_rows = false;
         let read = self.db.read().await;
-        for _ in 0..MAX_REDACT_OVERFETCH_PAGES {
+        for page_idx in 0..MAX_REDACT_OVERFETCH_PAGES {
             if collected.len() >= target {
                 break;
             }
@@ -629,9 +933,15 @@ impl SSEBroker {
             } else {
                 needed.clamp(64, MAX_FETCH_LIMIT)
             };
-            let (page, last_raw_id, raw_count, _) =
-                Self::fetch_events_page_on_read(&read, cursor, batch_limit, event_type, false)
-                    .await?;
+            let (page, last_raw_id, raw_count, _) = Self::fetch_events_page_on_read(
+                &read,
+                cursor,
+                None,
+                batch_limit,
+                event_type,
+                false,
+            )
+            .await?;
             collected.extend(page);
             if last_raw_id > cursor {
                 cursor = last_raw_id;
@@ -639,19 +949,28 @@ impl SSEBroker {
             if raw_count < batch_limit || collected.len() >= target {
                 break;
             }
+            if page_idx + 1 == MAX_REDACT_OVERFETCH_PAGES {
+                hit_page_cap_with_more_rows = true;
+            }
         }
 
-        let has_more = collected.len() > eff_limit;
+        let has_more = collected.len() > eff_limit || hit_page_cap_with_more_rows;
         let events: Vec<Value> = collected.into_iter().take(eff_limit).collect();
         let last_event_id = events
             .last()
             .and_then(|e| e.get("id"))
             .and_then(Value::as_i64)
             .unwrap_or(cursor);
+        let next_cursor_id = if hit_page_cap_with_more_rows || events.is_empty() {
+            cursor
+        } else {
+            last_event_id
+        };
 
         Ok(json!({
             "events": events,
             "last_event_id": last_event_id,
+            "next_cursor_id": next_cursor_id,
             "since_id": eff_since,
             "has_more": has_more,
         }))
@@ -668,9 +987,21 @@ impl SSEBroker {
     ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static {
         let broker = self.clone();
         let mut rx = self.tx.subscribe();
-        let eff_keepalive = Duration::from_secs_f64(keepalive_seconds.max(5.0));
+        let eff_keepalive_secs = if keepalive_seconds.is_finite() {
+            keepalive_seconds.clamp(5.0, 60.0)
+        } else {
+            15.0
+        };
+        let eff_keepalive = Duration::from_secs_f64(eff_keepalive_secs);
+        let eff_max_dur = max_duration_seconds.map(|d| {
+            if d.is_finite() {
+                d.clamp(0.5, 86400.0)
+            } else {
+                60.0
+            }
+        });
         let deadline =
-            max_duration_seconds.map(|d| Instant::now() + Duration::from_secs_f64(d.max(0.5)));
+            eff_max_dur.and_then(|d| Instant::now().checked_add(Duration::from_secs_f64(d)));
         let (out_tx, out_rx) =
             tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(64);
 
@@ -738,90 +1069,224 @@ impl SSEBroker {
                     }
                 }
 
+                async fn send_event_bounded(
+                    out_tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+                    ev: Event,
+                    deadline: Option<Instant>,
+                    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+                ) -> bool {
+                    if *shutdown_rx.borrow() || out_tx.is_closed() {
+                        return false;
+                    }
+                    let mut budget = SSE_SEND_TIMEOUT;
+                    if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return false;
+                        }
+                        budget = budget.min(rem);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => false,
+                        _ = tokio::time::sleep(budget) => false,
+                        res = out_tx.send(Ok(ev)) => res.is_ok(),
+                    }
+                }
+
+                async fn deliver_page(
+                    &mut self,
+                    replayed: Vec<Value>,
+                    committed_ids: HashSet<i64>,
+                    out_tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+                    max_events: Option<usize>,
+                    deadline: Option<Instant>,
+                    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+                ) -> bool {
+                    let visible_ids: HashSet<i64> = replayed
+                        .iter()
+                        .filter_map(|ev| ev.get("id").and_then(Value::as_i64))
+                        .collect();
+                    let mut page_suppressed: Vec<i64> = Vec::new();
+                    for cid in committed_ids {
+                        if !visible_ids.contains(&cid) {
+                            self.record_suppressed(cid);
+                            page_suppressed.push(cid);
+                        }
+                    }
+                    page_suppressed.sort_unstable();
+                    for ev in replayed {
+                        let ev_id = ev.get("id").and_then(Value::as_i64).unwrap_or(0);
+                        // VB2-AWD-H06: Gate delivery on `tracker.expects(ev_id)` so IDs already
+                        // delivered (even after eviction from `delivered_set` at MAX_SEEN_IDS=2000)
+                        // can never trigger an infinite replay loop across a sequence gap.
+                        if ev_id <= self.initial_floor
+                            || !self.tracker.expects(ev_id)
+                            || self.delivered_set.contains(&ev_id)
+                        {
+                            continue;
+                        }
+                        self.delivered_set.insert(ev_id);
+                        self.delivered_order.push_back(ev_id);
+                        while self.delivered_order.len() > MAX_SEEN_IDS {
+                            if let Some(old) = self.delivered_order.pop_front() {
+                                self.delivered_set.remove(&old);
+                            }
+                        }
+                        self.tracker
+                            .observe(ev_id, Instant::now(), &self.replay_suppressed);
+                        self.prune_suppressed_below_contiguous();
+                        let ev_type = sanitize_event_type(
+                            ev.get("type").and_then(Value::as_str).unwrap_or("whisper"),
+                        );
+                        if !Self::send_event_bounded(
+                            out_tx,
+                            Event::default()
+                                .id(self.tracker.contiguous_id.to_string())
+                                .event(ev_type)
+                                .data(ev.to_string()),
+                            deadline,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return false;
+                        }
+                        self.sent += 1;
+                        self.last_keepalive = Instant::now();
+                        if max_events.is_some_and(|m| self.sent >= m) {
+                            return false;
+                        }
+                    }
+                    // Advance contiguous cursor past committed-but-suppressed IDs so
+                    // `db_head > contiguous_id` never loops forever on a quarantined event.
+                    let now_after = Instant::now();
+                    for cid in page_suppressed {
+                        if cid > self.initial_floor && self.tracker.expects(cid) {
+                            self.tracker
+                                .observe(cid, now_after, &self.replay_suppressed);
+                        }
+                    }
+                    self.tracker.expire(now_after, &self.replay_suppressed);
+                    self.prune_suppressed_below_contiguous();
+                    true
+                }
+
+                #[allow(clippy::too_many_arguments)]
                 async fn catch_up_from_db(
                     &mut self,
                     broker: &SSEBroker,
                     out_tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
                     max_events: Option<usize>,
                     max_pages: usize,
+                    poll_forward: bool,
+                    deadline: Option<Instant>,
+                    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
                 ) -> bool {
-                    let mut cursor = self.tracker.contiguous_id.max(self.initial_floor);
+                    self.tracker.expire(Instant::now(), &self.replay_suppressed);
+                    self.prune_suppressed_below_contiguous();
+
                     let batch_size = 200usize;
-                    for _ in 0..max_pages {
-                        if out_tx.is_closed() || broker.is_shutting_down() {
+                    let mut pages_used = 0usize;
+
+                    // 1. VB2-AWD-H06: Probe ONLY bounded open gap ranges (`gap_start..=gap_end`)
+                    //    instead of re-scanning all delivered rows from `contiguous_id`.
+                    for (gap_start, gap_end) in self.tracker.gap_ranges() {
+                        if pages_used >= max_pages {
+                            break;
+                        }
+                        let mut gap_cursor = gap_start.saturating_sub(1).max(self.initial_floor);
+                        while gap_cursor < gap_end && pages_used < max_pages {
+                            if out_tx.is_closed()
+                                || broker.is_shutting_down()
+                                || *shutdown_rx.borrow()
+                                || deadline.is_some_and(|dl| Instant::now() >= dl)
+                            {
+                                return false;
+                            }
+                            pages_used += 1;
+                            let span_cap =
+                                ((gap_end - gap_cursor).clamp(1, batch_size as i64)) as usize;
+                            let page_res = {
+                                let r = broker.db.read().await;
+                                SSEBroker::fetch_events_page_on_read(
+                                    &r,
+                                    gap_cursor,
+                                    Some(gap_end),
+                                    span_cap,
+                                    None,
+                                    true,
+                                )
+                                .await
+                            };
+                            let Ok((replayed, last_raw_id, raw_count, committed_ids)) = page_res
+                            else {
+                                break;
+                            };
+                            if !self
+                                .deliver_page(
+                                    replayed,
+                                    committed_ids,
+                                    out_tx,
+                                    max_events,
+                                    deadline,
+                                    shutdown_rx,
+                                )
+                                .await
+                            {
+                                return false;
+                            }
+                            if raw_count < span_cap
+                                || last_raw_id <= gap_cursor
+                                || last_raw_id >= gap_end
+                            {
+                                break;
+                            }
+                            gap_cursor = last_raw_id;
+                        }
+                    }
+
+                    if !poll_forward {
+                        return true;
+                    }
+
+                    // 2. Poll forward monotonically from `high_water` (never resetting to `contiguous_id`).
+                    let mut cursor = self.tracker.high_water.max(self.initial_floor);
+                    while pages_used < max_pages {
+                        if out_tx.is_closed()
+                            || broker.is_shutting_down()
+                            || *shutdown_rx.borrow()
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
                             return false;
                         }
+                        pages_used += 1;
                         let page_res = {
                             let r = broker.db.read().await;
-                            SSEBroker::fetch_events_page_on_read(&r, cursor, batch_size, None, true)
-                                .await
+                            SSEBroker::fetch_events_page_on_read(
+                                &r, cursor, None, batch_size, None, true,
+                            )
+                            .await
                         };
                         let Ok((replayed, last_raw_id, raw_count, committed_ids)) = page_res else {
                             break;
                         };
-                        let visible_ids: HashSet<i64> = replayed
-                            .iter()
-                            .filter_map(|ev| ev.get("id").and_then(Value::as_i64))
-                            .collect();
-                        let mut page_suppressed: Vec<i64> = Vec::new();
-                        for cid in committed_ids {
-                            if !visible_ids.contains(&cid) {
-                                self.record_suppressed(cid);
-                                page_suppressed.push(cid);
-                            }
-                        }
-                        page_suppressed.sort_unstable();
                         if last_raw_id > cursor {
                             cursor = last_raw_id;
                         }
-                        for ev in replayed {
-                            let ev_id = ev.get("id").and_then(Value::as_i64).unwrap_or(0);
-                            if ev_id <= self.initial_floor
-                                || ev_id <= self.tracker.contiguous_id
-                                || self.delivered_set.contains(&ev_id)
-                            {
-                                continue;
-                            }
-                            self.delivered_set.insert(ev_id);
-                            self.delivered_order.push_back(ev_id);
-                            while self.delivered_order.len() > MAX_SEEN_IDS {
-                                if let Some(old) = self.delivered_order.pop_front() {
-                                    self.delivered_set.remove(&old);
-                                }
-                            }
-                            self.tracker
-                                .observe(ev_id, Instant::now(), &self.replay_suppressed);
-                            self.prune_suppressed_below_contiguous();
-                            let ev_type = sanitize_event_type(
-                                ev.get("type").and_then(Value::as_str).unwrap_or("whisper"),
-                            );
-                            if out_tx
-                                .send(Ok(Event::default()
-                                    .id(self.tracker.contiguous_id.to_string())
-                                    .event(ev_type)
-                                    .data(ev.to_string())))
-                                .await
-                                .is_err()
-                            {
-                                return false;
-                            }
-                            self.sent += 1;
-                            self.last_keepalive = Instant::now();
-                            if max_events.is_some_and(|m| self.sent >= m) {
-                                return false;
-                            }
+                        if !self
+                            .deliver_page(
+                                replayed,
+                                committed_ids,
+                                out_tx,
+                                max_events,
+                                deadline,
+                                shutdown_rx,
+                            )
+                            .await
+                        {
+                            return false;
                         }
-                        // Advance contiguous cursor past committed-but-suppressed tail IDs so
-                        // `db_head > contiguous_id` never loops forever on a quarantined tail event.
-                        let now_after = Instant::now();
-                        for cid in page_suppressed {
-                            if cid > self.initial_floor && cid > self.tracker.contiguous_id {
-                                self.tracker
-                                    .observe(cid, now_after, &self.replay_suppressed);
-                            }
-                        }
-                        self.tracker.expire(now_after, &self.replay_suppressed);
-                        self.prune_suppressed_below_contiguous();
                         if raw_count < batch_size {
                             break;
                         }
@@ -831,13 +1296,16 @@ impl SSEBroker {
             }
 
             let initial_floor = since_id.map(|s| s.max(0)).unwrap_or(db_latest);
-            let eff_gap_ttl = max_duration_seconds
-                .map(|d| {
-                    broker
-                        .gap_ttl
-                        .max(Duration::from_secs_f64(d.max(0.5) + 30.0))
-                })
-                .unwrap_or(broker.gap_ttl);
+            // VB2-AWD-H06: Keep gap TTL bounded strictly below stream `max_duration` (<= 30s) so
+            // permanent rolled-back PG sequence gaps expire promptly instead of pinning cursors
+            // and driving periodic DB scans for the entire stream lifetime.
+            let capped_gap_ttl = broker.gap_ttl.min(Duration::from_secs(MAX_GAP_TTL_SECONDS));
+            let eff_gap_ttl = match eff_max_dur {
+                Some(d) if d > 2.0 => {
+                    capped_gap_ttl.min(Duration::from_secs_f64((d * 0.5).max(1.0)))
+                }
+                _ => capped_gap_ttl,
+            };
             let mut sub = SubscriberCursor {
                 initial_floor,
                 tracker: GapTracker::new(initial_floor, eff_gap_ttl),
@@ -860,13 +1328,16 @@ impl SSEBroker {
                 "subscribers": sub_count,
                 "last_event_id": sub.tracker.contiguous_id,
             });
-            if out_tx
-                .send(Ok(Event::default()
+            if !SubscriberCursor::send_event_bounded(
+                &out_tx,
+                Event::default()
                     .retry(Duration::from_secs(5))
                     .event("connected")
-                    .data(init_payload.to_string())))
-                .await
-                .is_err()
+                    .data(init_payload.to_string()),
+                deadline,
+                &mut shutdown_rx,
+            )
+            .await
             {
                 return;
             }
@@ -876,18 +1347,47 @@ impl SSEBroker {
             }
 
             // Durable subscriber-local replay when client supplied since_id / Last-Event-ID
-            if since_id.is_some() && !sub.catch_up_from_db(&broker, &out_tx, max_events, 50).await {
+            if since_id.is_some()
+                && !sub
+                    .catch_up_from_db(
+                        &broker,
+                        &out_tx,
+                        max_events,
+                        50,
+                        true,
+                        deadline,
+                        &mut shutdown_rx,
+                    )
+                    .await
+            {
                 return;
             }
 
             let poll_interval = broker.db_poll_interval;
+            let db_poll_enabled = broker.db_poll_enabled;
             let mut last_db_poll = Instant::now();
             loop {
                 let now = Instant::now();
                 if let Some(dl) = deadline {
                     if now >= dl {
-                        // Drain any cross-instance or gap-pending committed DB events before reconnect.
-                        if !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await {
+                        // Drain any cross-instance or gap-pending committed DB events before reconnect
+                        // with a tight bounded send budget (never stall teardown on slow clients).
+                        let drain_deadline = Instant::now().checked_add(Duration::from_secs(2));
+                        sub.tracker.expire(now, &sub.replay_suppressed);
+                        sub.prune_suppressed_below_contiguous();
+                        if (db_poll_enabled || sub.tracker.has_gaps())
+                            && !sub
+                                .catch_up_from_db(
+                                    &broker,
+                                    &out_tx,
+                                    max_events,
+                                    10,
+                                    db_poll_enabled,
+                                    drain_deadline,
+                                    &mut shutdown_rx,
+                                )
+                                .await
+                        {
                             return;
                         }
                         sub.tracker.expire(Instant::now(), &sub.replay_suppressed);
@@ -897,20 +1397,22 @@ impl SSEBroker {
                             "last_event_id": sub.tracker.contiguous_id,
                             "timestamp": utc_now_iso(),
                         });
-                        let _ = out_tx
-                            .send(Ok(Event::default()
-                                .event("reconnect")
-                                .data(rec.to_string())))
-                            .await;
+                        let _ = out_tx.try_send(Ok(Event::default()
+                            .event("reconnect")
+                            .data(rec.to_string())));
                         return;
                     }
                 }
 
                 let until_keepalive =
                     eff_keepalive.saturating_sub(now.saturating_duration_since(sub.last_keepalive));
-                let until_poll =
-                    poll_interval.saturating_sub(now.saturating_duration_since(last_db_poll));
-                let mut wait = until_keepalive.min(until_poll);
+                let mut wait = if db_poll_enabled || sub.tracker.has_gaps() {
+                    let until_poll =
+                        poll_interval.saturating_sub(now.saturating_duration_since(last_db_poll));
+                    until_keepalive.min(until_poll)
+                } else {
+                    until_keepalive
+                };
                 if let Some(dl) = deadline {
                     wait = wait.min(dl.saturating_duration_since(now));
                 }
@@ -925,11 +1427,9 @@ impl SSEBroker {
                         "last_event_id": sub.tracker.contiguous_id,
                         "timestamp": utc_now_iso(),
                     });
-                    let _ = out_tx
-                        .send(Ok(Event::default()
-                            .event("reconnect")
-                            .data(rec.to_string())))
-                        .await;
+                    let _ = out_tx.try_send(Ok(Event::default()
+                        .event("reconnect")
+                        .data(rec.to_string())));
                     return;
                 }
 
@@ -945,11 +1445,9 @@ impl SSEBroker {
                             "last_event_id": sub.tracker.contiguous_id,
                             "timestamp": utc_now_iso(),
                         });
-                        let _ = out_tx
-                            .send(Ok(Event::default()
-                                .event("reconnect")
-                                .data(rec.to_string())))
-                            .await;
+                        let _ = out_tx.try_send(Ok(Event::default()
+                            .event("reconnect")
+                            .data(rec.to_string())));
                         return;
                     }
                     res = tokio::time::timeout(wait.max(Duration::from_millis(20)), rx.recv()) => res,
@@ -958,14 +1456,88 @@ impl SSEBroker {
                 match wait_res {
                     Ok(Ok(event)) => {
                         let ev_id_opt = event.get("id").and_then(Value::as_i64);
-                        let mut frame = Event::default();
+                        // Fast zero-DB suppression for tombstones and envelopes already marked
+                        // redacted/quarantined at persist/publish time (`VB2-AWD-H07`).
+                        if is_suppressed_live_envelope(&event) {
+                            if let Some(ev_id) = ev_id_opt {
+                                if ev_id > sub.initial_floor && sub.tracker.expects(ev_id) {
+                                    sub.record_suppressed(ev_id);
+                                    sub.tracker.observe(
+                                        ev_id,
+                                        Instant::now(),
+                                        &sub.replay_suppressed,
+                                    );
+                                    sub.prune_suppressed_below_contiguous();
+                                }
+                            }
+                            continue;
+                        }
+                        // W3-AWD-H02: Run `ev_id` floor/dedup check BEFORE any DB quarantine
+                        // lookup so duplicate/stale broadcast frames never hit the DB.
                         if let Some(ev_id) = ev_id_opt {
                             if ev_id <= sub.initial_floor
-                                || ev_id <= sub.tracker.contiguous_id
+                                || !sub.tracker.expects(ev_id)
                                 || sub.delivered_set.contains(&ev_id)
                             {
                                 continue;
                             }
+                        }
+                        // W3-AWD-H02: Race coalesced/cached live-path quarantine recheck inside
+                        // `select!` against client disconnect, graceful shutdown, and stream deadline.
+                        if let Some(ref fid) = extract_envelope_finding_id(&event) {
+                            let deadline_fut = async {
+                                match deadline {
+                                    Some(dl) => {
+                                        let rem = dl.saturating_duration_since(Instant::now());
+                                        tokio::time::sleep(rem).await;
+                                    }
+                                    None => std::future::pending::<()>().await,
+                                }
+                            };
+                            let quarantined = tokio::select! {
+                                biased;
+                                _ = out_tx.closed() => return,
+                                _ = shutdown_rx.changed() => {
+                                    let rec = json!({
+                                        "type": "reconnect",
+                                        "reason": "server_shutdown",
+                                        "last_event_id": sub.tracker.contiguous_id,
+                                        "timestamp": utc_now_iso(),
+                                    });
+                                    let _ = out_tx.try_send(Ok(Event::default()
+                                        .event("reconnect")
+                                        .data(rec.to_string())));
+                                    return;
+                                }
+                                _ = deadline_fut => {
+                                    let rec = json!({
+                                        "type": "reconnect",
+                                        "reason": "max_duration",
+                                        "last_event_id": sub.tracker.contiguous_id,
+                                        "timestamp": utc_now_iso(),
+                                    });
+                                    let _ = out_tx.try_send(Ok(Event::default()
+                                        .event("reconnect")
+                                        .data(rec.to_string())));
+                                    return;
+                                }
+                                q = broker.is_finding_quarantined(fid) => q,
+                            };
+                            if quarantined {
+                                if let Some(ev_id) = ev_id_opt {
+                                    sub.record_suppressed(ev_id);
+                                    sub.tracker.observe(
+                                        ev_id,
+                                        Instant::now(),
+                                        &sub.replay_suppressed,
+                                    );
+                                    sub.prune_suppressed_below_contiguous();
+                                }
+                                continue;
+                            }
+                        }
+                        let mut frame = Event::default();
+                        if let Some(ev_id) = ev_id_opt {
                             sub.delivered_set.insert(ev_id);
                             sub.delivered_order.push_back(ev_id);
                             while sub.delivered_order.len() > MAX_SEEN_IDS {
@@ -984,10 +1556,13 @@ impl SSEBroker {
                                 .and_then(Value::as_str)
                                 .unwrap_or("whisper"),
                         );
-                        if out_tx
-                            .send(Ok(frame.event(ev_type).data(event.to_string())))
-                            .await
-                            .is_err()
+                        if !SubscriberCursor::send_event_bounded(
+                            &out_tx,
+                            frame.event(ev_type).data(event.to_string()),
+                            deadline,
+                            &mut shutdown_rx,
+                        )
+                        .await
                         {
                             return;
                         }
@@ -999,7 +1574,18 @@ impl SSEBroker {
                     }
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                         // Never silently drop lagged events: catch up cleanly from DB!
-                        if !sub.catch_up_from_db(&broker, &out_tx, max_events, 25).await {
+                        if !sub
+                            .catch_up_from_db(
+                                &broker,
+                                &out_tx,
+                                max_events,
+                                25,
+                                true,
+                                deadline,
+                                &mut shutdown_rx,
+                            )
+                            .await
+                        {
                             return;
                         }
                         last_db_poll = Instant::now();
@@ -1009,25 +1595,46 @@ impl SSEBroker {
                     }
                     Err(_) => {
                         let tick = Instant::now();
-                        // Multi-instance DB tailing & open-gap resolution
-                        if tick.saturating_duration_since(last_db_poll) >= poll_interval {
+                        // Multi-instance DB tailing & open-gap resolution. In single-node VPS mode
+                        // (`db_poll_enabled == false`), skip periodic DB queries completely once
+                        // transient gaps resolve or expire (no 2s full DB scan loop!).
+                        if (db_poll_enabled || sub.tracker.has_gaps())
+                            && tick.saturating_duration_since(last_db_poll) >= poll_interval
+                        {
                             last_db_poll = tick;
                             sub.tracker.expire(tick, &sub.replay_suppressed);
                             sub.prune_suppressed_below_contiguous();
-                            let db_head = broker.latest_event_id_debounced().await;
-                            if (db_head > sub.tracker.contiguous_id || sub.tracker.has_gaps())
-                                && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
+                            let need_forward = if db_poll_enabled {
+                                let db_head = broker.latest_event_id_debounced().await;
+                                db_head > sub.tracker.high_water
+                            } else {
+                                false
+                            };
+                            if (need_forward || sub.tracker.has_gaps())
+                                && !sub
+                                    .catch_up_from_db(
+                                        &broker,
+                                        &out_tx,
+                                        max_events,
+                                        10,
+                                        need_forward,
+                                        deadline,
+                                        &mut shutdown_rx,
+                                    )
+                                    .await
                             {
                                 return;
                             }
                         }
 
                         if tick.saturating_duration_since(sub.last_keepalive) >= eff_keepalive {
-                            if out_tx
-                                .send(Ok(Event::default()
-                                    .comment(format!("keepalive {}", utc_now_iso()))))
-                                .await
-                                .is_err()
+                            if !SubscriberCursor::send_event_bounded(
+                                &out_tx,
+                                Event::default().comment(format!("keepalive {}", utc_now_iso())),
+                                deadline,
+                                &mut shutdown_rx,
+                            )
+                            .await
                             {
                                 return;
                             }
@@ -1417,6 +2024,64 @@ mod tests {
         assert!(
             rec2_dbg.contains("server_shutdown") && rec2_dbg.contains("\\\"last_event_id\\\":3"),
             "live subscriber must advance contiguous_id past suppressed tail #3: {rec2_dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn aw_003_subscribe_sanitizes_non_finite_and_extreme_durations() {
+        use tokio_stream::StreamExt;
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db, 10, 10);
+
+        for (ka, md) in [
+            (f64::NAN, Some(f64::NAN)),
+            (f64::INFINITY, Some(f64::INFINITY)),
+            (f64::NEG_INFINITY, Some(f64::NEG_INFINITY)),
+            (f64::MAX, Some(f64::MAX)),
+        ] {
+            let slot = broker.acquire_client_slot("198.51.100.90").expect("slot");
+            let mut stream = Box::pin(broker.subscribe(slot, ka, Some(1), md, None));
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("connected")
+                .expect("item")
+                .expect("ok");
+            assert!(format!("{first:?}").contains("connected"));
+        }
+    }
+
+    #[tokio::test]
+    async fn single_node_mode_pushes_broadcast_events_without_periodic_db_polling() {
+        use tokio_stream::StreamExt;
+        let db = Database::open_in_memory().await.expect("db");
+        let broker = SSEBroker::with_limits(db, 10, 10)
+            .with_db_poll_interval(Duration::from_millis(25))
+            .with_db_poll_enabled(false);
+        assert!(!broker.is_db_poll_enabled());
+
+        let slot = broker.acquire_client_slot("198.51.100.91").expect("slot");
+        let mut stream = Box::pin(broker.subscribe(slot, 30.0, Some(2), Some(5.0), None));
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("connected")
+            .expect("item")
+            .expect("ok");
+        assert!(format!("{first:?}").contains("connected"));
+
+        // Publish directly in-process (matching single-node VPS write path)
+        broker.publish_envelope(json!({
+            "id": 1,
+            "type": "whisper",
+            "message": "single-node-instant",
+        }));
+        let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("broadcast event")
+            .expect("item")
+            .expect("ok");
+        assert!(
+            format!("{second:?}").contains("single-node-instant"),
+            "expected instant in-process broadcast event: {second:?}"
         );
     }
 }

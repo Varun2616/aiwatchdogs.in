@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
 use fs2::FileExt;
@@ -38,6 +38,9 @@ pub const DEFAULT_SPEND_LEDGER_FILENAME: &str = "spend_ledger.json";
 pub const DEFAULT_FREE_MAX_TASKS: u64 = 0;
 pub const DEFAULT_PAID_MAX_TASKS: u64 = 5;
 pub const RESERVATION_TTL_SECONDS: f64 = 600.0;
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_SPEND_LEDGER_BYTES: u64 = 4 * 1024 * 1024;
+pub const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1", "[::1]"];
 
@@ -214,14 +217,15 @@ impl AgentConfig {
 }
 
 /// Return a masked representation of an API token suitable for terminal display & Debug logs.
-/// Returns `"***"` for non-empty tokens of length `<= 12`.
+/// Returns `"***"` for non-empty tokens shorter than 20 characters so short tokens never leak
+/// most of their entropy.
 pub fn mask_token(token: &str) -> String {
     let cleaned = token.trim();
     if cleaned.is_empty() {
         return "(not registered)".to_string();
     }
     let chars: Vec<char> = cleaned.chars().collect();
-    if chars.len() <= 12 {
+    if chars.len() < 20 {
         return "***".to_string();
     }
     let prefix: String = chars[..6].iter().collect();
@@ -677,13 +681,21 @@ pub fn is_eloop_error(err: &std::io::Error) -> bool {
     {
         err.raw_os_error() == Some(40)
     }
+    #[cfg(target_os = "freebsd")]
+    {
+        // FreeBSD open(..., O_NOFOLLOW) returns EMLINK (31) on symlinks; ELOOP is 62.
+        matches!(err.raw_os_error(), Some(62 | 31))
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        // NetBSD open(..., O_NOFOLLOW) returns EFTYPE (79) on symlinks; ELOOP is 62.
+        matches!(err.raw_os_error(), Some(62 | 79))
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
-        target_os = "freebsd",
         target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
+        target_os = "openbsd"
     ))]
     {
         err.raw_os_error() == Some(62)
@@ -703,18 +715,10 @@ pub fn is_eloop_error(err: &std::io::Error) -> bool {
     }
 }
 
-/// Open an existing file read-only without following symlinks (`O_NOFOLLOW` on Unix).
+/// Open an existing file read-only without following symlinks and without blocking on FIFOs
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix).
 pub fn open_file_read_nofollow(path: &Path) -> Result<File, std::io::Error> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if UNIX_O_NOFOLLOW != 0 {
-            opts.custom_flags(UNIX_O_NOFOLLOW);
-        }
-    }
-    opts.open(path)
+    open_file_read_nofollow_nonblock(path)
 }
 
 /// Open an existing file read-only without following symlinks and without blocking on FIFOs
@@ -754,6 +758,27 @@ fn is_enotdir_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
+fn parse_proc_self_status_euid(status_text: &str) -> Option<u32> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let _real = parts.next()?;
+            let effective = parts.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn detect_unix_effective_uid_from_proc_status() -> Option<u32> {
+    let file = File::open("/proc/self/status").ok()?;
+    let mut text = String::new();
+    file.take(65_536).read_to_string(&mut text).ok()?;
+    parse_proc_self_status_euid(&text)
+}
+
+#[cfg(unix)]
 fn detect_unix_effective_uid_from_tempfile() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     tempfile::tempfile()
@@ -764,33 +789,26 @@ fn detect_unix_effective_uid_from_tempfile() -> Option<u32> {
 
 #[cfg(unix)]
 fn detect_unix_effective_uid_from_id_cmd() -> Option<u32> {
-    let out = std::process::Command::new("id")
-        .arg("-u")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = std::process::Command::new("id");
+    cmd.arg("-u");
+    let (status, stdout, _) =
+        crate::identity::run_command_with_timeout(cmd, Duration::from_secs(2), false)?;
+    if !status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()
+    String::from_utf8_lossy(&stdout).trim().parse::<u32>().ok()
 }
 
-/// Determine the current process's effective Unix UID portably across Linux, macOS, BSD,
-/// and containers without `/proc` mounted (without `unsafe` code).
+/// Determine the current process's effective Unix UID portably across Linux (including under
+/// `PR_SET_DUMPABLE=0` where `stat("/proc/self").uid()` reports `0`), macOS, BSD, and containers
+/// without `/proc` mounted (without `unsafe` code).
 #[cfg(unix)]
-pub(crate) fn current_process_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
+pub fn current_process_uid() -> Option<u32> {
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_UID.get() {
         return Some(uid);
     }
-    let detected = fs::metadata("/proc/self")
-        .ok()
-        .map(|m| m.uid())
+    let detected = detect_unix_effective_uid_from_proc_status()
         .or_else(detect_unix_effective_uid_from_tempfile)
         .or_else(detect_unix_effective_uid_from_id_cmd);
     if let Some(uid) = detected {
@@ -809,8 +827,14 @@ pub(crate) fn require_current_process_uid() -> Result<u32, ConfigError> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn current_process_uid() -> Option<u32> {
+pub fn current_process_uid() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TEMP_ROOT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Private per-user temp credential directory used when `~/.config` is read-only (e.g. sandboxes).
@@ -819,7 +843,13 @@ pub fn fallback_temp_agents_dir() -> PathBuf {
         Some(uid) => uid.to_string(),
         None => format!("pid-{}", std::process::id()),
     };
-    env::temp_dir()
+    #[cfg(test)]
+    let base_tmp = TEST_TEMP_ROOT_OVERRIDE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(env::temp_dir);
+    #[cfg(not(test))]
+    let base_tmp = env::temp_dir();
+    base_tmp
         .join(format!("aiwatchdogs-{suffix}"))
         .join(AGENTS_DIRNAME)
 }
@@ -1006,20 +1036,102 @@ pub fn get_config_path(
     get_config_path_for_hub(override_path, handle, None)
 }
 
+fn is_allowed_ancestor_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // On macOS/BSD/Linux, top-level OS compatibility symlinks like `/tmp -> /private/tmp`,
+        // `/var -> /private/var`, `/etc -> /private/etc` are root-owned at depth 1.
+        if path.parent() == Some(Path::new("/"))
+            && meta.uid() == 0
+            && matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("tmp" | "var" | "etc" | "bin" | "sbin" | "lib" | "lib64")
+            )
+        {
+            return true;
+        }
+        // Legitimate symlinked $HOME roots (e.g. /home/user -> /data/home/user) are allowed when
+        // the symlink itself is owned by current user or root and resolves to a user-owned dir.
+        if let Some(home) = home_dir_live() {
+            let clean_home = strip_trailing_path_separators(&home);
+            let clean_path = strip_trailing_path_separators(path);
+            if clean_path == clean_home || clean_home.starts_with(&clean_path) {
+                if let Some(uid) = current_process_uid() {
+                    if (meta.uid() == uid || meta.uid() == 0)
+                        && fs::metadata(&clean_path)
+                            .map(|tm| tm.is_dir() && (tm.uid() == uid || tm.uid() == 0))
+                            .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    false
+}
+
+/// Reject any symlinked ancestor directory along `path` (ignoring root-owned OS compatibility
+/// links like `/var -> /private/var` on macOS and legitimate symlinked `$HOME` roots) so callers
+/// cannot traverse symlinked parents or grandparents when reading or creating private directories.
+pub(crate) fn verify_no_unsafe_ancestor_symlinks(path: &Path) -> Result<(), ConfigError> {
+    let clean = strip_trailing_path_separators(path);
+    let mut cursor = clean.parent();
+    while let Some(anc) = cursor {
+        if anc.as_os_str().is_empty() || anc == Path::new("/") || anc == Path::new(".") {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_allowed_ancestor_symlink(anc, &meta) {
+                    return Err(ConfigError::Permission(format!(
+                        "Refusing symlink ancestor directory: {}",
+                        anc.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(ConfigError::Io(e)),
+        }
+        cursor = anc.parent();
+    }
+    Ok(())
+}
+
 fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            if is_app_owned_config_dir(parent) {
-                create_private_dir_0700(parent)?;
-            } else {
-                fs::create_dir_all(parent)?;
+    let clean = strip_trailing_path_separators(path);
+    if let Some(parent) = clean.parent() {
+        if !parent.as_os_str().is_empty() && parent != Path::new("/") && parent != Path::new(".") {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() && !is_allowed_ancestor_symlink(parent, &meta)
+                    {
+                        return Err(std::io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!("Refusing symlink parent directory: {}", parent.display()),
+                        ));
+                    }
+                    if !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!("Parent path is not a directory: {}", parent.display()),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    create_private_dir_0700(parent)?;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        match fs::DirBuilder::new().mode(0o700).create(path) {
+        match fs::DirBuilder::new().mode(0o700).create(&clean) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(e),
@@ -1027,7 +1139,7 @@ fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        match fs::create_dir(path) {
+        match fs::create_dir(&clean) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(e),
@@ -1038,6 +1150,7 @@ fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
 /// Verify directory is owned by current user, not a symlink, and mode `0700` on Unix.
 pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
     let clean_path = strip_trailing_path_separators(path);
+    verify_no_unsafe_ancestor_symlinks(&clean_path)?;
     let meta = match fs::symlink_metadata(&clean_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1197,6 +1310,7 @@ pub fn is_app_owned_config_dir(path: &Path) -> bool {
 /// `AIWATCHDOGS_CONFIG_PATH` points into one!
 pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
     let clean_path = strip_trailing_path_separators(path);
+    verify_no_unsafe_ancestor_symlinks(&clean_path)?;
     if !create {
         if clean_path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
             if let Some(parent) = clean_path.parent() {
@@ -1319,7 +1433,27 @@ fn effective_parent_dir(target_path: &Path) -> Result<&Path, ConfigError> {
     }
 }
 
+fn is_lock_contended_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if let (Some(a), Some(b)) = (err.raw_os_error(), contended.raw_os_error()) {
+        return a == b;
+    }
+    false
+}
+
 pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigError> {
+    acquire_file_lock_with_timeout(target_path, FILE_LOCK_TIMEOUT)
+}
+
+/// Acquire an exclusive advisory file lock (`fs2`) with a bounded non-blocking retry loop
+/// (`try_lock_exclusive`) so stalled sibling processes cannot block callers indefinitely.
+pub fn acquire_file_lock_with_timeout(
+    target_path: &Path,
+    timeout: Duration,
+) -> Result<AdvisoryFileLock, ConfigError> {
     let parent = effective_parent_dir(target_path)?;
     ensure_private_dir_chain(parent, true)?;
     let name = target_path
@@ -1354,8 +1488,9 @@ pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigE
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        if UNIX_O_NOFOLLOW != 0 {
-            opts.custom_flags(UNIX_O_NOFOLLOW);
+        let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
         }
     }
     let file = opts.open(&lock_path).map_err(|e| {
@@ -1387,8 +1522,31 @@ pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigE
         }
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    file.lock_exclusive()?;
-    Ok(AdvisoryFileLock { file })
+
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(AdvisoryFileLock { file }),
+            Err(e) if is_lock_contended_error(&e) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ConfigError::Io(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "Timed out after {}ms acquiring file lock: {}",
+                            timeout.as_millis(),
+                            lock_path.display()
+                        ),
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(backoff));
+                backoff = (backoff * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => return Err(ConfigError::Io(e)),
+        }
+    }
 }
 
 /// Write UTF-8 text atomically via a sibling temp file (`0600`), `sync_all`, and atomic rename.
@@ -1606,10 +1764,11 @@ pub fn resolve_reusable_token(
     }
 }
 
-/// Pure disk loader for a saved `AgentConfig`, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
-/// tightening loose permissions to `0600` on the open descriptor, and clamping invalid budgets fail-closed
-/// without mutating `api_token` from environment variables.
-pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+fn load_config_raw_with_options(
+    path: &Path,
+    tighten_perms: bool,
+) -> Result<Option<AgentConfig>, ConfigError> {
+    verify_no_unsafe_ancestor_symlinks(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1624,7 +1783,7 @@ pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> 
     if !link_meta.file_type().is_file() {
         return Ok(None);
     }
-    let mut file = match open_file_read_nofollow(path) {
+    let mut file = match open_file_read_nofollow_nonblock(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) if is_eloop_error(&e) => {
@@ -1639,6 +1798,12 @@ pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> 
     if !meta.file_type().is_file() {
         return Ok(None);
     }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::InvalidValue(format!(
+            "Config file {} exceeds maximum allowed size ({MAX_CONFIG_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1649,13 +1814,32 @@ pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> 
                 path.display()
             )));
         }
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        if tighten_perms {
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
         }
     }
-    let mut raw_text = String::new();
-    file.read_to_string(&mut raw_text)?;
+    #[cfg(not(unix))]
+    let _ = tighten_perms;
+
+    let mut raw_bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::InvalidValue(format!(
+            "Config file {} exceeds maximum allowed size ({MAX_CONFIG_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let raw_text = String::from_utf8(raw_bytes).map_err(|e| {
+        ConfigError::InvalidValue(format!(
+            "Invalid UTF-8 in config file {}: {e}",
+            path.display()
+        ))
+    })?;
     let val: Value = serde_json::from_str(&raw_text).map_err(|e| {
         ConfigError::InvalidValue(format!(
             "Invalid JSON in config file {}: {e}",
@@ -1682,6 +1866,19 @@ pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> 
     Ok(Some(cfg))
 }
 
+/// Pure disk loader for a saved `AgentConfig`, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
+/// tightening loose permissions to `0600` on the open descriptor, and clamping invalid budgets fail-closed
+/// without mutating `api_token` from environment variables.
+pub fn load_config_raw(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+    load_config_raw_with_options(path, true)
+}
+
+/// Read-only disk loader for discovery scans: enforces the same `O_NOFOLLOW | O_NONBLOCK`,
+/// owner-UID, and 1 MiB byte-cap checks as [`load_config_raw`] without ever calling `fchmod`.
+fn load_config_raw_readonly(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+    load_config_raw_with_options(path, false)
+}
+
 /// Load a saved `AgentConfig` from disk, rejecting symlinks and non-owned files (`O_NOFOLLOW`),
 /// and tightening loose permissions to `0600` on the open descriptor.
 ///
@@ -1691,7 +1888,8 @@ pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
     load_config_raw(path)
 }
 
-fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
+fn load_legacy_node_config(path: &Path, tighten_perms: bool) -> Option<AgentConfig> {
+    verify_no_unsafe_ancestor_symlinks(path).ok()?;
     if !is_owned_regular_file(path) {
         return None;
     }
@@ -1707,10 +1905,12 @@ fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
         if meta.uid() != uid {
             return None;
         }
-        if meta.permissions().mode() & 0o077 != 0 {
+        if tighten_perms && meta.permissions().mode() & 0o077 != 0 {
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
     }
+    #[cfg(not(unix))]
+    let _ = tighten_perms;
     let mut raw = String::new();
     std::io::Read::by_ref(&mut file)
         .take(1_048_576)
@@ -1827,6 +2027,18 @@ pub fn save_config(
     config: &AgentConfig,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
+    if !config.max_usd.is_finite() || config.max_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "max_usd must be a finite non-negative number".to_string(),
+        ));
+    }
+    if let Some(d) = config.daily_max_usd {
+        if !d.is_finite() || d < 0.0 {
+            return Err(ConfigError::InvalidValue(
+                "daily_max_usd must be a finite non-negative number".to_string(),
+            ));
+        }
+    }
     let cfg_path = match override_path {
         Some(p) => expand_tilde_path(&p.to_string_lossy()),
         None => get_config_path_for_hub(None, Some(&config.handle), Some(&config.hub_url))?,
@@ -1890,7 +2102,7 @@ fn load_temp_fallback_configs_for_handle(cleaned: &str) -> Vec<(AgentConfig, Pat
         if !is_owned_regular_file(&candidate) {
             continue;
         }
-        if let Ok(Some(loaded)) = load_config_raw(&candidate) {
+        if let Ok(Some(loaded)) = load_config_raw_readonly(&candidate) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 out.push((loaded, candidate));
             }
@@ -1933,7 +2145,7 @@ pub fn find_temp_fallback_configs(hub_url: Option<&str>) -> Vec<(AgentConfig, Pa
     let mut others: Vec<(SystemTime, AgentConfig, PathBuf)> = Vec::new();
 
     for p in paths {
-        let Ok(Some(loaded)) = load_config_raw(&p) else {
+        let Ok(Some(loaded)) = load_config_raw_readonly(&p) else {
             continue;
         };
         if loaded.handle.trim().is_empty() || loaded.api_token.trim().is_empty() {
@@ -1970,15 +2182,22 @@ fn config_has_file_token_for_hub(cfg: &AgentConfig, hub_url: &str, handle: &str)
 }
 
 fn dir_is_writable_probe(dir: &Path) -> bool {
-    let probe_dir = if dir.exists() {
-        dir
+    let clean = strip_trailing_path_separators(dir);
+    let probe_dir = if fs::symlink_metadata(&clean).is_ok() {
+        clean.as_path()
     } else {
-        match dir.parent() {
-            Some(p) if p.exists() => p,
+        match clean.parent() {
+            Some(p) if fs::symlink_metadata(p).is_ok() => p,
             _ => return false,
         }
     };
-    if !fs::metadata(probe_dir).map(|m| m.is_dir()).unwrap_or(false) {
+    if verify_no_unsafe_ancestor_symlinks(probe_dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(probe_dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return false;
     }
     TempfileBuilder::new()
@@ -2011,14 +2230,17 @@ fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> Path
     }
 }
 
-fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathBuf)> {
+fn collect_saved_candidates_for_handle(
+    cleaned: &str,
+    tighten_perms: bool,
+) -> Vec<(AgentConfig, PathBuf)> {
     let mut candidates: Vec<(AgentConfig, PathBuf)> = Vec::new();
     if cleaned.is_empty() {
         return candidates;
     }
 
     for per_handle_path in collect_agent_files_for_handle(&get_agents_dir(), cleaned) {
-        if let Ok(Some(loaded)) = load_config_raw(&per_handle_path) {
+        if let Ok(Some(loaded)) = load_config_raw_with_options(&per_handle_path, tighten_perms) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(per_handle_path, cleaned);
                 candidates.push((loaded, wp));
@@ -2028,7 +2250,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
 
     let def_path = default_config_path();
     if peek_handle(&def_path) == cleaned {
-        if let Ok(Some(loaded)) = load_config_raw(&def_path) {
+        if let Ok(Some(loaded)) = load_config_raw_with_options(&def_path, tighten_perms) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(def_path.clone(), cleaned);
                 candidates.push((loaded, wp));
@@ -2037,7 +2259,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
     }
 
     let legacy_node = default_config_dir().join(LEGACY_NODE_FILENAME);
-    if let Some(node_cfg) = load_legacy_node_config(&legacy_node) {
+    if let Some(node_cfg) = load_legacy_node_config(&legacy_node, tighten_perms) {
         if clean_handle(Some(&node_cfg.handle)) == cleaned {
             let target_p = get_handle_hub_config_path(cleaned, &node_cfg.hub_url)
                 .unwrap_or_else(|_| def_path.clone());
@@ -2056,7 +2278,9 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 for xdg_agent in
                     collect_agent_files_for_handle(&xdg_dir.join(AGENTS_DIRNAME), cleaned)
                 {
-                    if let Ok(Some(loaded)) = load_config_raw(&xdg_agent) {
+                    if let Ok(Some(loaded)) =
+                        load_config_raw_with_options(&xdg_agent, tighten_perms)
+                    {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_agent, cleaned);
                             candidates.push((loaded, wp));
@@ -2065,7 +2289,9 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 }
                 let xdg_legacy = xdg_dir.join("config.json");
                 if peek_handle(&xdg_legacy) == cleaned {
-                    if let Ok(Some(loaded)) = load_config_raw(&xdg_legacy) {
+                    if let Ok(Some(loaded)) =
+                        load_config_raw_with_options(&xdg_legacy, tighten_perms)
+                    {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_legacy.clone(), cleaned);
                             candidates.push((loaded, wp));
@@ -2073,7 +2299,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                     }
                 }
                 let xdg_node_p = xdg_dir.join(LEGACY_NODE_FILENAME);
-                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p) {
+                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p, tighten_perms) {
                     if clean_handle(Some(&xdg_node.handle)) == cleaned {
                         let target_p = if HANDLE_FILE_RE.is_match(cleaned) {
                             let key = hub_origin_scope_key(&xdg_node.hub_url);
@@ -2103,20 +2329,21 @@ pub fn find_saved_config_and_path_for_handle(
     handle: &str,
     hub_url: Option<&str>,
 ) -> Option<(AgentConfig, PathBuf)> {
-    find_saved_config_and_path_for_handle_with_mode(handle, hub_url, false)
+    find_saved_config_and_path_for_handle_with_mode(handle, hub_url, false, true)
 }
 
 fn find_saved_config_and_path_for_handle_with_mode(
     handle: &str,
     hub_url: Option<&str>,
     strict_hub: bool,
+    tighten_perms: bool,
 ) -> Option<(AgentConfig, PathBuf)> {
     let cleaned = clean_handle(Some(handle));
     if cleaned.is_empty() {
         return None;
     }
 
-    let candidates = collect_saved_candidates_for_handle(&cleaned);
+    let candidates = collect_saved_candidates_for_handle(&cleaned, tighten_perms);
 
     if let Some(target_hub) = hub_url {
         let target_origin = normalize_hub_origin(target_hub);
@@ -2146,7 +2373,7 @@ fn check_ambiguous_hub_for_handle(
     if explicit_hub || hub_url.is_some_and(|u| !normalize_hub_origin(u).is_empty()) {
         return Ok(());
     }
-    let candidates = collect_saved_candidates_for_handle(cleaned_handle);
+    let candidates = collect_saved_candidates_for_handle(cleaned_handle, false);
     let mut distinct_hubs: BTreeSet<String> = BTreeSet::new();
     for (cfg, _) in candidates {
         if !cfg.api_token.trim().is_empty() {
@@ -2242,6 +2469,25 @@ pub fn find_saved_config_and_path(
     hub_url: Option<&str>,
     explicit_hub: bool,
 ) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
+    find_saved_config_and_path_with_options(handle, hub_url, explicit_hub, true)
+}
+
+/// Read-only variant of [`find_saved_config_and_path`] for pure discovery commands (`whoami`,
+/// `status`) that never mutates file permissions on disk (`W3-AWD-L02`).
+pub fn find_saved_config_and_path_readonly(
+    handle: Option<&str>,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
+    find_saved_config_and_path_with_options(handle, hub_url, explicit_hub, false)
+}
+
+fn find_saved_config_and_path_with_options(
+    handle: Option<&str>,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+    tighten_perms: bool,
+) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
     let clean_h = clean_handle(handle);
     let env_h = clean_handle(env::var(ENV_HANDLE).ok().as_deref());
     let hub_url = hub_url.map(str::trim).filter(|s| !s.is_empty());
@@ -2257,7 +2503,7 @@ pub fn find_saved_config_and_path(
             None
         };
         if let Some(pinned) = explicit_config_path(None) {
-            let loaded = load_config_raw(&pinned)?;
+            let loaded = load_config_raw_with_options(&pinned, tighten_perms)?;
             if let (Some(req_h), Some(cfg)) = (eff_h, loaded.as_ref()) {
                 let saved_h = clean_handle(Some(&cfg.handle));
                 if !saved_h.is_empty() && saved_h != req_h {
@@ -2333,9 +2579,12 @@ pub fn find_saved_config_and_path(
 
         if let Some(h) = eff_h {
             check_ambiguous_hub_for_handle(h, hub_url, explicit_hub)?;
-            if let Some((found_cfg, found_path)) =
-                find_saved_config_and_path_for_handle_with_mode(h, hub_url, explicit_hub)
-            {
+            if let Some((found_cfg, found_path)) = find_saved_config_and_path_for_handle_with_mode(
+                h,
+                hub_url,
+                explicit_hub,
+                tighten_perms,
+            ) {
                 if !found_cfg.handle.trim().is_empty() && !found_cfg.api_token.trim().is_empty() {
                     return Ok(Some((
                         apply_env_api_token_override(found_cfg),
@@ -2380,16 +2629,19 @@ pub fn find_saved_config_and_path(
     match get_config_path_for_hub(None, None, hub_url) {
         Ok(p) => {
             if p.is_file() {
-                saved = load_config_raw(&p)?;
+                saved = load_config_raw_with_options(&p, tighten_perms)?;
                 resolved_path = Some(p);
             }
         }
         Err(ConfigError::AmbiguousConfig(handles)) => {
             if let Some((gh, _)) = detect_github_handle() {
                 check_ambiguous_hub_for_handle(&gh, hub_url, explicit_hub)?;
-                if let Some((gh_cfg, gh_path)) =
-                    find_saved_config_and_path_for_handle_with_mode(&gh, hub_url, explicit_hub)
-                {
+                if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle_with_mode(
+                    &gh,
+                    hub_url,
+                    explicit_hub,
+                    tighten_perms,
+                ) {
                     if !gh_cfg.api_token.trim().is_empty() {
                         return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
                     }
@@ -2420,9 +2672,12 @@ pub fn find_saved_config_and_path(
     let detected_gh = detect_github_handle().map(|(h, _)| h);
     if let Some(ref gh) = detected_gh {
         check_ambiguous_hub_for_handle(gh, hub_url, explicit_hub)?;
-        if let Some((gh_cfg, gh_path)) =
-            find_saved_config_and_path_for_handle_with_mode(gh, hub_url, explicit_hub)
-        {
+        if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle_with_mode(
+            gh,
+            hub_url,
+            explicit_hub,
+            tighten_perms,
+        ) {
             if !gh_cfg.api_token.trim().is_empty() {
                 return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
             }
@@ -2511,8 +2766,12 @@ fn read_csc_token_json_secure(path: &Path) -> Option<serde_json::Value> {
             return None;
         }
     }
-    let mut raw = String::new();
-    file.take(65_536).read_to_string(&mut raw).ok()?;
+    let mut raw_bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut raw_bytes).ok()?;
+    if raw_bytes.len() > 65_536 {
+        return None;
+    }
+    let raw = String::from_utf8(raw_bytes).ok()?;
     let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     if v.is_object() {
         Some(v)
@@ -2549,19 +2808,115 @@ fn csc_candidate_hub_keys(hub_url: &str, target_origin: &str) -> Vec<String> {
 
 fn csc_token_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
     if let Some(home) = home_dir_live() {
         let primary = env::var("XDG_CONFIG_HOME")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(|s| expand_tilde_path(&s))
             .unwrap_or_else(|| home.join(".config"))
             .join("crowdsourcecompute")
             .join("tokens");
-        dirs.push(primary);
+        push_unique(primary);
     }
-    dirs.push(env::temp_dir().join("crowdsourcecompute-tokens"));
+    #[cfg(unix)]
+    {
+        // Match `crowdsourcecompute 33e11bc` fallback token paths (`VB2-AWD-M48`):
+        // 1. `$XDG_RUNTIME_DIR/crowdsourcecompute-tokens` (when absolute)
+        if let Ok(xdg_rt) = env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg_rt.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    push_unique(p.join("crowdsourcecompute-tokens"));
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    let base_tmp = TEST_TEMP_ROOT_OVERRIDE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(env::temp_dir);
+    #[cfg(not(test))]
+    let base_tmp = env::temp_dir();
+    #[cfg(unix)]
+    {
+        // 2. `<temp_dir>/crowdsourcecompute-tokens-{uid}`
+        if let Some(uid) = current_process_uid() {
+            push_unique(base_tmp.join(format!("crowdsourcecompute-tokens-{uid}")));
+        }
+    }
+    // 3. Legacy `<temp_dir>/crowdsourcecompute-tokens`
+    push_unique(base_tmp.join("crowdsourcecompute-tokens"));
     dirs
+}
+
+fn is_safe_csc_token_dir(dir: &Path) -> bool {
+    let clean = strip_trailing_path_separators(dir);
+    if verify_no_unsafe_ancestor_symlinks(&clean).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&clean) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(dir_file) = open_dir_read_nofollow(&clean) else {
+            return false;
+        };
+        let Ok(fd_meta) = dir_file.metadata() else {
+            return false;
+        };
+        if !fd_meta.file_type().is_dir() {
+            return false;
+        }
+        let Some(uid) = current_process_uid() else {
+            return false;
+        };
+        if fd_meta.uid() != uid {
+            return false;
+        }
+        let mode = fd_meta.permissions().mode();
+        let is_fallback_private_dir = clean.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "crowdsourcecompute-tokens" || n.starts_with("crowdsourcecompute-tokens-")
+        });
+        if is_fallback_private_dir {
+            // Shared `/tmp/crowdsourcecompute-tokens*` and `$XDG_RUNTIME_DIR/crowdsourcecompute-tokens`
+            // fallback directories must be strictly private (`0700`) (`VB2-AWD-M48`).
+            if mode & 0o077 != 0 {
+                return false;
+            }
+        } else {
+            // User-config `~/.config/crowdsourcecompute/tokens` must never be group/world-writable.
+            if mode & 0o022 != 0 {
+                return false;
+            }
+            if let Some(parent) = clean.parent() {
+                let Ok(pfile) = open_dir_read_nofollow(parent) else {
+                    return false;
+                };
+                let Ok(pmeta) = pfile.metadata() else {
+                    return false;
+                };
+                if !pmeta.file_type().is_dir()
+                    || pmeta.uid() != uid
+                    || (pmeta.permissions().mode() & 0o022 != 0)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn parse_strict_http_origin(raw: &str) -> Option<String> {
@@ -2646,23 +3001,38 @@ pub fn find_best_saved_config_for_hub(
 
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     for dir in [get_agents_dir(), fallback_temp_agents_dir()] {
+        if ensure_private_dir_chain(&dir, false).is_err() {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json") && p.is_file() {
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
                     candidate_files.push(p);
                 }
             }
         }
     }
     let def_path = default_config_path();
-    if def_path.is_file() {
+    if def_path
+        .parent()
+        .is_some_and(|p| ensure_private_dir_chain(p, false).is_ok())
+        && fs::symlink_metadata(&def_path)
+            .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
         candidate_files.push(def_path);
     }
 
     let mut matched: Vec<(AgentConfig, PathBuf, std::time::SystemTime)> = Vec::new();
     for path in candidate_files {
-        let Ok(Some(cfg)) = load_config_raw(&path) else {
+        let Ok(Some(cfg)) = load_config_raw_readonly(&path) else {
             continue;
         };
         let h = clean_handle(Some(&cfg.handle));
@@ -2672,7 +3042,7 @@ pub fn find_best_saved_config_for_hub(
         if !config_matches_hub_origin(&cfg, hub_url) {
             continue;
         }
-        let mtime = fs::metadata(&path)
+        let mtime = fs::symlink_metadata(&path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
         matched.push((cfg, path, mtime));
@@ -2746,10 +3116,19 @@ pub fn find_best_saved_config_for_hub(
             std::collections::BTreeSet::new();
         let mut csc_handles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for csc_dir in csc_token_dirs() {
+            if !is_safe_csc_token_dir(&csc_dir) {
+                continue;
+            }
             let Ok(entries) = fs::read_dir(&csc_dir) else {
                 continue;
             };
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
@@ -2786,6 +3165,9 @@ pub fn find_best_saved_config_for_hub(
         }
     }
     for csc_dir in csc_token_dirs() {
+        if !is_safe_csc_token_dir(&csc_dir) {
+            continue;
+        }
         for hub_key in &hub_keys {
             let mut filenames: Vec<String> = Vec::new();
             if let Some(ref gh) = auth_clean {
@@ -2882,21 +3264,11 @@ pub fn get_env_spend_ledger_path(hub_url: &str, handle: &str, api_token: &str) -
     let filename = format!("spend_ledger.env-{key}.json");
 
     let primary_dir = default_config_dir();
-    let dir_writable = if primary_dir.exists() {
-        fs::metadata(&primary_dir)
-            .map(|m| m.is_dir() && !m.permissions().readonly())
-            .unwrap_or(false)
-            && TempfileBuilder::new()
-                .prefix(".awd-ledger-probe.")
-                .tempfile_in(&primary_dir)
-                .is_ok()
-    } else {
-        ensure_private_dir_chain(&primary_dir, true).is_ok()
-            && TempfileBuilder::new()
-                .prefix(".awd-ledger-probe.")
-                .tempfile_in(&primary_dir)
-                .is_ok()
-    };
+    let dir_writable = ensure_private_dir_chain(&primary_dir, true).is_ok()
+        && TempfileBuilder::new()
+            .prefix(".awd-ledger-probe.")
+            .tempfile_in(&primary_dir)
+            .is_ok();
 
     if dir_writable {
         primary_dir.join(filename)
@@ -3049,6 +3421,7 @@ fn prune_and_sum_reservations(
 }
 
 fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigError> {
+    verify_no_unsafe_ancestor_symlinks(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -3086,6 +3459,12 @@ fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigErro
             path.display()
         )));
     }
+    if meta.len() > MAX_SPEND_LEDGER_BYTES {
+        return Err(ConfigError::InvalidValue(format!(
+            "Spend ledger {} exceeds maximum allowed size ({MAX_SPEND_LEDGER_BYTES} bytes)",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3097,8 +3476,22 @@ fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigErro
             )));
         }
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
+    let mut raw_bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_SPEND_LEDGER_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() as u64 > MAX_SPEND_LEDGER_BYTES {
+        return Err(ConfigError::InvalidValue(format!(
+            "Spend ledger {} exceeds maximum allowed size ({MAX_SPEND_LEDGER_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger UTF-8 at {}: {e}",
+            path.display()
+        ))
+    })?;
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
         ConfigError::InvalidValue(format!(
             "Corrupt spend ledger JSON at {}: {e}",
@@ -3137,7 +3530,7 @@ fn prune_reconciled_ids(rec_map: &mut Map<String, Value>) {
             (ts, k.clone())
         })
         .collect();
-    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
     let drop_n = entries
         .len()
         .saturating_sub(MAX_RECONCILED_RESERVATION_IDS_PER_DAY);
@@ -3635,6 +4028,26 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    struct TestTempRootGuard {
+        prev: Option<PathBuf>,
+    }
+
+    impl TestTempRootGuard {
+        fn set(path: &Path) -> Self {
+            let prev =
+                TEST_TEMP_ROOT_OVERRIDE.with(|cell| cell.borrow_mut().replace(path.to_path_buf()));
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestTempRootGuard {
+        fn drop(&mut self) {
+            TEST_TEMP_ROOT_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
     #[test]
     fn debug_redacts_api_token_and_mask_token_short_values() {
         assert_eq!(mask_token(""), "(not registered)");
@@ -4074,6 +4487,9 @@ mod tests {
             return; // root bypasses 0500 mode bits
         }
         let tmp = TempDir::new().expect("tmp");
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let ro_dir = tmp.path().join("ro_agents");
         fs::create_dir_all(&ro_dir).expect("mkdir");
         let cfg_file = ro_dir.join("alice.json");
@@ -4229,6 +4645,9 @@ mod tests {
         let xdg = tmp.path().join("xdg");
         let xdg_str = xdg.to_string_lossy().to_string();
         let home_str = tmp.path().to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let hub = "https://aiwatchdogs.in";
 
         let _guard = crate::test_env::EnvGuard::set(&[
@@ -4454,6 +4873,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("HOME", Some(&home_str)),
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
@@ -4525,6 +4947,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
 
         // Save alice with stale disk token
         {
@@ -4670,6 +5095,9 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let home_str = tmp.path().to_string_lossy().to_string();
         let xdg_str = tmp.path().join("xdg").to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("HOME", Some(&home_str)),
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
@@ -4713,6 +5141,9 @@ mod tests {
         let xdg = tmp.path().join("xdg");
         let xdg_str = xdg.to_string_lossy().to_string();
         let home_str = tmp.path().to_string_lossy().to_string();
+        let tmp_env = tmp.path().join("tmpdir");
+        fs::create_dir_all(&tmp_env).expect("mkdir tmpdir");
+        let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let _guard = crate::test_env::EnvGuard::set(&[
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
             ("HOME", Some(&home_str)),
@@ -4977,5 +5408,137 @@ mod tests {
                 .join("..")
                 .join("other")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_m48_and_l21_csc_token_dirs_and_ancestor_symlink_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tmp");
+        let rt_dir = tmp.path().join("xdg_runtime");
+        fs::create_dir_all(&rt_dir).expect("mkdir rt");
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).expect("chmod rt");
+        let rt_str = rt_dir.to_string_lossy().to_string();
+
+        let tmp_override = tmp.path().join("tmp_root");
+        fs::create_dir_all(&tmp_override).expect("mkdir tmp");
+        let _tmp_guard = TestTempRootGuard::set(&tmp_override);
+        let _env = crate::test_env::EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(&rt_str))]);
+
+        let uid = current_process_uid().expect("uid");
+        let dirs = csc_token_dirs();
+        let expected_rt = rt_dir.join("crowdsourcecompute-tokens");
+        let expected_uid = tmp_override.join(format!("crowdsourcecompute-tokens-{uid}"));
+        let expected_legacy = tmp_override.join("crowdsourcecompute-tokens");
+        assert!(
+            dirs.contains(&expected_rt),
+            "VB2-AWD-M48 missing XDG_RUNTIME_DIR token dir: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&expected_uid),
+            "VB2-AWD-M48 missing temp_dir uid token dir: {dirs:?}"
+        );
+        assert!(dirs.contains(&expected_legacy));
+
+        // Loose permissions (0755) on uid fallback dir must be rejected; 0700 accepted
+        fs::create_dir_all(&expected_uid).expect("mkdir uid dir");
+        fs::set_permissions(&expected_uid, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(
+            !is_safe_csc_token_dir(&expected_uid),
+            "VB2-AWD-M48 must reject 0755 crowdsourcecompute-tokens-{{uid}}"
+        );
+        fs::set_permissions(&expected_uid, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        assert!(is_safe_csc_token_dir(&expected_uid));
+
+        // VB2-AWD-L21: load_config_raw_with_options & read_ledger_dict_strict must reject symlinked ancestor dir
+        let real_dir = tmp.path().join("real_cfg_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        let cfg_file = real_dir.join("agent.json");
+        fs::write(&cfg_file, "{}").expect("write cfg");
+        fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let ledger_file = real_dir.join("spend_ledger.json");
+        fs::write(&ledger_file, r#"{"daily":{}}"#).expect("write ledger");
+
+        let link_dir = tmp.path().join("link_cfg_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let err_cfg = load_config_raw_with_options(&link_dir.join("agent.json"), true)
+            .expect_err("VB2-AWD-L21 load_config_raw_with_options must reject symlink ancestor");
+        assert!(matches!(err_cfg, ConfigError::Permission(_)), "{err_cfg:?}");
+        // Target file permissions must NOT have been mutated through symlinked parent
+        assert_eq!(
+            fs::metadata(&cfg_file).expect("meta").permissions().mode() & 0o777,
+            0o644
+        );
+
+        let err_led = read_ledger_dict_strict(&link_dir.join("spend_ledger.json"))
+            .expect_err("VB2-AWD-L21 read_ledger_dict_strict must reject symlink ancestor");
+        assert!(matches!(err_led, ConfigError::Permission(_)), "{err_led:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave3_w3_awd_l02_and_m11_legacy_node_symlink_readonly_and_save_config_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tmp");
+        let real_dir = tmp.path().join("real_legacy_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        let node_file = real_dir.join(LEGACY_NODE_FILENAME);
+        fs::write(
+            &node_file,
+            json!({
+                "handle": "legacy_alice",
+                "hub_url": "https://aiwatchdogs.in",
+                "api_token": "awd_tok_legacy_123456"
+            })
+            .to_string(),
+        )
+        .expect("write node.json");
+        fs::set_permissions(&node_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        // 1. Unsafe symlinked ancestor dir must be rejected and target mode untouched
+        let link_dir = tmp.path().join("link_legacy_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+        assert!(
+            load_legacy_node_config(&link_dir.join(LEGACY_NODE_FILENAME), true).is_none(),
+            "W3-AWD-L02 must reject legacy node.json under symlinked ancestor"
+        );
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o644,
+            "W3-AWD-L02 must not mutate mode through symlinked ancestor"
+        );
+
+        // 2. Read-only discovery (`tighten_perms = false`) loads valid node.json without chmod
+        let loaded_ro = load_legacy_node_config(&node_file, false)
+            .expect("valid legacy node.json loads in read-only mode");
+        assert_eq!(loaded_ro.handle, "legacy_alice");
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o644,
+            "W3-AWD-L02 read-only discovery must not mutate node.json mode"
+        );
+
+        // 3. Explicit write/tighten mode (`tighten_perms = true`) tightens 0644 -> 0600
+        let loaded_rw = load_legacy_node_config(&node_file, true)
+            .expect("valid legacy node.json loads with tighten_perms=true");
+        assert_eq!(loaded_rw.handle, "legacy_alice");
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o600,
+            "W3-AWD-L02 tighten_perms=true should tighten legacy node.json to 0600"
+        );
+
+        // 4. W3-AWD-M11 defense-in-depth: save_config rejects NaN/Inf/negative daily_max_usd
+        for bad in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_cfg = AgentConfig::new("budget_alice", "https://aiwatchdogs.in");
+            bad_cfg.max_usd = 10.0;
+            bad_cfg.daily_max_usd = Some(bad);
+            let err = save_config(&bad_cfg, Some(&tmp.path().join("bad_budget.json")))
+                .expect_err("W3-AWD-M11 save_config must reject invalid daily_max_usd");
+            assert!(matches!(err, ConfigError::InvalidValue(_)), "{err:?}");
+        }
     }
 }

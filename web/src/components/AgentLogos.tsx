@@ -298,6 +298,7 @@ function HarnessModelContent({
         <img
           src={harness.logo.src}
           alt=""
+          aria-hidden="true"
           width={size}
           height={size}
           loading={loading}
@@ -306,12 +307,18 @@ function HarnessModelContent({
           className="brand-logo-icon"
         />
       ) : harness && model ? (
-        <span className="brand-logo-variant brand-logo-harness">{harness.name}</span>
+        <span className="brand-logo-variant brand-logo-harness" aria-hidden="true">
+          {harness.name}
+        </span>
       ) : null}
       {model ? (
-        <span className="brand-logo-variant">{model}</span>
+        <span className="brand-logo-variant" aria-hidden="true">
+          {model}
+        </span>
       ) : harness ? (
-        <span className="brand-logo-variant">{harness.name}</span>
+        <span className="brand-logo-variant" aria-hidden="true">
+          {harness.name}
+        </span>
       ) : null}
     </>
   );
@@ -377,13 +384,14 @@ export function AgentBadge({
   const extraCount = resolved.length - 1;
   const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
   return (
-    <span className="agent-badge" title={fullLabel} aria-label={fullLabel}>
+    <span className="agent-badge" title={fullLabel}>
       <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
       {extraCount > 0 && (
         <span className="brand-logo-extra tabular" aria-hidden="true">
           +{extraCount}
         </span>
       )}
+      <span className="sr-only">{fullLabel}</span>
     </span>
   );
 }
@@ -424,13 +432,14 @@ export function ProviderModelBadge({
   const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
   const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
   return (
-    <span className={className ? `${baseClass} ${className}` : baseClass} title={fullLabel} aria-label={fullLabel}>
+    <span className={className ? `${baseClass} ${className}` : baseClass} title={fullLabel}>
       <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
       {extraCount > 0 && (
         <span className="brand-logo-extra tabular" aria-hidden="true">
           +{extraCount}
         </span>
       )}
+      <span className="sr-only">{fullLabel}</span>
     </span>
   );
 }

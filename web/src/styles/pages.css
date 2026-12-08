@@ -1,0 +1,628 @@
+/* AI Watchdogs India — inner pages.
+   One page-head pattern, one list pattern, one table pattern, shared by every page
+   below the homepage. Page-specific layout stays in the page's own stylesheet. */
+
+/* -------------------------------------------------------------------------
+   Page frame and page heads
+   ------------------------------------------------------------------------- */
+.container.pulse-page,
+.container.lsv-page,
+.container.not-found {
+  max-width: none;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.container.treasury-page {
+  max-width: calc(1180px + 2 * clamp(18px, 4vw, 60px) + var(--safe-left) + var(--safe-right));
+  margin-inline: auto;
+  padding: clamp(30px, 4.2vw, 60px) calc(clamp(18px, 4vw, 60px) + var(--safe-right)) 0
+    calc(clamp(18px, 4vw, 60px) + var(--safe-left));
+}
+
+.container.pulse-page,
+.container.lsv-page {
+  padding-top: clamp(30px, 4.2vw, 60px);
+}
+
+/* Project detail opens on a back link rather than a page head, so it sits closer to the bar. */
+.container.project-detail-page {
+  padding-top: clamp(20px, 2.4vw, 32px);
+  padding-bottom: 0;
+}
+
+.project-detail-back {
+  margin-bottom: 18px;
+}
+
+/* Pattern 1: list pages (Findings, Graveyard, New releases). */
+.pulse-header,
+.pulse-header--wide {
+  display: block;
+}
+
+.pulse-title {
+  font-size: var(--t-h1);
+  font-weight: var(--display-weight);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.pulse-tagline,
+.pulse-header--wide .pulse-tagline {
+  margin: 16px 0 0;
+  max-width: 62ch;
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.pulse-tools {
+  align-items: center;
+  gap: 10px;
+  margin-top: clamp(22px, 2.6vw, 34px);
+  padding: 14px 0;
+  border-top: 2px solid var(--line);
+  border-bottom: 1px solid var(--rule);
+}
+
+/* Pattern 2: section-header pages (Live, Leaderboard). */
+.section-header {
+  align-items: flex-end;
+  gap: 20px 40px;
+  margin-bottom: clamp(20px, 2.6vw, 32px);
+  padding-bottom: clamp(18px, 2.2vw, 28px);
+  border-bottom: 2px solid var(--line);
+}
+
+.section-header h1.section-title {
+  font-size: var(--t-h1);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.section-header .section-kicker {
+  margin-bottom: 14px;
+}
+
+.section-header .section-subtitle {
+  margin: 16px 0 0;
+  max-width: 62ch;
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* Pattern 3: the projects index. */
+.leaderboard.project-dash {
+  padding-top: clamp(30px, 4.2vw, 60px);
+  border-bottom: 0;
+}
+
+.project-dash .lb-head h1 {
+  font-size: var(--t-h1);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.project-dash .lb-sub-row {
+  align-items: flex-end;
+  margin-top: 6px;
+}
+
+.leaderboard.project-dash .lb-sub {
+  flex: 0 1 62ch;
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* Pattern 4: reading pages (How it works, Brief, Changelog). */
+.how {
+  max-width: none;
+  margin: 0;
+  padding: clamp(30px, 4.2vw, 60px) calc(var(--gutter) + var(--safe-right)) 0
+    calc(var(--gutter) + var(--safe-left));
+  gap: clamp(44px, 6vw, 84px);
+}
+
+.how-eyebrow {
+  margin-bottom: 14px;
+  font-family: var(--font-code);
+  color: var(--ink-3);
+}
+
+.how-intro h1 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--t-h1);
+  font-weight: var(--display-weight);
+  line-height: 1.02;
+  letter-spacing: -0.018em;
+}
+
+.how-intro p,
+.how-intro p.brief-lead {
+  margin: 16px 0 0;
+  max-width: 62ch;
+  font-size: var(--t-lead);
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.how-section {
+  padding-top: 18px;
+  border-top: 2px solid var(--line);
+}
+
+.how-section h2 {
+  font-size: var(--t-h2);
+  font-weight: var(--display-weight);
+  line-height: 1.06;
+  letter-spacing: -0.014em;
+}
+
+/* Wide screens: each section's heading sits in a margin rail beside its content. */
+@media (min-width: 1120px) {
+  .how-section {
+    display: grid;
+    grid-template-columns: minmax(220px, 0.36fr) minmax(0, 1fr);
+    column-gap: clamp(32px, 4vw, 76px);
+    align-items: start;
+  }
+
+  .how-section > h2 {
+    grid-column: 1;
+    grid-row: 1 / span 40;
+    position: sticky;
+    top: 92px;
+    margin: 0;
+  }
+
+  .how-section > :not(h2) {
+    grid-column: 2;
+    min-width: 0;
+  }
+}
+
+.how-video-wrap {
+  max-width: 1040px;
+}
+
+.how .join-video-player,
+.how-video-wrap video {
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  box-shadow: 7px 7px 0 var(--line);
+}
+
+/* Pattern 5: plain pages that use the shared head directly (Ledger, 404). */
+.treasury-page .page-head {
+  padding-bottom: 0;
+  margin-bottom: 24px;
+}
+
+.treasury-tabs {
+  margin: clamp(22px, 2.6vw, 34px) 0 16px;
+}
+
+.not-found-sheet {
+  max-width: 760px;
+  padding: clamp(36px, 6vw, 88px) 0 clamp(20px, 3vw, 40px);
+}
+
+.not-found-code {
+  margin: 0 0 18px;
+  font-size: clamp(5rem, 3rem + 9vw, 10rem);
+  line-height: 0.82;
+  color: var(--ink);
+}
+
+.not-found-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 28px;
+}
+
+/* -------------------------------------------------------------------------
+   Lists: one finding, lead or release per cell, ruled like a ledger.
+   ------------------------------------------------------------------------- */
+.pulse-count {
+  margin: 16px 0 12px;
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  color: var(--ink-3);
+}
+
+.pulse-list {
+  margin-top: 0;
+  align-items: stretch;
+  column-gap: clamp(28px, 3.4vw, 56px);
+  border-top: 1.5px solid var(--line);
+}
+
+.pulse-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 18px 0 22px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.pulse-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 12px;
+}
+
+.pulse-when {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.pulse-headline {
+  font-size: clamp(1.2rem, 1.06rem + 0.5vw, 1.45rem);
+  font-weight: var(--display-weight);
+  line-height: 1.16;
+  letter-spacing: -0.01em;
+  overflow-wrap: break-word;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.16em;
+  transition: color 0.12s ease, text-decoration-color 0.12s ease;
+}
+
+a.pulse-headline:hover {
+  color: var(--saffron-ink);
+  text-decoration-color: currentColor;
+}
+
+.pulse-brief {
+  margin: 9px 0 0;
+  font-size: 1rem;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.pulse-meta {
+  margin-top: 12px;
+  font-size: 0.9063rem;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.pulse-entity {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+a.pulse-entity:hover {
+  color: var(--saffron-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-source {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.pulse-votes {
+  margin-top: 6px;
+}
+
+.pulse-featured {
+  margin-top: 22px;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.pulse-featured-title {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  color: var(--saffron-ink);
+}
+
+/* -------------------------------------------------------------------------
+   Shared primitives
+   ------------------------------------------------------------------------- */
+.select-field,
+.input-field,
+.pulse-search {
+  min-height: 42px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background-color: var(--sheet);
+  color: var(--ink);
+}
+
+.select-field:focus,
+.input-field:focus,
+.pulse-search:focus-within {
+  border-color: var(--line);
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.pulse-search input {
+  font-size: 0.9688rem;
+}
+
+.pulse-status-filter {
+  font-size: 0.9375rem;
+}
+
+.pulse-day-chip {
+  border-radius: var(--r-tag);
+  min-height: 38px;
+}
+
+/* A filter row sits on the page between rules, not in a box. */
+.filter-bar {
+  padding: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+  border-radius: 0;
+  background: none;
+}
+
+.card {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-tag);
+}
+
+/* Tables: two heavy rules, hairlines between rows, typed column heads. */
+.table-wrap {
+  border: 0;
+  border-top: 1.5px solid var(--line);
+  border-bottom: 1.5px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ledger-table th {
+  padding: 11px 14px 10px;
+  background: transparent;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.ledger-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ledger-table tbody tr:hover td {
+  background: var(--sheet);
+}
+
+/* Dialogs */
+.modal-title,
+.drawer-title,
+.project-index-title,
+.pv-p6-anchor-title {
+  font-weight: var(--display-weight);
+}
+
+.toast {
+  border-radius: var(--r-tag);
+  border-color: var(--ink);
+}
+
+@media (max-width: 760px) {
+  .pulse-tools {
+    align-items: stretch;
+  }
+
+  .pulse-search {
+    width: auto;
+  }
+
+  .section-header {
+    padding-bottom: 18px;
+  }
+}
+
+/* -------------------------------------------------------------------------
+   Leaderboard: ranked rows on the page, ruled like a ledger (no boxed cards).
+   ------------------------------------------------------------------------- */
+.leaderboard.lb-peq {
+  padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
+  border: 0;
+}
+
+.lb-peq-title {
+  font-size: var(--t-h2);
+  line-height: 1.04;
+  letter-spacing: -0.014em;
+}
+
+.lb-peq-sub {
+  max-width: 64ch;
+  font-size: var(--t-body);
+  color: var(--ink-2);
+}
+
+.lb-peq-see-all {
+  font-size: var(--t-small);
+  font-weight: 600;
+  text-decoration-color: var(--line);
+  text-decoration-thickness: 1.5px;
+}
+
+.lb-peq-see-all:hover {
+  color: var(--saffron-ink);
+  text-decoration-color: currentColor;
+}
+
+.lb-peq-seg {
+  padding: 0;
+  gap: 0;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  background: transparent;
+  overflow: hidden;
+}
+
+.lb-peq-seg-btn {
+  padding: 8px 14px;
+  border-radius: 0;
+  font-size: 0.9375rem;
+}
+
+.lb-peq-seg-btn + .lb-peq-seg-btn {
+  border-left: 1px solid var(--rule-strong);
+}
+
+.lb-peq-seg-btn.is-active {
+  box-shadow: none;
+}
+
+.lb-peq-rows {
+  gap: 0;
+  border-top: 1.5px solid var(--line);
+  border-bottom: 1.5px solid var(--line);
+}
+
+.lb-peq-card {
+  padding: 14px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+}
+
+.lb-peq-card:last-child {
+  border-bottom: 0;
+}
+
+.lb-peq-card:hover {
+  background: var(--sheet);
+  box-shadow: none;
+}
+
+.lb-peq-rank {
+  font-family: var(--font-code);
+  font-size: var(--t-meta);
+  color: var(--ink-3);
+}
+
+.lb-peq-metric-val {
+  font-weight: var(--display-weight);
+  font-size: 1.5rem;
+}
+
+.lb-peq-controls {
+  padding-right: 6px;
+}
+
+/* -------------------------------------------------------------------------
+   Live swarm viewer: one framed sheet, no soft shadows.
+   ------------------------------------------------------------------------- */
+.lsv-root .lsv-stage,
+.hero-swarm .lsv-stage {
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-tag);
+  background: var(--sheet);
+  box-shadow: none;
+}
+
+.lsv-strip .lsv-strip-pill,
+.hero-swarm .lsv-strip-pill {
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-tag);
+  box-shadow: none;
+}
+
+.lsv-strip .lsv-join-chip {
+  border-radius: var(--r-tag);
+}
+
+@media (max-width: 760px) {
+  .select-field,
+  .input-field,
+  .pulse-search {
+    min-height: 44px;
+  }
+
+  .how {
+    padding: 32px max(var(--gutter), var(--safe-right)) 48px max(var(--gutter), var(--safe-left));
+    gap: 40px;
+  }
+
+  .how-intro h1 {
+    font-size: clamp(28px, 8vw, 38px);
+  }
+
+  .how-intro p,
+  .how-intro p.brief-lead {
+    font-size: 1.0625rem;
+    overflow-wrap: break-word;
+  }
+
+  .how-section h2 {
+    margin: 0 0 18px;
+    font-size: clamp(23px, 6.4vw, 28px);
+  }
+
+  .pulse-title {
+    font-size: clamp(28px, 8vw, 36px);
+  }
+
+  .pulse-headline {
+    font-size: 1.25rem;
+  }
+
+  .ledger-table th {
+    padding: 9px 10px;
+  }
+
+  .pulse-tools .pulse-status-filter {
+    width: 100%;
+    max-width: none;
+  }
+
+  .how .join-video-player,
+  .how-video-wrap video {
+    box-shadow: 5px 5px 0 var(--line);
+  }
+
+  .lb-peq-card {
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .lb-peq-seg-btn {
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 0.9375rem;
+  }
+
+  .lb-peq-metric-val {
+    font-size: 1.25rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .lb-peq-metric-val {
+    font-size: 1.1875rem;
+  }
+}

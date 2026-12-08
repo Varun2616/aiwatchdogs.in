@@ -15,7 +15,34 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
+
+fn safe_citation_url(val: Option<&Value>, default_portal: &str) -> Option<String> {
+    let raw = val_to_clean_str(val);
+    if !raw.is_empty() {
+        if let Some(valid) = validate_safe_citation_url(&raw) {
+            return Some(valid);
+        }
+    }
+    validate_safe_citation_url(default_portal)
+}
+
+fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
+    let default_clamped = default_cap.clamp(1, 50);
+    ctx.get("max_leads")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, 50) as usize)
+        .unwrap_or(default_clamped)
+}
 
 const INR_CRORE: f64 = 10_000_000.0;
 const INR_LAKH: f64 = 100_000.0;
@@ -32,7 +59,11 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         return 0.0;
     }
     let factor = 10_f64.powi(dp);
-    let r = (val * factor).round() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let r = scaled.round() / factor;
     if r == 0.0 {
         0.0
     } else {
@@ -43,10 +74,14 @@ fn round_dp(val: f64, dp: i32) -> f64 {
 fn format_commas_0(val: f64) -> String {
     let v = if val.is_finite() { val.round() } else { 0.0 };
     let neg = v < 0.0;
-    let abs_int = v.abs() as u128;
-    let s = abs_int.to_string();
+    let abs_v = v.abs();
+    let s = if abs_v >= 1e38 {
+        format!("{abs_v:.0}")
+    } else {
+        (abs_v as u128).to_string()
+    };
     let grouped = insert_thousands_commas(&s);
-    if neg && abs_int > 0 {
+    if neg && abs_v > 0.0 {
         format!("-{grouped}")
     } else {
         grouped
@@ -225,6 +260,9 @@ fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
     if raw.is_empty() {
         return None;
     }
+    if let Some(ist_date) = parse_rfc3339_date_ist(&raw) {
+        return Some(ist_date);
+    }
     let head = raw.split('T').next().unwrap_or(&raw).trim();
     for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d/%b/%Y"] {
         if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
@@ -306,8 +344,13 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         if let Some(v) = first_num_opt(rec, &["sanctioned_cost_inr", "sanctioned_inr"]) {
             Some(v)
         } else if let Some(cr) = to_float_opt(rec.get("COST_OF_WORKS_SANCTIONED")) {
-            used_ommas_crore = true;
-            Some(cr * INR_CRORE)
+            let scaled = cr * INR_CRORE;
+            if scaled.is_finite() {
+                used_ommas_crore = true;
+                Some(scaled)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -317,8 +360,13 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     {
         Some(v)
     } else if let Some(cr) = to_float_opt(rec.get("EXPENDITURE_OCCURED")) {
-        used_ommas_crore = true;
-        Some(cr * INR_CRORE)
+        let scaled = cr * INR_CRORE;
+        if scaled.is_finite() {
+            used_ommas_crore = true;
+            Some(scaled)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -336,10 +384,11 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     let explicit_fin_pct = to_float_opt(rec.get("financial_progress_pct"));
     let fin_pct: Option<f64> = if let Some(ef) = explicit_fin_pct {
-        Some(ef)
+        (ef >= 0.0).then_some(ef)
     } else if let (Some(sanc), Some(exp)) = (sanctioned_opt, expenditure_opt) {
         if sanc > 0.0 && exp >= 0.0 {
-            Some((exp / sanc) * 100.0)
+            let pct = (exp / sanc) * 100.0;
+            pct.is_finite().then_some(pct)
         } else {
             None
         }
@@ -349,10 +398,11 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     let explicit_phys_pct = to_float_opt(rec.get("physical_progress_pct"));
     let phys_pct: Option<f64> = if let Some(ep) = explicit_phys_pct {
-        Some(ep)
+        (ep >= 0.0).then_some(ep)
     } else if let (Some(skm), Some(ckm)) = (sanctioned_km, completed_km) {
         if skm > 0.0 && ckm >= 0.0 {
-            Some((ckm / skm) * 100.0)
+            let pct = (ckm / skm) * 100.0;
+            pct.is_finite().then_some(pct)
         } else {
             None
         }
@@ -362,7 +412,12 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     let physical_progress_observed = phys_pct.is_some();
     let low_bid_discount_pct = if dpr_cost > 0.0 && awarded_cost > 0.0 {
-        ((dpr_cost - awarded_cost) / dpr_cost) * 100.0
+        let disc = ((dpr_cost - awarded_cost) / dpr_cost) * 100.0;
+        if disc.is_finite() {
+            disc
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -371,7 +426,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let mut gap_fired = false;
     let mut low_bid_delay_fired = false;
     if let (Some(fp), Some(pp)) = (fin_pct, phys_pct) {
-        if fp >= 90.0 && pp < 70.0 {
+        if fp + 1e-9 >= 90.0 && pp + 1e-9 < 70.0 {
             gap_fired = true;
             triggers.push(format!(
                 "financial_expenditure_vs_sanctioned={fp:.1}% (>=90%) vs completed_road_km_vs_sanctioned={pp:.1}% (<70%)"
@@ -458,13 +513,14 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             .max(if dlp_unsat { expenditure * 0.25 } else { 0.0 })
             .max(0.0),
     );
-    let severity = if fin_pct.is_some_and(|f| f >= 95.0) && phys_pct.is_some_and(|p| p < 50.0) {
-        Severity::Critical
-    } else if triggers.len() >= 2 || exposure >= 10_000_000.0 {
-        Severity::High
-    } else {
-        Severity::Medium
-    };
+    let severity =
+        if fin_pct.is_some_and(|f| f + 1e-9 >= 95.0) && phys_pct.is_some_and(|p| p + 1e-9 < 50.0) {
+            Severity::Critical
+        } else if triggers.len() >= 2 || exposure >= 10_000_000.0 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
 
     let row_num = row_num_for(rec, idx);
     let safe_work_id = neutralize_text(&work_id);
@@ -606,10 +662,10 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         ),
         methodology_code: "M7".to_string(),
         entity_name: entity.clone(),
-        jurisdiction,
-        fiscal_year: fiscal_year.clone(),
-        fiscal_year_start: Some(fiscal_year.clone()),
-        fiscal_year_end: Some(fiscal_year),
+        jurisdiction: safe_jurisdiction,
+        fiscal_year: safe_fiscal_year.clone(),
+        fiscal_year_start: Some(safe_fiscal_year.clone()),
+        fiscal_year_end: Some(safe_fiscal_year),
         source_locator: Some(format!("row={row_num}")),
         amount_type: Some("cumulative_scheme_expenditure_vs_sanctioned_cost".to_string()),
         monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
@@ -620,7 +676,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             triggers.join("; ")
         ),
         citations: vec![Citation {
-            source_url: Some(norm_str(rec.get("source_url"), "https://ommas.nic.in")),
+            source_url: safe_citation_url(rec.get("source_url"), "https://ommas.nic.in"),
             excerpt: Some(format!(
                 "PMGSY {work_id} ({aggregate_level}, {entity}): fin={fin_ex}, phys={phys_ex} ({ckm_ex}/{skm_ex} km)"
             )),
@@ -657,10 +713,11 @@ fn eval_mplads(
     let audited = clamp_nonneg_finite(sanctioned.max(released).max(0.0));
 
     let released_pct: Option<f64> = if let Some(ep) = explicit_rel_pct {
-        Some(ep)
+        (ep >= 0.0).then_some(ep)
     } else if let (Some(rel), Some(sanc)) = (released_opt, sanctioned_opt) {
         if sanc > 0.0 && rel >= 0.0 {
-            Some((rel / sanc) * 100.0)
+            let pct = (rel / sanc) * 100.0;
+            pct.is_finite().then_some(pct)
         } else {
             None
         }
@@ -701,10 +758,10 @@ fn eval_mplads(
     );
 
     let explicit_elapsed = to_float_opt(rec.get("months_elapsed"));
-    let s_dt = parse_date(
-        rec.get("sanction_date")
-            .or_else(|| rec.get("RECOMMENDED DATE")),
-    );
+    let s_dt = parse_date(first_non_blank_value(
+        rec,
+        &["sanction_date", "RECOMMENDED DATE"],
+    ));
     let effective_as_of = as_of_override
         .or_else(|| parse_date(rec.get("as_of_date")))
         .or_else(|| parse_date(rec.get("snapshot_date")));
@@ -727,7 +784,7 @@ fn eval_mplads(
     let mut missing_geotag_fired = false;
     if has_release_col {
         if let (false, Some(me), Some(rp)) = (is_completed_status, months_elapsed, released_pct) {
-            if me > 12.0 && rp >= 80.0 {
+            if me > 12.0 && rp + 1e-9 >= 80.0 {
                 delay_fired = true;
                 triggers.push(format!(
                     "incomplete_after_{me:.1}m (>12m)_with_{rp:.1}%_released (>=80%)"
@@ -736,7 +793,7 @@ fn eval_mplads(
         }
         if geotag_opt == Some(false) {
             if let Some(rp) = released_pct {
-                if rp >= 80.0 {
+                if rp + 1e-9 >= 80.0 {
                     missing_geotag_fired = true;
                     triggers.push(format!("missing_geotag_photo_with_{rp:.1}%_released"));
                 }
@@ -757,19 +814,29 @@ fn eval_mplads(
     }
 
     if triggers.is_empty() {
-        let unevaluable = !is_completed_status
-            && ((!is_ongoing_status && !has_release_col)
-                || (has_release_col && (released_pct.is_none() || months_elapsed.is_none()))
-                || (!has_release_col
-                    && is_ongoing_status
-                    && (months_elapsed.is_none() || sanctioned <= 0.0)));
+        let unevaluable = explicit_rel_pct.is_some_and(|v| v < 0.0)
+            || released_opt.is_some_and(|v| v < 0.0)
+            || sanctioned_opt.is_some_and(|v| v < 0.0)
+            || (has_release_col && released_pct.is_none())
+            || (!is_completed_status
+                && ((!is_ongoing_status && !has_release_col)
+                    || (has_release_col && months_elapsed.is_none())
+                    || (!has_release_col
+                        && is_ongoing_status
+                        && (months_elapsed.is_none() || sanctioned <= 0.0))));
         return (None, audited, unevaluable);
     }
 
     let work_text = norm_str(rec.get("WORK"), "");
     let extracted_wid = if let Some((left, _)) = work_text.split_once(" - ") {
-        if !work_text.starts_with("NA") {
-            left.trim().to_string()
+        let left_trimmed = left.trim();
+        if !left_trimmed.is_empty()
+            && !matches!(
+                left_trimmed.to_ascii_uppercase().as_str(),
+                "NA" | "N/A" | "NONE" | "NULL"
+            )
+        {
+            left_trimmed.to_string()
         } else {
             String::new()
         }
@@ -965,10 +1032,10 @@ fn eval_mplads(
         ),
         methodology_code: "M7".to_string(),
         entity_name: entity.clone(),
-        jurisdiction,
-        fiscal_year: fiscal_year.clone(),
-        fiscal_year_start: Some(fiscal_year.clone()),
-        fiscal_year_end: Some(fiscal_year),
+        jurisdiction: safe_jurisdiction,
+        fiscal_year: safe_fiscal_year.clone(),
+        fiscal_year_start: Some(safe_fiscal_year.clone()),
+        fiscal_year_end: Some(safe_fiscal_year),
         source_locator: Some(format!("row={row_num}")),
         amount_type: Some("scheme_allocated_or_released_outlay".to_string()),
         monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
@@ -979,7 +1046,7 @@ fn eval_mplads(
             triggers.join("; ")
         ),
         citations: vec![Citation {
-            source_url: Some(norm_str(rec.get("source_url"), "https://mplads.mospi.gov.in")),
+            source_url: safe_citation_url(rec.get("source_url"), "https://mplads.mospi.gov.in"),
             excerpt: Some(format!(
                 "MPLADS {work_id} ({entity}): status={safe_status}, elapsed={me_ex} (as_of={}), allocated={allocated_excerpt}",
                 as_of_iso.as_deref().unwrap_or("N/A")
@@ -1001,33 +1068,47 @@ fn eval_mplads(
 
 fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let mut used_lakh_unit = false;
+    let mut wm_overflow = false;
     let mut wage_opt = to_float_opt(rec.get("wage_spend_inr"));
     if wage_opt.is_none() {
         if let Some(wl) = to_float_opt(rec.get("Wages(Rs. In Lakhs)")) {
-            wage_opt = Some(wl * INR_LAKH);
-            used_lakh_unit = true;
+            let scaled = wl * INR_LAKH;
+            if scaled.is_finite() {
+                wage_opt = Some(scaled);
+                used_lakh_unit = true;
+            } else {
+                wm_overflow = true;
+            }
         }
     }
 
     let mut material_opt = to_float_opt(rec.get("material_spend_inr"));
     if material_opt.is_none() {
         if let Some(ml) = to_float_opt(rec.get("Material and skilled Wages(Rs. In Lakhs)")) {
-            material_opt = Some(ml * INR_LAKH);
-            used_lakh_unit = true;
+            let scaled = ml * INR_LAKH;
+            if scaled.is_finite() {
+                material_opt = Some(scaled);
+                used_lakh_unit = true;
+            } else {
+                wm_overflow = true;
+            }
         }
     }
 
     let total_exp_lakh_inr = to_float_opt(rec.get("Total Exp(Rs. in Lakhs.)"))
         .map(|v| v * INR_LAKH)
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
     let sa_flagged_opt = to_float_opt(rec.get("social_audit_flagged_inr"));
     let sa_recovered_opt = to_float_opt(rec.get("social_audit_recovered_inr"));
 
-    // Require BOTH inputs for each pair and reject negative spends/amounts!
+    // Require BOTH inputs for each pair and reject negative/overflowing spends/amounts!
     let wm_negative = wage_opt.is_some_and(|v| v < 0.0) || material_opt.is_some_and(|v| v < 0.0);
     let wm_partial = wage_opt.is_some() != material_opt.is_some();
-    let can_eval_ratio =
-        matches!((wage_opt, material_opt), (Some(w), Some(m)) if !wm_negative && (w + m) > 0.0);
+    let can_eval_ratio = matches!(
+        (wage_opt, material_opt),
+        (Some(w), Some(m)) if !wm_negative && !wm_overflow && (w + m).is_finite() && (w + m) > 0.0
+    );
 
     let sa_negative =
         sa_flagged_opt.is_some_and(|v| v < 0.0) || sa_recovered_opt.is_some_and(|v| v < 0.0);
@@ -1039,22 +1120,32 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     } else {
         0.0
     };
+    let wm_sum_nonneg = wage_opt.unwrap_or(0.0).max(0.0) + material_opt.unwrap_or(0.0).max(0.0);
     let audited = clamp_nonneg_finite(
         total_wm
             .max(total_exp_lakh_inr.max(0.0))
             .max(sa_flagged_opt.filter(|&v| v > 0.0).unwrap_or(0.0))
-            .max(wage_opt.unwrap_or(0.0).max(0.0) + material_opt.unwrap_or(0.0).max(0.0))
+            .max(if wm_sum_nonneg.is_finite() {
+                wm_sum_nonneg
+            } else {
+                0.0
+            })
             .max(0.0),
     );
 
     let material_share_pct: Option<f64> = if can_eval_ratio {
-        material_opt.map(|m| (m / total_wm) * 100.0)
+        material_opt
+            .map(|m| (m / total_wm) * 100.0)
+            .filter(|v| v.is_finite())
     } else {
         None
     };
     let unrecovered: Option<f64> = if can_eval_sa {
         match (sa_flagged_opt, sa_recovered_opt) {
-            (Some(f), Some(r)) => Some((f - r).max(0.0)),
+            (Some(f), Some(r)) => {
+                let diff = (f - r).max(0.0);
+                diff.is_finite().then_some(diff)
+            }
             _ => None,
         }
     } else {
@@ -1062,7 +1153,10 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
     let unrecovered_pct: Option<f64> = if can_eval_sa {
         match (unrecovered, sa_flagged_opt) {
-            (Some(u), Some(f)) if f > 0.0 => Some((u / f) * 100.0),
+            (Some(u), Some(f)) if f > 0.0 => {
+                let pct = (u / f) * 100.0;
+                pct.is_finite().then_some(pct)
+            }
             _ => Some(0.0),
         }
     } else {
@@ -1070,7 +1164,7 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
 
     let mut triggers: Vec<String> = Vec::new();
-    let has_ratio_breach = can_eval_ratio && material_share_pct.is_some_and(|p| p > 40.0);
+    let has_ratio_breach = can_eval_ratio && material_share_pct.is_some_and(|p| p > 40.0 + 1e-9);
     if has_ratio_breach {
         if let Some(mp) = material_share_pct {
             triggers.push(format!(
@@ -1081,8 +1175,8 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     let has_sa_breach = can_eval_sa
         && sa_flagged_opt.is_some_and(|f| f > 0.0)
-        && unrecovered.is_some_and(|u| u >= 100_000.0)
-        && unrecovered_pct.is_some_and(|up| up >= 50.0);
+        && unrecovered.is_some_and(|u| u + 1e-9 >= 100_000.0)
+        && unrecovered_pct.is_some_and(|up| up + 1e-9 >= 50.0);
     if has_sa_breach {
         if let (Some(u), Some(up)) = (unrecovered, unrecovered_pct) {
             triggers.push(format!(
@@ -1096,6 +1190,7 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         let unevaluable = (!can_eval_ratio && !can_eval_sa)
             || wm_partial
             || wm_negative
+            || wm_overflow
             || sa_partial
             || sa_negative;
         return (None, audited, unevaluable);
@@ -1338,10 +1433,10 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         ),
         methodology_code: "M7".to_string(),
         entity_name: entity.clone(),
-        jurisdiction,
-        fiscal_year: fiscal_year.clone(),
-        fiscal_year_start: Some(fiscal_year.clone()),
-        fiscal_year_end: Some(fiscal_year),
+        jurisdiction: safe_jurisdiction,
+        fiscal_year: safe_fiscal_year.clone(),
+        fiscal_year_start: Some(safe_fiscal_year.clone()),
+        fiscal_year_end: Some(safe_fiscal_year),
         source_locator: Some(format!("row={row_num}")),
         amount_type: Some("scheme_wage_and_material_expenditure".to_string()),
         monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
@@ -1352,7 +1447,7 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             triggers.join("; ")
         ),
         citations: vec![Citation {
-            source_url: Some(norm_str(rec.get("source_url"), "https://nrega.nic.in")),
+            source_url: safe_citation_url(rec.get("source_url"), "https://nrega.nic.in"),
             excerpt: Some(format!("MGNREGA {entity}: {excerpt_ratio}")),
             extra: cit_extra,
             ..Default::default()
@@ -1371,6 +1466,12 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
 /// M7: Unified deterministic verification for PMGSY, MPLADS, and MGNREGA records.
 pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if let Some(fail) =
+        digest_gate_failure_engine_output("M7", records, ctx, "scheme_outlay_and_expenditure")
+    {
+        return Ok(fail);
+    }
+
     let as_of_override = parse_date(ctx.get("as_of_date"));
 
     let mut leads: Vec<AuditLead> = Vec::new();
@@ -1392,7 +1493,10 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 true,
             ),
         };
-        total_audited += clamp_nonneg_finite(audited);
+        let clean_audited = clamp_nonneg_finite(audited);
+        if (total_audited + clean_audited).is_finite() {
+            total_audited += clean_audited;
+        }
         if let Some(l) = lead {
             leads.push(l);
         } else if unevaluable {
@@ -1402,6 +1506,10 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
+    if records.is_empty() {
+        unevaluable_count = 1;
+    }
+
     leads.sort_by(|a, b| {
         b.monetary_exposure_inr
             .total_cmp(&a.monetary_exposure_inr)
@@ -1409,9 +1517,9 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .then_with(|| a.title.cmp(&b.title))
     });
     let total_detected = leads.len();
-    let max_leads = safe_int(ctx.get("max_leads"), 5);
-    if max_leads > 0 && total_detected > (max_leads as usize) {
-        leads.truncate(max_leads as usize);
+    let max_leads = resolve_max_leads(ctx, 5);
+    if total_detected > max_leads {
+        leads.truncate(max_leads);
     }
     let omitted_leads = total_detected.saturating_sub(leads.len());
 
@@ -1801,5 +1909,178 @@ mod tests {
                 .unwrap_or("")
         )
         .is_empty());
+    }
+
+    #[test]
+    fn vb_hardening_m7_urls_ist_dates_epsilons_overflow_neg_pct_na_prefix_max_leads_and_empty() {
+        // VB-L74: empty records -> unevaluable_count = 1
+        let empty_out = run_m7(&[], &Context::new()).expect("m7 empty");
+        assert_eq!(empty_out.unevaluable_count, 1);
+
+        // VB-M112: midnight IST timestamp in UTC shifts to 2024-04-01 IST
+        assert_eq!(
+            parse_date(Some(&json!("2024-03-31T18:30:00.000Z"))),
+            NaiveDate::from_ymd_opt(2024, 4, 1)
+        );
+
+        // VB-M113: exact 60:40 MGNREGA (0.28 / (0.42 + 0.28) = 40.00000000000001%) must CLEAR,
+        // exact 90% PMGSY (6.3 / 7.0 = 89.99999999999999%) must FLAG,
+        // negative explicit percentages must be unevaluable,
+        // overflowing crore/lakh scaling must be unevaluable,
+        // NAGPUR-01 / NALANDA-12 work IDs must NOT be rejected, NA / N/A must be rejected,
+        // VB-H58: unsafe source_url falls back to portal default,
+        // VB-H62: null sanction_date falls back to RECOMMENDED DATE.
+        let records = vec![
+            // Exact 60:40 MGNREGA -> must CLEAR
+            rec(json!({
+                "scheme": "MGNREGA",
+                "entity_name": "Exact 60-40 Block",
+                "wage_spend_inr": 0.42,
+                "material_spend_inr": 0.28
+            })),
+            // Exact 90% PMGSY (6.3/7.0) with hostile URL + hostile jurisdiction/FY -> must FLAG with safe portal URL
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-90",
+                "sanctioned_cost_inr": 7.0,
+                "expenditure_inr": 6.3,
+                "sanctioned_km": 10.0,
+                "completed_km": 5.0,
+                "jurisdiction": "Fraud State",
+                "fiscal_year": "FY-Bribery-2024",
+                "source_url": "javascript:alert(1)"
+            })),
+            // Negative explicit percentage -> unevaluable (must NOT fire gap lead)
+            rec(json!({
+                "scheme": "PMGSY",
+                "work_id": "PM-NEG-PCT",
+                "financial_progress_pct": 95.0,
+                "physical_progress_pct": -10.0
+            })),
+            // Overflowing MGNREGA lakh -> unevaluable
+            rec(json!({
+                "scheme": "MGNREGA",
+                "Wages(Rs. In Lakhs)": 1e305,
+                "Material and skilled Wages(Rs. In Lakhs)": 10.0
+            })),
+            // MPLADS with NAGPUR-01 work prefix, null sanction_date falling back to RECOMMENDED DATE, and hostile URL
+            rec(json!({
+                "scheme": "MPLADS",
+                "WORK": "NAGPUR-01 - Community Hall",
+                "work_status": "in_progress",
+                "sanctioned_inr": 2_000_000.0,
+                "sanction_date": null,
+                "RECOMMENDED DATE": "2023-03-31T18:30:00.000Z",
+                "source_url": "http://169.254.169.254/latest/meta-data"
+            })),
+            // MPLADS with exact "NA - Road" placeholder must fall back to synthetic ID
+            rec(json!({
+                "scheme": "MPLADS",
+                "WORK": "NA - Road",
+                "work_status": "in_progress",
+                "sanctioned_inr": 2_000_000.0,
+                "months_elapsed": 18.0
+            })),
+            // MPLADS with negative explicit funds_released_pct -> unevaluable
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-NEG-REL",
+                "work_status": "completed",
+                "funds_released_pct": -5.0
+            })),
+        ];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-05-01"));
+        let out = crate::run_engine("M7", &records, &ctx).expect("run_engine M7 hardening");
+        assert_eq!(out.cleared_count, 1, "exact 60:40 MGNREGA must clear");
+        assert_eq!(
+            out.unevaluable_count, 3,
+            "neg PMGSY, overflow MGNREGA, neg MPLADS"
+        );
+        assert_eq!(out.leads.len(), 3);
+
+        // VB-M102: direct run_m7 clamps max_leads <= 0 to default cap (5) and > 50 to 50
+        let mut ctx_zero = ctx.clone();
+        ctx_zero.insert("max_leads".into(), json!(0));
+        assert_eq!(resolve_max_leads(&ctx_zero, 5), 5);
+        let mut ctx_huge = ctx.clone();
+        ctx_huge.insert("max_leads".into(), json!(999));
+        assert_eq!(resolve_max_leads(&ctx_huge, 5), 50);
+        let out_direct_zero = run_m7(&records, &ctx_zero).expect("direct run_m7 max_leads=0");
+        assert_eq!(out_direct_zero.leads.len(), 3);
+
+        let pm90 = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["work_id"] == json!("PM-90"))
+            .expect("exact 90% PMGSY lead");
+        assert_eq!(
+            pm90.citations[0].source_url.as_deref(),
+            Some("https://ommas.nic.in/")
+        );
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&pm90.jurisdiction).is_empty());
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(&pm90.fiscal_year).is_empty());
+
+        let nagpur = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["work_id"] == json!("NAGPUR-01"))
+            .expect("NAGPUR-01 work_id must be preserved");
+        assert_eq!(
+            nagpur.citations[0].source_url.as_deref(),
+            Some("https://mplads.mospi.gov.in/")
+        );
+
+        let na_fallback = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["work_id"] == json!("MPLADS-6"))
+            .expect("NA placeholder must fall back to synthetic MPLADS-6");
+        assert_eq!(
+            na_fallback.anomaly_metrics["is_fallback_identifier"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn vb2_m34_l10_l17_mplads_negative_release_and_float_bounds_and_digest_gate() {
+        // VB2-AWD-M34: completed MPLADS work with negative released_inr or sanctioned_inr <= 0
+        // and has_geotag_photo: false must be unevaluable, not cleared.
+        let rec_neg: Record = serde_json::from_value(json!({
+            "scheme": "MPLADS",
+            "work_status": "completed",
+            "sanctioned_inr": 1_000_000,
+            "released_inr": -500_000,
+            "has_geotag_photo": false
+        }))
+        .unwrap();
+        let rec_zero_sanc: Record = serde_json::from_value(json!({
+            "scheme": "MPLADS",
+            "work_status": "completed",
+            "sanctioned_inr": 0,
+            "released_inr": 900_000,
+            "has_geotag_photo": false
+        }))
+        .unwrap();
+        let out = run_m7(&[rec_neg.clone(), rec_zero_sanc], &Context::new()).unwrap();
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 2);
+
+        // VB2-AWD-L17: extreme floats must not overflow round_dp to Inf or saturate u128 in format_commas_0
+        assert!(round_dp(1e307, 2).is_finite());
+        assert_eq!(round_dp(1e307, 2), 1e307);
+        let big_fmt = format_commas_0(1e40);
+        assert!(
+            !big_fmt.starts_with("340,282,366"),
+            "format_commas_0(1e40) must not saturate to u128::MAX, got {big_fmt}"
+        );
+
+        // VB2-AWD-L10: direct run_m7 enforces internal digest gate
+        let mut bad_ctx = Context::new();
+        bad_ctx.insert("digest_verified".into(), json!(false));
+        let bad_out = run_m7(&[rec_neg], &bad_ctx).unwrap();
+        assert!(bad_out.leads.is_empty());
+        assert_eq!(bad_out.unevaluable_count, 1);
+        assert_eq!(bad_out.engine_meta["verdict"], json!("unevaluable"));
     }
 }

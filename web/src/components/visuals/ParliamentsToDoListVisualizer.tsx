@@ -100,6 +100,23 @@ export function ParliamentsToDoListVisualizer({
   const partlyPct = calcPct(statusTotals.partly, statusDenominator);
   const fulfilledPct = calcPct(statusTotals.fulfilled, statusDenominator);
   const droppedPct = calcPct(statusTotals.dropped, statusDenominator);
+  const otherPct = calcPct(statusTotals.other, statusDenominator);
+  const hasAnyMinistryOther = useMemo(
+    () =>
+      ministries.some((m) => {
+        const total = Math.max(0, safeNum(m.tasks, 0));
+        const pending = Math.max(0, safeNum(m.pending_count, 0));
+        const fulfilled = Math.max(0, safeNum(m.fulfilled_count, 0));
+        const partly = Math.max(0, safeNum(m.partly_implemented_count, 0));
+        const dropped = Math.max(0, safeNum(m.dropped_count, 0));
+        const other =
+          m.other_count != null
+            ? Math.max(0, safeNum(m.other_count, 0))
+            : Math.max(0, total - pending - fulfilled - partly - dropped);
+        return other > 0;
+      }),
+    [ministries],
+  );
 
   return (
     <section className="card card-pad pv-results" aria-label="Parliament's To-Do List results">
@@ -146,34 +163,41 @@ export function ParliamentsToDoListVisualizer({
             <div
               className="pv-p6-status-bar"
               role="img"
-              aria-label={`Recorded status across ${fmtCount(statusTotals.total)} assurances: ${fmtCount(statusTotals.pending)} pending (${fmtPct(pendingPct)}), ${fmtCount(statusTotals.partly)} partly implemented (${fmtPct(partlyPct)}), ${fmtCount(statusTotals.fulfilled)} fully implemented (${fmtPct(fulfilledPct)}), ${fmtCount(statusTotals.dropped)} dropped (${fmtPct(droppedPct)})`}
+              aria-label={`Recorded status across ${fmtCount(statusTotals.total)} assurances: ${fmtCount(statusTotals.pending)} pending (${fmtPct(pendingPct)}), ${fmtCount(statusTotals.partly)} partly implemented (${fmtPct(partlyPct)}), ${fmtCount(statusTotals.fulfilled)} fully implemented (${fmtPct(fulfilledPct)}), ${fmtCount(statusTotals.dropped)} dropped (${fmtPct(droppedPct)})${statusTotals.other > 0 ? `, ${fmtCount(statusTotals.other)} other (${fmtPct(otherPct)})` : ''}`}
             >
               {pendingPct > 0 ? (
                 <span
                   className="pv-p6-seg pv-p6-seg--pending"
-                  style={{ width: `${pendingPct}%` }}
+                  style={{ flex: `${pendingPct} 1 0%`, minWidth: '2px' }}
                   title={`Pending: ${fmtCount(statusTotals.pending)} (${fmtPct(pendingPct)})`}
                 />
               ) : null}
               {partlyPct > 0 ? (
                 <span
                   className="pv-p6-seg pv-p6-seg--partly"
-                  style={{ width: `${partlyPct}%` }}
+                  style={{ flex: `${partlyPct} 1 0%`, minWidth: '2px' }}
                   title={`Partly implemented: ${fmtCount(statusTotals.partly)} (${fmtPct(partlyPct)})`}
                 />
               ) : null}
               {fulfilledPct > 0 ? (
                 <span
                   className="pv-p6-seg pv-p6-seg--fulfilled"
-                  style={{ width: `${fulfilledPct}%` }}
+                  style={{ flex: `${fulfilledPct} 1 0%`, minWidth: '2px' }}
                   title={`Fully implemented: ${fmtCount(statusTotals.fulfilled)} (${fmtPct(fulfilledPct)})`}
                 />
               ) : null}
               {droppedPct > 0 ? (
                 <span
                   className="pv-p6-seg pv-p6-seg--dropped"
-                  style={{ width: `${droppedPct}%` }}
+                  style={{ flex: `${droppedPct} 1 0%`, minWidth: '2px' }}
                   title={`Dropped: ${fmtCount(statusTotals.dropped)} (${fmtPct(droppedPct)})`}
+                />
+              ) : null}
+              {otherPct > 0 ? (
+                <span
+                  className="pv-p6-seg pv-p6-seg--other"
+                  style={{ flex: `${otherPct} 1 0%`, minWidth: '2px' }}
+                  title={`Other: ${fmtCount(statusTotals.other)} (${fmtPct(otherPct)})`}
                 />
               ) : null}
             </div>
@@ -200,6 +224,13 @@ export function ParliamentsToDoListVisualizer({
               <span className="pv-overview-num tabular">{fmtCount(statusTotals.dropped)}</span>
               <span className="pv-overview-sub tabular">{fmtPct(droppedPct)} closed without fulfillment</span>
             </div>
+            {statusTotals.other > 0 ? (
+              <div className="pv-overview-tile pv-p6-kpi pv-p6-kpi--other">
+                <span className="pv-overview-kicker">Other status</span>
+                <span className="pv-overview-num tabular">{fmtCount(statusTotals.other)}</span>
+                <span className="pv-overview-sub tabular">{fmtPct(otherPct)} non-standard Digital Sansad label</span>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -255,7 +286,7 @@ export function ParliamentsToDoListVisualizer({
               <p className="pv-p6-anchor-text">
                 <strong>{anchorStatus?.label || anchor.recorded_status}</strong>
                 {anchor.days_elapsed != null
-                  ? ` — ${fmtCount(anchor.days_elapsed)} days elapsed since ${anchor.promise_date} (90-day parliamentary norm).`
+                  ? ` — ${fmtCount(anchor.days_elapsed)} days elapsed${anchor.promise_date ? ` since ${anchor.promise_date}` : ''} (90-day parliamentary norm).`
                   : '.'}
               </p>
             </div>
@@ -331,6 +362,11 @@ export function ParliamentsToDoListVisualizer({
               <span>
                 <i className="pv-dot pv-p6-dot--dropped" aria-hidden="true" /> Dropped
               </span>
+              {hasAnyMinistryOther ? (
+                <span>
+                  <i className="pv-dot pv-p6-dot--other" aria-hidden="true" /> Other
+                </span>
+              ) : null}
             </div>
           </div>
 
@@ -384,19 +420,21 @@ export function ParliamentsToDoListVisualizer({
                     </thead>
                     <tbody>
                       {visibleMinistries.map((m) => {
-                        const total = Math.max(0, m.tasks);
-                        const pending = Math.max(0, m.pending_count ?? 0);
-                        const fulfilled = Math.max(0, m.fulfilled_count ?? 0);
-                        const partly = Math.max(0, m.partly_implemented_count ?? 0);
-                        const dropped = Math.max(
-                          0,
-                          m.dropped_count ?? m.other_count ?? Math.max(0, total - pending - fulfilled - partly),
-                        );
-                        const statusTotal = Math.max(total, pending + fulfilled + partly + dropped);
+                        const total = Math.max(0, safeNum(m.tasks, 0));
+                        const pending = Math.max(0, safeNum(m.pending_count, 0));
+                        const fulfilled = Math.max(0, safeNum(m.fulfilled_count, 0));
+                        const partly = Math.max(0, safeNum(m.partly_implemented_count, 0));
+                        const dropped = Math.max(0, safeNum(m.dropped_count, 0));
+                        const other =
+                          m.other_count != null
+                            ? Math.max(0, safeNum(m.other_count, 0))
+                            : Math.max(0, total - pending - fulfilled - partly - dropped);
+                        const statusTotal = Math.max(total, pending + fulfilled + partly + dropped + other);
                         const mPendingPct = calcPct(pending, statusTotal);
                         const mPartlyPct = calcPct(partly, statusTotal);
                         const mFulfilledPct = calcPct(fulfilled, statusTotal);
                         const mDroppedPct = calcPct(dropped, statusTotal);
+                        const mOtherPct = calcPct(other, statusTotal);
                         const donePct = calcPct(m.done, total);
                         const hasHouses =
                           (m.lok_sabha_tasks ?? 0) > 0 || (m.rajya_sabha_tasks ?? 0) > 0;
@@ -441,30 +479,36 @@ export function ParliamentsToDoListVisualizer({
                               <span
                                 className="pv-ub-bar"
                                 role="img"
-                                aria-label={`${m.ministry}: ${fmtCount(pending)} pending, ${fmtCount(partly)} partly implemented, ${fmtCount(fulfilled)} fully implemented, ${fmtCount(dropped)} dropped; ${fmtCount(m.done)} of ${fmtCount(total)} tasks checked`}
+                                aria-label={`${m.ministry}: ${fmtCount(pending)} pending, ${fmtCount(partly)} partly implemented, ${fmtCount(fulfilled)} fully implemented, ${fmtCount(dropped)} dropped${other > 0 ? `, ${fmtCount(other)} other` : ''}; ${fmtCount(m.done)} of ${fmtCount(total)} tasks checked`}
                               >
                                 {mPendingPct > 0 ? (
                                   <span
                                     className="pv-ub-bar-seg pv-p6-seg--pending"
-                                    style={{ width: `${Math.max(mPendingPct, 2)}%` }}
+                                    style={{ flex: `${mPendingPct} 1 0%`, minWidth: '2px' }}
                                   />
                                 ) : null}
                                 {mPartlyPct > 0 ? (
                                   <span
                                     className="pv-ub-bar-seg pv-p6-seg--partly"
-                                    style={{ width: `${Math.max(mPartlyPct, 2)}%` }}
+                                    style={{ flex: `${mPartlyPct} 1 0%`, minWidth: '2px' }}
                                   />
                                 ) : null}
                                 {mFulfilledPct > 0 ? (
                                   <span
                                     className="pv-ub-bar-seg pv-p6-seg--fulfilled"
-                                    style={{ width: `${Math.max(mFulfilledPct, 2)}%` }}
+                                    style={{ flex: `${mFulfilledPct} 1 0%`, minWidth: '2px' }}
                                   />
                                 ) : null}
                                 {mDroppedPct > 0 ? (
                                   <span
                                     className="pv-ub-bar-seg pv-p6-seg--dropped"
-                                    style={{ width: `${Math.max(mDroppedPct, 2)}%` }}
+                                    style={{ flex: `${mDroppedPct} 1 0%`, minWidth: '2px' }}
+                                  />
+                                ) : null}
+                                {mOtherPct > 0 ? (
+                                  <span
+                                    className="pv-ub-bar-seg pv-p6-seg--other"
+                                    style={{ flex: `${mOtherPct} 1 0%`, minWidth: '2px' }}
                                   />
                                 ) : null}
                               </span>
@@ -475,7 +519,7 @@ export function ParliamentsToDoListVisualizer({
                             </td>
                             <td className="num pv-ub-years-lines" data-label="Pending">
                               <span className="pv-ub-cell-val">{fmtCount(pending)}</span>
-                              <span className="pv-ub-sub">{fmtPct(mPendingPct)} of {fmtCount(total)}</span>
+                              <span className="pv-ub-sub">{fmtPct(mPendingPct)} of {fmtCount(statusTotal)}</span>
                             </td>
                             <td className="num pv-ub-years-below" data-label="Fulfilled / Flagged">
                               <span className="pv-ub-cell-val">{fmtCount(fulfilled)} fulfilled</span>

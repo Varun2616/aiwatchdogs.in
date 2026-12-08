@@ -149,6 +149,8 @@ impl HubError {
         err.error_code = Some("upgrade_required".to_string());
         err.headers
             .push(("Upgrade".to_string(), upgrade_header.into()));
+        err.headers
+            .push(("Retry-After".to_string(), "3600".to_string()));
         err
     }
 
@@ -272,14 +274,7 @@ impl Default for DistinctVoterLimiter {
 /// Return `true` when `AIWATCHDOGS_DISABLE_RATE_LIMIT` is truthy AND the hub is NOT running
 /// in a production environment. Never disables rate limits in production.
 pub fn is_rate_limit_disabled() -> bool {
-    let requested = matches!(
-        std::env::var("AIWATCHDOGS_DISABLE_RATE_LIMIT")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
+    let requested = env_truthy("AIWATCHDOGS_DISABLE_RATE_LIMIT");
     if !requested {
         return false;
     }
@@ -457,7 +452,7 @@ pub(crate) fn vercel_team_host_re() -> Option<Regex> {
     Regex::new(&format!(r"^aiwatchdogs-[a-z0-9-]+-{escaped}\.vercel\.app$")).ok()
 }
 
-pub(crate) fn is_vercel_runtime() -> bool {
+pub fn is_vercel_runtime() -> bool {
     env_truthy("VERCEL")
 }
 
@@ -654,15 +649,17 @@ fn parse_proxy_client_ip(raw_header: &str, take_last: bool) -> Option<String> {
     Some(ip.to_string())
 }
 
-fn env_truthy(var: &str) -> bool {
+/// Canonical truthy string check shared across all Hub modules (`1`, `true`, `yes`, `on`).
+pub fn is_truthy_str(raw: &str) -> bool {
     matches!(
-        std::env::var(var)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
     )
+}
+
+/// Canonical truthy environment variable check (`1`, `true`, `yes`, `on`, case-insensitive).
+pub fn env_truthy(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| is_truthy_str(&v))
 }
 
 /// Configuration for bootstrapping the native Hub.
@@ -713,6 +710,13 @@ impl Default for CatalogSyncState {
     }
 }
 
+/// Returns `true` when `AIWATCHDOGS_SINGLE_NODE` is explicitly enabled (`1`/`true`/`yes`/`on`).
+/// Single-node VPS deployments serve all writes in-process, allowing SSE streams to push events
+/// directly via `tokio::sync::broadcast` with zero periodic DB polling.
+pub fn is_single_node_mode() -> bool {
+    env_truthy("AIWATCHDOGS_SINGLE_NODE")
+}
+
 /// Shared application state cloned cheaply across Axum handlers.
 #[derive(Clone)]
 pub struct HubState {
@@ -720,10 +724,12 @@ pub struct HubState {
     pub broker: SSEBroker,
     pub desk: Arc<DeskService>,
     pub read_cache: Arc<ReadCache>,
+    pub spa_meta_cache: Arc<ReadCache>,
     pub ro_mcp_limiter: Arc<InMemoryRateLimiter>,
     pub auth_limiter: Arc<InMemoryRateLimiter>,
     pub distinct_voter_limiter: Arc<DistinctVoterLimiter>,
     pub catalog_sync: Arc<Mutex<CatalogSyncState>>,
+    pub index_html_cache: Arc<Mutex<Option<(PathBuf, String, String)>>>,
     pub projects_dir: PathBuf,
     pub web_dist: PathBuf,
     pub canonical_web_dist: Option<PathBuf>,
@@ -835,12 +841,36 @@ impl HubState {
     }
 
     /// Compute the salted hash stored in DB rate-limit buckets (never the raw client IP).
+    /// On hash secret misconfiguration, falls back to a process-ephemeral salted SHA-256 digest
+    /// instead of collapsing every caller into a single static bucket.
     pub fn rate_key_ip(&self, client_ip: &str) -> String {
         match compute_client_ip_hash(client_ip) {
             Ok(h) if !h.is_empty() => h,
-            _ => "local".to_string(),
+            Err(err) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::error!(
+                        error = %err,
+                        "compute_client_ip_hash failed; falling back to process-local salted digest for rate-limit buckets"
+                    );
+                }
+                fallback_ephemeral_ip_hash(client_ip)
+            }
+            Ok(_) => fallback_ephemeral_ip_hash(client_ip),
         }
     }
+}
+
+fn fallback_ephemeral_ip_hash(client_ip: &str) -> String {
+    static EPHEMERAL_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    let key = EPHEMERAL_KEY.get_or_init(rand::random);
+    let mut payload = Vec::with_capacity(33 + client_ip.len());
+    payload.extend_from_slice(key);
+    payload.push(b':');
+    payload.extend_from_slice(client_ip.trim().as_bytes());
+    let digest = aiwatchdogs_core::safety::compute_sha256(&payload);
+    format!("eph-{}", &digest[..32])
 }
 
 /// Resolve the default `projects/` directory (env override -> repo root -> cwd).
@@ -1054,26 +1084,30 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
     }
 
     let read_cache = Arc::new(ReadCache::new(db.write_generation_arc(), None));
+    let spa_meta_cache = Arc::new(ReadCache::with_limits(
+        db.write_generation_arc(),
+        None,
+        256,
+        64,
+    ));
     let ro_mcp_limiter = Arc::new(InMemoryRateLimiter::new());
     let auth_limiter = Arc::new(InMemoryRateLimiter::new());
     let distinct_voter_limiter = Arc::new(DistinctVoterLimiter::new());
     let canonical_web_dist = std::fs::canonicalize(&web_dist).ok();
 
-    let enable_docs = !is_production_env()
-        || std::env::var("AIWATCHDOGS_ENABLE_DOCS")
-            .unwrap_or_default()
-            .trim()
-            == "1";
+    let enable_docs = !is_production_env() || env_truthy("AIWATCHDOGS_ENABLE_DOCS");
 
     let state = HubState {
         db,
         broker,
         desk,
         read_cache,
+        spa_meta_cache,
         ro_mcp_limiter,
         auth_limiter,
         distinct_voter_limiter,
         catalog_sync,
+        index_html_cache: Arc::new(Mutex::new(None)),
         projects_dir,
         web_dist,
         canonical_web_dist,

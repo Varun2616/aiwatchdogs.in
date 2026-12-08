@@ -19,7 +19,7 @@
   document.documentElement.setAttribute('data-theme', theme);
   if (theme === 'dark') {
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', '#000000');
+    if (meta) meta.setAttribute('content', '#0E1014');
   }
 })();
 
@@ -29,20 +29,32 @@
 // a blank page. When one of those fails, fetch the page fresh into the HTTP cache and reload once.
 (function () {
   var KEY = 'aw.staleReload';
+  var inFlight = false;
   function triggerStaleReload() {
+    if (inFlight) return;
     try {
       var last = Number(window.sessionStorage.getItem(KEY) || 0);
       if (Date.now() - last < 60000) return; // reloaded a moment ago: do not loop
-      window.sessionStorage.setItem(KEY, String(Date.now()));
     } catch (e) {
       return;
     }
+    if (window.navigator && window.navigator.onLine === false) {
+      return;
+    }
     var reload = function () {
+      try {
+        window.sessionStorage.setItem(KEY, String(Date.now()));
+      } catch (e) {
+        return;
+      }
       window.location.reload();
     };
     if (window.fetch) {
+      inFlight = true;
       // Ask for HTML as a page load does (these routes vary on Accept), and read the whole body
-      // so the fresh copy is stored before reloading.
+      // so the fresh copy is stored before reloading. Only stamp the 60s throttle & reload when
+      // the server returns a valid online HTTP 200 HTML response; never throttle or reload on
+      // offline blips or 5xx errors.
       window
         .fetch(window.location.href, {
           cache: 'reload',
@@ -50,9 +62,23 @@
           headers: { Accept: 'text/html,application/xhtml+xml' },
         })
         .then(function (res) {
-          return res.text();
+          if (!res || !res.ok) return null;
+          var ct = '';
+          if (res.headers && typeof res.headers.get === 'function') {
+            ct = String(res.headers.get('content-type') || '').toLowerCase();
+          }
+          if (ct.indexOf('text/html') === -1) return null;
+          return res.text().then(function () {
+            if (window.navigator && window.navigator.onLine === false) return;
+            reload();
+          });
         })
-        .then(reload, reload);
+        .catch(function () {
+          // Do not force-reload or stamp throttle on transient network/offline failures.
+        })
+        .then(function () {
+          inFlight = false;
+        });
     } else {
       reload();
     }

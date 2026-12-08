@@ -41,16 +41,14 @@ const mods = await loadWebModules([
   'src/components/AgentLogos.tsx',
   'src/components/GitHubAvatar.tsx',
   'src/components/LiveAgentStrip.tsx',
-  'src/components/HeroLiveFeed.tsx',
   'src/components/ProjectLeaderboard.tsx',
   'src/components/ChangelogCard.tsx',
   'src/components/TimelineCard.tsx',
   'src/components/ListProjectRow.tsx',
   'src/components/SocialLinks.tsx',
   'src/components/JoinOneLineButton.tsx',
-  'src/components/EyebrowBar.tsx',
+  'src/components/SupportedAgentPills.tsx',
   'src/components/SystemStatus.tsx',
-  'src/components/LiveOrganism.tsx',
   'src/components/FindingsCalendar.tsx',
   'src/components/ProjectVisuals.tsx',
   'src/components/visuals/shared.ts',
@@ -83,16 +81,14 @@ const { ThemeSwitcher } = mods['src/components/ThemeSwitcher.tsx'];
 const { AgentLogoStack, AgentBadge, ProviderModelBadge, modelDisplayName } = mods['src/components/AgentLogos.tsx'];
 const { GitHubAvatar, isValidGitHubHandle } = mods['src/components/GitHubAvatar.tsx'];
 const { LiveAgentStrip } = mods['src/components/LiveAgentStrip.tsx'];
-const { HeroLiveFeed, AuditingProgressBar } = mods['src/components/HeroLiveFeed.tsx'];
 const { ProjectLeaderboard } = mods['src/components/ProjectLeaderboard.tsx'];
 const { ChangelogCard, changelogKind } = mods['src/components/ChangelogCard.tsx'];
 const { TimelineCard } = mods['src/components/TimelineCard.tsx'];
 const { ListProjectRow } = mods['src/components/ListProjectRow.tsx'];
 const { SocialIcon, SocialIconRow, SocialPillList } = mods['src/components/SocialLinks.tsx'];
 const { JoinOneLineButton } = mods['src/components/JoinOneLineButton.tsx'];
-const { EyebrowBar, SupportedAgentPills } = mods['src/components/EyebrowBar.tsx'];
+const { SupportedAgentPills } = mods['src/components/SupportedAgentPills.tsx'];
 const { SystemStatus } = mods['src/components/SystemStatus.tsx'];
-const { LiveOrganism } = mods['src/components/LiveOrganism.tsx'];
 const { FindingsCalendar } = mods['src/components/FindingsCalendar.tsx'];
 const visualsShared = mods['src/components/visuals/shared.ts'];
 const { CompactProgressBar } = mods['src/components/visuals/CompactProgressBar.tsx'];
@@ -202,7 +198,7 @@ test('B-PERF-6 (rendered): AgentLogos and GitHubAvatar default to loading="lazy"
   const badgeHtml = renderHtml(
     React.createElement(AgentBadge, { agent: 'claude-code', model: 'claude-sonnet-4-6' }),
   );
-  const badgeTree = assertRenderedA11y(badgeHtml, 'AgentBadge', { allowGenericSpanAriaLabel: true });
+  const badgeTree = assertRenderedA11y(badgeHtml, 'AgentBadge');
   const badgeImg = findOne(badgeTree, (el) => el.tag === 'img');
   assert.equal(badgeImg?.attrs.loading, 'lazy');
   assert.equal(badgeImg?.attrs.decoding, 'async');
@@ -215,7 +211,7 @@ test('B-PERF-6 (rendered): AgentLogos and GitHubAvatar default to loading="lazy"
       fetchPriority: 'high',
     }),
   );
-  const providerTree = assertRenderedA11y(providerHtml, 'ProviderModelBadge', { allowGenericSpanAriaLabel: true });
+  const providerTree = assertRenderedA11y(providerHtml, 'ProviderModelBadge');
   const providerImg = findOne(providerTree, (el) => el.tag === 'img');
   assert.equal(providerImg?.attrs.loading, 'eager');
   assert.equal(providerImg?.attrs.decoding, 'async');
@@ -354,7 +350,7 @@ test('B-PERF-3 (+C-L4) & D-90: ProjectVisuals is split into lazy modules and fmt
     React.createElement(UnionBudgetVisualizer, { mission: sampleMission, visualSummary: undefined }),
   );
   assert.match(ubMissingHtml, /— budget lines/);
-  assert.match(ubMissingHtml, /— statements read/);
+  assert.match(ubMissingHtml, /— statements indexed/);
   assertRenderedA11y(ubMissingHtml, 'UnionBudgetVisualizer missing');
 
   // Render split visualizers with real React 19
@@ -503,53 +499,14 @@ test('B-TEST-2 coverage sweep: previously untested UI components, pages, and lib
     ['SocialPillList', React.createElement(SocialPillList)],
     ['SocialIcon', React.createElement(SocialIcon, { id: socialsLib.OFFICIAL_SOCIALS[0].id })],
     ['JoinOneLineButton', React.createElement(JoinOneLineButton, { label: 'Join now' })],
-    [
-      'EyebrowBar',
-      React.createElement(EyebrowBar, {
-        activeCount: 2,
-        justJoined: [],
-        sseStatus: 'live',
-        onOpenJoin: () => {},
-      }),
-    ],
     ['SupportedAgentPills', React.createElement(SupportedAgentPills)],
     ['SystemStatus', React.createElement(SystemStatus)],
-    [
-      'HeroLiveFeed',
-      React.createElement(HeroLiveFeed, {
-        workingNow: 2,
-        whispers: [
-          {
-            id: 1,
-            agent_handle: 'alice',
-            event_type: 'finding_verified',
-            message: 'Verified procurement anomaly',
-            created_at: new Date().toISOString(),
-          },
-        ],
-        progress: { tasks_total: 100, tasks_completed: 40, tasks_in_progress: 2, findings_verified: 4 },
-      }),
-    ],
-    [
-      'AuditingProgressBar',
-      React.createElement(AuditingProgressBar, {
-        progress: { tasks_total: 100, tasks_completed: 40, tasks_in_progress: 2, findings_verified: 4 },
-      }),
-    ],
     [
       'ProjectLeaderboard',
       React.createElement(ProjectLeaderboard, {
         allTimeAgents: sampleAgents,
         hourAgents: sampleAgents,
         joinPrompt: 'Join test',
-      }),
-    ],
-    [
-      'LiveOrganism',
-      React.createElement(LiveOrganism, {
-        agents: sampleAgents,
-        missions: [],
-        whispers: [],
       }),
     ],
     [
@@ -566,6 +523,6 @@ test('B-TEST-2 coverage sweep: previously untested UI components, pages, and lib
   for (const [name, element] of renderCases) {
     const html = renderHtml(wrapProviders(element));
     assert.ok(html.length > 20, `Expected non-empty rendered markup for ${name}`);
-    assertRenderedA11y(html, name, { allowGenericSpanAriaLabel: true });
+    assertRenderedA11y(html, name);
   }
 });

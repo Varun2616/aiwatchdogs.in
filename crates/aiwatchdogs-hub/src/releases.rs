@@ -740,6 +740,40 @@ pub struct FeedScanResult {
     pub items: Vec<ReleaseItem>,
     pub error: Option<String>,
     pub skipped: bool,
+    pub not_modified: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FeedConditionalHeaders {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+enum ConditionalFetchResult {
+    NotModified {
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Modified {
+        bytes: Vec<u8>,
+        final_url: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+fn sanitize_http_validator(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty()
+        || s.len() > 256
+        || s.bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 static TAG_RE: OnceLock<Regex> = OnceLock::new();
@@ -925,39 +959,115 @@ fn aria_size_suffix_re() -> &'static Regex {
     })
 }
 
-fn clean_text(raw: &str) -> String {
-    let stripped_tags = tag_re().replace_all(raw, " ");
-    let stripped_zw = stripped_tags.replace(['\u{200b}', '\u{feff}'], "");
-    let collapsed = ws_re().replace_all(&stripped_zw, " ");
-    // Replace `&amp;` LAST so double-encoded HTML tags (`&amp;lt;tag&amp;gt;`) decode to
-    // `&lt;tag&gt;` rather than literal `<tag>` after `tag_re()` already ran.
-    let unescaped = collapsed
+fn decode_numeric_html_entities(input: &str) -> String {
+    if !input.contains("&#") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
+            let max_end = (i + 12).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 2..max_end].iter().position(|&b| b == b';') {
+                let spec = &input[i + 2..i + 2 + rel_semi];
+                let parsed = if let Some(hex_digits) =
+                    spec.strip_prefix('x').or_else(|| spec.strip_prefix('X'))
+                {
+                    (!hex_digits.is_empty() && hex_digits.len() <= 6)
+                        .then(|| u32::from_str_radix(hex_digits, 16).ok())
+                        .flatten()
+                } else {
+                    (!spec.is_empty() && spec.len() <= 7)
+                        .then(|| spec.parse::<u32>().ok())
+                        .flatten()
+                };
+                if let Some(cp) = parsed {
+                    if cp != 0 && cp != 0xFFFE && cp != 0xFFFF {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i = i + 2 + rel_semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_named_html_entities_except_amp(input: &str) -> String {
+    input
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
         .replace("&ndash;", "–")
         .replace("&mdash;", "—")
-        .replace("&#8211;", "–")
-        .replace("&#8212;", "—")
         .replace("&rsquo;", "'")
         .replace("&lsquo;", "'")
-        .replace("&#8217;", "'")
-        .replace("&#8216;", "'")
         .replace("&rdquo;", "\"")
         .replace("&ldquo;", "\"")
-        .replace("&#8221;", "\"")
-        .replace("&#8220;", "\"")
-        .replace("&amp;", "&");
-    let scrubbed = scrub_pii(unescaped.trim());
+        .replace("&hellip;", "…")
+}
+
+fn strip_invisible_and_control_chars(input: &str, controls_to_space: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
+        ) {
+            continue;
+        }
+        if ch.is_control() {
+            if controls_to_space && matches!(ch, '\t' | '\n' | '\r') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Decode HTML attribute values (notably `href` query params like `&amp;lang=1`),
+/// always decoding `&amp;` LAST to prevent double-unescaping.
+fn decode_html_attr(raw: &str) -> String {
+    let numeric = decode_numeric_html_entities(raw);
+    let named = decode_named_html_entities_except_amp(&numeric);
+    let unescaped = named.replace("&amp;", "&");
+    strip_invisible_and_control_chars(&unescaped, false)
+        .trim()
+        .to_string()
+}
+
+fn finalize_clean_text(raw_decoded: &str) -> String {
+    let stripped_inv = strip_invisible_and_control_chars(raw_decoded, true);
+    let collapsed = ws_re().replace_all(&stripped_inv, " ");
+    let scrubbed = scrub_pii(collapsed.trim());
     scrubbed
         .chars()
         .take(MAX_TITLE_CHARS)
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+fn clean_text(raw: &str) -> String {
+    let stripped_tags = tag_re().replace_all(raw, " ");
+    // Decode numeric & named HTML entities BEFORE `&amp;` so double-encoded HTML tags
+    // (`&amp;lt;tag&amp;gt;`) decode to `&lt;tag&gt;` rather than literal `<tag>` after
+    // `tag_re()` ran, and strip zero-width/control chars AFTER decoding `&#8203;` etc.
+    let numeric = decode_numeric_html_entities(&stripped_tags);
+    let named = decode_named_html_entities_except_amp(&numeric);
+    let unescaped = named.replace("&amp;", "&");
+    finalize_clean_text(&unescaped)
 }
 
 fn script_word_counts(text: &str) -> (usize, usize) {
@@ -1083,7 +1193,33 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
         return None;
     }
     if let Some(excl) = feed.exclude_pattern {
-        if safe.to_ascii_lowercase().contains(excl) {
+        let excl_low = excl.to_ascii_lowercase();
+        let mut check_variants = vec![
+            safe.to_ascii_lowercase().replace('\\', "/"),
+            parsed.path().to_ascii_lowercase().replace('\\', "/"),
+        ];
+        // Iteratively percent-decode URL and path (up to 3 passes) so single- or
+        // double-encoded path segments like `/%65nforcement/` or `/%2565nforcement/`
+        // cannot bypass DPDP exclusion filters (VB-M44).
+        let mut cur_url = safe.clone();
+        let mut cur_path = parsed.path().to_string();
+        for _ in 0..3 {
+            let dec_url = percent_encoding::percent_decode_str(&cur_url)
+                .decode_utf8_lossy()
+                .into_owned();
+            let dec_path = percent_encoding::percent_decode_str(&cur_path)
+                .decode_utf8_lossy()
+                .into_owned();
+            let changed = dec_url != cur_url || dec_path != cur_path;
+            check_variants.push(dec_url.to_ascii_lowercase().replace('\\', "/"));
+            check_variants.push(dec_path.to_ascii_lowercase().replace('\\', "/"));
+            cur_url = dec_url;
+            cur_path = dec_path;
+            if !changed {
+                break;
+            }
+        }
+        if check_variants.iter().any(|v| v.contains(&excl_low)) {
             return None;
         }
     }
@@ -1148,7 +1284,7 @@ fn extract_attr(attrs: &str, re: &Regex) -> Option<String> {
     re.captures(attrs).and_then(|c| {
         c.get(1)
             .or_else(|| c.get(2))
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| decode_html_attr(m.as_str()))
             .filter(|s| !s.is_empty())
     })
 }
@@ -1280,17 +1416,106 @@ fn adopt_atom_link(
     }
 }
 
+fn escape_bare_xml_ampersands(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !body.contains(&b'&') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = Vec::with_capacity(body.len() + 32);
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel_end) = body[i + 9..].windows(3).position(|w| w == b"]]>") {
+                let end = i + 9 + rel_end + 3;
+                out.extend_from_slice(&body[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if body[i] == b'&' {
+            let max_end = (i + 18).min(body.len());
+            let valid_ref = body[i + 1..max_end]
+                .iter()
+                .position(|&b| b == b';')
+                .is_some_and(|rel_semi| {
+                    let spec = &body[i + 1..i + 1 + rel_semi];
+                    if spec.is_empty() {
+                        return false;
+                    }
+                    if spec[0] == b'#' {
+                        let rest = &spec[1..];
+                        if rest.starts_with(b"x") || rest.starts_with(b"X") {
+                            let hex = &rest[1..];
+                            !hex.is_empty()
+                                && hex.len() <= 6
+                                && hex.iter().all(|b| b.is_ascii_hexdigit())
+                        } else {
+                            !rest.is_empty()
+                                && rest.len() <= 7
+                                && rest.iter().all(|b| b.is_ascii_digit())
+                        }
+                    } else {
+                        spec[0].is_ascii_alphabetic()
+                            && spec.len() <= 16
+                            && spec
+                                .iter()
+                                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    }
+                });
+            if valid_ref {
+                out.push(b'&');
+            } else {
+                out.extend_from_slice(b"&amp;");
+            }
+            i += 1;
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn resolve_rss_general_ref(name: &str) -> String {
+    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name) {
+        return resolved.to_string();
+    }
+    match name {
+        "nbsp" => " ".to_string(),
+        "ndash" => "–".to_string(),
+        "mdash" => "—".to_string(),
+        "rsquo" | "lsquo" => "'".to_string(),
+        "rdquo" | "ldquo" => "\"".to_string(),
+        "hellip" => "…".to_string(),
+        "copy" => "©".to_string(),
+        "reg" => "®".to_string(),
+        "trade" => "™".to_string(),
+        other => format!("&{other};"),
+    }
+}
+
 pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, String> {
+    parse_rss_with_base(body, feed.url, feed)
+}
+
+pub fn parse_rss_with_base(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
     // HC-13: Scan full buffer case-insensitively without allocating a 3 MB lowercase string
     // and without a 4 KB bypass window for `<!DOCTYPE`.
     if bytes_contains_ascii_ci(body, b"<!doctype") || bytes_contains_ascii_ci(body, b"<!entity") {
         return Err("feed declares a DOCTYPE/ENTITY; refusing to parse".to_string());
     }
-    let mut reader = Reader::from_reader(body);
-    reader.config_mut().trim_text(true);
+    let sanitized = escape_bare_xml_ampersands(body);
+    let mut reader = Reader::from_reader(sanitized.as_ref());
+    // VB-M45: Do NOT set `trim_text(true)` — trimming each XML text node collapses spaces
+    // around entity references like `Finance &amp; Planning` -> `Finance&Planning`.
     let mut buf = Vec::new();
     let mut in_item = false;
-    let mut tag_stack: Vec<String> = Vec::new();
+    // Track `(is_default_or_atom_ns, is_unprefixed, local_name)` on the tag stack so foreign
+    // extension tags (e.g. `<media:title>`, `<dc:title>`) never overwrite canonical fields.
+    let mut tag_stack: Vec<(bool, bool, String)> = Vec::new();
     let mut title = String::new();
     let mut link = String::new();
     let mut link_is_alternate = false;
@@ -1300,12 +1525,16 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
     let mut atom_published = String::new();
     let mut atom_updated = String::new();
     let mut items = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                let prefix = e.name().prefix().map(|p| p.as_ref().to_ascii_lowercase());
+                let is_unprefixed = prefix.is_none();
+                let is_atom_or_default = is_unprefixed || prefix.as_deref() == Some(b"atom");
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if !in_item && (name == "item" || name == "entry") {
+                if !in_item && is_atom_or_default && (name == "item" || name == "entry") {
                     in_item = true;
                     tag_stack.clear();
                     title.clear();
@@ -1317,19 +1546,23 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                     atom_published.clear();
                     atom_updated.clear();
                 } else if in_item {
-                    tag_stack.push(name.clone());
-                    // Only capture direct-child `<link href="...">` of `<item>`/`<entry>` (depth == 1).
-                    if tag_stack.len() == 1 && name == "link" {
+                    tag_stack.push((is_atom_or_default, is_unprefixed, name.clone()));
+                    // Only capture direct-child `<link href="...">` (or `<atom:link>` when not rel="self").
+                    if tag_stack.len() == 1 && is_atom_or_default && name == "link" {
                         current_link_text.clear();
                         let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                        let skip_prefixed_self =
+                            !is_unprefixed && rel_opt.as_deref() == Some("self");
                         if let Some(href) = href_opt {
                             current_link_has_href = true;
-                            adopt_atom_link(
-                                &mut link,
-                                &mut link_is_alternate,
-                                href,
-                                rel_opt.as_deref(),
-                            );
+                            if !skip_prefixed_self {
+                                adopt_atom_link(
+                                    &mut link,
+                                    &mut link_is_alternate,
+                                    href,
+                                    rel_opt.as_deref(),
+                                );
+                            }
                         } else {
                             current_link_has_href = false;
                         }
@@ -1337,57 +1570,87 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 }
             }
             Ok(Event::Empty(e)) if in_item => {
+                let prefix = e.name().prefix().map(|p| p.as_ref().to_ascii_lowercase());
+                let is_unprefixed = prefix.is_none();
+                let is_atom_or_default = is_unprefixed || prefix.as_deref() == Some(b"atom");
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if tag_stack.is_empty() && name == "link" {
+                if tag_stack.is_empty() && is_atom_or_default && name == "link" {
                     let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                    let skip_prefixed_self = !is_unprefixed && rel_opt.as_deref() == Some("self");
                     if let Some(href) = href_opt {
-                        adopt_atom_link(
-                            &mut link,
-                            &mut link_is_alternate,
-                            href,
-                            rel_opt.as_deref(),
-                        );
+                        if !skip_prefixed_self {
+                            adopt_atom_link(
+                                &mut link,
+                                &mut link_is_alternate,
+                                href,
+                                rel_opt.as_deref(),
+                            );
+                        }
                     }
                 }
             }
             Ok(Event::Text(e)) if in_item && tag_stack.len() == 1 => {
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
                 let txt = e.decode().map(|c| c.into_owned()).unwrap_or_default();
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                match tag.as_str() {
+                    // VB2-AWD-M15 / HR-13: Accept both unprefixed and `atom:`-prefixed title,
+                    // published, and updated elements while excluding foreign prefixes (media:/dc:).
+                    "title" if *is_atom_or_default => title.push_str(&txt),
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&txt);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
             Ok(Event::GeneralRef(e)) if in_item && tag_stack.len() == 1 => {
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
                 let txt = if let Ok(Some(ch)) = e.resolve_char_ref() {
                     ch.to_string()
                 } else if let Ok(name) = e.decode() {
-                    quick_xml::escape::resolve_xml_entity(&name)
-                        .unwrap_or_default()
-                        .to_string()
+                    resolve_rss_general_ref(&name)
                 } else {
                     String::new()
                 };
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                match tag.as_str() {
+                    "title" if *is_atom_or_default => title.push_str(&txt),
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&txt);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
             Ok(Event::CData(e)) if in_item && tag_stack.len() == 1 => {
-                let txt = String::from_utf8_lossy(&e).into_owned();
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
+                let raw_cdata = String::from_utf8_lossy(&e).into_owned();
+                match tag.as_str() {
+                    // CDATA in RSS titles frequently contains inline HTML tags/entities.
+                    "title" if *is_atom_or_default => {
+                        let stripped = tag_re().replace_all(&raw_cdata, " ");
+                        let numeric = decode_numeric_html_entities(&stripped);
+                        let named = decode_named_html_entities_except_amp(&numeric);
+                        title.push_str(&named.replace("&amp;", "&"));
+                    }
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&raw_cdata);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&raw_cdata),
+                    "published" if *is_atom_or_default => atom_published.push_str(&raw_cdata),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&raw_cdata),
                     _ => {}
                 }
             }
@@ -1395,43 +1658,51 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 if in_item && tag_stack.is_empty() && (name == "item" || name == "entry") {
                     in_item = false;
-                    let cleaned_title = clean_text(&title);
+                    // VB-M45: Finalize without re-running `tag_re()` over XML-entity-decoded
+                    // text (so `&lt; 100 Cr &gt;` stays intact; CDATA HTML was already stripped).
+                    let cleaned_title = finalize_clean_text(&title);
                     if cleaned_title.len() >= 6 && is_english_title(&cleaned_title) {
-                        if let Some(url) = clean_link(&link, feed.url, feed) {
-                            let category = classify(feed, &cleaned_title);
-                            let id = ReleaseItem::compute_id(&url);
-                            let published_at = [
-                                atom_published.trim(),
-                                rss_pub_date.trim(),
-                                atom_updated.trim(),
-                            ]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .find_map(|raw| {
-                                chrono::DateTime::parse_from_rfc2822(raw)
-                                    .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
-                                    .ok()
-                                    .map(|dt| {
-                                        dt.with_timezone(&chrono::Utc)
-                                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                                    })
-                            });
-                            items.push(ReleaseItem {
-                                id,
-                                feed_id: feed.id.to_string(),
-                                category,
-                                title: cleaned_title,
-                                url,
-                                publisher: feed.publisher.to_string(),
-                                published_at,
-                            });
-                            if items.len() >= MAX_ITEMS_PER_FEED {
-                                break;
+                        if let Some(url) = clean_link(&link, base_url, feed) {
+                            // Deduplicate BEFORE applying `MAX_ITEMS_PER_FEED` (VB-M45).
+                            if seen_urls.insert(url.clone()) {
+                                let category = classify(feed, &cleaned_title);
+                                let id = ReleaseItem::compute_id(&url);
+                                let published_at = [
+                                    atom_published.trim(),
+                                    rss_pub_date.trim(),
+                                    atom_updated.trim(),
+                                ]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .find_map(|raw| {
+                                    chrono::DateTime::parse_from_rfc2822(raw)
+                                        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
+                                        .ok()
+                                        .map(|dt| {
+                                            dt.with_timezone(&chrono::Utc)
+                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                        })
+                                });
+                                items.push(ReleaseItem {
+                                    id,
+                                    feed_id: feed.id.to_string(),
+                                    category,
+                                    title: cleaned_title,
+                                    url,
+                                    publisher: feed.publisher.to_string(),
+                                    published_at,
+                                });
+                                if items.len() >= MAX_ITEMS_PER_FEED {
+                                    break;
+                                }
                             }
                         }
                     }
                 } else if in_item {
-                    if tag_stack.len() == 1 && tag_stack.last().map(String::as_str) == Some("link")
+                    if tag_stack.len() == 1
+                        && tag_stack.last().is_some_and(|(is_atom_or_default, _, t)| {
+                            *is_atom_or_default && t == "link"
+                        })
                     {
                         if !current_link_has_href {
                             let trimmed = current_link_text.trim();
@@ -1460,13 +1731,13 @@ fn parse_cag_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<Releas
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for caps in cag_anchor_re().captures_iter(&html) {
-        let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let href = decode_html_attr(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
         let raw_title = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let title = clean_text(raw_title);
         if title.len() < 6 || !is_english_title(&title) {
             continue;
         }
-        let Some(url) = clean_link(href, base_url, feed) else {
+        let Some(url) = clean_link(&href, base_url, feed) else {
             continue;
         };
         if !seen.insert(url.clone()) {
@@ -1640,8 +1911,8 @@ fn parse_sebi_listing_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> V
             let candidate = hcaps
                 .get(1)
                 .or_else(|| hcaps.get(2))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
+                .map(|m| decode_html_attr(m.as_str()))
+                .unwrap_or_default();
             if candidate.is_empty()
                 || candidate
                     .to_ascii_lowercase()
@@ -1649,7 +1920,7 @@ fn parse_sebi_listing_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> V
             {
                 continue;
             }
-            chosen_href = Some(candidate.to_string());
+            chosen_href = Some(candidate);
             break;
         }
         let Some(href) = chosen_href else {
@@ -2123,7 +2394,7 @@ fn parse_tn_gos_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<Rel
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for caps in tn_go_block_re().captures_iter(&html) {
-        let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let href = decode_html_attr(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
         let go_no = clean_text(caps.get(2).map(|m| m.as_str()).unwrap_or(""));
         let detail = clean_text(caps.get(3).map(|m| m.as_str()).unwrap_or(""));
         let combined = match (go_no.is_empty(), detail.is_empty()) {
@@ -2136,7 +2407,7 @@ fn parse_tn_gos_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<Rel
         if title.len() < 6 || !is_english_title(&title) {
             continue;
         }
-        let Some(url) = clean_link(href, base_url, feed) else {
+        let Some(url) = clean_link(&href, base_url, feed) else {
             continue;
         };
         if !url.to_ascii_lowercase().contains(TN_CMS_CDN_HOST) {
@@ -2331,14 +2602,108 @@ fn parse_html_pdf_links(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<
     items
 }
 
-/// Validate URL policy and resolve DNS via `tokio::net::lookup_host`, requiring EVERY
-/// resolved IP address to pass `is_public_ip` unless `allow_private` is `true` (test-only).
-async fn resolve_and_validate_url(
+struct SsrfValidatingDnsResolver {
+    allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfValidatingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_private = self.allow_private;
+        let host_nodot = name
+            .as_str()
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        Box::pin(async move {
+            if host_nodot.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid URL: missing hostname",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host_nodot.parse::<IpAddr>() {
+                if !allow_private && !is_public_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF blocked: refused non-public IP address '{ip}'."),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), 0))
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::new(
+                        e.kind(),
+                        format!("DNS resolution failed for '{host_nodot}': {e}"),
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            let mut addrs: Vec<SocketAddr> = Vec::new();
+            for addr in lookup_iter {
+                if !allow_private && !is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF blocked: hostname '{host_nodot}' resolved to non-public IP '{}'.",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned no addresses for '{host_nodot}'."),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            addrs.sort_by_key(|a| a.is_ipv6());
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+static PUBLIC_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static PRIVATE_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+/// Shared pooled `reqwest::Client` reusing TLS root store & connections while enforcing
+/// SSRF IP validation inside `reqwest::dns::Resolve` at connect time (VB-L33).
+fn shared_http_client(allow_private: bool) -> Result<&'static reqwest::Client, String> {
+    let cell = if allow_private {
+        &PRIVATE_HTTP_CLIENT
+    } else {
+        &PUBLIC_HTTP_CLIENT
+    };
+    cell.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .dns_resolver(Arc::new(SsrfValidatingDnsResolver { allow_private }))
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", sanitize_reqwest_error(e, &[])))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+/// Validate URL policy and literal IP safety before handing to the pooled DNS-validating client.
+fn validate_url_policy(
     raw_url: &str,
     require_https: bool,
     allow_private: bool,
     secrets: &[&str],
-) -> Result<(Url, String, Vec<SocketAddr>), String> {
+) -> Result<(Url, String), String> {
     let cleaned = validate_safe_http_url_opts(raw_url, require_https, allow_private, 2048)
         .map_err(|e| format!("SSRF blocked: {}", redact_release_secrets(&e, secrets)))?;
     let parsed = Url::parse(&cleaned).map_err(|e| {
@@ -2359,68 +2724,46 @@ async fn resolve_and_validate_url(
     if host_nodot.is_empty() {
         return Err("Invalid URL: missing hostname".to_string());
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-
     if let Ok(ip) = host_nodot.parse::<IpAddr>() {
         if !allow_private && !is_public_ip(ip) {
             return Err(format!(
                 "SSRF blocked: refused non-public IP address '{ip}'."
             ));
         }
-        return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
     }
-
-    let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host_nodot}': {e}"))?;
-
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for addr in lookup_iter {
-        if !allow_private && !is_public_ip(addr.ip()) {
-            return Err(format!(
-                "SSRF blocked: hostname '{host_nodot}' resolved to non-public IP '{}'.",
-                addr.ip()
-            ));
-        }
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    if addrs.is_empty() {
-        return Err(format!(
-            "DNS resolution returned no addresses for '{host_nodot}'."
-        ));
-    }
-    addrs.sort_by_key(|a| a.is_ipv6());
-    Ok((parsed, host_nodot, addrs))
+    Ok((parsed, host_nodot))
 }
 
-fn build_pinned_client(
-    parsed: &Url,
-    host_nodot: &str,
-    addrs: &[SocketAddr],
-    timeout: Duration,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout.max(Duration::from_millis(50)))
-        .user_agent(USER_AGENT);
+fn remaining_before(deadline: tokio::time::Instant) -> Result<Duration, String> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err("Request timed out".to_string());
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
 
-    if host_nodot.parse::<IpAddr>().is_err() {
-        if let Some(raw_host) = parsed.host_str() {
-            builder = builder.resolve_to_addrs(raw_host, addrs);
-            if raw_host != host_nodot {
-                builder = builder.resolve_to_addrs(host_nodot, addrs);
-            }
-        } else {
-            builder = builder.resolve_to_addrs(host_nodot, addrs);
+/// Parse HTTP `Retry-After` header (integer/float delta seconds or RFC 2822 HTTP-date),
+/// clamped to `1..=ALERT_BACKOFF_MAX_SECS`.
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            let ceil = secs.ceil().clamp(1.0, ALERT_BACKOFF_MAX_SECS as f64) as u64;
+            return Some(ceil);
         }
     }
-
-    builder
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", sanitize_reqwest_error(e, &[])))
+    if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
+        let delta = (dt.with_timezone(&Utc) - Utc::now()).num_seconds();
+        return Some(delta.clamp(1, ALERT_BACKOFF_MAX_SECS) as u64);
+    }
+    None
 }
 
 /// Perform an SSRF-safe, DNS-pinned GET validating EVERY redirect hop against public IP rules
@@ -2486,11 +2829,48 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
     secrets: &[&str],
     allowed_hosts: Option<&[&str]>,
 ) -> Result<(Vec<u8>, String), String> {
+    match fetch_url_ssrf_safe_conditional(
+        initial_url,
+        max_bytes,
+        timeout,
+        max_redirects,
+        require_https,
+        allow_private,
+        secrets,
+        allowed_hosts,
+        None,
+    )
+    .await?
+    {
+        ConditionalFetchResult::Modified {
+            bytes, final_url, ..
+        } => Ok((bytes, final_url)),
+        ConditionalFetchResult::NotModified { .. } => Err("Unexpected HTTP 304".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_url_ssrf_safe_conditional(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+    allowed_hosts: Option<&[&str]>,
+    cond: Option<&FeedConditionalHeaders>,
+) -> Result<ConditionalFetchResult, String> {
+    // VB-M48: Enforce ONE overall wall-clock deadline spanning DNS, every redirect hop,
+    // response headers, and streaming body chunks.
+    let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_millis(50));
+    let client = shared_http_client(allow_private)?;
     let mut current_url = initial_url.to_string();
 
     for hop in 0..=max_redirects {
-        let (parsed, host_nodot, addrs) =
-            resolve_and_validate_url(&current_url, require_https, allow_private, secrets).await?;
+        let rem = remaining_before(deadline)?;
+        let (parsed, host_nodot) =
+            validate_url_policy(&current_url, require_https, allow_private, secrets)?;
         if let Some(hosts) = allowed_hosts {
             let host_low = host_nodot.to_ascii_lowercase();
             if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_low)) {
@@ -2499,11 +2879,18 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
                 ));
             }
         }
-        let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
-        let mut resp = client
-            .get(parsed.clone())
-            .send()
+        let mut req = client.get(parsed.clone()).timeout(rem);
+        if let Some(c) = cond {
+            if let Some(ref etag) = c.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(ref lm) = c.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+            }
+        }
+        let mut resp = tokio::time::timeout(rem, req.send())
             .await
+            .map_err(|_| "Fetch timed out".to_string())?
             .map_err(|e| format!("Fetch failed: {}", sanitize_reqwest_error(e, secrets)))?;
 
         let status = resp.status().as_u16();
@@ -2525,6 +2912,24 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
             continue;
         }
 
+        let resp_etag = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let resp_lm = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok()),
+        );
+
+        if status == 304 && cond.is_some() {
+            return Ok(ConditionalFetchResult::NotModified {
+                etag: resp_etag.or_else(|| cond.and_then(|c| c.etag.clone())),
+                last_modified: resp_lm.or_else(|| cond.and_then(|c| c.last_modified.clone())),
+            });
+        }
+
         if !resp.status().is_success() {
             return Err(format!("HTTP {status}"));
         }
@@ -2540,23 +2945,64 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
             .map(|cl| (cl as usize).min(max_bytes).min(64 * 1024))
             .unwrap_or(0);
         let mut buf: Vec<u8> = Vec::with_capacity(init_cap);
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("Body read failed: {}", sanitize_reqwest_error(e, secrets)))?
-        {
+        loop {
+            let chunk_rem = remaining_before(deadline)?;
+            let next_chunk = tokio::time::timeout(chunk_rem, resp.chunk())
+                .await
+                .map_err(|_| "Body read timed out".to_string())?
+                .map_err(|e| format!("Body read failed: {}", sanitize_reqwest_error(e, secrets)))?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err("Response exceeded MAX_FEED_BYTES".to_string());
             }
             buf.extend_from_slice(&chunk);
         }
-        return Ok((buf, parsed.to_string()));
+        return Ok(ConditionalFetchResult::Modified {
+            bytes: buf,
+            final_url: parsed.to_string(),
+            etag: resp_etag,
+            last_modified: resp_lm,
+        });
     }
 
     Err(format!("Too many redirects (max {max_redirects})"))
 }
 
-/// Perform an SSRF-safe, DNS-pinned JSON POST with redirects disabled (`Policy::none()`).
+/// Perform an SSRF-safe, DNS-validated JSON POST with redirects disabled (`Policy::none()`),
+/// returning `(status_code, optional_retry_after_secs)` under a single overall deadline.
+async fn post_json_ssrf_safe_detailed(
+    target_url: &str,
+    payload: &Value,
+    timeout: Duration,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+) -> Result<(u16, Option<u64>), String> {
+    let eff_timeout = timeout.max(Duration::from_millis(50));
+    let (parsed, _) = validate_url_policy(target_url, require_https, allow_private, secrets)?;
+    let client = shared_http_client(allow_private)?;
+    let resp = tokio::time::timeout(
+        eff_timeout,
+        client
+            .post(parsed)
+            .timeout(eff_timeout)
+            .json(payload)
+            .send(),
+    )
+    .await
+    .map_err(|_| "Webhook POST timed out".to_string())?
+    .map_err(|e| sanitize_reqwest_error(e, secrets))?;
+    let status = resp.status().as_u16();
+    let retry_after = (status == 429)
+        .then(|| parse_retry_after_secs(resp.headers()))
+        .flatten();
+    Ok((status, retry_after))
+}
+
+/// Perform an SSRF-safe, DNS-validated JSON POST with redirects disabled (`Policy::none()`).
+#[cfg_attr(not(test), allow(dead_code))]
 async fn post_json_ssrf_safe(
     target_url: &str,
     payload: &Value,
@@ -2565,20 +3011,28 @@ async fn post_json_ssrf_safe(
     allow_private: bool,
     secrets: &[&str],
 ) -> Result<u16, String> {
-    let (parsed, host_nodot, addrs) =
-        resolve_and_validate_url(target_url, require_https, allow_private, secrets).await?;
-    let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
-    let resp = client
-        .post(parsed)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| sanitize_reqwest_error(e, secrets))?;
-    Ok(resp.status().as_u16())
+    post_json_ssrf_safe_detailed(
+        target_url,
+        payload,
+        timeout,
+        require_https,
+        allow_private,
+        secrets,
+    )
+    .await
+    .map(|(code, _)| code)
 }
 
 fn resolve_feed_urls(feed: &ReleaseFeed) -> Vec<String> {
-    let current_year = Utc::now().year().max(2026);
+    let now = Utc::now();
+    let current_year = now.year().max(2026);
+    let current_fy_start = if now.month() >= 4 {
+        now.year()
+    } else {
+        now.year() - 1
+    }
+    .max(2026);
+    let current_fy_end_short = (current_fy_start + 1) % 100;
     let mut urls = Vec::with_capacity(1 + feed.extra_urls.len());
     for &raw in std::iter::once(&feed.url).chain(feed.extra_urls.iter()) {
         let resolved = if feed.id == "sansad-bills" && raw.contains("billYear=2026") {
@@ -2587,6 +3041,11 @@ fn resolve_feed_urls(feed: &ReleaseFeed) -> Vec<String> {
             let encoded =
                 base64::engine::general_purpose::STANDARD.encode(current_year.to_string());
             raw.replace("year=MjAyNg==", &format!("year={encoded}"))
+        } else if feed.id == "haryana-finance" && raw.contains("/budget-2026-27/") {
+            raw.replace(
+                "/budget-2026-27/",
+                &format!("/budget-{current_fy_start}-{current_fy_end_short:02}/"),
+            )
         } else {
             raw.to_string()
         };
@@ -2601,7 +3060,7 @@ fn parse_feed_body(
     base_url: &str,
 ) -> Result<Vec<ReleaseItem>, String> {
     match feed.kind {
-        "rss" => parse_rss(bytes, feed),
+        "rss" => parse_rss_with_base(bytes, base_url, feed),
         "cag_html" => Ok(parse_cag_html(bytes, base_url, feed)),
         "datagovin" => parse_datagovin(bytes, feed),
         "pib_html" => Ok(parse_pib_english_html(bytes, base_url, feed)),
@@ -2622,17 +3081,67 @@ fn parse_feed_body(
 /// tight per-request timeouts (`FEED_FETCH_TIMEOUT_SECS`), SSRF-safe DNS-pinned per-hop redirect
 /// validation, bounded streaming reads, and credential-redacted error recording.
 pub async fn scan_feeds() -> Vec<FeedScanResult> {
+    scan_feeds_with_conditions(&HashMap::new()).await
+}
+
+/// Same as `scan_feeds`, pre-loading stored `ETag` / `Last-Modified` validators from
+/// `release_feed_status` so unchanged single-URL feeds short-circuit via HTTP `304 Not Modified`.
+pub async fn scan_feeds_with_db(db: &Database) -> Vec<FeedScanResult> {
+    let mut cond_map: HashMap<String, FeedConditionalHeaders> = HashMap::new();
+    {
+        let read = db.read().await;
+        if let Ok(rows) = read
+            .query_all(
+                "SELECT feed_id, etag, last_modified, last_ok_at, total_items \
+                 FROM release_feed_status",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let has_baseline =
+                    r.get_opt_str("last_ok_at").is_some() && r.get_i64("total_items") > 0;
+                if !has_baseline {
+                    continue;
+                }
+                let etag = sanitize_http_validator(r.get_opt_str("etag").as_deref());
+                let last_modified =
+                    sanitize_http_validator(r.get_opt_str("last_modified").as_deref());
+                if etag.is_some() || last_modified.is_some() {
+                    cond_map.insert(
+                        r.get_str("feed_id"),
+                        FeedConditionalHeaders {
+                            etag,
+                            last_modified,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    scan_feeds_with_conditions(&cond_map).await
+}
+
+async fn scan_feeds_with_conditions(
+    conditions: &HashMap<String, FeedConditionalHeaders>,
+) -> Vec<FeedScanResult> {
     let sem = Arc::new(tokio::sync::Semaphore::new(FEED_SCAN_CONCURRENCY));
     let mut join_set = tokio::task::JoinSet::new();
     for (idx, feed) in FEEDS.iter().enumerate() {
         let sem_c = Arc::clone(&sem);
-        join_set.spawn(async move { (idx, scan_single_feed(feed, sem_c).await) });
+        let cond = if feed.extra_urls.is_empty() {
+            conditions.get(feed.id).cloned()
+        } else {
+            None
+        };
+        join_set.spawn(async move { (idx, scan_single_feed(feed, sem_c, cond).await) });
     }
 
     let mut ordered: Vec<(usize, FeedScanResult)> = Vec::with_capacity(FEEDS.len());
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(pair) = joined {
-            ordered.push(pair);
+        match joined {
+            Ok(pair) => ordered.push(pair),
+            Err(je) => tracing::error!(error = %je, "release feed scan worker failed"),
         }
     }
     ordered.sort_by_key(|(idx, _)| *idx);
@@ -2642,6 +3151,7 @@ pub async fn scan_feeds() -> Vec<FeedScanResult> {
 async fn scan_single_feed(
     feed: &'static ReleaseFeed,
     sem: Arc<tokio::sync::Semaphore>,
+    cond: Option<FeedConditionalHeaders>,
 ) -> FeedScanResult {
     let mut urls = resolve_feed_urls(feed);
     let mut api_key_secret = String::new();
@@ -2651,9 +3161,8 @@ async fn scan_single_feed(
         if trimmed.is_empty() {
             return FeedScanResult {
                 feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: None,
                 skipped: true,
+                ..Default::default()
             };
         }
         api_key_secret = trimmed.to_string();
@@ -2666,12 +3175,75 @@ async fn scan_single_feed(
             } else {
                 return FeedScanResult {
                     feed_id: feed.id.to_string(),
-                    items: Vec::new(),
                     error: Some("Invalid configured feed URL".to_string()),
-                    skipped: false,
+                    ..Default::default()
                 };
             }
         }
+    }
+
+    // Fast path for single-URL feeds: supports HTTP 304 Not Modified and captures ETag / Last-Modified.
+    if urls.len() == 1 {
+        let page_url = urls.remove(0);
+        let _permit = sem.acquire_owned().await;
+        let secrets: Vec<&str> = if api_key_secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![api_key_secret.as_str()]
+        };
+        return match fetch_url_ssrf_safe_conditional(
+            &page_url,
+            MAX_FEED_BYTES,
+            Duration::from_secs(FEED_FETCH_TIMEOUT_SECS),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &secrets,
+            Some(feed.hosts),
+            cond.as_ref(),
+        )
+        .await
+        {
+            Ok(ConditionalFetchResult::NotModified {
+                etag,
+                last_modified,
+            }) => FeedScanResult {
+                feed_id: feed.id.to_string(),
+                not_modified: true,
+                etag,
+                last_modified,
+                ..Default::default()
+            },
+            Ok(ConditionalFetchResult::Modified {
+                bytes,
+                final_url,
+                etag,
+                last_modified,
+            }) => match parse_feed_body(feed, &bytes, &final_url) {
+                Ok(mut items) => {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    items.retain(|it| seen.insert(it.url.clone()));
+                    items.truncate(MAX_ITEMS_PER_FEED);
+                    FeedScanResult {
+                        feed_id: feed.id.to_string(),
+                        items,
+                        etag,
+                        last_modified,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => FeedScanResult {
+                    feed_id: feed.id.to_string(),
+                    error: Some(redact_release_secrets(&e, &secrets)),
+                    ..Default::default()
+                },
+            },
+            Err(e) => FeedScanResult {
+                feed_id: feed.id.to_string(),
+                error: Some(redact_release_secrets(&e, &secrets)),
+                ..Default::default()
+            },
+        };
     }
 
     let api_key_arc = Arc::new(api_key_secret);
@@ -2705,8 +3277,11 @@ async fn scan_single_feed(
 
     let mut page_outcomes: Vec<(usize, Result<Vec<ReleaseItem>, String>)> = Vec::new();
     while let Some(joined) = page_set.join_next().await {
-        if let Ok(outcome) = joined {
-            page_outcomes.push(outcome);
+        match joined {
+            Ok(outcome) => page_outcomes.push(outcome),
+            Err(je) => {
+                tracing::error!(feed_id = feed.id, error = %je, "multi-URL feed page worker failed")
+            }
         }
     }
     page_outcomes.sort_by_key(|(idx, _)| *idx);
@@ -2714,6 +3289,7 @@ async fn scan_single_feed(
     let mut combined: Vec<ReleaseItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut any_ok = false;
+    let mut failed_pages = 0usize;
     let mut first_err: Option<String> = None;
 
     for (_, outcome) in page_outcomes {
@@ -2730,6 +3306,7 @@ async fn scan_single_feed(
                 }
             }
             Err(e) => {
+                failed_pages += 1;
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -2738,30 +3315,40 @@ async fn scan_single_feed(
     }
 
     if any_ok {
+        if failed_pages > 0 {
+            tracing::warn!(
+                feed_id = feed.id,
+                failed_pages,
+                sample_error = first_err.as_deref().unwrap_or(""),
+                "multi-URL release feed had partial page failures; preserving succeeded items"
+            );
+        }
         FeedScanResult {
             feed_id: feed.id.to_string(),
             items: combined,
-            error: None,
-            skipped: false,
+            ..Default::default()
         }
     } else {
         FeedScanResult {
             feed_id: feed.id.to_string(),
-            items: Vec::new(),
             error: first_err.or_else(|| Some("No feed URLs configured".to_string())),
-            skipped: false,
+            ..Default::default()
         }
     }
 }
 
 /// Store scanned feed items with 0-item bootstrap guard: the first successful scan with >0 items
 /// records a baseline (`baseline = true`) and emits zero alerts so new feeds never flood channels.
+///
+/// Batches URL existence checks and inserts, aggregates per-feed totals in one grouped query,
+/// persists conditional HTTP validators (`etag`/`last_modified`), and only bumps `ReadCache`
+/// generation when new items or feed status changes occurred.
 pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<Value, DbError> {
     let now = utc_now_iso();
     let mut new_items: Vec<Value> = Vec::new();
     let mut feed_summaries: Vec<Value> = Vec::new();
 
-    let mut tx = db.tx().await?;
+    let mut tx = db.tx_no_bump().await?;
     if tx.is_postgres() {
         tx.query_opt(
             "SELECT pg_advisory_xact_lock(?)",
@@ -2770,27 +3357,83 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         .await?;
     }
 
+    // Pre-load all existing feed statuses in a single round-trip instead of N per-feed queries.
+    struct ExistingFeedMeta {
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        prev_etag: Option<String>,
+        prev_last_modified: Option<String>,
+    }
+    let existing_rows = tx
+        .query_all(
+            "SELECT feed_id, last_ok_at, last_error, total_items, etag, last_modified \
+             FROM release_feed_status",
+            &[],
+        )
+        .await?;
+    let mut existing_by_feed: HashMap<String, ExistingFeedMeta> =
+        HashMap::with_capacity(existing_rows.len());
+    for r in existing_rows {
+        existing_by_feed.insert(
+            r.get_str("feed_id"),
+            ExistingFeedMeta {
+                prev_ok: r.get_opt_str("last_ok_at").is_some(),
+                prev_total: r.get_i64("total_items"),
+                prev_error: r.get_opt_str("last_error"),
+                prev_etag: r.get_opt_str("etag"),
+                prev_last_modified: r.get_opt_str("last_modified"),
+            },
+        );
+    }
+
+    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates.
+    let mut seen_urls_in_tx: HashSet<String> = HashSet::new();
+    let mut any_mutated = false;
+
+    struct PendingOkFeed<'a> {
+        res: &'a FeedScanResult,
+        is_bootstrap: bool,
+        inserted_for_feed: i64,
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    }
+    let mut ok_feeds: Vec<PendingOkFeed<'_>> = Vec::with_capacity(results.len());
+    let mut needs_count_refresh = false;
+
     for res in results {
         if res.skipped {
             continue;
         }
-        let existing_status = tx
-            .query_opt(
-                "SELECT last_ok_at, total_items FROM release_feed_status WHERE feed_id = ?",
-                &[DbValue::from(res.feed_id.as_str())],
-            )
-            .await?;
-        let prev_total = existing_status
-            .as_ref()
-            .map(|r| r.get_i64("total_items"))
-            .unwrap_or(0);
-        let prev_ok = existing_status
-            .as_ref()
-            .and_then(|r| r.get_opt_str("last_ok_at"))
-            .is_some();
+        let meta = existing_by_feed.get(&res.feed_id);
+        let prev_total = meta.map(|m| m.prev_total).unwrap_or(0);
+        let prev_ok = meta.map(|m| m.prev_ok).unwrap_or(false);
+        let prev_error = meta.and_then(|m| m.prev_error.clone());
+        let eff_etag = if res.not_modified {
+            res.etag
+                .clone()
+                .or_else(|| meta.and_then(|m| m.prev_etag.clone()))
+        } else {
+            // VB-M51: On a fresh 200 OK response, overwrite stored validators directly
+            // (including clearing them to NULL if the origin dropped ETag/Last-Modified).
+            res.etag.clone()
+        };
+        let eff_lm = if res.not_modified {
+            res.last_modified
+                .clone()
+                .or_else(|| meta.and_then(|m| m.prev_last_modified.clone()))
+        } else {
+            res.last_modified.clone()
+        };
 
         if let Some(ref err) = res.error {
             let safe_err = redact_release_secrets(err, &[]);
+            if prev_error.as_deref() != Some(safe_err.as_str()) {
+                any_mutated = true;
+            }
             tx.execute(
                 "INSERT INTO release_feed_status (feed_id, last_checked_at, last_error, last_new_count, total_items) \
                  VALUES (?, ?, ?, 0, ?) \
@@ -2813,85 +3456,219 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             continue;
         }
 
+        if res.not_modified && prev_ok && prev_total > 0 {
+            if prev_error.is_some() {
+                any_mutated = true;
+            }
+            ok_feeds.push(PendingOkFeed {
+                res,
+                is_bootstrap: false,
+                inserted_for_feed: 0,
+                prev_ok,
+                prev_total,
+                prev_error,
+                etag: eff_etag,
+                last_modified: eff_lm,
+            });
+            continue;
+        }
+
         // 0-item bootstrap guard: never mark baseline established until a feed actually returns >= 1 item!
         let is_bootstrap = (!prev_ok) || (prev_total == 0);
-        let mut inserted_for_feed = 0i64;
+        let status_val = if is_bootstrap { "baseline" } else { "new" };
+
+        // Deduplicate items within this feed & transaction before querying DB.
+        let mut unique_items: Vec<&ReleaseItem> = Vec::with_capacity(res.items.len());
+        let mut local_seen: HashSet<&str> = HashSet::with_capacity(res.items.len());
         for item in &res.items {
-            let status_val = if is_bootstrap { "baseline" } else { "new" };
-            let affected = tx
-                .execute(
-                    "INSERT INTO release_items \
-                     (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO NOTHING",
-                    &[
-                        DbValue::from(item.id.as_str()),
-                        DbValue::from(item.feed_id.as_str()),
-                        DbValue::from(item.category.as_str()),
-                        DbValue::from(item.title.as_str()),
-                        DbValue::from(item.url.as_str()),
-                        DbValue::from(item.publisher.as_str()),
-                        DbValue::from(item.published_at.as_deref()),
-                        DbValue::from(now.as_str()),
-                        DbValue::from(status_val),
-                    ],
-                )
-                .await?;
-            if affected > 0 {
-                inserted_for_feed += 1;
-                if !is_bootstrap {
-                    new_items.push(json!({
-                        "id": item.id,
-                        "feed_id": item.feed_id,
-                        "category": item.category,
-                        "title": item.title,
-                        "url": item.url,
-                        "publisher": item.publisher,
-                        "published_at": item.published_at,
-                        "first_seen_at": now,
-                    }));
+            if !seen_urls_in_tx.contains(&item.url) && local_seen.insert(item.url.as_str()) {
+                unique_items.push(item);
+            }
+        }
+
+        // Batch-check existing URLs in chunks of 100 so steady-state scans execute 0 INSERTs.
+        let mut existing_urls: HashSet<String> = HashSet::new();
+        for chunk in unique_items.chunks(100) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT url FROM release_items WHERE url IN ({ph})");
+            let params: Vec<DbValue> = chunk
+                .iter()
+                .map(|it| DbValue::from(it.url.as_str()))
+                .collect();
+            let rows = tx.query_all(&sql, &params).await?;
+            for r in rows {
+                existing_urls.insert(r.get_str("url"));
+            }
+        }
+
+        let to_insert: Vec<&ReleaseItem> = unique_items
+            .into_iter()
+            .filter(|it| !existing_urls.contains(&it.url))
+            .collect();
+
+        let mut inserted_for_feed = 0i64;
+        for chunk in to_insert.chunks(50) {
+            let row_tuples = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "INSERT INTO release_items \
+                 (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES {row_tuples} ON CONFLICT(url) DO NOTHING"
+            );
+            let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 9);
+            for item in chunk {
+                params.push(DbValue::from(item.id.as_str()));
+                params.push(DbValue::from(item.feed_id.as_str()));
+                params.push(DbValue::from(item.category.as_str()));
+                params.push(DbValue::from(item.title.as_str()));
+                params.push(DbValue::from(item.url.as_str()));
+                params.push(DbValue::from(item.publisher.as_str()));
+                params.push(DbValue::from(item.published_at.as_deref()));
+                params.push(DbValue::from(now.as_str()));
+                params.push(DbValue::from(status_val));
+            }
+            let affected = tx.execute(&sql, &params).await?;
+            if affected == chunk.len() as u64 {
+                for item in chunk {
+                    seen_urls_in_tx.insert(item.url.clone());
+                    inserted_for_feed += 1;
+                    if !is_bootstrap {
+                        new_items.push(json!({
+                            "id": item.id,
+                            "feed_id": item.feed_id,
+                            "category": item.category,
+                            "title": item.title,
+                            "url": item.url,
+                            "publisher": item.publisher,
+                            "published_at": item.published_at,
+                            "first_seen_at": now,
+                        }));
+                    }
+                }
+            } else if affected > 0 {
+                // Rare conflict fallback: verify which chunk rows were inserted with this timestamp.
+                let ph = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let check_sql = format!(
+                    "SELECT url FROM release_items WHERE first_seen_at = ? AND url IN ({ph})"
+                );
+                let mut check_params = Vec::with_capacity(chunk.len() + 1);
+                check_params.push(DbValue::from(now.as_str()));
+                for item in chunk {
+                    check_params.push(DbValue::from(item.url.as_str()));
+                }
+                let inserted_urls: HashSet<String> = tx
+                    .query_all(&check_sql, &check_params)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.get_str("url"))
+                    .collect();
+                for item in chunk {
+                    if inserted_urls.contains(&item.url) {
+                        seen_urls_in_tx.insert(item.url.clone());
+                        inserted_for_feed += 1;
+                        if !is_bootstrap {
+                            new_items.push(json!({
+                                "id": item.id,
+                                "feed_id": item.feed_id,
+                                "category": item.category,
+                                "title": item.title,
+                                "url": item.url,
+                                "publisher": item.publisher,
+                                "published_at": item.published_at,
+                                "first_seen_at": now,
+                            }));
+                        }
+                    }
                 }
             }
         }
 
-        let cnt_row = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM release_items WHERE feed_id = ? AND status != ?",
-                &[
-                    DbValue::from(res.feed_id.as_str()),
-                    DbValue::from(NON_ENGLISH_STATUS),
-                ],
-            )
-            .await?;
-        let new_total = cnt_row.map(|r| r.get_i64("c")).unwrap_or(0);
-        let eff_last_ok = if new_total > 0 || prev_ok {
+        if inserted_for_feed > 0 || prev_total == 0 || !prev_ok {
+            needs_count_refresh = true;
+        }
+        if inserted_for_feed > 0 || prev_error.is_some() {
+            any_mutated = true;
+        }
+
+        ok_feeds.push(PendingOkFeed {
+            res,
+            is_bootstrap,
+            inserted_for_feed,
+            prev_ok,
+            prev_total,
+            prev_error,
+            etag: eff_etag,
+            last_modified: eff_lm,
+        });
+    }
+
+    // One grouped COUNT(*) query across all feeds instead of 25 sequential full-table scans.
+    let feed_counts: HashMap<String, i64> = if needs_count_refresh {
+        tx.query_all(
+            "SELECT feed_id, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY feed_id",
+            &[DbValue::from(NON_ENGLISH_STATUS)],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get_str("feed_id"), r.get_i64("c")))
+        .collect()
+    } else {
+        HashMap::new()
+    };
+
+    for pf in ok_feeds {
+        let new_total = if needs_count_refresh {
+            feed_counts.get(&pf.res.feed_id).copied().unwrap_or(0)
+        } else {
+            pf.prev_total
+        };
+        if new_total != pf.prev_total || pf.prev_error.is_some() {
+            any_mutated = true;
+        }
+        let eff_last_ok = if new_total > 0 || pf.prev_ok {
             Some(now.as_str())
         } else {
             None
         };
         tx.execute(
-            "INSERT INTO release_feed_status (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO release_feed_status \
+             (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items, etag, last_modified) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?) \
              ON CONFLICT(feed_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, \
              last_ok_at = COALESCE(excluded.last_ok_at, release_feed_status.last_ok_at), \
-             last_error = NULL, last_new_count = excluded.last_new_count, total_items = excluded.total_items",
+             last_error = NULL, last_new_count = excluded.last_new_count, \
+             total_items = excluded.total_items, \
+             etag = excluded.etag, \
+             last_modified = excluded.last_modified",
             &[
-                DbValue::from(res.feed_id.as_str()),
+                DbValue::from(pf.res.feed_id.as_str()),
                 DbValue::from(now.as_str()),
                 DbValue::from(eff_last_ok),
-                DbValue::Int(if is_bootstrap { 0 } else { inserted_for_feed }),
+                DbValue::Int(if pf.is_bootstrap { 0 } else { pf.inserted_for_feed }),
                 DbValue::Int(new_total),
+                DbValue::from(pf.etag.as_deref()),
+                DbValue::from(pf.last_modified.as_deref()),
             ],
         )
         .await?;
         feed_summaries.push(json!({
-            "feed_id": res.feed_id,
+            "feed_id": pf.res.feed_id,
             "ok": true,
-            "baseline": is_bootstrap,
-            "new": if is_bootstrap { 0 } else { inserted_for_feed },
+            "baseline": pf.is_bootstrap,
+            "not_modified": pf.res.not_modified,
+            "new": if pf.is_bootstrap { 0 } else { pf.inserted_for_feed },
             "total": new_total,
         }));
     }
 
+    if any_mutated {
+        tx.mark_mutated();
+    }
     tx.commit().await?;
     Ok(json!({
         "scanned_at": now,
@@ -2963,7 +3740,7 @@ async fn ensure_auto_project_mission(
     meta: &AutoProjectMeta,
     has_listing_source_col: bool,
     now: &str,
-) -> Result<Option<String>, DbError> {
+) -> Result<(Option<String>, bool), DbError> {
     if let Some(existing) = tx
         .query_opt(
             "SELECT id, status FROM missions WHERE slug = ?",
@@ -2972,9 +3749,9 @@ async fn ensure_auto_project_mission(
         .await?
     {
         if existing.get_str("status") == "archived" {
-            return Ok(None);
+            return Ok((None, false));
         }
-        return Ok(Some(existing.get_str("id")));
+        return Ok((Some(existing.get_str("id")), false));
     }
 
     let mid = format!("mis-auto-{}", meta.slug);
@@ -2982,17 +3759,33 @@ async fn ensure_auto_project_mission(
         "RTI-Act-2005-Sec-4",
         "National-Data-Sharing-and-Accessibility-Policy-2012"
     ]);
-    let mut sources = vec![json!({
-        "name": feed.name,
-        "publisher": feed.publisher,
-        "url": feed.url,
-    })];
-    for &extra in feed.extra_urls.iter().take(2) {
-        sources.push(json!({
-            "name": feed.name,
-            "publisher": feed.publisher,
-            "url": extra,
-        }));
+    // VB-L33: Aggregate URLs across ALL feeds sharing this auto-project slug (e.g.
+    // `tripura-dipr` + `tripura-finance` -> `tripura-government-releases`).
+    let mut sources: Vec<Value> = Vec::new();
+    let mut seen_source_urls: HashSet<&str> = HashSet::new();
+    let mut push_feed_sources = |f: &ReleaseFeed| {
+        if seen_source_urls.insert(f.url) {
+            sources.push(json!({
+                "name": f.name,
+                "publisher": f.publisher,
+                "url": f.url,
+            }));
+        }
+        for &extra in f.extra_urls.iter().take(2) {
+            if seen_source_urls.insert(extra) {
+                sources.push(json!({
+                    "name": f.name,
+                    "publisher": f.publisher,
+                    "url": extra,
+                }));
+            }
+        }
+    };
+    push_feed_sources(feed);
+    for other in FEEDS {
+        if other.id != feed.id && other.auto_project.is_some_and(|m| m.slug == meta.slug) {
+            push_feed_sources(other);
+        }
     }
     let scope_obj = json!({
         "scope": [
@@ -3006,7 +3799,7 @@ async fn ensure_auto_project_mission(
         ]
     });
 
-    if has_listing_source_col {
+    let inserted = if has_listing_source_col {
         tx.execute(
             "INSERT INTO missions (\
                 id, slug, title, description, pillar, methodology_code, jurisdiction, \
@@ -3032,7 +3825,8 @@ async fn ensure_auto_project_mission(
                 DbValue::from(now),
             ],
         )
-        .await?;
+        .await?
+            > 0
     } else {
         tx.execute(
             "INSERT INTO missions (\
@@ -3059,8 +3853,9 @@ async fn ensure_auto_project_mission(
                 DbValue::from(now),
             ],
         )
-        .await?;
-    }
+        .await?
+            > 0
+    };
 
     let resolved = tx
         .query_opt(
@@ -3068,13 +3863,14 @@ async fn ensure_auto_project_mission(
             &[DbValue::from(meta.slug)],
         )
         .await?;
-    Ok(resolved.and_then(|r| {
+    let resolved_id = resolved.and_then(|r| {
         if r.get_str("status") == "archived" {
             None
         } else {
             Some(r.get_str("id"))
         }
-    }))
+    });
+    Ok((resolved_id, inserted))
 }
 
 #[derive(Debug, Clone)]
@@ -3144,14 +3940,7 @@ fn select_fair_per_feed(
 ///   (`DEFAULT_RELEASE_SCAN_TASK_CAP`), and daily cap (`DEFAULT_RELEASE_DAILY_TASK_CAP`) so deploy
 ///   scans never spike Postgres while continuously feeding fresh work every 15 minutes.
 pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
-    if matches!(
-        std::env::var("AIWATCHDOGS_DISABLE_RELEASE_TASKS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    ) {
+    if crate::env_truthy("AIWATCHDOGS_DISABLE_RELEASE_TASKS") {
         return Ok(json!({"queued": [], "queued_count": 0, "disabled": true}));
     }
 
@@ -3185,9 +3974,18 @@ async fn queue_release_tasks_inner(
     scan_cap: usize,
     has_datagovin_key: bool,
 ) -> Result<Value, DbError> {
-    let now = utc_now_iso();
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today_start = format!("{}T00:00:00Z", now_dt.format("%Y-%m-%d"));
+    let tomorrow_start = format!(
+        "{}T00:00:00Z",
+        (now_dt.date_naive() + ChronoDuration::days(1)).format("%Y-%m-%d")
+    );
 
-    let mut tx = db.tx().await?;
+    // VB-M41: Use `tx_no_bump()` and only call `tx.mark_mutated()` when rows actually change
+    // so steady-state 304/empty release scans never invalidate `ReadCache`.
+    let mut tx = db.tx_no_bump().await?;
+    let mut any_mutated = false;
     if tx.is_postgres() {
         tx.query_opt(
             "SELECT pg_advisory_xact_lock(?)",
@@ -3204,11 +4002,14 @@ async fn queue_release_tasks_inner(
         .await?
         .map(|r| r.get_str("id"));
 
-    let today_prefix = &now[..10];
+    // VB-L34: Sargable UTC day range predicate instead of `queued_at LIKE 'YYYY-MM-DD%'`.
     let already_today = tx
         .query_opt(
-            "SELECT COUNT(*) AS c FROM release_items WHERE queued_at LIKE ?",
-            &[DbValue::from(format!("{today_prefix}%"))],
+            "SELECT COUNT(*) AS c FROM release_items WHERE queued_at >= ? AND queued_at < ?",
+            &[
+                DbValue::from(today_start.as_str()),
+                DbValue::from(tomorrow_start.as_str()),
+            ],
         )
         .await?
         .map(|r| r.get_i64("c"))
@@ -3221,25 +4022,35 @@ async fn queue_release_tasks_inner(
     let effective_budget = remaining_daily.min(scan_cap);
 
     // Mark non-automatable release items (RBI HTTP 418 WAF, PIB HTML /robots.txt, keyless
-    // data.gov.in /resource/*) as `manual_only` so they stay visible on `/releases` without
-    // burning automated S1 task retries or starving automatable releases.
+    // data.gov.in /resource/*) as `manual_only` in bounded chunks (VB-M49) so they stay
+    // visible on `/releases` without burning automated S1 task retries.
     let pending_new = tx
         .query_all(
             "SELECT id, feed_id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
-             AND category IN ('audit', 'dataset', 'bill')",
+             AND category IN ('audit', 'dataset', 'bill') \
+             ORDER BY first_seen_at ASC, id ASC LIMIT 500",
             &[],
         )
         .await?;
-    for nr in pending_new {
-        let nr_feed = nr.get_str("feed_id");
-        let nr_url = nr.get_str("url");
-        if is_manual_only_release(&nr_feed, &nr_url, has_datagovin_key) {
-            let nr_id = nr.get_str("id");
-            tx.execute(
-                "UPDATE release_items SET status = 'manual_only' WHERE id = ? AND status = 'new' AND task_id IS NULL",
-                &[DbValue::from(nr_id.as_str())],
-            )
-            .await?;
+    let manual_only_ids: Vec<String> = pending_new
+        .into_iter()
+        .filter_map(|nr| {
+            let nr_feed = nr.get_str("feed_id");
+            let nr_url = nr.get_str("url");
+            is_manual_only_release(&nr_feed, &nr_url, has_datagovin_key).then(|| nr.get_str("id"))
+        })
+        .collect();
+    for chunk in manual_only_ids.chunks(100) {
+        let ph = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE release_items SET status = 'manual_only' \
+             WHERE status = 'new' AND task_id IS NULL AND id IN ({ph})"
+        );
+        let params: Vec<DbValue> = chunk.iter().map(|id| DbValue::from(id.as_str())).collect();
+        if tx.execute(&sql, &params).await? > 0 {
+            any_mutated = true;
         }
     }
 
@@ -3254,6 +4065,16 @@ async fn queue_release_tasks_inner(
             &[],
         )
         .await?;
+    // VB2-AWD-L06 / HR-16: Exclude feeds whose dedicated auto-project mission is archived BEFORE
+    // fair-share candidate selection so archived auto-projects never burn per-scan task budget slots.
+    let archived_slug_rows = tx
+        .query_all("SELECT slug FROM missions WHERE status = 'archived'", &[])
+        .await?;
+    let archived_mission_slugs: HashSet<String> = archived_slug_rows
+        .into_iter()
+        .map(|r| r.get_str("slug"))
+        .collect();
+
     let mut raw_candidates: Vec<QueueCandidate> = Vec::new();
     for r in new_rows {
         let fid = r.get_str("feed_id");
@@ -3261,8 +4082,12 @@ async fn queue_release_tasks_inner(
         if is_manual_only_release(&fid, &url, has_datagovin_key) {
             continue;
         }
-        let is_auto = find_feed(&fid).is_some_and(|f| f.auto_project.is_some());
-        if !is_auto && just_released_mission_id.is_none() {
+        let auto_slug = find_feed(&fid).and_then(|f| f.auto_project.as_ref().map(|p| p.slug));
+        if let Some(slug) = auto_slug {
+            if archived_mission_slugs.contains(slug) {
+                continue;
+            }
+        } else if just_released_mission_id.is_none() {
             continue;
         }
         raw_candidates.push(QueueCandidate {
@@ -3277,10 +4102,8 @@ async fn queue_release_tasks_inner(
     }
     let mut selected = select_fair_per_feed(raw_candidates, per_feed_cap, effective_budget);
 
-    // Bootstrap seeding for brand-new Wave-1 auto-project feeds: if an auto-project feed has
-    // zero queued/linked tasks yet (first scan after deploy stored its items as `'baseline'`),
-    // seed up to `AUTO_PROJECT_BOOTSTRAP_SEED_PER_FEED` recent auditable items so its dedicated
-    // auto-listed project appears immediately on `/projects` without flooding alerts.
+    // Bootstrap seeding for brand-new Wave-1 auto-project feeds: single window-function query
+    // across all unseeded auto-project feeds (VB-M49) instead of 20 per-feed round-trips.
     if selected.len() < effective_budget {
         let seeded_rows = tx
             .query_all(
@@ -3296,33 +4119,52 @@ async fn queue_release_tasks_inner(
             already_seeded_feeds.insert(c.feed_id.clone());
         }
         let seed_limit_per_feed = AUTO_PROJECT_BOOTSTRAP_SEED_PER_FEED.min(per_feed_cap);
+        let unseeded_feeds: Vec<&'static str> = FEEDS
+            .iter()
+            .filter(|f| {
+                f.auto_project
+                    .as_ref()
+                    .is_some_and(|p| !archived_mission_slugs.contains(p.slug))
+                    && !already_seeded_feeds.contains(f.id)
+            })
+            .map(|f| f.id)
+            .collect();
         let mut bootstrap_candidates: Vec<QueueCandidate> = Vec::new();
-        for feed in FEEDS {
-            if feed.auto_project.is_none() || already_seeded_feeds.contains(feed.id) {
-                continue;
-            }
-            let b_rows = tx
-                .query_all(
-                    "SELECT id, feed_id, category, title, url, publisher \
-                     FROM release_items \
-                     WHERE feed_id = ? AND status = 'baseline' AND task_id IS NULL \
+        if !unseeded_feeds.is_empty() && seed_limit_per_feed > 0 {
+            let ph = std::iter::repeat_n("?", unseeded_feeds.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let window_sql = format!(
+                "SELECT id, feed_id, category, title, url, publisher FROM ( \
+                   SELECT id, feed_id, category, title, url, publisher, \
+                          ROW_NUMBER() OVER ( \
+                            PARTITION BY feed_id \
+                            ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
+                          ) AS rn \
+                   FROM release_items \
+                   WHERE status = 'baseline' AND task_id IS NULL \
                      AND category IN ('audit', 'dataset', 'bill') \
-                     ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
-                     LIMIT ?",
-                    &[
-                        DbValue::from(feed.id),
-                        DbValue::Int(seed_limit_per_feed as i64),
-                    ],
-                )
-                .await?;
+                     AND feed_id IN ({ph}) \
+                 ) ranked \
+                 WHERE rn <= ? \
+                 ORDER BY feed_id ASC, rn ASC"
+            );
+            let mut params: Vec<DbValue> = unseeded_feeds
+                .iter()
+                .map(|fid| DbValue::from(*fid))
+                .collect();
+            let window_cap = ((seed_limit_per_feed as i64) * 4).max(8);
+            params.push(DbValue::Int(window_cap));
+            let b_rows = tx.query_all(&window_sql, &params).await?;
             for r in b_rows {
+                let fid = r.get_str("feed_id");
                 let url = r.get_str("url");
-                if is_manual_only_release(feed.id, &url, has_datagovin_key) {
+                if is_manual_only_release(&fid, &url, has_datagovin_key) {
                     continue;
                 }
                 bootstrap_candidates.push(QueueCandidate {
                     id: r.get_str("id"),
-                    feed_id: r.get_str("feed_id"),
+                    feed_id: fid,
                     category: r.get_str("category"),
                     title: r.get_str("title"),
                     url,
@@ -3338,6 +4180,9 @@ async fn queue_release_tasks_inner(
     }
 
     if selected.is_empty() {
+        if any_mutated {
+            tx.mark_mutated();
+        }
         tx.commit().await?;
         return Ok(json!({"queued": [], "queued_count": 0}));
     }
@@ -3354,7 +4199,7 @@ async fn queue_release_tasks_inner(
                 let cached = if let Some(entry) = auto_mission_cache.get(meta.slug) {
                     entry.clone()
                 } else {
-                    let resolved = ensure_auto_project_mission(
+                    let (resolved, inserted_mission) = ensure_auto_project_mission(
                         &mut tx,
                         feed,
                         meta,
@@ -3362,6 +4207,9 @@ async fn queue_release_tasks_inner(
                         &now,
                     )
                     .await?;
+                    if inserted_mission {
+                        any_mutated = true;
+                    }
                     auto_mission_cache.insert(meta.slug, resolved.clone());
                     resolved
                 };
@@ -3389,9 +4237,9 @@ async fn queue_release_tasks_inner(
         let publisher = cand.publisher;
         let category = cand.category;
 
-        // HC-22: Use full 24-hex (96-bit) release ID instead of truncated 12-hex prefix to eliminate
-        // collision stranding, and reconcile cleanly if a matching task row already exists.
-        let mut task_id = format!("tsk-sw-s1-rel-{}", &rid[..rid.len().min(24)]);
+        // HC-22 / VB-L34: Char-safe 24-char prefix (no UTF-8 byte-slice panic on non-ASCII IDs).
+        let rid_prefix_24: String = rid.chars().take(24).collect();
+        let mut task_id = format!("tsk-sw-s1-rel-{rid_prefix_24}");
         let allowed_domains = build_s1_allowed_domains(&feed_id, &url);
         let mut discovery_ctx = json!({
             "seed_urls": [url],
@@ -3469,9 +4317,9 @@ async fn queue_release_tasks_inner(
                 linked_existing = true;
             } else {
                 // Disambiguate rare task-ID collision so the release item never remains stuck in `'new'`.
+                let rid_prefix_16: String = rid.chars().take(16).collect();
                 task_id = format!(
-                    "tsk-sw-s1-rel-{}-{:08x}",
-                    &rid[..rid.len().min(16)],
+                    "tsk-sw-s1-rel-{rid_prefix_16}-{:08x}",
                     rand::random::<u32>()
                 );
                 affected = tx
@@ -3497,6 +4345,7 @@ async fn queue_release_tasks_inner(
             }
         }
         if affected > 0 || linked_existing {
+            any_mutated = true;
             if cand.bootstrap_seed {
                 tx.execute(
                     "UPDATE release_items \
@@ -3541,6 +4390,7 @@ async fn queue_release_tasks_inner(
     }
 
     if !touched_mission_ids.is_empty() {
+        any_mutated = true;
         let cnt_sql = format!(
             "SELECT COUNT(*) AS c FROM tasks t \
              WHERE t.mission_id = ? AND t.task_type != 'peer_verify' \
@@ -3561,6 +4411,9 @@ async fn queue_release_tasks_inner(
         }
     }
 
+    if any_mutated {
+        tx.mark_mutated();
+    }
     tx.commit().await?;
     Ok(json!({
         "queued": queued,
@@ -3660,11 +4513,79 @@ struct AlertDeliveryConfig {
 /// - non-overwriting `COALESCE(*_notified_at, ?)` updates (committed timestamps can never be clobbered),
 /// - independent per-channel fair FIFO retry scheduling with exponential backoff & dead-letter cap,
 /// - SSRF-safe DNS-pinned HTTP POSTs with redirects disabled and credential-stripped error records.
+fn resolve_discord_webhook_url_from<F>(mut get_env: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for key in [
+        "AIWATCHDOGS_DISCORD_WEBHOOK_URL",
+        "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK",
+    ] {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+static TELEGRAM_BOT_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+fn is_valid_telegram_bot_token(token: &str) -> bool {
+    let re = TELEGRAM_BOT_TOKEN_RE
+        .get_or_init(|| Regex::new(r"^[0-9]{5,16}:[A-Za-z0-9_-]{20,128}$").expect("tg token re"));
+    re.is_match(token.trim())
+}
+
+fn is_valid_discord_webhook_url(url: &str, require_https: bool, allow_private: bool) -> bool {
+    let Ok(cleaned) = validate_safe_http_url_opts(url, require_https, allow_private, 2048) else {
+        return false;
+    };
+    if require_https && !allow_private {
+        let Ok(parsed) = Url::parse(&cleaned) else {
+            return false;
+        };
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let allowed_host = matches!(
+            host.as_str(),
+            "discord.com" | "discordapp.com" | "ptb.discord.com" | "canary.discord.com"
+        );
+        if !allowed_host || !parsed.path().starts_with("/api/webhooks/") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Clamp Discord webhook `content` strictly to `<= 2_000` Unicode scalar chars (VB-M47),
+/// reserving room for the release URL when truncating long titles.
+fn format_discord_alert_content(publisher: &str, title: &str, url: &str) -> String {
+    const DISCORD_MAX_CHARS: usize = 2_000;
+    let prefix = format!("[AI Watchdogs India] New release ({publisher}): ");
+    let suffix = format!("\n{url}");
+    let full = format!("{prefix}{title}{suffix}");
+    if full.chars().count() <= DISCORD_MAX_CHARS {
+        return full;
+    }
+    let fixed_len = prefix.chars().count() + suffix.chars().count() + 1;
+    if fixed_len < DISCORD_MAX_CHARS {
+        let avail = DISCORD_MAX_CHARS - fixed_len;
+        let truncated_title: String = title.chars().take(avail).collect();
+        return format!("{prefix}{truncated_title}…{suffix}");
+    }
+    let mut out: String = full.chars().take(DISCORD_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
 pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
-    let discord_url = std::env::var("AIWATCHDOGS_DISCORD_WEBHOOK_URL")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let discord_url = resolve_discord_webhook_url_from(|k| std::env::var(k).ok());
     let tg_token = std::env::var("AIWATCHDOGS_TELEGRAM_BOT_TOKEN")
         .unwrap_or_default()
         .trim()
@@ -3673,9 +4594,17 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let has_discord = !discord_url.is_empty()
-        && validate_safe_http_url_opts(&discord_url, true, false, 2048).is_ok();
-    let has_telegram = !tg_token.is_empty() && !tg_chat.is_empty();
+    // VB-L34: Validate Discord webhook host/path and Telegram bot token syntax before dispatch.
+    let has_discord =
+        !discord_url.is_empty() && is_valid_discord_webhook_url(&discord_url, true, false);
+    if !discord_url.is_empty() && !has_discord {
+        tracing::warn!("ignoring invalid Discord release webhook URL (must be https://discord.com/api/webhooks/...)");
+    }
+    let has_telegram =
+        !tg_token.is_empty() && !tg_chat.is_empty() && is_valid_telegram_bot_token(&tg_token);
+    if !tg_token.is_empty() && !tg_chat.is_empty() && !has_telegram {
+        tracing::warn!("ignoring malformed AIWATCHDOGS_TELEGRAM_BOT_TOKEN");
+    }
     if !has_discord && !has_telegram {
         return Ok(json!({"discord_sent": 0, "telegram_sent": 0, "configured": false}));
     }
@@ -3695,6 +4624,168 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
     send_or_retry_alerts_with_config(db, &cfg).await
 }
 
+struct ChannelCandidate {
+    id: String,
+    title: String,
+    url: String,
+    publisher: String,
+    first_seen_at: String,
+    delivery: Map<String, Value>,
+    sort_key: (u32, i64),
+}
+
+/// Independently scan eligible pending alert rows for ONE channel (`"discord"` or `"telegram"`),
+/// excluding dead-lettered and already-succeeded rows directly in SQL (VB-H25) so neither a
+/// 50k+ dead-letter backlog nor the other channel's retry queue can starve deliveries.
+async fn scan_channel_candidates(
+    tx: &mut DbTx<'_>,
+    channel: &'static str,
+    now: DateTime<Utc>,
+    batch_cap: usize,
+    max_candidates_in_tx: usize,
+) -> Result<(Vec<ChannelCandidate>, usize, usize), DbError> {
+    let notified_col = if channel == "discord" {
+        "discord_notified_at"
+    } else {
+        "telegram_notified_at"
+    };
+    let dl_filter_sql = if tx.is_postgres() {
+        format!(
+            "AND ( \
+                alert_delivery_json IS NULL \
+                OR LEFT(LTRIM(alert_delivery_json), 1) != '{{' \
+                OR ( \
+                    COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'dead_letter'), 'false') != 'true' \
+                    AND COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'ok'), 'false') != 'true' \
+                    AND COALESCE( \
+                        CASE WHEN (alert_delivery_json::jsonb->'{channel}'->>'attempts') ~ '^[0-9]+$' \
+                             THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::integer \
+                             ELSE 0 END, \
+                        0 \
+                    ) < ? \
+                ) \
+             )"
+        )
+    } else {
+        format!(
+            "AND ( \
+                alert_delivery_json IS NULL \
+                OR NOT json_valid(alert_delivery_json) \
+                OR ( \
+                    COALESCE(json_extract(alert_delivery_json, '$.{channel}.dead_letter'), 0) != 1 \
+                    AND COALESCE(json_extract(alert_delivery_json, '$.{channel}.ok'), 0) != 1 \
+                    AND COALESCE(CAST(json_extract(alert_delivery_json, '$.{channel}.attempts') AS INTEGER), 0) < ? \
+                ) \
+             )"
+        )
+    };
+
+    let sql_first = format!(
+        "SELECT id, title, url, publisher, first_seen_at, \
+         {notified_col} AS notified_at, alert_delivery_json \
+         FROM release_items \
+         WHERE status = 'queued' AND {notified_col} IS NULL \
+         {dl_filter_sql} \
+         ORDER BY first_seen_at ASC, id ASC LIMIT ?"
+    );
+    let sql_next = format!(
+        "SELECT id, title, url, publisher, first_seen_at, \
+         {notified_col} AS notified_at, alert_delivery_json \
+         FROM release_items \
+         WHERE status = 'queued' AND {notified_col} IS NULL \
+         {dl_filter_sql} \
+         AND (first_seen_at > ? OR (first_seen_at = ? AND id > ?)) \
+         ORDER BY first_seen_at ASC, id ASC LIMIT ?"
+    );
+
+    let mut candidates: Vec<ChannelCandidate> = Vec::new();
+    let mut skipped_backoff = 0usize;
+    let mut dead_lettered = 0usize;
+    let page_size: i64 = 500;
+    let max_pages: usize = 100;
+    let mut fresh_found: usize = 0;
+    let mut cursor: Option<(String, String)> = None;
+
+    for _ in 0..max_pages {
+        let rows = if let Some((ref seen_at, ref item_id)) = cursor {
+            tx.query_all(
+                &sql_next,
+                &[
+                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
+                    DbValue::from(seen_at.as_str()),
+                    DbValue::from(seen_at.as_str()),
+                    DbValue::from(item_id.as_str()),
+                    DbValue::Int(page_size),
+                ],
+            )
+            .await?
+        } else {
+            tx.query_all(
+                &sql_first,
+                &[
+                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
+                    DbValue::Int(page_size),
+                ],
+            )
+            .await?
+        };
+        let fetched = rows.len() as i64;
+        let mut next_cursor: Option<(String, String)> = None;
+        for r in rows {
+            next_cursor = Some((r.get_str("first_seen_at"), r.get_str("id")));
+            let delivery = loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let notified = r.get_opt_str("notified_at");
+            let state = parse_channel_state(&delivery, channel);
+            let eligible = is_channel_eligible(notified.as_deref(), &state, now);
+            if notified.is_none() && !eligible {
+                if state.dead_letter || state.attempts >= MAX_ALERT_ATTEMPTS {
+                    dead_lettered += 1;
+                } else if state.next_attempt_at.is_some_and(|t| t > now) {
+                    skipped_backoff += 1;
+                }
+                continue;
+            }
+            if eligible {
+                if state.attempts == 0 {
+                    fresh_found += 1;
+                }
+                candidates.push(ChannelCandidate {
+                    id: r.get_str("id"),
+                    title: r.get_str("title"),
+                    url: r.get_str("url"),
+                    publisher: r.get_str("publisher"),
+                    first_seen_at: r.get_str("first_seen_at"),
+                    delivery,
+                    sort_key: (
+                        state.attempts,
+                        state.next_attempt_at.map(|dt| dt.timestamp()).unwrap_or(0),
+                    ),
+                });
+            }
+        }
+        if fresh_found >= batch_cap
+            || candidates.len() >= max_candidates_in_tx
+            || fetched < page_size
+            || next_cursor.is_none()
+        {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    candidates.sort_by(|a, b| {
+        a.sort_key
+            .cmp(&b.sort_key)
+            .then_with(|| a.first_seen_at.cmp(&b.first_seen_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.truncate(batch_cap);
+    Ok((candidates, skipped_backoff, dead_lettered))
+}
+
 async fn send_or_retry_alerts_with_config(
     db: &Database,
     cfg: &AlertDeliveryConfig,
@@ -3707,15 +4798,14 @@ async fn send_or_retry_alerts_with_config(
 
     let now = cfg.now;
     let batch_cap = cfg.batch_limit_per_channel.max(1);
-    // HC-07: Scale in-flight claim TTL safely above worst-case Phase 2 webhook timeout budget
-    // (concurrent 4-way dispatch finishes 20 calls in <= 40s, plus wide safety margin).
+    // HC-07: Scale in-flight claim TTL safely above worst-case Phase 2 webhook timeout budget.
     let effective_claim_ttl_secs = ALERT_CLAIM_TTL_SECS.max(((batch_cap as i64) * 16) + 60);
     let in_flight_until_iso = (now + ChronoDuration::seconds(effective_claim_ttl_secs))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let claim_id = format!("clm-{:016x}", rand::random::<u64>());
 
-    // Phase 1: Atomically select & lease eligible per-channel items inside a locked DB transaction
-    // so concurrent scans never dispatch duplicate alerts and failing items cannot starve older ones.
+    // Phase 1: Independently scan & lease eligible items per channel inside a locked transaction
+    // so dead-lettered rows (even >50k) and one channel's backlog never starve the other (VB-H25).
     let mut skipped_backoff = 0usize;
     let mut dead_lettered = 0usize;
     let mut claimed_items: Vec<ClaimedAlert> = Vec::new();
@@ -3729,180 +4819,83 @@ async fn send_or_retry_alerts_with_config(
             .await?;
         }
 
-        // Scan queued pending items in FIFO order (oldest first) across bounded pages so
-        // dead-lettered or backed-off items never block older or newer pending deliveries.
-        struct Candidate {
+        let max_candidates_in_tx: usize = 2_000;
+        let discord_picked = if has_discord {
+            let (cands, sb, dl) =
+                scan_channel_candidates(&mut tx, "discord", now, batch_cap, max_candidates_in_tx)
+                    .await?;
+            skipped_backoff += sb;
+            dead_lettered += dl;
+            cands
+        } else {
+            Vec::new()
+        };
+        let telegram_picked = if has_telegram {
+            let (cands, sb, dl) =
+                scan_channel_candidates(&mut tx, "telegram", now, batch_cap, max_candidates_in_tx)
+                    .await?;
+            skipped_backoff += sb;
+            dead_lettered += dl;
+            cands
+        } else {
+            Vec::new()
+        };
+
+        struct MergedClaim {
             id: String,
             title: String,
             url: String,
             publisher: String,
-            first_seen_at: String,
             delivery: Map<String, Value>,
-            discord_attempts: Option<(u32, i64)>,
-            telegram_attempts: Option<(u32, i64)>,
+            claim_discord: bool,
+            claim_telegram: bool,
+        }
+        let mut merged_order: Vec<String> = Vec::new();
+        let mut merged: HashMap<String, MergedClaim> = HashMap::new();
+        for c in discord_picked {
+            if !merged.contains_key(&c.id) {
+                merged_order.push(c.id.clone());
+                merged.insert(
+                    c.id.clone(),
+                    MergedClaim {
+                        id: c.id,
+                        title: c.title,
+                        url: c.url,
+                        publisher: c.publisher,
+                        delivery: c.delivery,
+                        claim_discord: true,
+                        claim_telegram: false,
+                    },
+                );
+            } else if let Some(entry) = merged.get_mut(&c.id) {
+                entry.claim_discord = true;
+            }
+        }
+        for c in telegram_picked {
+            if !merged.contains_key(&c.id) {
+                merged_order.push(c.id.clone());
+                merged.insert(
+                    c.id.clone(),
+                    MergedClaim {
+                        id: c.id,
+                        title: c.title,
+                        url: c.url,
+                        publisher: c.publisher,
+                        delivery: c.delivery,
+                        claim_discord: false,
+                        claim_telegram: true,
+                    },
+                );
+            } else if let Some(entry) = merged.get_mut(&c.id) {
+                entry.claim_telegram = true;
+            }
         }
 
-        let mut candidates: Vec<Candidate> = Vec::new();
-        let page_size: i64 = 500;
-        let max_pages: usize = 100;
-        let max_candidates_in_tx: usize = 2_000;
-        let mut fresh_discord_found: usize = 0;
-        let mut fresh_telegram_found: usize = 0;
-        let mut cursor: Option<(String, String)> = None;
-        for _ in 0..max_pages {
-            let rows = if let Some((ref seen_at, ref item_id)) = cursor {
-                tx.query_all(
-                    "SELECT id, title, url, publisher, first_seen_at, \
-                     discord_notified_at, telegram_notified_at, alert_delivery_json \
-                     FROM release_items WHERE status = 'queued' \
-                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-                     AND (first_seen_at > ? OR (first_seen_at = ? AND id > ?)) \
-                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
-                    &[
-                        DbValue::from(has_discord),
-                        DbValue::from(has_telegram),
-                        DbValue::from(seen_at.as_str()),
-                        DbValue::from(seen_at.as_str()),
-                        DbValue::from(item_id.as_str()),
-                        DbValue::Int(page_size),
-                    ],
-                )
-                .await?
-            } else {
-                tx.query_all(
-                    "SELECT id, title, url, publisher, first_seen_at, \
-                     discord_notified_at, telegram_notified_at, alert_delivery_json \
-                     FROM release_items WHERE status = 'queued' \
-                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
-                    &[
-                        DbValue::from(has_discord),
-                        DbValue::from(has_telegram),
-                        DbValue::Int(page_size),
-                    ],
-                )
-                .await?
-            };
-            let fetched = rows.len() as i64;
-            let mut next_cursor: Option<(String, String)> = None;
-            for r in rows {
-                next_cursor = Some((r.get_str("first_seen_at"), r.get_str("id")));
-                let delivery =
-                    loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                let d_notified = r.get_opt_str("discord_notified_at");
-                let t_notified = r.get_opt_str("telegram_notified_at");
-                let d_state = parse_channel_state(&delivery, "discord");
-                let t_state = parse_channel_state(&delivery, "telegram");
-
-                let d_eligible =
-                    has_discord && is_channel_eligible(d_notified.as_deref(), &d_state, now);
-                let t_eligible =
-                    has_telegram && is_channel_eligible(t_notified.as_deref(), &t_state, now);
-
-                if has_discord && d_notified.is_none() && !d_eligible {
-                    if d_state.dead_letter || d_state.attempts >= MAX_ALERT_ATTEMPTS {
-                        dead_lettered += 1;
-                    } else if d_state.next_attempt_at.is_some_and(|t| t > now) {
-                        skipped_backoff += 1;
-                    }
-                }
-                if has_telegram && t_notified.is_none() && !t_eligible {
-                    if t_state.dead_letter || t_state.attempts >= MAX_ALERT_ATTEMPTS {
-                        dead_lettered += 1;
-                    } else if t_state.next_attempt_at.is_some_and(|t| t > now) {
-                        skipped_backoff += 1;
-                    }
-                }
-
-                if d_eligible || t_eligible {
-                    if d_eligible && d_state.attempts == 0 {
-                        fresh_discord_found += 1;
-                    }
-                    if t_eligible && t_state.attempts == 0 {
-                        fresh_telegram_found += 1;
-                    }
-                    candidates.push(Candidate {
-                        id: r.get_str("id"),
-                        title: r.get_str("title"),
-                        url: r.get_str("url"),
-                        publisher: r.get_str("publisher"),
-                        first_seen_at: r.get_str("first_seen_at"),
-                        delivery,
-                        discord_attempts: d_eligible.then_some((
-                            d_state.attempts,
-                            d_state
-                                .next_attempt_at
-                                .map(|dt| dt.timestamp())
-                                .unwrap_or(0),
-                        )),
-                        telegram_attempts: t_eligible.then_some((
-                            t_state.attempts,
-                            t_state
-                                .next_attempt_at
-                                .map(|dt| dt.timestamp())
-                                .unwrap_or(0),
-                        )),
-                    });
-                }
-            }
-            // HC-22: Stop scanning inside the write transaction as soon as every enabled channel
-            // already has `batch_cap` fresh 0-attempt FIFO items (or memory cap reached).
-            let discord_saturated = !has_discord || fresh_discord_found >= batch_cap;
-            let telegram_saturated = !has_telegram || fresh_telegram_found >= batch_cap;
-            if (discord_saturated && telegram_saturated)
-                || candidates.len() >= max_candidates_in_tx
-                || fetched < page_size
-                || next_cursor.is_none()
-            {
-                break;
-            }
-            cursor = next_cursor;
-        }
-
-        // Fair per-channel prioritization: fresh items (0 attempts) first, then fewest attempts,
-        // then earliest due time, then oldest first_seen_at. Channels are selected independently
-        // so failures on one channel never starve deliveries on the other channel.
-        let mut discord_order: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.discord_attempts.map(|_| i))
-            .collect();
-        discord_order.sort_by(|&a, &b| {
-            let ca = &candidates[a];
-            let cb = &candidates[b];
-            ca.discord_attempts
-                .cmp(&cb.discord_attempts)
-                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
-                .then_with(|| ca.id.cmp(&cb.id))
-        });
-        let discord_selected: HashSet<usize> = discord_order.into_iter().take(batch_cap).collect();
-
-        let mut telegram_order: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.telegram_attempts.map(|_| i))
-            .collect();
-        telegram_order.sort_by(|&a, &b| {
-            let ca = &candidates[a];
-            let cb = &candidates[b];
-            ca.telegram_attempts
-                .cmp(&cb.telegram_attempts)
-                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
-                .then_with(|| ca.id.cmp(&cb.id))
-        });
-        let telegram_selected: HashSet<usize> =
-            telegram_order.into_iter().take(batch_cap).collect();
-
-        for (idx, mut cand) in candidates.into_iter().enumerate() {
-            let claim_d = discord_selected.contains(&idx);
-            let claim_t = telegram_selected.contains(&idx);
-            if !claim_d && !claim_t {
+        for id in merged_order {
+            let Some(mut cand) = merged.remove(&id) else {
                 continue;
-            }
-            if claim_d {
+            };
+            if cand.claim_discord {
                 let mut obj = cand
                     .delivery
                     .get("discord")
@@ -3913,7 +4906,7 @@ async fn send_or_retry_alerts_with_config(
                 obj.insert("claim_id".into(), json!(claim_id));
                 cand.delivery.insert("discord".into(), Value::Object(obj));
             }
-            if claim_t {
+            if cand.claim_telegram {
                 let mut obj = cand
                     .delivery
                     .get("telegram")
@@ -3937,8 +4930,8 @@ async fn send_or_retry_alerts_with_config(
                 title: cand.title,
                 url: cand.url,
                 publisher: cand.publisher,
-                claim_discord: claim_d,
-                claim_telegram: claim_t,
+                claim_discord: cand.claim_discord,
+                claim_telegram: cand.claim_telegram,
             });
         }
 
@@ -3949,13 +4942,18 @@ async fn send_or_retry_alerts_with_config(
     let mut telegram_sent = 0usize;
     let mut newly_dead_lettered = 0usize;
 
-    // Phase 2: Dispatch external HTTP POSTs outside any DB lock with bounded concurrency (4 workers,
-    // Discord + Telegram concurrent per item) so worst-case wall time stays far below claim TTL (HC-07).
+    // Phase 2: Dispatch external HTTP POSTs outside any DB lock with bounded concurrency (4 workers)
+    // and serialized + paced Discord webhook sends (`allowed_mentions: {parse: []}`, <=2000 chars,
+    // Retry-After handling; VB-M47).
     let phase2_start = std::time::Instant::now();
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let discord_pace_lock =
+        std::sync::Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let pace_discord_prod = cfg.require_https && !cfg.allow_private;
     let mut join_set = tokio::task::JoinSet::new();
     for item in claimed_items {
         let sem_c = std::sync::Arc::clone(&sem);
+        let discord_lock_c = std::sync::Arc::clone(&discord_pace_lock);
         let discord_url = cfg.discord_url.clone();
         let telegram_url = cfg.telegram_url.clone();
         let telegram_chat_id = cfg.telegram_chat_id.clone();
@@ -3964,25 +4962,39 @@ async fn send_or_retry_alerts_with_config(
         let allow_private = cfg.allow_private;
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await;
-            let msg = format!(
+            let discord_msg = format_discord_alert_content(&item.publisher, &item.title, &item.url);
+            let telegram_msg = format!(
                 "[AI Watchdogs India] New release ({}): {}\n{}",
                 item.publisher, item.title, item.url
             );
             let discord_fut = async {
                 if item.claim_discord {
                     if let Some(ref d_url) = discord_url {
+                        let mut last_send = discord_lock_c.lock().await;
+                        if pace_discord_prod {
+                            if let Some(prev) = *last_send {
+                                let elapsed = prev.elapsed();
+                                let min_gap = Duration::from_millis(250);
+                                if elapsed < min_gap {
+                                    tokio::time::sleep(min_gap - elapsed).await;
+                                }
+                            }
+                        }
                         let secrets = [d_url.as_str()];
-                        Some(
-                            post_json_ssrf_safe(
-                                d_url,
-                                &json!({"content": msg}),
-                                Duration::from_secs(8),
-                                require_https,
-                                allow_private,
-                                &secrets,
-                            )
-                            .await,
+                        let res = post_json_ssrf_safe_detailed(
+                            d_url,
+                            &json!({
+                                "content": discord_msg,
+                                "allowed_mentions": { "parse": [] }
+                            }),
+                            Duration::from_secs(8),
+                            require_https,
+                            allow_private,
+                            &secrets,
                         )
+                        .await;
+                        *last_send = Some(tokio::time::Instant::now());
+                        Some(res)
                     } else {
                         None
                     }
@@ -4000,11 +5012,11 @@ async fn send_or_retry_alerts_with_config(
                             secrets.push(tok.as_str());
                         }
                         Some(
-                            post_json_ssrf_safe(
+                            post_json_ssrf_safe_detailed(
                                 tg_url,
                                 &json!({
                                     "chat_id": tg_chat,
-                                    "text": msg,
+                                    "text": telegram_msg,
                                     "disable_web_page_preview": true
                                 }),
                                 Duration::from_secs(8),
@@ -4028,13 +5040,14 @@ async fn send_or_retry_alerts_with_config(
 
     let mut dispatched = Vec::new();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(res) = joined {
-            dispatched.push(res);
+        match joined {
+            Ok(res) => dispatched.push(res),
+            Err(je) => tracing::error!(error = %je, "alert dispatch worker failed"),
         }
     }
 
     // Phase 3: Merge outcomes atomically, verifying `fresh["claim_id"] == claim_id` before
-    // overwriting non-success state and computing retry backoff from post-HTTP elapsed time (HC-07).
+    // overwriting non-success state and honoring HTTP 429 `Retry-After` without dead-lettering (VB-M47).
     for (item, discord_outcome, telegram_outcome) in dispatched {
         let mut tx = db.tx_no_bump().await?;
         if tx.is_postgres() {
@@ -4083,7 +5096,7 @@ async fn send_or_retry_alerts_with_config(
                 let claim_owned = fresh_claim_id == Some(claim_id.as_str());
                 let prev = parse_channel_state(&delivery, "discord");
                 match outcome {
-                    Ok(code) if (200..300).contains(&code) => {
+                    Ok((code, _)) if (200..300).contains(&code) => {
                         set_discord_at = Some(eff_now_iso.clone());
                         delivery.insert(
                             "discord".into(),
@@ -4095,7 +5108,32 @@ async fn send_or_retry_alerts_with_config(
                         );
                         discord_sent += 1;
                     }
-                    Ok(code) if claim_owned => {
+                    Ok((429, retry_after_secs)) if claim_owned => {
+                        let delay = retry_after_secs
+                            .map(|s| s as i64)
+                            .unwrap_or_else(|| {
+                                compute_retry_backoff_secs(
+                                    prev.attempts.saturating_add(1),
+                                    cfg.backoff_base_secs,
+                                )
+                            })
+                            .clamp(1, ALERT_BACKOFF_MAX_SECS);
+                        let next_at = (eff_now + ChronoDuration::seconds(delay))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        delivery.insert(
+                            "discord".into(),
+                            json!({
+                                "ok": false,
+                                "status": 429,
+                                "rate_limited": true,
+                                "at": eff_now_iso,
+                                "attempts": prev.attempts,
+                                "dead_letter": false,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Ok((code, _)) if claim_owned => {
                         let attempts = prev.attempts + 1;
                         let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
                         if is_dl {
@@ -4157,7 +5195,7 @@ async fn send_or_retry_alerts_with_config(
                 let claim_owned = fresh_claim_id == Some(claim_id.as_str());
                 let prev = parse_channel_state(&delivery, "telegram");
                 match outcome {
-                    Ok(code) if (200..300).contains(&code) => {
+                    Ok((code, _)) if (200..300).contains(&code) => {
                         set_telegram_at = Some(eff_now_iso.clone());
                         delivery.insert(
                             "telegram".into(),
@@ -4169,7 +5207,32 @@ async fn send_or_retry_alerts_with_config(
                         );
                         telegram_sent += 1;
                     }
-                    Ok(code) if claim_owned => {
+                    Ok((429, retry_after_secs)) if claim_owned => {
+                        let delay = retry_after_secs
+                            .map(|s| s as i64)
+                            .unwrap_or_else(|| {
+                                compute_retry_backoff_secs(
+                                    prev.attempts.saturating_add(1),
+                                    cfg.backoff_base_secs,
+                                )
+                            })
+                            .clamp(1, ALERT_BACKOFF_MAX_SECS);
+                        let next_at = (eff_now + ChronoDuration::seconds(delay))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        delivery.insert(
+                            "telegram".into(),
+                            json!({
+                                "ok": false,
+                                "status": 429,
+                                "rate_limited": true,
+                                "at": eff_now_iso,
+                                "attempts": prev.attempts,
+                                "dead_letter": false,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Ok((code, _)) if claim_owned => {
                         let attempts = prev.attempts + 1;
                         let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
                         if is_dl {
@@ -4260,38 +5323,59 @@ pub async fn list_releases(
     let eff_offset = offset.min(50_000) as i64;
     let read = db.read().await;
 
-    let mut clauses = vec!["r.status != ?".to_string()];
-    let mut params: Vec<DbValue> = vec![DbValue::from(NON_ENGLISH_STATUS)];
-    if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+    // VB2-AWD-M16 / HR-14: Use literal `r.status != 'non_english'` (matching NON_ENGLISH_STATUS)
+    // so SQLite & PostgreSQL query planners can use partial expression indexes defined with
+    // `WHERE status != 'non_english'` instead of full table scans + temp B-tree sorts.
+    let mut clauses = vec![format!("r.status != '{NON_ENGLISH_STATUS}'")];
+    let mut params: Vec<DbValue> = Vec::new();
+    // VB2-AWD-H04: Normalize category/feed case defensively in the DB layer as well.
+    let norm_cat = category
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_fid = feed_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref cat) = norm_cat {
         clauses.push("r.category = ?".to_string());
-        params.push(DbValue::from(cat));
+        params.push(DbValue::from(cat.as_str()));
     }
-    if let Some(fid) = feed_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref fid) = norm_fid {
         clauses.push("r.feed_id = ?".to_string());
-        params.push(DbValue::from(fid));
+        params.push(DbValue::from(fid.as_str()));
     }
     let where_sql = clauses.join(" AND ");
 
-    let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
-    let total = read
-        .query_opt(&count_sql, &params)
-        .await?
-        .map(|r| r.get_i64("c"))
-        .unwrap_or(0);
-
-    let mut page_params = params;
+    // VB-L33 / VB2-AWD-H14 (HR-06): Compute filtered total via `COUNT(*) OVER()` on the page
+    // query, and filter joined tasks through `TASK_NOT_QUARANTINED_SQL` while suppressing
+    // `task_id`/`task_status` on quarantined or `manual_only` releases so public UI never displays
+    // quarantined task IDs or mislabels them as "Queued for audit".
+    let mut page_params = params.clone();
     page_params.push(DbValue::Int(eff_limit));
     page_params.push(DbValue::Int(eff_offset));
     let query_sql = format!(
         "SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
-         r.first_seen_at, r.status, r.task_id, t.status AS task_status \
+         r.first_seen_at, r.status, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN r.task_id ELSE NULL END AS task_id, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN t.status ELSE NULL END AS task_status, \
+         COUNT(*) OVER() AS total_count \
          FROM release_items r \
-         LEFT JOIN tasks t ON t.id = r.task_id \
+         LEFT JOIN tasks t ON t.id = r.task_id AND {TASK_NOT_QUARANTINED_SQL} \
          WHERE {where_sql} \
          ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC \
          LIMIT ? OFFSET ?"
     );
     let rows = read.query_all(&query_sql, &page_params).await?;
+    let total = if let Some(first) = rows.first() {
+        first.get_i64("total_count")
+    } else if eff_offset > 0 {
+        let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
+        read.query_opt(&count_sql, &params)
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -4313,8 +5397,11 @@ pub async fn list_releases(
 
     let cat_rows = read
         .query_all(
-            "SELECT category, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY category",
-            &[DbValue::from(NON_ENGLISH_STATUS)],
+            &format!(
+                "SELECT category, COUNT(*) AS c FROM release_items \
+                 WHERE status != '{NON_ENGLISH_STATUS}' GROUP BY category"
+            ),
+            &[],
         )
         .await?;
     let cat_counts: HashMap<String, i64> = cat_rows
@@ -4400,13 +5487,13 @@ pub async fn atom_entries(db: &Database, limit: usize) -> Result<Vec<FeedEntry>,
     let read = db.read().await;
     let rows = read
         .query_all(
-            "SELECT id, category, title, url, publisher, published_at, first_seen_at \
-             FROM release_items WHERE status != ? \
-             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC LIMIT ?",
-            &[
-                DbValue::from(NON_ENGLISH_STATUS),
-                DbValue::Int(limit.clamp(1, 200) as i64),
-            ],
+            &format!(
+                "SELECT id, category, title, url, publisher, published_at, first_seen_at \
+                 FROM release_items WHERE status != '{NON_ENGLISH_STATUS}' \
+                 ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id DESC \
+                 LIMIT ?"
+            ),
+            &[DbValue::Int(limit.clamp(1, 200) as i64)],
         )
         .await?;
     Ok(rows
@@ -4461,6 +5548,7 @@ mod tests {
                 items: vec![],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4475,6 +5563,7 @@ mod tests {
                 items: vec![item],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4498,6 +5587,7 @@ mod tests {
                 items: vec![item2],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -4548,6 +5638,7 @@ mod tests {
                         .into(),
                 ),
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -5339,7 +6430,7 @@ mod tests {
 
     #[test]
     fn wave1_feeds_registry_invariants_and_s1_allowed_domains_zero_policy_blocked() {
-        use aiwatchdogs_engines::swarm_verifier::is_official_public_record_url;
+        use aiwatchdogs_verifiers::swarm_verifier::is_official_public_record_url;
         use std::collections::BTreeSet;
 
         assert_eq!(FEEDS.len(), 25, "expected 5 legacy + 20 Wave-1 feeds");
@@ -5563,6 +6654,12 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("click here to provide"),
             "got title: {}",
+            consult_items[0].title
+        );
+        assert!(
+            !consult_items[0].title.contains("&#8203;")
+                && !consult_items[0].title.contains('\u{200b}'),
+            "VB-L30/T-1: numeric zero-width entity must be decoded and stripped, got: {:?}",
             consult_items[0].title
         );
     }
@@ -6029,6 +7126,408 @@ mod tests {
             res2["queued_count"],
             json!(2),
             "scan_cap=2 + per_feed_cap=1 must cap total queued cleanly: {res2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr2_store_results_304_no_bump_and_discord_webhook_fallback() {
+        // Discord webhook fallback: primary var wins, fallback to AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK works.
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" =>
+                    Some("https://discord.com/api/webhooks/1/primary".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/1/primary"
+        );
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" => Some("   ".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/2/fallback"
+        );
+
+        let db = Database::open_in_memory().await.expect("db");
+        let item = ReleaseItem {
+            id: ReleaseItem::compute_id("https://cag.gov.in/en/audit-report/details/777"),
+            feed_id: "cag".into(),
+            category: "audit".into(),
+            title: "Union Government Audit Report No. 7 of 2026".into(),
+            url: "https://cag.gov.in/en/audit-report/details/777".into(),
+            publisher: "CAG".into(),
+            published_at: Some("2026-12-01T00:00:00Z".into()),
+        };
+
+        // Baseline scan stores etag/last_modified and bumps generation
+        let gen0 = db.write_generation();
+        let r1 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item.clone()],
+                etag: Some("\"etag-cag-1\"".into()),
+                last_modified: Some("Mon, 01 Dec 2026 00:00:00 GMT".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("baseline");
+        assert_eq!(r1["new_count"], json!(0));
+        assert!(db.write_generation() > gen0);
+
+        // Steady-state 304 Not Modified preserves total & validators WITHOUT bumping ReadCache generation!
+        let gen1 = db.write_generation();
+        let r304 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                not_modified: true,
+                etag: Some("\"etag-cag-1\"".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("304");
+        assert_eq!(r304["new_count"], json!(0));
+        assert_eq!(r304["feeds"][0]["not_modified"], json!(true));
+        assert_eq!(r304["feeds"][0]["total"], json!(1));
+        assert_eq!(
+            db.write_generation(),
+            gen1,
+            "unchanged 304 release scan must not invalidate ReadCache"
+        );
+        // VB-M41/T-2: Subsequent no-op `queue_release_tasks` after 304 must also keep generation intact.
+        let q304 = queue_release_tasks_inner(&db, 120, 5, 40, false)
+            .await
+            .expect("queue after 304");
+        assert_eq!(q304["queued_count"], json!(0));
+        assert_eq!(
+            db.write_generation(),
+            gen1,
+            "no-op queue_release_tasks after 304 must not bump ReadCache generation"
+        );
+
+        // Duplicate-item scan with 0 new rows also preserves generation
+        let r_dup = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item],
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("dup");
+        assert_eq!(r_dup["new_count"], json!(0));
+        assert_eq!(db.write_generation(), gen1);
+    }
+
+    #[tokio::test]
+    async fn vb_h25_m46_m47_l30_l33_l34_releases_alert_isolation_and_helpers() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // VB-M46: HTML attribute &amp; entity unescaping in extract_attr & parse_sebi_listing_html
+        let sebi_html = br#"<table><tr><td>01 Dec 2026</td><td><a href="/legal/circulars/dec-2026/notice_1.html?a=1&amp;lang=en">SEBI Circular on Mutual Fund Disclosures</a></td></tr></table>"#;
+        let sebi_feed = FEEDS
+            .iter()
+            .find(|f| f.id == "sebi-consultation-reports")
+            .expect("sebi feed");
+        let sebi_items = parse_sebi_listing_html(sebi_html, sebi_feed.url, sebi_feed);
+        assert_eq!(sebi_items.len(), 1);
+        assert_eq!(
+            sebi_items[0].url,
+            "https://www.sebi.gov.in/legal/circulars/dec-2026/notice_1.html?a=1&lang=en",
+            "VB-M46: HTML &amp; in href must unescape cleanly"
+        );
+
+        // VB-L30: Numeric entities & zero-width strip & &amp; decoded last in clean_text
+        assert_eq!(
+            clean_text("Budget &#x20B9;100 &amp;lt;tag&amp;gt;\u{200B}  Report &#8212; 2026"),
+            "Budget ₹100 &lt;tag&gt; Report — 2026"
+        );
+
+        // VB-M47: Discord alert content strictly <= 2,000 Unicode chars while preserving URL
+        let long_title = "₹".repeat(2500);
+        let msg = format_discord_alert_content("CAG", &long_title, "https://cag.gov.in/report.pdf");
+        assert!(msg.chars().count() <= 2000);
+        assert!(msg.ends_with("\nhttps://cag.gov.in/report.pdf"));
+
+        // VB-L34: Webhook host/path & Telegram bot token syntax validation
+        assert!(is_valid_discord_webhook_url(
+            "https://discord.com/api/webhooks/123456/abcdef",
+            true,
+            false
+        ));
+        assert!(!is_valid_discord_webhook_url(
+            "https://evil.example.com/api/webhooks/123/abc",
+            true,
+            false
+        ));
+        assert!(!is_valid_discord_webhook_url(
+            "https://discord.com/other/path",
+            true,
+            false
+        ));
+        assert!(is_valid_telegram_bot_token(
+            "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+        ));
+        assert!(!is_valid_telegram_bot_token("not-a-valid-token"));
+
+        // VB-L33: Multi-feed auto-project aggregates both Tripura feeds & haryana-finance rotates FY
+        let haryana = FEEDS
+            .iter()
+            .find(|f| f.id == "haryana-finance")
+            .expect("haryana feed");
+        let h_urls = resolve_feed_urls(haryana);
+        assert!(!h_urls.is_empty());
+        assert!(h_urls[0].contains("/budget-20"));
+
+        // VB-H25 & VB-M47: Independent Discord vs Telegram scanning + SQL dead-letter exclusion +
+        // Discord `allowed_mentions: {parse: []}` + HTTP 429 `Retry-After` without dead-lettering!
+        let discord_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let discord_hits = Arc::new(AtomicUsize::new(0));
+        let tg_hits = Arc::new(AtomicUsize::new(0));
+
+        let dp = discord_payloads.clone();
+        let dh = discord_hits.clone();
+        let th = tg_hits.clone();
+        let mock = Router::new()
+            .route(
+                "/discord",
+                post(move |Json(body): Json<Value>| {
+                    let dp = dp.clone();
+                    let dh = dh.clone();
+                    async move {
+                        dp.lock().push(body);
+                        let n = dh.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "45")],
+                                "rate limited",
+                            )
+                        } else {
+                            (
+                                StatusCode::NO_CONTENT,
+                                [(axum::http::header::RETRY_AFTER, "0")],
+                                "",
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/telegram",
+                post(move |Json(_body): Json<Value>| {
+                    let th = th.clone();
+                    async move {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "ok")
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            // Row 1: Discord is dead-lettered, Telegram is STILL pending -> VB-H25 must deliver Telegram!
+            let dl_json = json!({
+                "discord": {"ok": false, "attempts": 8, "dead_letter": true}
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status, alert_delivery_json) \
+                 VALUES ('rel-dl-discord', 'cag', 'audit', 'Dead-lettered on Discord Only', 'https://cag.gov.in/1.pdf', 'CAG', '2026-12-01T00:00:00Z', 'queued', ?)",
+                &[DbValue::from(dl_json.as_str())],
+            )
+            .await
+            .unwrap();
+            // Row 2: Eligible on Discord (will hit 429 Retry-After: 45 on first hit) and Telegram
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-fresh-429', 'cag', 'audit', '@everyone Fresh Audit Report', 'https://cag.gov.in/2.pdf', 'CAG', '2026-12-01T00:01:00Z', 'queued')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let cfg = AlertDeliveryConfig {
+            discord_url: Some(format!("http://{addr}/discord")),
+            telegram_url: Some(format!("http://{addr}/telegram")),
+            telegram_chat_id: Some("-10012345".into()),
+            telegram_secret: Some("secret-tok".into()),
+            require_https: false,
+            allow_private: true,
+            batch_limit_per_channel: 5,
+            backoff_base_secs: 60,
+            now: Utc::now(),
+        };
+        let res = send_or_retry_alerts_with_config(&db, &cfg)
+            .await
+            .expect("send alerts");
+        // Telegram succeeded for BOTH rows even though Row 1 was dead-lettered on Discord!
+        assert_eq!(res["telegram_sent"], json!(2), "VB-H25: {res}");
+        assert_eq!(tg_hits.load(Ordering::SeqCst), 2);
+        // Discord attempted ONLY Row 2 (skipped Row 1 in SQL!) and received 429 Retry-After: 45
+        assert_eq!(discord_hits.load(Ordering::SeqCst), 1);
+        {
+            let payloads = discord_payloads.lock();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(
+                payloads[0]["allowed_mentions"],
+                json!({"parse": []}),
+                "VB-M47: Discord payload must include allowed_mentions.parse=[]"
+            );
+        }
+        // Verify HTTP 429 scheduled next_attempt_at WITHOUT burning attempts or dead-lettering!
+        let r = db.read().await;
+        let row2 = r
+            .query_opt(
+                "SELECT discord_notified_at, telegram_notified_at, alert_delivery_json FROM release_items WHERE id = 'rel-fresh-429'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row2.get_opt_str("discord_notified_at").is_none());
+        assert!(row2.get_opt_str("telegram_notified_at").is_some());
+        let delivery = loads_json(
+            row2.get_opt_str("alert_delivery_json").as_deref(),
+            json!({}),
+        );
+        assert_eq!(delivery["discord"]["attempts"], json!(0));
+        assert_eq!(delivery["discord"]["dead_letter"], json!(false));
+        assert_eq!(delivery["discord"]["rate_limited"], json!(true));
+        assert!(delivery["discord"]["next_attempt_at"].as_str().is_some());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w2_l06_m15_archived_auto_project_budget_and_atom_prefixed_rss() {
+        // VB2-AWD-M15 (HR-13): `atom:`-prefixed Atom feeds must parse title/published/updated
+        // cleanly while continuing to ignore foreign prefixes (`media:`, `dc:`).
+        let feed = &FEEDS[0];
+        let atom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"
+           xmlns:media="http://search.yahoo.com/mrss/"
+           xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <atom:title>Feed Root Title</atom:title>
+  <atom:entry>
+    <atom:title>Prefixed Atom Annual Audit Report &amp; Data</atom:title>
+    <media:title>Foreign Media Title</media:title>
+    <dc:title>Foreign DC Title</dc:title>
+    <atom:link rel="alternate" href="/reports/2026/audit-prefixed.pdf"/>
+    <atom:published>2026-12-02T10:15:00Z</atom:published>
+  </atom:entry>
+  <atom:entry>
+    <atom:title>Prefixed Atom Updated Only</atom:title>
+    <atom:link href="https://pib.gov.in/PressReleasePage.aspx?PRID=999111"/>
+    <atom:updated>2026-12-03T08:00:00Z</atom:updated>
+  </atom:entry>
+</atom:feed>"#;
+        let parsed = parse_rss_with_base(atom_xml, "https://pib.gov.in/feed.xml", feed)
+            .expect("parse atom:-prefixed feed");
+        assert_eq!(parsed.len(), 2, "HR-13: both atom:entry items must parse");
+        assert_eq!(parsed[0].title, "Prefixed Atom Annual Audit Report & Data");
+        assert_eq!(
+            parsed[0].url,
+            "https://pib.gov.in/reports/2026/audit-prefixed.pdf"
+        );
+        assert_eq!(
+            parsed[0].published_at.as_deref(),
+            Some("2026-12-02T10:15:00Z")
+        );
+        assert_eq!(parsed[1].title, "Prefixed Atom Updated Only");
+        assert_eq!(
+            parsed[1].published_at.as_deref(),
+            Some("2026-12-03T08:00:00Z")
+        );
+
+        // VB2-AWD-L06 (HR-16): Archived auto-project feeds must be excluded BEFORE fair-share
+        // candidate budget selection so active feeds receive the full scan_cap budget.
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            // Archive `sebi-consultation-reports` auto-project mission.
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, created_at) \
+                 VALUES ('m-sebi-arch', 'sebi-consultation-reports', 'Archived SEBI', 'd', 'disclosure', 'S1', 'Union', 'SEBI', 'archived', 'auto', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            // Insert 3 newer `new` items for the archived feed + 3 items for an active auto-project feed.
+            for i in 1..=3 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sebi-consultation-reports', 'dataset', ?, ?, 'SEBI', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sebi-arch-{i}")),
+                        DbValue::from(format!("Archived SEBI Report {i}")),
+                        DbValue::from(format!("https://www.sebi.gov.in/reports/arch-{i}.pdf")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sansad-ls-questions', 'dataset', ?, ?, 'Lok Sabha', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sansad-act-{i}")),
+                        DbValue::from(format!("Active Sansad Question {i}")),
+                        DbValue::from(format!("https://sansad.in/ls/q/act-{i}.pdf")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        // With scan_cap = 3 and per_feed_cap = 3, ALL 3 slots must go to `sansad-ls-questions`,
+        // zero slots wasted on archived `sebi-consultation-reports`.
+        let queued = queue_release_tasks_inner(&db, 50, 3, 3, false)
+            .await
+            .expect("queue_release_tasks_inner");
+        assert_eq!(
+            queued["queued_count"],
+            json!(3),
+            "HR-16: active feed must receive full scan_cap=3 without budget lost to archived auto-project: {queued}"
+        );
+        let queued_feeds: Vec<&str> = queued["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["feed_id"].as_str())
+            .collect();
+        assert_eq!(
+            queued_feeds,
+            vec![
+                "sansad-ls-questions",
+                "sansad-ls-questions",
+                "sansad-ls-questions"
+            ]
         );
     }
 }

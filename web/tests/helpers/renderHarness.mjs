@@ -4,8 +4,8 @@
  * invariants, and mounting live interactive components into MiniDOM via `createRoot`.
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -15,6 +15,11 @@ import { createMiniDom } from './miniDom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const webDir = path.resolve(__dirname, '../..');
+const srcDir = path.join(webDir, 'src');
+
+if (typeof process.setSourceMapsEnabled === 'function') {
+  process.setSourceMapsEnabled(true);
+}
 
 const REAL_PACKAGES = new Set([
   'react',
@@ -28,72 +33,209 @@ const REAL_PACKAGES = new Set([
   '@vitejs/plugin-react',
 ]);
 
-const harnessPlugin = {
-  name: 'aw-test-harness',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^[^./]/ }, (args) => {
-      if (REAL_PACKAGES.has(args.path)) {
-        return { path: import.meta.resolve(args.path), external: true };
-      }
-      return null;
-    });
-  },
-};
+const testCacheRoot = path.join(webDir, '.test-cache');
+fs.mkdirSync(testCacheRoot, { recursive: true });
+const emptyCssFile = path.join(testCacheRoot, '_empty-css.mjs');
+if (!fs.existsSync(emptyCssFile)) {
+  fs.writeFileSync(emptyCssFile, 'export {};\n');
+}
+const emptyCssUrl = pathToFileURL(emptyCssFile).href;
 
-const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-web-harness-'));
 const moduleCache = new Map();
-let bundleCounter = 0;
+const builtEnvStamps = new Map();
+let freshCounter = 0;
 
-process.on('exit', () => {
-  try {
-    fs.rmSync(cacheDir, { recursive: true, force: true });
-  } catch {
-    // ignore cleanup error on exit
+function collectSourceFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectSourceFiles(full, out);
+    } else if (entry.isFile() && /\.(ts|tsx|json)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) {
+      out.push(full);
+    }
   }
-});
+  return out;
+}
+
+function resolveLocalTsFile(resolveDir, spec) {
+  const base = path.resolve(resolveDir, spec);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    path.join(base, 'index.ts'),
+    path.join(base, 'index.tsx'),
+  ];
+  for (const cand of candidates) {
+    if (/\.(ts|tsx)$/.test(cand) && !cand.endsWith('.d.ts') && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function computeSourceStamp(envJson) {
+  const files = collectSourceFiles(srcDir);
+  const viteCfg = path.join(webDir, 'vite.config.ts');
+  if (fs.existsSync(viteCfg)) files.push(viteCfg);
+  files.sort();
+  const h = crypto.createHash('sha1');
+  h.update('v2|');
+  h.update(envJson);
+  for (const f of files) {
+    const st = fs.statSync(f);
+    h.update(`|${path.relative(webDir, f)}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+  }
+  return { stamp: h.digest('hex'), files };
+}
+
+async function ensureCompiledTree(env = {}) {
+  const envObj = env ?? {};
+  const envJson = JSON.stringify(envObj);
+  const envKey =
+    envJson === '{}'
+      ? 'default'
+      : `env-${crypto.createHash('sha1').update(envJson).digest('hex').slice(0, 12)}`;
+  const { stamp, files } = computeSourceStamp(envJson);
+  const outdir = path.join(testCacheRoot, envKey);
+  const stampFile = path.join(outdir, '.stamp');
+
+  if (builtEnvStamps.get(envKey) === stamp && fs.existsSync(stampFile)) {
+    return outdir;
+  }
+  try {
+    if (fs.readFileSync(stampFile, 'utf8').trim() === stamp) {
+      builtEnvStamps.set(envKey, stamp);
+      return outdir;
+    }
+  } catch {
+    // not compiled yet
+  }
+
+  // POSIX atomic mkdir lock so parallel `node --test` workers share one clean compiled tree.
+  const lockDir = path.join(testCacheRoot, `.lock-${envKey}`);
+  const deadline = Date.now() + 20_000;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        if (fs.readFileSync(stampFile, 'utf8').trim() === stamp) {
+          builtEnvStamps.set(envKey, stamp);
+          return outdir;
+        }
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > 15_000) {
+          fs.rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        // lock vanished, retry immediately
+      }
+      if (Date.now() > deadline) {
+        fs.rmSync(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  try {
+    try {
+      if (fs.readFileSync(stampFile, 'utf8').trim() === stamp) {
+        builtEnvStamps.set(envKey, stamp);
+        return outdir;
+      }
+    } catch {
+      // rebuild needed
+    }
+
+    const entryPoints = files.filter((f) => /\.(ts|tsx)$/.test(f));
+    const oneToOnePlugin = {
+      name: 'aw-test-harness-1to1',
+      setup(build) {
+        build.onResolve({ filter: /\.css$/ }, () => ({
+          path: emptyCssUrl,
+          external: true,
+        }));
+        build.onResolve({ filter: /^node:/ }, (args) => ({
+          path: args.path,
+          external: true,
+        }));
+        build.onResolve({ filter: /^[^./]/ }, (args) => {
+          if (REAL_PACKAGES.has(args.path)) {
+            return { path: import.meta.resolve(args.path), external: true };
+          }
+          return null;
+        });
+        build.onResolve({ filter: /^\./ }, (args) => {
+          if (args.kind === 'entry-point' || !args.importer) return null;
+          if (/\.json$/i.test(args.path)) return null;
+          const resolved = resolveLocalTsFile(args.resolveDir, args.path);
+          if (!resolved) return null;
+          let rel = path
+            .relative(path.dirname(args.importer), resolved)
+            .split(path.sep)
+            .join('/')
+            .replace(/\.(ts|tsx)$/, '.mjs');
+          if (!rel.startsWith('.')) rel = `./${rel}`;
+          return { path: rel, external: true };
+        });
+      },
+    };
+
+    fs.mkdirSync(outdir, { recursive: true });
+    await esbuild.build({
+      entryPoints,
+      outbase: webDir,
+      outdir,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      jsx: 'automatic',
+      sourcemap: 'inline',
+      define: { 'import.meta.env': envJson },
+      outExtension: { '.js': '.mjs' },
+      plugins: [oneToOnePlugin],
+    });
+    fs.writeFileSync(stampFile, `${stamp}\n`);
+    builtEnvStamps.set(envKey, stamp);
+    return outdir;
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+}
 
 /**
- * Compiles one or more TS/TSX source files together with `splitting: true` so they share
- * identical singleton module instances (RouterContext, ToastContext, theme store, dialogStack)
- * while resolving real `react`, `react-dom`, and `lucide-react` packages.
+ * Compiles `web/src/**` 1:1 into gitignored `web/.test-cache/` with inline sourcemaps
+ * (retained past worker exit) so shared singletons (`RouterContext`, `ToastContext`,
+ * `theme`, `dialogStack`) stay identical across modules AND `node --test --experimental-test-coverage`
+ * accurately measures real `web/src/` files without chunk duplication.
  */
-export async function loadWebModules(relPaths) {
-  const outdir = path.join(cacheDir, `bundle-${++bundleCounter}`);
-  fs.mkdirSync(outdir, { recursive: true });
-  const entryPoints = {};
-  for (const rel of relPaths) {
-    const key = rel.replace(/[^A-Za-z0-9_-]/g, '_');
-    entryPoints[key] = path.join(webDir, rel);
-  }
-  await esbuild.build({
-    entryPoints,
-    bundle: true,
-    splitting: true,
-    format: 'esm',
-    platform: 'node',
-    jsx: 'automatic',
-    define: { 'import.meta.env': '{}' },
-    outdir,
-    outExtension: { '.js': '.mjs' },
-    plugins: [harnessPlugin],
-  });
+export async function loadWebModules(relPaths, { env = {} } = {}) {
+  const outdir = await ensureCompiledTree(env);
   const result = {};
   for (const rel of relPaths) {
-    const key = rel.replace(/[^A-Za-z0-9_-]/g, '_');
-    result[rel] = await import(pathToFileURL(path.join(outdir, `${key}.mjs`)).href);
+    const outFile = path.join(outdir, rel.replace(/\.(ts|tsx)$/, '.mjs'));
+    result[rel] = await import(pathToFileURL(outFile).href);
   }
   return result;
 }
 
 /**
- * Compiles a single TS/TSX source file under `web/` using real React 19 & lucide-react.
+ * Compiles and loads a single TS/TSX source file under `web/` using real React 19 & lucide-react.
  */
-export async function loadWebModule(relPath, { fresh = false } = {}) {
-  if (!fresh && moduleCache.has(relPath)) return moduleCache.get(relPath);
-  const loaded = await loadWebModules([relPath]);
-  const mod = loaded[relPath];
-  if (!fresh) moduleCache.set(relPath, mod);
+export async function loadWebModule(relPath, { fresh = false, env = {} } = {}) {
+  const cacheKey = `${relPath}::${JSON.stringify(env ?? {})}`;
+  if (!fresh && moduleCache.has(cacheKey)) return moduleCache.get(cacheKey);
+  const outdir = await ensureCompiledTree(env);
+  const outFile = path.join(outdir, relPath.replace(/\.(ts|tsx)$/, '.mjs'));
+  const url = pathToFileURL(outFile).href + (fresh ? `?fresh=${++freshCounter}` : '');
+  const mod = await import(url);
+  if (!fresh) moduleCache.set(cacheKey, mod);
   return mod;
 }
 
@@ -172,10 +314,11 @@ export function parseHtml(html) {
   return root;
 }
 
-export function nodeText(node) {
+export function nodeText(node, { includeAriaHidden = false } = {}) {
   if (!node) return '';
   if (node.tag === '#text') return node.text;
-  return node.children.map(nodeText).join('');
+  if (!includeAriaHidden && node.attrs?.['aria-hidden'] === 'true') return '';
+  return node.children.map((c) => nodeText(c, { includeAriaHidden })).join('');
 }
 
 export function findAll(root, predicate) {
@@ -211,14 +354,21 @@ export function assertRenderedA11y(
   context = 'component',
   {
     allowUnmountedControls = false,
-    allowGenericSpanAriaLabel = false,
     requireHeadingOrder = false,
     requireLandmarks = false,
   } = {},
 ) {
   const tree = parseHtml(html);
   const allEls = findAll(tree, () => true);
-  const ids = new Set(allEls.map((el) => el.attrs.id).filter(Boolean));
+  const ids = new Set();
+  for (const el of allEls) {
+    if (!el.attrs.id) continue;
+    assert.ok(
+      !ids.has(el.attrs.id),
+      `[${context}] Duplicate id="${el.attrs.id}" found in rendered markup`,
+    );
+    ids.add(el.attrs.id);
+  }
   const labelForIds = new Set(
     allEls.filter((el) => el.tag === 'label' && el.attrs.for).map((el) => el.attrs.for),
   );
@@ -237,7 +387,6 @@ export function assertRenderedA11y(
     }
 
     if (
-      !allowGenericSpanAriaLabel &&
       GENERIC_NON_INTERACTIVE.has(el.tag) &&
       !el.attrs.role &&
       el.attrs.tabindex === undefined &&
@@ -408,29 +557,84 @@ export async function mountDom(renderFn, { url = 'https://aiwatchdogs.in/' } = {
   };
 }
 
-function parseHexColor(hex) {
-  const clean = String(hex || '').trim().replace(/^#/, '');
-  if (!/^[0-9a-f]{3}$|^[0-9a-f]{6}$/i.test(clean)) {
-    throw new Error(`Unsupported color format for contrast check: ${hex}`);
+export function resolveCssColor(rawValue, vars = {}, fallbackVars = {}, depth = 0) {
+  if (depth > 10) throw new Error(`Cyclic CSS var() resolution for "${rawValue}"`);
+  const val = String(rawValue || '').trim();
+  const varMatch = val.match(/^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*(.+))?\s*\)$/i);
+  if (varMatch) {
+    const varName = varMatch[1];
+    const resolved = vars[varName] ?? fallbackVars[varName] ?? varMatch[2];
+    if (!resolved) throw new Error(`Unresolved CSS var: ${varName}`);
+    return resolveCssColor(resolved, vars, fallbackVars, depth + 1);
   }
-  const full = clean.length === 3 ? clean.replace(/(.)/g, '$1$1') : clean;
+  return val;
+}
+
+function parseColorRgba(color) {
+  const clean = String(color || '').trim();
+  const hexMatch = clean.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hexMatch) {
+    const h = hexMatch[1];
+    if (h.length === 3 || h.length === 4) {
+      const r = parseInt(h[0] + h[0], 16) / 255;
+      const g = parseInt(h[1] + h[1], 16) / 255;
+      const b = parseInt(h[2] + h[2], 16) / 255;
+      const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+      return [r, g, b, a];
+    }
+    const r = parseInt(h.slice(0, 2), 16) / 255;
+    const g = parseInt(h.slice(2, 4), 16) / 255;
+    const b = parseInt(h.slice(4, 6), 16) / 255;
+    const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+    return [r, g, b, a];
+  }
+  const rgbMatch = clean.match(
+    /^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/i,
+  );
+  if (rgbMatch) {
+    const parseCh = (v) => (v.endsWith('%') ? parseFloat(v) / 100 : parseFloat(v) / 255);
+    const parseAlpha = (v) => {
+      if (v === undefined) return 1;
+      return v.endsWith('%') ? parseFloat(v) / 100 : parseFloat(v);
+    };
+    return [
+      Math.max(0, Math.min(1, parseCh(rgbMatch[1]))),
+      Math.max(0, Math.min(1, parseCh(rgbMatch[2]))),
+      Math.max(0, Math.min(1, parseCh(rgbMatch[3]))),
+      Math.max(0, Math.min(1, parseAlpha(rgbMatch[4]))),
+    ];
+  }
+  throw new Error(`Unsupported color format for contrast check: ${color}`);
+}
+
+function compositeRgba(fg, bg) {
+  const [fr, fgC, fb, fa] = fg;
+  const [br, bgC, bb] = bg;
+  if (fa >= 1) return [fr, fgC, fb];
   return [
-    parseInt(full.slice(0, 2), 16) / 255,
-    parseInt(full.slice(2, 4), 16) / 255,
-    parseInt(full.slice(4, 6), 16) / 255,
+    fr * fa + br * (1 - fa),
+    fgC * fa + bgC * (1 - fa),
+    fb * fa + bb * (1 - fa),
   ];
 }
 
-export function relativeLuminance(hex) {
-  const [r, g, b] = parseHexColor(hex).map((c) =>
+function luminanceRgb([r, g, b]) {
+  const [lr, lg, lb] = [r, g, b].map((c) =>
     c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4,
   );
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
 }
 
-export function contrastRatio(fgHex, bgHex) {
-  const l1 = relativeLuminance(fgHex);
-  const l2 = relativeLuminance(bgHex);
+export function relativeLuminance(color) {
+  const [r, g, b] = parseColorRgba(color);
+  return luminanceRgb([r, g, b]);
+}
+
+export function contrastRatio(fgColor, bgColor) {
+  const bg = parseColorRgba(bgColor);
+  const fg = compositeRgba(parseColorRgba(fgColor), bg);
+  const l1 = luminanceRgb(fg);
+  const l2 = luminanceRgb([bg[0], bg[1], bg[2]]);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
@@ -466,12 +670,23 @@ export function parseCssThemeVars(cssText) {
   };
 }
 
-export function assertWcagContrast(vars, pairs, minRatio = 4.5, context = 'theme') {
+export function assertWcagContrast(
+  vars,
+  pairs,
+  minRatio = 4.5,
+  context = 'theme',
+  fallbackVars = {},
+) {
   const results = [];
   for (const [fgVar, bgVar, label = `${fgVar} on ${bgVar}`] of pairs) {
-    const fg = vars[fgVar];
-    const bg = vars[bgVar];
-    assert.ok(fg && bg, `[${context}] Missing CSS vars for ${label}: ${fgVar}=${fg}, ${bgVar}=${bg}`);
+    const fgRaw = fgVar.startsWith('--') ? vars[fgVar] ?? fallbackVars[fgVar] : fgVar;
+    const bgRaw = bgVar.startsWith('--') ? vars[bgVar] ?? fallbackVars[bgVar] : bgVar;
+    assert.ok(
+      fgRaw && bgRaw,
+      `[${context}] Missing CSS vars for ${label}: ${fgVar}=${fgRaw}, ${bgVar}=${bgRaw}`,
+    );
+    const fg = resolveCssColor(fgRaw, vars, fallbackVars);
+    const bg = resolveCssColor(bgRaw, vars, fallbackVars);
     const ratio = contrastRatio(fg, bg);
     assert.ok(
       ratio >= minRatio,

@@ -17,6 +17,11 @@ web/.env*
 target
 web/node_modules
 web/dist
+web/tests
+docs
+ops
+*.md
+!THIRD_PARTY_NOTICES.md
 data
 audits
 tests

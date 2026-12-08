@@ -807,11 +807,22 @@ fn exam_label(exam_name: &str, authority: &str, who: &str) -> String {
             name = m.as_str().to_string();
         }
     }
-    if let Some(caps) = bracket_re().captures(&name) {
+    for caps in bracket_re().captures_iter(&name) {
         if let Some(m) = caps.get(1) {
-            return m.as_str().to_string();
+            let inner = m.as_str().trim();
+            let upper = inner.to_ascii_uppercase();
+            if upper.starts_with("REDACTED_") || upper == "REDACTED" {
+                continue;
+            }
+            return inner.to_string();
         }
     }
+    static REDACTED_BRACKET_RE: OnceLock<Regex> = OnceLock::new();
+    name = REDACTED_BRACKET_RE
+        .get_or_init(|| Regex::new(r"(?i)\s*\[REDACTED(?:_[A-Z_]+)?\]\s*").expect("valid"))
+        .replace_all(&name, " ")
+        .trim()
+        .to_string();
     name = advt_prefix_re().replace(&name, "").into_owned();
     if let Some(caps) = post_of_re().captures(&name) {
         if notice_start_re().is_match(&name) || char_len(&name) > 60 {

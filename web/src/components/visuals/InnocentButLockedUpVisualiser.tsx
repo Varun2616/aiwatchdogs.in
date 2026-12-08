@@ -18,6 +18,7 @@ import {
   formatCourtTier,
   formatCustodyOverrunMechanism,
   formatInr,
+  formatInrCr,
   formatJurisdictionLabel,
   formatOverrunDays,
   formatPortalCategory,
@@ -42,6 +43,7 @@ import {
   p10MechanismLabel,
   p10CourtTierLabel,
   p10ChainStatusLabel,
+  p10StateDisplayKey,
   p10StateFilterQuery,
   p10NormalizePortals,
   p10NormalizeYears,
@@ -49,6 +51,7 @@ import {
   p10NormalizeMechanisms,
   p10NormalizeChainStatuses,
   p10NormalizeStateFilterKey,
+  p10FilterPrisons,
   p10FilterStates,
   p10FilterCourts,
   p10FilterLeads,
@@ -88,34 +91,50 @@ export function InnocentButLockedUpVisualiser({
   const [showAllStates, setShowAllStates] = useState(false);
   const [courtQuery, setCourtQuery] = useState('');
   const [showAllCourts, setShowAllCourts] = useState(false);
+  const [showAllPrisons, setShowAllPrisons] = useState(false);
 
   const hook = p10?.hook?.trim() || P10_DEFAULT_HOOK;
-  const totalTasks = p10?.total_tasks ?? mission.total_tasks ?? 0;
-  const uniqueDocs = p10?.unique_documents_covered ?? 0;
-  const statesCovered = p10?.states_and_uts_covered ?? p10?.states?.length ?? 0;
-  const courtsCovered = p10?.courts_covered ?? p10?.top_courts?.length ?? 0;
-  const prisonsNamed = p10?.prisons_named ?? p10?.top_prisons?.length ?? 0;
-  const full4StageTasks = p10?.full_4_stage_tasks ?? 0;
-  const contemptTasks = p10?.contempt_tasks ?? 0;
-  const verifiedReleaseTasks = p10?.verified_release_tasks ?? 0;
-  const clearedEmbedded = p10?.cleared_control_tasks_embedded ?? 0;
-  const totalOverrunDays = p10?.total_overrun_days_documented ?? 0;
-  const medianOverrunDays = p10?.median_overrun_days ?? null;
-  const maxOverrunDays = p10?.max_overrun_days ?? null;
-  const totalCompensationInr = p10?.total_compensation_ordered_inr ?? 0;
+  const totalTasks = Math.max(0, safeNum(p10?.total_tasks ?? mission.total_tasks));
+  const uniqueDocs = Math.max(0, safeNum(p10?.unique_documents_covered));
+  const statesCovered = Math.max(0, safeNum(p10?.states_and_uts_covered ?? p10?.states?.length));
+  const courtsCovered = Math.max(0, safeNum(p10?.courts_covered ?? p10?.top_courts?.length));
+  const prisonsNamed = Math.max(0, safeNum(p10?.prisons_named ?? p10?.top_prisons?.length));
+  const full4StageTasks = Math.max(0, safeNum(p10?.full_4_stage_tasks));
+  const contemptTasks = Math.max(0, safeNum(p10?.contempt_tasks));
+  const verifiedReleaseTasks = Math.max(0, safeNum(p10?.verified_release_tasks));
+  const clearedEmbedded = Math.max(0, safeNum(p10?.cleared_control_tasks_embedded));
+  const totalOverrunDays = Math.max(0, safeNum(p10?.total_overrun_days_documented));
+  const medianOverrunDays =
+    p10?.median_overrun_days != null && Number.isFinite(Number(p10.median_overrun_days))
+      ? Number(p10.median_overrun_days)
+      : null;
+  const maxOverrunDays =
+    p10?.max_overrun_days != null && Number.isFinite(Number(p10.max_overrun_days))
+      ? Number(p10.max_overrun_days)
+      : null;
+  const totalCompensationInr = Math.max(0, safeNum(p10?.total_compensation_ordered_inr));
+  const flaggedCompensationInrCr = Math.max(0, safeNum(p10?.flagged_compensation_inr_cr));
 
-  const leads = p10?.leads ?? 0;
-  const verified = p10?.verified ?? mission.verified_findings_count ?? 0;
-  const inReview = p10?.peer_review ?? mission.peer_review_count ?? 0;
-  const clearedTasks = p10?.cleared_tasks ?? mission.cleared_tasks_count ?? 0;
+  const leads = Math.max(0, safeNum(p10?.leads));
+  const verified = Math.max(0, safeNum(p10?.verified ?? mission.verified_findings_count));
+  const inReview = Math.max(0, safeNum(p10?.peer_review ?? mission.peer_review_count));
+  const clearedTasks = Math.max(0, safeNum(p10?.cleared_tasks ?? mission.cleared_tasks_count));
 
   const states = safeArr<VisualInnocentButLockedUpState>(p10?.states);
   const topCourts = safeArr<VisualInnocentButLockedUpCourt>(p10?.top_courts);
   const isCourtsTruncated = courtsCovered > topCourts.length && topCourts.length > 0;
   const topPrisons = safeArr(p10?.top_prisons);
-  const visiblePrisons = topPrisons.slice(0, P10_INITIAL_PRISONS);
+  const filteredPrisons = useMemo(
+    () => p10FilterPrisons(topPrisons, selectedState),
+    [topPrisons, selectedState],
+  );
+  const visiblePrisons = showAllPrisons
+    ? filteredPrisons
+    : filteredPrisons.slice(0, P10_INITIAL_PRISONS);
   const isPrisonsTruncated =
-    prisonsNamed > visiblePrisons.length && visiblePrisons.length > 0;
+    selectedState === 'all'
+      ? prisonsNamed > visiblePrisons.length && visiblePrisons.length > 0
+      : filteredPrisons.length > visiblePrisons.length;
   const topLeads = safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads);
   const anchorCase = p10?.anchor_case ?? null;
   const documentsUrl = resolveMissionDataUrl(
@@ -159,10 +178,7 @@ export function InnocentButLockedUpVisualiser({
     [topCourts, courtQuery, selectedCourtTier, selectedState],
   );
   const visibleCourts =
-    showAllCourts ||
-    courtQuery.trim().length > 0 ||
-    selectedCourtTier !== 'all' ||
-    selectedState !== 'all'
+    showAllCourts || courtQuery.trim().length > 0
       ? filteredCourts
       : filteredCourts.slice(0, P10_INITIAL_COURTS);
 
@@ -203,6 +219,9 @@ export function InnocentButLockedUpVisualiser({
     setSelectedChain('all');
     setSelectedMechanism('all');
     setSelectedCourtTier('all');
+    setShowAllStates(false);
+    setShowAllCourts(false);
+    setShowAllPrisons(false);
   };
 
   const anchorStages = useMemo(
@@ -224,6 +243,25 @@ export function InnocentButLockedUpVisualiser({
   const anchorPortalUrl = safeExternalUrl(anchorCase?.portal_url);
 
   const maxYearTasks = years.reduce((m, y) => Math.max(m, y.tasks), 0);
+  const yearRangeLabel = useMemo(() => {
+    const raw = p10?.year_range;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    if (Array.isArray(raw) && raw.length >= 2) {
+      const nums = raw.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+      if (nums.length >= 2) {
+        const minY = Math.min(...nums);
+        const maxY = Math.max(...nums);
+        return minY === maxY ? String(minY) : `${minY}–${maxY}`;
+      }
+    }
+    if (years.length >= 2) {
+      return `${years[0].year}–${years[years.length - 1].year}`;
+    }
+    if (years.length === 1) {
+      return String(years[0].year);
+    }
+    return '2021–2026';
+  }, [p10?.year_range, years]);
 
   return (
     <section
@@ -297,7 +335,7 @@ export function InnocentButLockedUpVisualiser({
       <div className="pv-p10-overview">
         <div className="pv-p10-kpi-grid">
           <div className="pv-overview-tile pv-p10-kpi--tasks">
-            <span className="pv-overview-kicker">Audited tasks (2021–2026)</span>
+            <span className="pv-overview-kicker">Audited tasks ({yearRangeLabel})</span>
             <span className="pv-overview-num tabular">{fmtCount(totalTasks)}</span>
             <span className="pv-overview-sub tabular">
               {uniqueDocs > 0 ? `${fmtCount(uniqueDocs)} official ${uniqueDocs === 1 ? 'doc' : 'docs'} · ` : ''}
@@ -337,13 +375,17 @@ export function InnocentButLockedUpVisualiser({
 
           <div className="pv-overview-tile pv-p10-kpi--outcomes">
             <span className="pv-overview-kicker">Leads, cleared &amp; compensation</span>
-            <span className="pv-overview-num tabular">
-              {totalCompensationInr > 0 ? formatInr(totalCompensationInr) : fmtCount(leads)}
-            </span>
+            <span className="pv-overview-num tabular">{fmtCount(leads)}</span>
             <span className="pv-overview-sub tabular">
               {fmtCount(verified)} verified · {fmtCount(inReview)} in review · {fmtCount(clearedTasks)} cleared
               {clearedEmbedded > 0
                 ? ` (${fmtCount(clearedEmbedded)} compliant ${clearedEmbedded === 1 ? 'control' : 'controls'})`
+                : ''}
+              {flaggedCompensationInrCr > 0
+                ? ` · ${formatInrCr(flaggedCompensationInrCr)} live flagged comp.`
+                : ''}
+              {totalCompensationInr > 0
+                ? ` · ${formatInr(totalCompensationInr)} corpus comp. indexed`
                 : ''}
             </span>
           </div>
@@ -567,7 +609,7 @@ export function InnocentButLockedUpVisualiser({
           {years.length > 0 ? (
             <div className="pv-p10-year-block">
               <div className="pv-p7-cohort-head">
-                <h3>5-year audit window (2021–2026 — select a year to filter)</h3>
+                <h3>Audit window ({yearRangeLabel} — select a year to filter)</h3>
                 {selectedYear !== 'all' ? (
                   <button
                     type="button"
@@ -582,7 +624,7 @@ export function InnocentButLockedUpVisualiser({
                 )}
               </div>
 
-              <div className="pv-p10-year-grid" role="group" aria-label="Filter by year 2021 to 2026">
+              <div className="pv-p10-year-grid" role="group" aria-label={`Filter by year (${yearRangeLabel})`}>
                 {years.map((y) => {
                   const isSelected = selectedYear === y.year;
                   const relPct = maxYearTasks > 0 ? calcPct(y.tasks, maxYearTasks) : 0;
@@ -639,7 +681,7 @@ export function InnocentButLockedUpVisualiser({
                     setSelectedMechanism((prev) => (prev === m.key ? 'all' : m.key))
                   }
                 >
-                  <div className="pv-p7-signal-top">
+                  <span className="pv-p7-signal-top">
                     <span className={m.chipClass}>{m.label}</span>
                     <span className="pv-p7-signal-count tabular">
                       <strong>{fmtCount(m.tasks)}</strong> {m.tasks === 1 ? 'task' : 'tasks'}
@@ -647,7 +689,7 @@ export function InnocentButLockedUpVisualiser({
                         ? ` · ${fmtCount(m.leads)} ${m.leads === 1 ? 'lead' : 'leads'}`
                         : ''}
                     </span>
-                  </div>
+                  </span>
                   <span className="pv-p7-signal-track" aria-hidden="true">
                     <span
                       className={`pv-p7-signal-fill ${m.fillClass}`}
@@ -773,7 +815,7 @@ export function InnocentButLockedUpVisualiser({
                     <tbody>
                       {visibleStates.map((st) => {
                         const display = st.state_ut || formatJurisdictionLabel(st.jurisdiction);
-                        const rawStateKey = p10StateFilterQuery(st.state_ut, st.jurisdiction);
+                        const rawStateKey = p10StateDisplayKey(st.state_ut, st.jurisdiction);
                         const stateKey =
                           p10NormalizeStateFilterKey(rawStateKey) === 'union of india'
                             ? 'Union of India'
@@ -789,10 +831,11 @@ export function InnocentButLockedUpVisualiser({
 
                         return (
                           <tr
-                            key={stateKey}
+                            key={`${stateKey}-${st.jurisdiction || ''}`}
                             className="pv-p6-ministry-row--interactive"
                             style={isSelected ? { background: 'var(--sunk)' } : undefined}
                             onClick={(e) => {
+                              if (window.getSelection?.()?.toString()) return;
                               const target = e.target as HTMLElement | null;
                               if (target?.closest('a, button')) return;
                               setSelectedState((prev) => (prev === stateKey ? 'all' : stateKey));
@@ -901,7 +944,7 @@ export function InnocentButLockedUpVisualiser({
           <p>
             Every task fetches and SHA-256-verifies official court orders, prison release records,
             police circulars, NHRC/SHRC proceedings, NALSA/SLSA release reports, Digital Sansad
-            answers, or CAG audit chapters from <strong>2021–2026</strong>. If a pinned file fails
+            answers, or CAG audit chapters from <strong>{yearRangeLabel}</strong>. If a pinned file fails
             byte-digest verification or lacks required verbatim anchors, the check fails closed as{' '}
             {FINDING_TAGS.not_enough_data.label}.
           </p>
@@ -1009,7 +1052,7 @@ export function InnocentButLockedUpVisualiser({
               <div className="table-wrap pv-ub-leads-wrap">
                 <table className="ledger-table pv-ub-table pv-ub-leads-table">
                   <caption className="pv-ub-caption">
-                    Indian courts and statutory bodies indexed in Project P10 (2021–2026).
+                    Indian courts and statutory bodies indexed in Project P10 ({yearRangeLabel}).
                   </caption>
                   <thead>
                     <tr>
@@ -1072,10 +1115,7 @@ export function InnocentButLockedUpVisualiser({
               </div>
             )}
 
-            {courtQuery.trim().length === 0 &&
-            selectedCourtTier === 'all' &&
-            selectedState === 'all' &&
-            filteredCourts.length > P10_INITIAL_COURTS ? (
+            {courtQuery.trim().length === 0 && filteredCourts.length > P10_INITIAL_COURTS ? (
               <div className="pv-list-more">
                 <button
                   type="button"
@@ -1096,36 +1136,63 @@ export function InnocentButLockedUpVisualiser({
         )}
 
         {/* Named Prisons / Custody Facilities Strip */}
-        {visiblePrisons.length > 0 ? (
-          <div className="pv-p10-prisons-strip" aria-label="Named prisons and custody facilities">
+        {topPrisons.length > 0 ? (
+          <div
+            className="pv-p10-prisons-strip"
+            role="group"
+            aria-label="Named prisons and custody facilities"
+          >
             <span className="pv-p7-jur-label">
               Named prisons &amp; custody facilities
-              {isPrisonsTruncated
-                ? ` (top ${fmtCount(visiblePrisons.length)} of ${fmtCount(prisonsNamed)})`
-                : ''}
+              {selectedState !== 'all'
+                ? ` in ${selectedState} (${fmtCount(visiblePrisons.length)}${
+                    filteredPrisons.length > visiblePrisons.length
+                      ? ` of ${fmtCount(filteredPrisons.length)}`
+                      : ''
+                  })`
+                : isPrisonsTruncated
+                  ? ` (top ${fmtCount(visiblePrisons.length)} of ${fmtCount(prisonsNamed)})`
+                  : ''}
               :
             </span>
-            {visiblePrisons.map((pr) => (
+            {visiblePrisons.length > 0 ? (
+              visiblePrisons.map((pr) => (
+                <button
+                  key={`${pr.prison_name}-${pr.state_ut || ''}`}
+                  type="button"
+                  className="btn btn-ghost btn-xs pv-p10-prison-pill"
+                  onClick={() => onFilterTasks?.(pr.prison_name)}
+                  disabled={!onFilterTasks}
+                  title={
+                    pr.state_ut
+                      ? `${pr.prison_name} (${pr.state_ut}) — click to filter tasks`
+                      : `${pr.prison_name} — click to filter tasks`
+                  }
+                >
+                  <span>{pr.prison_name}</span>
+                  {pr.state_ut ? <span className="pv-p10-prison-state">{pr.state_ut}</span> : null}
+                  <span className="tabular font-mono">
+                    {fmtCount(pr.tasks)}
+                    {(pr.total_overrun_days ?? 0) > 0 ? ` · +${fmtCount(pr.total_overrun_days)}d` : ''}
+                  </span>
+                </button>
+              ))
+            ) : (
+              <span className="pv-chart-note">
+                No named prisons recorded in the top {fmtCount(topPrisons.length)} summary for {selectedState}.
+              </span>
+            )}
+            {filteredPrisons.length > P10_INITIAL_PRISONS ? (
               <button
-                key={`${pr.prison_name}-${pr.state_ut || ''}`}
                 type="button"
-                className="btn btn-ghost btn-xs pv-p10-prison-pill"
-                onClick={() => onFilterTasks?.(pr.prison_name)}
-                disabled={!onFilterTasks}
-                title={
-                  pr.state_ut
-                    ? `${pr.prison_name} (${pr.state_ut}) — click to filter tasks`
-                    : `${pr.prison_name} — click to filter tasks`
-                }
+                className="btn btn-ghost btn-xs"
+                onClick={() => setShowAllPrisons((v) => !v)}
               >
-                <span>{pr.prison_name}</span>
-                {pr.state_ut ? <span className="pv-p10-prison-state">{pr.state_ut}</span> : null}
-                <span className="tabular font-mono">
-                  {fmtCount(pr.tasks)}
-                  {(pr.total_overrun_days ?? 0) > 0 ? ` · +${fmtCount(pr.total_overrun_days)}d` : ''}
-                </span>
+                {showAllPrisons
+                  ? `Show top ${P10_INITIAL_PRISONS} prisons`
+                  : `Show all ${fmtCount(filteredPrisons.length)} prisons`}
               </button>
-            ))}
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -1224,7 +1291,7 @@ export function InnocentButLockedUpVisualiser({
                         </span>
                       </td>
                       <td className="pv-p10-lead-chain" data-label="4-Stage custody chain">
-                        <div className="p10-mini-chain" aria-label={chain.label}>
+                        <div className="p10-mini-chain" role="group" aria-label={chain.label}>
                           {stages.map((st) => (
                             <span
                               key={st.stage}
@@ -1255,9 +1322,11 @@ export function InnocentButLockedUpVisualiser({
                       <td data-label="Mechanism & outcome">
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           <span className={mech.chipClass}>{mech.shortLabel}</span>
-                          {lead.compensation_inr != null && lead.compensation_inr > 0 ? (
+                          {lead.compensation_inr != null &&
+                          Number.isFinite(Number(lead.compensation_inr)) &&
+                          Number(lead.compensation_inr) > 0 ? (
                             <span className="tag-mono tabular">
-                              {formatInr(lead.compensation_inr)}
+                              {formatInr(Number(lead.compensation_inr))}
                             </span>
                           ) : null}
                         </div>

@@ -24,10 +24,20 @@ export function formatInr(amount: number | null | undefined): string {
   }
   if (abs >= 1e5) {
     const scaled = roundToPrecision(abs / 1e5, 2);
+    if (scaled >= 100) {
+      const cr = roundToPrecision(abs / 1e7, 2);
+      const sign = amount < 0 && cr > 0 ? '-' : '';
+      return `${sign}₹${cr.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+    }
     const sign = amount < 0 && scaled > 0 ? '-' : '';
     return `${sign}₹${scaled.toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
   }
   const roundedAbs = roundToPrecision(abs, 0);
+  if (roundedAbs >= 1e5) {
+    const l = roundToPrecision(roundedAbs / 1e5, 2);
+    const sign = amount < 0 && l > 0 ? '-' : '';
+    return `${sign}₹${l.toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
+  }
   const sign = amount < 0 && roundedAbs > 0 ? '-' : '';
   return `${sign}₹${roundedAbs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
 }
@@ -52,7 +62,12 @@ export function formatRelativeTime(iso?: string | null): string {
   if (diffHr < 24) return `${diffHr} h ago`;
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 30) return `${diffDay} d ago`;
-  return new Date(parsed).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  return new Date(parsed).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
 }
 
 export function formatShortRel(iso?: string | null): string {
@@ -67,7 +82,11 @@ export function formatShortRel(iso?: string | null): string {
   if (diffHr < 24) return `${diffHr} h`;
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 30) return `${diffDay} d`;
-  return new Date(parsed).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  return new Date(parsed).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'Asia/Kolkata',
+  });
 }
 
 const DATE_ONLY_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -98,11 +117,12 @@ export function formatDateShort(iso?: string | null): string {
   }
   const parsed = Date.parse(trimmed);
   if (Number.isNaN(parsed)) return trimmed;
-  return new Date(parsed).toLocaleDateString('en-IN', {
+  return new Intl.DateTimeFormat('en-IN', {
     day: 'numeric',
     month: 'short',
     year: 'numeric',
-  });
+    timeZone: 'Asia/Kolkata',
+  }).format(parsed);
 }
 
 export function formatDateTimeIst(iso?: string | null): string {
@@ -149,7 +169,12 @@ export function isUnverifiedStatus(status?: EpistemicStatus): boolean {
 
 export function isVerifiedStatus(status?: EpistemicStatus): boolean {
   const s = (status || '').toLowerCase();
-  return s === 'verified' || s === 'rti_filed' || s === 'official_response_logged';
+  return (
+    s === 'verified' ||
+    s === 'corrected' ||
+    s === 'rti_filed' ||
+    s === 'official_response_logged'
+  );
 }
 
 export function isClearedStatus(status?: EpistemicStatus): boolean {
@@ -466,6 +491,38 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
     name: 'Innocent But Locked Up: post-acquittal custody overruns & contempt compliance (2021–2026)',
     rule: 'Verifies SHA-256-pinned Supreme Court, High Court, prison, police, NHRC/SHRC, NALSA/SLSA, Parliamentary, and CAG records (2021–2026) across the 4-stage custody chain (acquittal/release order → continued prison detention → contempt/habeas intervention → verified release), while publishing timely-release compliance benchmarks as Cleared.',
   },
+  M1: {
+    name: 'Single-Bidder & Shortened Bid-Window Concentration',
+    rule: 'Audits public procurement records against GFR 2017 Rule 166, State procurement rules, and CVC guidelines for >35% buyer single-bidder share, repeat single-bidder awards (>=3), and compressed (<14-day) open-tender windows while keeping positive, zero, and unknown bidder counts strictly separate.',
+  },
+  M2: {
+    name: 'Split-Tendering & Jurisdiction-Aware Threshold Hugging',
+    rule: 'Checks awarded purchase orders and tender estimates against applicable Union GFR 2017 Rules 149/154/155/161 (pre- and post-July 2024) or State procurement ceilings for >=3 awards clustered in 85%–99.9% of a ceiling within 60 days, keeping award values strictly separate from tender estimates.',
+  },
+  M3: {
+    name: 'Repeat-Winner Vendor Concentration & Bid-Spread Clustering',
+    rule: 'Measures vendor concentration across awarded public contracts using the Herfindahl–Hirschman Index (HHI > 0.35), top-supplier share (>40%), and narrow L2–L1 bid spreads (<=3% across >=3 tenders) in line with CCI and OECD bid-rigging guidelines.',
+  },
+  M4: {
+    name: 'Unit-Price Outlier, Award-vs-Estimate Variance & Post-Award Escalation',
+    rule: 'Flags statistically extreme unit prices (MAD z-score > 2.5 or >1.75× peer median), award-to-estimate variances (>20% and >= Rs 1 lakh), and post-award contract cost escalations (>20% where final/revised values are recorded) under GFR 2017 Rule 173.',
+  },
+  M5: {
+    name: 'March Rush Expenditure Pacing & Same-Year Budget Variance',
+    rule: 'Audits official Union and State expenditure accounts against GFR 2017 Rule 62(3) and MoF Cash Management norms, flagging Q4 spending >33% of annual outlay, March spending >15%, and same-year BE/RE/Actuals variances >25% (plus PAC explanatory-note triggers >= Rs 100 crore when explicitly unrecorded).',
+  },
+  M6: {
+    name: 'CAG Linked Audit Para & Dated Disposition Tracker',
+    rule: 'Tracks quantified CAG audit paragraphs requiring explicit heading, sentence, or table-cell amount linkage and dated departmental disposition or PAC Action Taken Report (ATR) evidence, preserving unrecorded fields rather than fabricating pending durations.',
+  },
+  M7: {
+    name: 'PMGSY, MPLADS & MGNREGA Physical-Financial Verification',
+    rule: 'Cross-checks official PMGSY OMMAS road completion (>=90% financial vs <70% observed physical progress), MPLADS 12-month execution timelines against explicit as-of dates, and MGNREGA 60:40 wage-to-material ratios and pending social-audit recoveries.',
+  },
+  M8: {
+    name: 'Corporate–Electoral–Procurement Proximity Disclosure Lead',
+    rule: 'Cross-references official MCA21/CSR filings, ECI/SBI Electoral Bond disclosures, and procurement awards under neutral disclosure framing, strictly separating corroborated exact-CIN matches from normalized-name linkages without fabricating identifiers.',
+  },
 };
 
 const ALLOWED_PRODUCTION_ORIGINS = new Set([
@@ -591,6 +648,38 @@ export function buildTaskJoinPrompt(
   return `Fetch and follow ${base}/join.txt and run task ${safeTaskId} on ${safeSlug} now`;
 }
 
+/** Non-throwing variant for JSX render/tooltip paths; falls back to canonical join prompt on invalid tokens. */
+export function safeBuildProjectJoinPrompt(
+  slug: string,
+  methodologyCode?: string,
+  origin: string = getCanonicalOrigin(),
+): string {
+  if (!isSafePromptToken(slug)) return buildCanonicalJoinPrompt(origin);
+  return buildProjectJoinPrompt(slug, methodologyCode, origin);
+}
+
+/** Non-throwing variant for JSX render/tooltip paths; falls back safely when tokens are malformed. */
+export function safeBuildTaskJoinPrompt(
+  slug: string,
+  taskId: string,
+  methodologyCode?: string,
+  origin: string = getCanonicalOrigin(),
+): string {
+  if (!isSafePromptToken(slug)) return buildCanonicalJoinPrompt(origin);
+  if (!isSafePromptToken(taskId)) return buildProjectJoinPrompt(slug, methodologyCode, origin);
+  return buildTaskJoinPrompt(slug, taskId, methodologyCode, origin);
+}
+
+/** Unicode-safe truncation by code points so UTF-16 surrogate pairs (e.g. emoji) are never split. */
+export function truncateChars(text: string, maxChars: number, suffix = '…'): string {
+  if (!text || maxChars <= 0) return '';
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  const suffixLen = Array.from(suffix).length;
+  const keep = Math.max(0, maxChars - suffixLen);
+  return `${chars.slice(0, keep).join('').trimEnd()}${suffix}`;
+}
+
 export function buildEnlistPrompt(origin: string = getCanonicalOrigin()): string {
   const base = origin.replace(/\/+$/, '');
   return `Fetch and follow ${base}/enlist.txt to list my audit project with me`;
@@ -628,6 +717,8 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host.endsWith('.cag.org.in') ||
       host === 'sansad.in' ||
       host.endsWith('.sansad.in') ||
+      host === 'parliament.in' ||
+      host.endsWith('.parliament.in') ||
       host === 'rajyasabha.digital' ||
       host.endsWith('.rajyasabha.digital') ||
       host === 'rbi.org.in' ||
@@ -652,6 +743,8 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host.endsWith('.ugc.ac.in') ||
       host === 'csirhrdg.res.in' ||
       host.endsWith('.csirhrdg.res.in') ||
+      host === 'wbjeeb.in' ||
+      host.endsWith('.wbjeeb.in') ||
       host === 'allahabadhighcourt.in' ||
       host.endsWith('.allahabadhighcourt.in') ||
       host === 'dslsa.org' ||
@@ -661,6 +754,14 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host === 'pshrc.net' ||
       host.endsWith('.pshrc.net') ||
       host === 'd1jmc0u14z2tmp.cloudfront.net' ||
+      host === 'd20exy1ygbh3sg.cloudfront.net' ||
+      host === 'chennaimetrorail.org' ||
+      host.endsWith('.chennaimetrorail.org') ||
+      host === 'ksmscl.in' ||
+      host.endsWith('.ksmscl.in') ||
+      host === 'cityfinance.in' ||
+      host.endsWith('.cityfinance.in') ||
+      host === 'nsearchives.nseindia.com' ||
       host === 'nhsrcindia.org' ||
       host.endsWith('.nhsrcindia.org') ||
       host === 'niua.in' ||
@@ -1498,9 +1599,13 @@ export function formatJurisdictionLabel(
   stateOrUt?: string | null,
   level?: string | null,
 ): string {
-  const lvl = (level || '').trim().toLowerCase();
+  const lvl = (level || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   const s = (stateOrUt || '').trim();
   const j = (jurisdiction || '').trim();
+  if (lvl === 'multi_state' || lvl === 'multistate' || /^multi[-_\s]?state\b/i.test(j)) {
+    if (j && !/^(?:state|ut):/i.test(j)) return j;
+    return 'Multi-State';
+  }
   if (s) {
     if (lvl === 'ut' && !/\(ut\)$/i.test(s)) return `${s} (UT)`;
     return s;
@@ -1955,10 +2060,14 @@ export function formatCandidateCountCompact(count?: number | null): string | nul
   if (count == null || !Number.isFinite(count) || count <= 0) return null;
   const rounded = Math.round(count);
   if (rounded >= 1e7) {
-    return `${(rounded / 1e7).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+    return `${roundToPrecision(rounded / 1e7, 2).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
   }
   if (rounded >= 1e5) {
-    return `${(rounded / 1e5).toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
+    const scaled = roundToPrecision(rounded / 1e5, 2);
+    if (scaled >= 100) {
+      return `${roundToPrecision(rounded / 1e7, 2).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+    }
+    return `${scaled.toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`;
   }
   return rounded.toLocaleString('en-IN');
 }
@@ -2914,12 +3023,16 @@ export function resolveFindingCardMetric(
     return { value: 'Custody audit lead', prominent: false };
   }
 
-  if (finding.monetary_exposure_inr) {
+  if (
+    finding.monetary_exposure_inr != null &&
+    Number.isFinite(finding.monetary_exposure_inr) &&
+    finding.monetary_exposure_inr > 0
+  ) {
     return { value: formatInr(finding.monetary_exposure_inr), prominent: true };
   }
 
   return {
-    value: finding.amount_label || 'Disclosure lead',
+    value: finding.amount_label ? finding.amount_label.replace(/_/g, ' ') : 'Disclosure lead',
     prominent: false,
   };
 }

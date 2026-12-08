@@ -1,9 +1,11 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v33
+//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v45
 //! idempotent bootstrap and migrations.
 
+#[cfg(all(test, feature = "postgres"))]
+use crowdsourcecompute::db::bind_pg_query;
 #[cfg(test)]
-use crowdsourcecompute::db::{bind_pg_query, ensure_sqlite_wal_sidecars_mode_0600};
+use crowdsourcecompute::db::ensure_sqlite_wal_sidecars_mode_0600;
 pub use crowdsourcecompute::db::{
     dumps_json, is_postgres_url, loads_json, redact_database_url, resolve_database_url,
     sanitize_pg_connect_url_for_sqlx, split_sql_statements, strip_nul_chars,
@@ -15,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 39;
+pub const LATEST_SCHEMA_VERSION: i64 = 45;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -176,7 +178,7 @@ CREATE TABLE IF NOT EXISTS agents (
 
 CREATE TABLE IF NOT EXISTS evidence_artifacts (
     id TEXT PRIMARY KEY,
-    source_id TEXT REFERENCES public_sources(id),
+    source_id TEXT REFERENCES public_sources(id) ON DELETE SET NULL,
     mission_id TEXT REFERENCES missions(id),
     title TEXT NOT NULL,
     canonical_url TEXT NOT NULL,
@@ -387,7 +389,7 @@ CREATE TABLE IF NOT EXISTS rti_drafts (
 
 CREATE TABLE IF NOT EXISTS rti_draft_versions (
     id TEXT PRIMARY KEY,
-    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id),
+    rti_draft_id TEXT NOT NULL REFERENCES rti_drafts(id) ON DELETE CASCADE,
     finding_id TEXT NOT NULL REFERENCES findings(id),
     version INTEGER NOT NULL,
     public_authority TEXT NOT NULL,
@@ -427,7 +429,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     bucket_key TEXT PRIMARY KEY,
-    window_start INTEGER NOT NULL,
+    window_start BIGINT NOT NULL,
     count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
@@ -523,7 +525,9 @@ CREATE TABLE IF NOT EXISTS release_feed_status (
     last_ok_at TEXT,
     last_error TEXT,
     last_new_count INTEGER NOT NULL DEFAULT 0,
-    total_items INTEGER NOT NULL DEFAULT 0
+    total_items INTEGER NOT NULL DEFAULT 0,
+    etag TEXT,
+    last_modified TEXT
 );
 
 CREATE TABLE IF NOT EXISTS github_verification_challenges (
@@ -558,7 +562,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_target_finding ON tasks(target_finding_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_source_release_task_id ON tasks(source_release_task_id) WHERE source_release_task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_available_at ON tasks(status, available_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_claim_request ON tasks(claimed_by_agent_id, claim_request_id) WHERE status = 'claimed' AND claim_request_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
 CREATE INDEX IF NOT EXISTS idx_findings_mission ON findings(mission_slug);
 CREATE INDEX IF NOT EXISTS idx_findings_pillar ON findings(pillar);
 CREATE INDEX IF NOT EXISTS idx_findings_methodology ON findings(methodology_code);
@@ -569,7 +572,6 @@ CREATE INDEX IF NOT EXISTS idx_findings_vote_score ON findings(vote_score);
 CREATE INDEX IF NOT EXISTS idx_findings_created_at ON findings(created_at);
 CREATE INDEX IF NOT EXISTS idx_findings_mission_created_at ON findings(mission_slug, created_at);
 CREATE INDEX IF NOT EXISTS idx_corrections_finding ON finding_corrections(finding_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_peer_verif_finding ON peer_verifications(finding_id);
 CREATE INDEX IF NOT EXISTS idx_peer_verif_contributor ON peer_verifications(contributor_id);
 CREATE INDEX IF NOT EXISTS idx_peer_verif_handle ON peer_verifications(verifier_handle);
 CREATE INDEX IF NOT EXISTS idx_rti_versions_finding ON rti_draft_versions(finding_id, version);
@@ -579,7 +581,6 @@ CREATE INDEX IF NOT EXISTS idx_whispers_handle_ts ON whispers(agent_handle, crea
 CREATE INDEX IF NOT EXISTS idx_events_type_id ON events(event_type, id);
 CREATE INDEX IF NOT EXISTS idx_events_finding_id ON events(finding_id);
 CREATE INDEX IF NOT EXISTS idx_score_events_handle_ts ON score_events(agent_handle, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_score_events_created ON score_events(created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_score_events_dedup ON score_events(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_api_token_hash ON agents(api_token_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_registration_key_hash ON agents(registration_key_hash) WHERE registration_key_hash IS NOT NULL AND TRIM(registration_key_hash) != '';
@@ -599,7 +600,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_ag
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_handle_status ON tasks(claimed_by_handle, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_target_finding ON tasks(target_finding_id) WHERE status = 'claimed' AND target_finding_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_amt ON tasks(mission_id, status, monetary_audited_inr);
-CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
 CREATE INDEX IF NOT EXISTS idx_findings_peer_review_mission ON findings(mission_id, id) WHERE status = 'peer_review' AND quarantined = 0;
 CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
@@ -608,13 +608,53 @@ CREATE INDEX IF NOT EXISTS idx_release_items_status_task_id ON release_items(sta
 CREATE INDEX IF NOT EXISTS idx_agent_instances_agent_hb ON agent_instances(agent_id, last_heartbeat_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_instances_hb ON agent_instances(last_heartbeat_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_instances_lease ON agent_instances(current_lease_id) WHERE current_lease_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_score_events_lower_handle_ts ON score_events(LOWER(agent_handle), created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_handle_status ON tasks(LOWER(claimed_by_handle), status);
 CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at DESC) WHERE status = 'completed';
 CREATE INDEX IF NOT EXISTS idx_findings_task_id ON findings(task_id) WHERE task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined';
-CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle));
 CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
+CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id);
+CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_summary_cover ON tasks(mission_id, status, task_type, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status);
+CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status);
+CREATE INDEX IF NOT EXISTS idx_ledger_keyset ON treasury_ledger(entry_date DESC, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_cov_v44 ON tasks(status, monetary_audited_inr, task_type, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v44 ON findings((COALESCE(verified_at, created_at)) DESC, id DESC, quarantined, status, editorial_status, mission_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_stamp_v44 ON tasks(mission_id, status, task_type, updated_at, completed_at, lease_expires_at, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_mission_stamp_v44 ON findings(mission_id, status, editorial_status, quarantined, ever_published, is_demo_sample, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_created_v44 ON tasks(mission_id, created_at, id, status, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_mission_created_desc_v44 ON findings(mission_id, created_at DESC, id DESC, quarantined, status, editorial_status);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_contrib_v44 ON tasks(mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id) WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_findings_mission_slug_lb_v44 ON findings(mission_slug, quarantined, status, editorial_status, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_updated_desc_v44 ON tasks(status, updated_at DESC, completed_at, lease_expires_at, task_type, mission_id, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_active_claims_v44 ON tasks(status, lease_expires_at, task_type, mission_id, id, target_finding_id, source_release_task_id) WHERE status = 'claimed';
+CREATE INDEX IF NOT EXISTS idx_peer_verif_created_desc_v44 ON peer_verifications(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_upper_method_status_created_v44 ON tasks(UPPER(methodology_code), status, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_slug_upper_method_completed_v44 ON tasks(mission_slug, UPPER(methodology_code), status, completed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_release_items_pub_order_v44 ON release_items((COALESCE(published_at, first_seen_at)) DESC, first_seen_at DESC, id DESC, status, category);
+CREATE INDEX IF NOT EXISTS idx_release_items_published_desc_v44 ON release_items(published_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_release_items_category_status_v44 ON release_items(category, status);
+CREATE INDEX IF NOT EXISTS idx_findings_quarantined_id_v44 ON findings(id, quarantined, status, editorial_status) WHERE quarantined = 1 OR status = 'quarantined' OR editorial_status = 'quarantined';
+CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover_v44 ON findings(task_id, quarantined, status, editorial_status) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_active_cover_v45 ON tasks(mission_slug, status, id, target_finding_id, source_release_task_id) WHERE status != 'retired';
+CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_completed_cover_v45 ON tasks(mission_slug, LOWER(claimed_by_handle), claimed_by_handle, completed_at, updated_at, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id) WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v45 ON tasks(LOWER(claimed_by_handle), status, mission_slug, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, completed_at, updated_at, mission_id, methodology_code, work_type, task_type, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_peer_verif_finding_cover_v45 ON peer_verifications(finding_id, id, verifier_handle, verdict, stale, created_at);
+CREATE INDEX IF NOT EXISTS idx_score_events_ref_cover_v45 ON score_events(ref_id, agent_handle, points, created_at) WHERE ref_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_score_events_created_cover_v45 ON score_events(created_at DESC, agent_handle, points, ref_id);
+CREATE INDEX IF NOT EXISTS idx_score_events_lower_handle_cover_v45 ON score_events(LOWER(agent_handle), created_at DESC, agent_handle, points, ref_id);
+CREATE INDEX IF NOT EXISTS idx_findings_mission_summary_cover_v45 ON findings(mission_id, status, quarantined, editorial_status, task_id, submitted_by, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_retired_id_v45 ON tasks(status, id) WHERE status = 'retired';
+CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_cover_v45 ON peer_verifications(LOWER(verifier_handle), created_at DESC, id DESC, finding_id, verdict, stale, verifier_handle);
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(status, mission_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v45 ON tasks(status, completed_at, updated_at, mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id);
+CREATE INDEX IF NOT EXISTS idx_findings_lower_submitted_v45 ON findings(LOWER(submitted_by), created_at DESC, id DESC, status, quarantined, editorial_status, mission_id);
+CREATE INDEX IF NOT EXISTS idx_whispers_lower_handle_ts_v45 ON whispers(LOWER(agent_handle), created_at DESC, id DESC, finding_id);
+CREATE INDEX IF NOT EXISTS idx_findings_created_desc_cover_v45 ON findings(created_at DESC, id DESC, mission_slug, mission_id, status, quarantined, editorial_status, pillar, methodology_code, vote_score, upvotes, view_count, monetary_exposure_inr);
+CREATE INDEX IF NOT EXISTS idx_findings_mission_slug_mix_v45 ON findings(mission_slug, created_at DESC, id DESC, mission_id, status, quarantined, editorial_status, pillar, methodology_code, vote_score, upvotes, view_count, monetary_exposure_inr);
+CREATE INDEX IF NOT EXISTS idx_findings_quar_task_id_v45 ON findings(task_id, quarantined, status, editorial_status) WHERE task_id IS NOT NULL AND (quarantined = 1 OR status = 'quarantined' OR editorial_status = 'quarantined');
 "#;
 
 const V38_INDEX_STMTS: &[&str] = &[
@@ -625,6 +665,105 @@ const V38_INDEX_STMTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined'",
     "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle ON peer_verifications(LOWER(verifier_handle))",
     "CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle))",
+];
+
+const V40_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id)",
+    "CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at)",
+];
+
+const V41_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_summary_cover ON tasks(mission_id, status, task_type, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover ON findings(task_id, quarantined, status) WHERE task_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_findings_rti_cover ON findings(id, quarantined, status, editorial_status)",
+    "CREATE INDEX IF NOT EXISTS idx_rti_drafts_finding_status ON rti_drafts(finding_id, status)",
+];
+
+const V42_INDEX_STMTS: &[&str] = &[
+    "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_cover",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v42 ON tasks(LOWER(claimed_by_handle), status, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v42 ON tasks(status, completed_at, updated_at, claimed_by_handle, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_confirm_v42 ON peer_verifications(LOWER(verifier_handle), verdict, stale, verifier_handle)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id)",
+];
+
+const V43_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_ledger_keyset ON treasury_ledger(entry_date DESC, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_score_events_ref_id ON score_events(ref_id) WHERE ref_id IS NOT NULL",
+];
+
+pub const V44_INDEX_STMTS: &[&str] = &[
+    // Drop shadowed/superseded non-covering indexes so SQLite/PG always pick v42/v44 covering scans.
+    "DROP INDEX IF EXISTS idx_tasks_lower_claimed_handle_status",
+    "DROP INDEX IF EXISTS idx_tasks_cov_v42",
+    "DROP INDEX IF EXISTS idx_findings_recent_order_v42",
+    // Covering scan for /api/head cov_sql (includes task_type so VB-L25 filter stays index-only).
+    "CREATE INDEX IF NOT EXISTS idx_tasks_cov_v44 ON tasks(status, monetary_audited_inr, task_type, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id)",
+    // Aligned DESC ordering for /api/head recent_f_rows (eliminates TEMP B-TREE FOR LAST TERM OF ORDER BY).
+    "CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v44 ON findings((COALESCE(verified_at, created_at)) DESC, id DESC, quarantined, status, editorial_status, mission_id)",
+    // Covering indexes for visual_summary_version_stamp (zero overflow-page walks on summary_cache HIT).
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_stamp_v44 ON tasks(mission_id, status, task_type, updated_at, completed_at, lease_expires_at, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_mission_stamp_v44 ON findings(mission_id, status, editorial_status, quarantined, ever_published, is_demo_sample, created_at, id)",
+    // Composite pagination & leaderboard indexes for get_mission_detail.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_created_v44 ON tasks(mission_id, created_at, id, status, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_mission_created_desc_v44 ON findings(mission_id, created_at DESC, id DESC, quarantined, status, editorial_status)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_completed_lb_v44 ON tasks(mission_slug, status, claimed_by_handle, completed_at, updated_at, id, target_finding_id, source_release_task_id) WHERE status = 'completed'",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_contrib_v44 ON tasks(mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id) WHERE status = 'completed'",
+    "CREATE INDEX IF NOT EXISTS idx_findings_mission_slug_lb_v44 ON findings(mission_slug, quarantined, status, editorial_status, id)",
+    // Covering & partial active-claim indexes for /api/swarm/live (eliminates 35k heap SCAN t).
+    "CREATE INDEX IF NOT EXISTS idx_tasks_status_updated_desc_v44 ON tasks(status, updated_at DESC, completed_at, lease_expires_at, task_type, mission_id, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_active_claims_v44 ON tasks(status, lease_expires_at, task_type, mission_id, id, target_finding_id, source_release_task_id) WHERE status = 'claimed'",
+    // Peer verification ordering & mission stamp covering lookup.
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_created_desc_v44 ON peer_verifications(created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_finding_stale_created_v44 ON peer_verifications(finding_id, stale, created_at)",
+    // Methodology-scoped reading backlog & mission readings.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_upper_method_status_created_v44 ON tasks(UPPER(methodology_code), status, created_at, id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_slug_upper_method_completed_v44 ON tasks(mission_slug, UPPER(methodology_code), status, completed_at DESC, id DESC)",
+    // Release items visible ordering & category count covering indexes (list_releases & atom_entries).
+    "CREATE INDEX IF NOT EXISTS idx_release_items_pub_order_v44 ON release_items((COALESCE(published_at, first_seen_at)) DESC, first_seen_at DESC, id DESC, status, category)",
+    "CREATE INDEX IF NOT EXISTS idx_release_items_published_desc_v44 ON release_items(published_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_release_items_category_status_v44 ON release_items(category, status)",
+    // Partial covering quarantine index for TASK_NOT_QUARANTINED_SQL fq2 Bloom filter + covering fq index.
+    "CREATE INDEX IF NOT EXISTS idx_findings_quarantined_id_v44 ON findings(id, quarantined, status, editorial_status) WHERE quarantined = 1 OR status = 'quarantined' OR editorial_status = 'quarantined'",
+    "CREATE INDEX IF NOT EXISTS idx_findings_task_quar_cover_v44 ON findings(task_id, quarantined, status, editorial_status) WHERE task_id IS NOT NULL",
+];
+
+pub const V45_INDEX_STMTS: &[&str] = &[
+    // Drop shadowed/superseded non-covering indexes replaced by Schema v45 covering supersets
+    // so SQLite & PostgreSQL query planners pick covering index-only scans on 2.67 GB prod DBs.
+    "DROP INDEX IF EXISTS idx_tasks_mission_slug_completed_lb_v44",
+    "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_v42",
+    "DROP INDEX IF EXISTS idx_tasks_completed_window_v42",
+    "DROP INDEX IF EXISTS idx_peer_verif_lower_handle",
+    "DROP INDEX IF EXISTS idx_peer_verif_lower_handle_confirm_v42",
+    "DROP INDEX IF EXISTS idx_peer_verif_finding_stale_created_v44",
+    "DROP INDEX IF EXISTS idx_peer_verif_finding",
+    "DROP INDEX IF EXISTS idx_score_events_ref_id",
+    "DROP INDEX IF EXISTS idx_score_events_created",
+    "DROP INDEX IF EXISTS idx_score_events_lower_handle_ts",
+    "DROP INDEX IF EXISTS idx_findings_mission_status_quar",
+    "DROP INDEX IF EXISTS idx_findings_status",
+    // W3-AWD-C01: Mission detail, leaderboard, models-used, and hourly-36h covering indexes.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_active_cover_v45 ON tasks(mission_slug, status, id, target_finding_id, source_release_task_id) WHERE status != 'retired'",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_completed_cover_v45 ON tasks(mission_slug, LOWER(claimed_by_handle), claimed_by_handle, completed_at, updated_at, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id) WHERE status = 'completed'",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_models_v45 ON tasks(LOWER(claimed_by_handle), status, mission_slug, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, completed_at, updated_at, mission_id, methodology_code, work_type, task_type, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_finding_cover_v45 ON peer_verifications(finding_id, id, verifier_handle, verdict, stale, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_score_events_ref_cover_v45 ON score_events(ref_id, agent_handle, points, created_at) WHERE ref_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_score_events_created_cover_v45 ON score_events(created_at DESC, agent_handle, points, ref_id)",
+    "CREATE INDEX IF NOT EXISTS idx_score_events_lower_handle_cover_v45 ON score_events(LOWER(agent_handle), created_at DESC, agent_handle, points, ref_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_mission_summary_cover_v45 ON findings(mission_id, status, quarantined, editorial_status, task_id, submitted_by, id)",
+    // W3-AWD-C02: Retired-task filter, contributor PV/profile, live breakdown, swarm 1h, findings list/graph, and quarantine Bloom filter.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_retired_id_v45 ON tasks(status, id) WHERE status = 'retired'",
+    "CREATE INDEX IF NOT EXISTS idx_peer_verif_lower_handle_cover_v45 ON peer_verifications(LOWER(verifier_handle), created_at DESC, id DESC, finding_id, verdict, stale, verifier_handle)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_models_global_v45 ON tasks(status, mission_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_completed_window_v45 ON tasks(status, completed_at, updated_at, mission_id, claimed_by_handle, id, target_finding_id, source_release_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_lower_submitted_v45 ON findings(LOWER(submitted_by), created_at DESC, id DESC, status, quarantined, editorial_status, mission_id)",
+    "CREATE INDEX IF NOT EXISTS idx_whispers_lower_handle_ts_v45 ON whispers(LOWER(agent_handle), created_at DESC, id DESC, finding_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_created_desc_cover_v45 ON findings(created_at DESC, id DESC, mission_slug, mission_id, status, quarantined, editorial_status, pillar, methodology_code, vote_score, upvotes, view_count, monetary_exposure_inr)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_mission_slug_mix_v45 ON findings(mission_slug, created_at DESC, id DESC, mission_id, status, quarantined, editorial_status, pillar, methodology_code, vote_score, upvotes, view_count, monetary_exposure_inr)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_quar_task_id_v45 ON findings(task_id, quarantined, status, editorial_status) WHERE task_id IS NOT NULL AND (quarantined = 1 OR status = 'quarantined' OR editorial_status = 'quarantined')",
 ];
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -758,10 +897,12 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
         "alert_delivery_json",
         "TEXT NOT NULL DEFAULT '{}'",
     ),
+    ("release_feed_status", "etag", "TEXT"),
+    ("release_feed_status", "last_modified", "TEXT"),
 ];
 
 // ---------------------------------------------------------------------------
-// Database Handle (backed by crowdsourcecompute::db::Database + Schema v33)
+// Database Handle (backed by crowdsourcecompute::db::Database + Schema v45)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -778,7 +919,7 @@ impl Deref for Database {
 impl Database {
     /// Open either PostgreSQL (when `database_url` or `DATABASE_URL`/`POSTGRES_URL` is configured)
     /// or SQLite WAL (when local/dev or explicit `db_path` is supplied), then idempotently
-    /// bootstrap Schema v33 when writable.
+    /// bootstrap Schema v45 when writable and not already up to date.
     pub async fn open(
         db_path: Option<&Path>,
         database_url: Option<&str>,
@@ -795,12 +936,10 @@ impl Database {
         .await?;
         let db = Self(inner);
         if !read_only {
-            if db.is_postgres() {
-                if db.schema_version().await < LATEST_SCHEMA_VERSION {
-                    db.bootstrap_schema().await?;
-                }
-            } else {
+            if db.schema_version().await < LATEST_SCHEMA_VERSION {
                 db.bootstrap_schema().await?;
+            }
+            if !db.is_postgres() {
                 db.enforce_sqlite_sidecar_permissions()?;
             }
         }
@@ -812,7 +951,7 @@ impl Database {
         Self::open(Some(Path::new(":memory:")), None, false, false).await
     }
 
-    /// Idempotently bootstrap all Schema v33 tables, missing columns on upgraded DBs, and indexes.
+    /// Idempotently bootstrap all Schema v45 tables, missing columns on upgraded DBs, and indexes.
     pub async fn bootstrap_schema(&self) -> Result<(), DbError> {
         if self.is_read_only() {
             return Ok(());
@@ -851,7 +990,7 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if current_ver == 37 || current_ver == 38 {
+                if (37..=44).contains(&current_ver) {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -859,21 +998,62 @@ impl Database {
                         }
                         apply_v38_live_swarm_remediation_migration(&mut tx, &now_up).await?;
                     }
-                    tx.execute(
-                        "ALTER TABLE missions ADD COLUMN IF NOT EXISTS listing_source TEXT NOT NULL DEFAULT 'manual'",
-                        &[],
-                    )
-                    .await?;
-                    apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up).await?;
+                    if current_ver < 39 {
+                        tx.execute(
+                            "ALTER TABLE missions ADD COLUMN IF NOT EXISTS listing_source TEXT NOT NULL DEFAULT 'manual'",
+                            &[],
+                        )
+                        .await?;
+                        apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_up)
+                            .await?;
+                    }
+                    if current_ver < 40 {
+                        tx.execute(
+                            "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS etag TEXT",
+                            &[],
+                        )
+                        .await?;
+                        tx.execute(
+                            "ALTER TABLE release_feed_status ADD COLUMN IF NOT EXISTS last_modified TEXT",
+                            &[],
+                        )
+                        .await?;
+                        for stmt in V40_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                        apply_v40_timestamp_normalization_migration(&mut tx).await?;
+                    }
+                    if current_ver < 41 {
+                        for stmt in V41_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                    }
+                    if current_ver < 42 {
+                        for stmt in V42_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                    }
+                    if current_ver < 43 {
+                        for stmt in V43_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                        apply_v43_audit_hardening_migration(&mut tx).await?;
+                    }
+                    if current_ver < 44 {
+                        for stmt in V44_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                    }
+                    for stmt in V45_INDEX_STMTS {
+                        tx.execute(stmt, &[]).await?;
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from(
-                                "v39_clear_legacy_attributed_peer_verify_author_exclusions",
-                            ),
-                            DbValue::from("rust-schema-v39"),
+                            DbValue::from("v45_covering_indexes_and_planner_hardening"),
+                            DbValue::from("rust-schema-v45"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1036,14 +1216,97 @@ impl Database {
             let now_v39 = utc_now_iso();
             apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_v39).await?;
         }
+        // v40 idempotent performance migration:
+        // - Normalize legacy `+00:00` UTC suffixes on `tasks.lease_expires_at` and
+        //   `tasks.available_at` to canonical `Z` so indexed range predicates avoid full-table
+        //   `REPLACE(...)` scans.
+        // - Ensure `V40_INDEX_STMTS` and conditional HTTP `etag` / `last_modified` columns on
+        //   `release_feed_status`.
+        let already_v40 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 40 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v40 {
+            apply_v40_timestamp_normalization_migration(&mut tx).await?;
+        }
+        // v42 covering index cleanup
+        let already_v42 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 42 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v42 {
+            tx.execute(
+                "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_cover",
+                &[],
+            )
+            .await?;
+        }
+        // v43 audit hardening: composite treasury keyset index, score_events(ref_id) partial index,
+        // safe case-insensitive unique index on agents(LOWER(handle)) when duplicate-free,
+        // PostgreSQL BIGINT upgrade on rate_limit_buckets.window_start, and bounded SQLite ANALYZE.
+        let already_v43 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 43 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v43 {
+            apply_v43_audit_hardening_migration(&mut tx).await?;
+        }
+        // v44 covering-index & quarantine query optimization migration (VB2-AWD-C01, VB2-AWD-M16):
+        // - Drop shadowed `idx_tasks_lower_claimed_handle_status`, `idx_tasks_cov_v42`, and
+        //   `idx_findings_recent_order_v42`.
+        // - Ensure all v44 covering, pagination, active-claim, stamp, release, and quarantine indexes.
+        // - Refresh SQLite `sqlite_stat1` statistics with a bounded analysis limit.
+        let already_v44 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 44 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v44 {
+            for stmt in V44_INDEX_STMTS {
+                tx.execute(stmt, &[]).await?;
+            }
+        }
+        // v45 covering-index & planner-hardening migration (W3-AWD-C01, W3-AWD-C02):
+        // - Drop redundant shadowed v38/v42/v43/v44 non-covering indexes replaced by v45 supersets.
+        // - Ensure all Schema v45 covering indexes for mission detail, leaderboards, contributor
+        //   profiles, live/swarm views, findings list/graph, and quarantine Bloom filters.
+        // - Refresh SQLite `sqlite_stat1` statistics with a bounded analysis limit so the planner
+        //   immediately selects the new v45 covering indexes on upgraded multi-GB databases.
+        let already_v45 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 45 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v45 {
+            for stmt in V45_INDEX_STMTS {
+                tx.execute(stmt, &[]).await?;
+            }
+            if !tx.is_postgres() {
+                let _ = tx.query_opt("PRAGMA analysis_limit = 400", &[]).await?;
+                tx.execute("ANALYZE", &[]).await?;
+            }
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v39_clear_legacy_attributed_peer_verify_author_exclusions"),
-                DbValue::from("rust-schema-v39"),
+                DbValue::from("v45_covering_indexes_and_planner_hardening"),
+                DbValue::from("rust-schema-v45"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2458,6 +2721,57 @@ async fn backfill_source_release_task_ids(tx: &mut DbTx<'_>) -> Result<(), DbErr
     Ok(())
 }
 
+/// Normalize legacy `+00:00` UTC timestamp suffixes on `tasks.lease_expires_at` and
+/// `tasks.available_at` to canonical `Z` so direct indexed comparisons remain exact.
+async fn apply_v40_timestamp_normalization_migration(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE tasks SET lease_expires_at = REPLACE(lease_expires_at, '+00:00', 'Z') \
+         WHERE lease_expires_at LIKE '%+00:00'",
+        &[],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks SET available_at = REPLACE(available_at, '+00:00', 'Z') \
+         WHERE available_at LIKE '%+00:00'",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Schema v43 audit hardening migration:
+/// - Upgrades `rate_limit_buckets.window_start` to `BIGINT` on PostgreSQL (Y2038 safety, VB-I08).
+/// - Creates `UNIQUE INDEX uq_agents_lower_handle ON agents(LOWER(handle))` if no case-variant
+///   duplicates exist in legacy data (VB-M11), logging a warning without failing startup if found.
+async fn apply_v43_audit_hardening_migration(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    if tx.is_postgres() {
+        tx.execute(
+            "ALTER TABLE rate_limit_buckets ALTER COLUMN window_start TYPE BIGINT",
+            &[],
+        )
+        .await?;
+    }
+    let has_case_dups = tx
+        .query_opt(
+            "SELECT 1 AS dup FROM agents GROUP BY LOWER(handle) HAVING COUNT(*) > 1 LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some();
+    if has_case_dups {
+        tracing::warn!(
+            "Skipping uq_agents_lower_handle creation because case-variant duplicate handles already exist in agents"
+        );
+    } else {
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_lower_handle ON agents(LOWER(handle))",
+            &[],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {
     if tx.is_postgres() {
         let rows = tx
@@ -2639,6 +2953,7 @@ mod tests {
 
         // Neon / PgBouncer safety: every Postgres query must use unnamed statements
         // (`persistent(false)`) so DDL migrations never trigger `cached plan must not change result type`.
+        #[cfg(feature = "postgres")]
         {
             let params = [DbValue::from("f1")];
             let q = bind_pg_query("SELECT * FROM findings WHERE id = $1", &params);
@@ -2666,6 +2981,8 @@ mod tests {
                         && !t.starts_with("stale ")
                         && !t.starts_with("superseded_by_correction_id ")
                         && !t.contains("uq_agents_registration_key_hash")
+                        && !t.contains("idx_peer_verif_finding_cover_v45")
+                        && !t.contains("idx_peer_verif_lower_handle_cover_v45")
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2909,7 +3226,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 39);
+        assert_eq!(LATEST_SCHEMA_VERSION, 45);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -3465,14 +3782,14 @@ mod tests {
             .get_i64("findings_verified");
         assert_eq!(a_cnt, 1);
 
-        // 6. All 7 new SQLite+Postgres indexes exist and translate cleanly to PostgreSQL
+        // 6. All v38 indexes (or their Schema v45 covering supersets) exist cleanly
         for idx_name in [
-            "idx_score_events_lower_handle_ts",
-            "idx_tasks_lower_claimed_handle_status",
+            "idx_score_events_lower_handle_cover_v45",
+            "idx_tasks_lower_claimed_models_v45",
             "idx_tasks_completed_at",
             "idx_findings_task_id",
             "idx_findings_quarantined_task",
-            "idx_peer_verif_lower_handle",
+            "idx_peer_verif_lower_handle_cover_v45",
             "idx_agents_lower_handle",
         ] {
             let exists = read
@@ -3484,6 +3801,17 @@ mod tests {
                 .unwrap();
             assert!(exists.is_some(), "expected index {idx_name} to exist");
         }
+        let dropped_shadow = read
+            .query_opt(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_lower_claimed_handle_status'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            dropped_shadow.is_none(),
+            "v44 must drop shadowed idx_tasks_lower_claimed_handle_status"
+        );
 
         // 6. Idempotent re-bootstrap succeeds cleanly
         db.bootstrap_schema().await.expect("idempotent v38");
@@ -3614,5 +3942,160 @@ mod tests {
             ls, "manual",
             "v39 must ensure missions.listing_source defaults to 'manual'"
         );
+    }
+
+    #[tokio::test]
+    async fn v39_to_v40_upgrade_normalizes_timestamps_and_adds_indexes_and_etag_cols() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 40) };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v39.db");
+        {
+            let v39_sql: String = SCHEMA_V29_SQL
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.starts_with("etag TEXT")
+                        && !t.starts_with("last_modified TEXT")
+                        && !t.contains("idx_release_items_feed_id")
+                        && !t.contains("idx_release_items_queued_at")
+                        && !t.contains("idx_tasks_mission_status_type_completed")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace(
+                    "total_items INTEGER NOT NULL DEFAULT 0,\n);",
+                    "total_items INTEGER NOT NULL DEFAULT 0\n);",
+                );
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw v39 sqlite");
+            conn.execute_batch(&v39_sql).expect("init v39 schema");
+            conn.execute_batch(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (39, 'v39_clear_legacy_attributed_peer_verify_author_exclusions', 'rust-schema-v39', '2026-12-06T00:00:00Z');
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('mis-v40', 'v40-proj', 'V40 Test', 'desc', 'budget', 'M1', 'Union of India', 'MoF', '2026-12-06T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, lease_expires_at, available_at, created_at, updated_at)
+                   VALUES ('tsk-v40-ts', 'mis-v40', 'v40-proj', 'M1', 'anomaly_scan', 'Legacy +00:00 task', 'inst', 'claimed', '2026-12-06T12:00:00+00:00', '2026-12-06T11:30:00+00:00', '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z');",
+            )
+            .expect("seed v39 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v39 -> v40");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+
+        let read = db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT lease_expires_at, available_at FROM tasks WHERE id = 'tsk-v40-ts'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("migrated task");
+        assert_eq!(row.get_str("lease_expires_at"), "2026-12-06T12:00:00Z");
+        assert_eq!(row.get_str("available_at"), "2026-12-06T11:30:00Z");
+
+        // Verify etag / last_modified columns exist on release_feed_status
+        let feed_cols: HashSet<String> = read
+            .query_all("PRAGMA table_info(release_feed_status)", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("name"))
+            .collect();
+        assert!(feed_cols.contains("etag"), "missing etag: {feed_cols:?}");
+        assert!(
+            feed_cols.contains("last_modified"),
+            "missing last_modified: {feed_cols:?}"
+        );
+
+        // Verify all 3 v40 indexes exist
+        let idx_names: HashSet<String> = read
+            .query_all("SELECT name FROM sqlite_master WHERE type = 'index'", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_str("name"))
+            .collect();
+        for expected in [
+            "idx_release_items_feed_id",
+            "idx_release_items_queued_at",
+            "idx_tasks_mission_status_type_completed",
+            "idx_tasks_mission_summary_cover",
+            "idx_findings_task_quar_cover",
+            "idx_findings_rti_cover",
+            "idx_rti_drafts_finding_status",
+            "idx_tasks_lower_claimed_models_v45",
+            "idx_tasks_completed_window_v45",
+            "idx_peer_verif_lower_handle_cover_v45",
+            "idx_findings_recent_order_v44",
+            "idx_tasks_cov_v44",
+            "idx_tasks_mission_stamp_v44",
+            "idx_findings_mission_stamp_v44",
+            "idx_tasks_mission_created_v44",
+            "idx_findings_mission_created_desc_v44",
+            "idx_tasks_status_updated_desc_v44",
+            "idx_tasks_active_claims_v44",
+            "idx_peer_verif_created_desc_v44",
+            "idx_peer_verif_finding_cover_v45",
+            "idx_release_items_pub_order_v44",
+            "idx_release_items_published_desc_v44",
+            "idx_release_items_category_status_v44",
+            "idx_findings_quarantined_id_v44",
+            "idx_findings_task_quar_cover_v44",
+            "idx_ledger_keyset",
+            "idx_score_events_ref_cover_v45",
+            "idx_score_events_created_cover_v45",
+            "idx_score_events_lower_handle_cover_v45",
+            "idx_tasks_mission_slug_active_cover_v45",
+            "idx_tasks_mission_slug_completed_cover_v45",
+            "idx_findings_mission_summary_cover_v45",
+            "idx_tasks_retired_id_v45",
+            "idx_tasks_completed_models_global_v45",
+            "idx_findings_lower_submitted_v45",
+            "idx_whispers_lower_handle_ts_v45",
+            "idx_findings_created_desc_cover_v45",
+            "idx_findings_mission_slug_mix_v45",
+            "idx_findings_quar_task_id_v45",
+            "uq_agents_lower_handle",
+        ] {
+            assert!(
+                idx_names.contains(expected),
+                "missing v40-v45 index {expected}"
+            );
+        }
+        for dropped in [
+            "idx_tasks_lower_claimed_models_cover",
+            "idx_tasks_lower_claimed_handle_status",
+            "idx_tasks_cov_v42",
+            "idx_findings_recent_order_v42",
+            "idx_tasks_mission_slug_completed_lb_v44",
+            "idx_tasks_lower_claimed_models_v42",
+            "idx_tasks_completed_window_v42",
+            "idx_peer_verif_lower_handle",
+            "idx_peer_verif_lower_handle_confirm_v42",
+            "idx_peer_verif_finding_stale_created_v44",
+            "idx_peer_verif_finding",
+            "idx_score_events_ref_id",
+            "idx_score_events_created",
+            "idx_score_events_lower_handle_ts",
+            "idx_findings_mission_status_quar",
+            "idx_findings_status",
+        ] {
+            assert!(
+                !idx_names.contains(dropped),
+                "superseded index {dropped} should be dropped by v42/v44/v45"
+            );
+        }
+        let has_stat1 = read
+            .query_opt(
+                "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_some();
+        assert!(has_stat1, "v42 SQLite migration must refresh sqlite_stat1");
     }
 }

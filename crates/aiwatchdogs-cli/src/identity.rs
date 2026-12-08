@@ -11,7 +11,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use aiwatchdogs_core::constants::{
@@ -212,13 +213,132 @@ pub fn parse_gh_auth_status_user(output: &str) -> Option<String> {
     accounts.into_iter().next().map(|(u, _)| u)
 }
 
-/// Execute a short-lived local subprocess with an explicit wall-clock deadline and bounded
-/// stdout/stderr collection, killing the child if it exceeds `timeout`.
-pub(crate) fn run_command_with_timeout(
+fn spawn_bounded_pipe_reader(
+    mut reader: impl Read + Send + 'static,
+    stop_flag: Arc<AtomicBool>,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let cap = MAX_SUBPROCESS_OUTPUT_BYTES as usize;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let take = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    // Continue draining remaining bytes without retaining in RAM so noisy
+                    // tools (e.g. pdftoppm) are not killed by SIGPIPE.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn recv_pipe_bounded(
+    rx: mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return rx.try_recv().ok();
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(v) => return Some(v),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Some(Vec::new()),
+        }
+    }
+}
+
+/// Safe process-group cleanup guard (mirrors `crowdsourcecompute::verifiers::ProcessGroupGuard`)
+/// so timeout, cancellation, or pipe-reader deadline expiry kills the entire child process group
+/// (`-pgid`) and closes grandchild pipe write-ends immediately without `unsafe` code (`VB2-AWD-M50`).
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+#[cfg(any(unix, test))]
+fn kill_group_args_for_platform(pgid: u32, omit_double_dash: bool) -> Vec<String> {
+    let target = format!("-{pgid}");
+    if omit_double_dash {
+        vec!["-KILL".to_string(), target]
+    } else {
+        vec!["-KILL".to_string(), "--".to_string(), target]
+    }
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: u32) -> Self {
+        Self { pgid: Some(pgid) }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // W3-AWD-M12: macOS and BSD `/bin/kill` do not accept `--` after `-KILL`
+            // (failing with `illegal process id: --`), whereas Linux/GNU accepts `--`.
+            let omit_double_dash = cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ));
+            let args = kill_group_args_for_platform(pgid, omit_double_dash);
+            let _ = Command::new("kill")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// Execute a short-lived local subprocess with an explicit wall-clock deadline, optional
+/// cooperative cancellation flag, and bounded stdout/stderr collection, killing the child
+/// process group immediately if it exceeds `timeout`, is cancelled, or holds pipes past deadline.
+pub(crate) fn run_command_with_timeout_cancelable(
     mut cmd: Command,
     timeout: Duration,
     capture_stderr: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(if capture_stderr {
@@ -226,40 +346,39 @@ pub(crate) fn run_command_with_timeout(
         } else {
             Stdio::null()
         });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_reader = stdout_pipe.map(|mut r| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut r)
-                .take(MAX_SUBPROCESS_OUTPUT_BYTES)
-                .read_to_end(&mut buf);
-            // Drain any remaining bytes to io::sink() so noisy child processes are not killed by SIGPIPE.
-            let _ = std::io::copy(&mut r, &mut std::io::sink());
-            buf
-        })
-    });
-    let stderr_reader = stderr_pipe.map(|mut r| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut r)
-                .take(MAX_SUBPROCESS_OUTPUT_BYTES)
-                .read_to_end(&mut buf);
-            // Drain remaining stderr without retaining in RAM so noisy tools (e.g. pdftoppm) don't get SIGPIPE.
-            let _ = std::io::copy(&mut r, &mut std::io::sink());
-            buf
-        })
-    });
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|r| spawn_bounded_pipe_reader(r, Arc::clone(&stop_flag)));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|r| spawn_bounded_pipe_reader(r, Arc::clone(&stop_flag)));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            stop_flag.store(true, Ordering::Release);
+            pg_guard.kill_group();
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    stop_flag.store(true, Ordering::Release);
+                    pg_guard.kill_group();
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -268,6 +387,8 @@ pub(crate) fn run_command_with_timeout(
                 std::thread::sleep(remaining.min(Duration::from_millis(15)));
             }
             Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -276,13 +397,44 @@ pub(crate) fn run_command_with_timeout(
     };
 
     let status = status?;
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Bound reader-thread waits by the remaining deadline (with a tiny post-exit grace window
+    // so clean EOF delivery right at the boundary isn't dropped, while grandchild pipe inheritance
+    // triggers SIGKILL on `-pgid` to terminate orphaned grandchildren and unblock pipe readers).
+    let reader_deadline = deadline.max(Instant::now() + Duration::from_millis(50));
+    let stdout = match stdout_rx {
+        Some(rx) => match recv_pipe_bounded(rx, reader_deadline, cancel) {
+            Some(buf) => buf,
+            None => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
+                return None;
+            }
+        },
+        None => Vec::new(),
+    };
+    let stderr = match stderr_rx {
+        Some(rx) => match recv_pipe_bounded(rx, reader_deadline, cancel) {
+            Some(buf) => buf,
+            None => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
+                return None;
+            }
+        },
+        None => Vec::new(),
+    };
+    pg_guard.disarm();
     Some((status, stdout, stderr))
+}
+
+/// Execute a short-lived local subprocess with an explicit wall-clock deadline and bounded
+/// stdout/stderr collection, killing the child if it exceeds `timeout`.
+pub(crate) fn run_command_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_command_with_timeout_cancelable(cmd, timeout, capture_stderr, None)
 }
 
 fn read_gh_cli_auth_user() -> Option<String> {
@@ -422,7 +574,9 @@ fn read_git_config_files(key: &str) -> String {
 
 fn run_git_config_cmd(args: &[&str]) -> String {
     let mut cmd = Command::new("git");
-    cmd.arg("config").args(args).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["-c", "core.fsmonitor=false", "config"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
     let Some((status, stdout_bytes, _)) = run_command_with_timeout(cmd, SUBPROCESS_TIMEOUT, false)
     else {
         return String::new();
@@ -434,13 +588,11 @@ fn run_git_config_cmd(args: &[&str]) -> String {
 }
 
 fn read_git_config(key: &str) -> String {
-    let v1 = run_git_config_cmd(&["--get", key]);
-    if !v1.is_empty() {
-        return v1;
-    }
-    let v2 = run_git_config_cmd(&["--global", "--get", key]);
-    if !v2.is_empty() {
-        return v2;
+    // Only query global user config, never repo-local `.git/config` from CWD, so running inside
+    // an untrusted git clone cannot hijack contributor handle detection or profile selection.
+    let v = run_git_config_cmd(&["--global", "--get", key]);
+    if !v.is_empty() {
+        return v;
     }
     read_git_config_files(key)
 }
@@ -457,16 +609,16 @@ fn detect_authoritative_github_handle_blocking() -> Option<(String, String)> {
         }
     }
 
+    if let Some(gh_auth_user) = read_gh_cli_auth_user() {
+        if let Some(cleaned) = sanitize_detected_handle(&gh_auth_user, false) {
+            return Some((cleaned, "gh auth status".to_string()));
+        }
+    }
+
     let gh_user = read_git_config("github.user");
     if !gh_user.is_empty() {
         if let Some(cleaned) = sanitize_detected_handle(&gh_user, false) {
             return Some((cleaned, "git config github.user".to_string()));
-        }
-    }
-
-    if let Some(gh_auth_user) = read_gh_cli_auth_user() {
-        if let Some(cleaned) = sanitize_detected_handle(&gh_auth_user, false) {
-            return Some((cleaned, "gh auth status".to_string()));
         }
     }
 
@@ -519,10 +671,10 @@ pub async fn detect_fuzzy_git_name_async() -> Option<(String, String)> {
 ///
 /// Priority order:
 /// 1. Explicit non-secret env vars (`AIWATCHDOGS_GITHUB_USER`, `GITHUB_USER`, `GITHUB_USERNAME`, `GH_USER`, `GITHUB_ACTOR`)
-/// 2. `git config github.user`
-/// 3. `gh auth status --hostname github.com`
-/// 4. `git config user.email` matching `users.noreply.github.com`
-/// 5. `git config user.name` (slugified, excluding agent/sandbox placeholders)
+/// 2. `gh auth status --hostname github.com`
+/// 3. `git config --global github.user`
+/// 4. `git config --global user.email` matching `users.noreply.github.com`
+/// 5. `git config --global user.name` (slugified, excluding agent/sandbox placeholders)
 ///
 /// Uses `tokio::task::block_in_place` when called synchronously on a multi-threaded Tokio worker
 /// so bounded subprocess waits never starve async tasks.
@@ -742,5 +894,75 @@ mod tests {
             );
             assert!(is_valid_handle(&h));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vb_m94_grandchild_pipe_inheritance_does_not_hang_past_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 25 & echo parent_done"]);
+        let t0 = Instant::now();
+        let _out = run_command_with_timeout(cmd, Duration::from_millis(600), true);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "VB-M94: grandchild pipe inheritance must not hang past timeout; elapsed={:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_vb2_awd_m50_kills_grandchild_process_group_on_reader_deadline_and_timeout() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}' ; echo parent_done",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let res = run_command_with_timeout(cmd, Duration::from_millis(400), true);
+        assert!(
+            res.is_none(),
+            "VB2-AWD-M50: grandchild holding pipe past reader_deadline must return None and kill group"
+        );
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            let gpid = pid_str.trim();
+            if !gpid.is_empty() {
+                // Allow brief kernel reap window after SIGKILL -pgid
+                let mut alive = true;
+                for _ in 0..20 {
+                    let st = Command::new("kill")
+                        .args(["-0", gpid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if !matches!(st, Ok(s) if s.success()) {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    !alive,
+                    "VB2-AWD-M50: grandchild PID {gpid} must be terminated by SIGKILL -pgid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_w3_awd_m12_kill_group_args_bsd_macos_vs_linux() {
+        assert_eq!(
+            kill_group_args_for_platform(4242, true),
+            vec!["-KILL".to_string(), "-4242".to_string()],
+            "W3-AWD-M12 macOS/BSD /bin/kill must omit `--`"
+        );
+        assert_eq!(
+            kill_group_args_for_platform(4242, false),
+            vec!["-KILL".to_string(), "--".to_string(), "-4242".to_string()],
+            "W3-AWD-M12 Linux/GNU /bin/kill retains `--`"
+        );
     }
 }

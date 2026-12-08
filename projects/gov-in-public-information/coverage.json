@@ -1,0 +1,29 @@
+{
+  "project_slug": "gov-in-public-information",
+  "project_code": "P2",
+  "methodology_code": "W1",
+  "title": "Do Indian government websites meet GIGW 3.0, RTI Act 2005 and statutory norms?",
+  "matrix_version": "gigw-3.0-rti-2005-v1",
+  "matrix_generated_at": "2026-11-26T05:10:00Z",
+  "snapshot_sha256": "e995ecdb2f87c8f1941fd259603afb9ccbd56f32e7ce06f733052b9eff6cb19c",
+  "total_tasks": 1000,
+  "unique_documents_count": 1000,
+  "documents_count": 1000,
+  "total_web_hosts": 12537,
+  "union_hosts": 2686,
+  "ministry_dept_hosts": 1332,
+  "matrix_summary": {
+    "total_checkpoints": 159,
+    "gigw_checkpoints": 88,
+    "rti_checkpoints": 42,
+    "statutory_other_checkpoints": 29,
+    "automated_http_html": 48,
+    "agent_inspection": 96,
+    "internal_governance": 15,
+    "w1_automated_checks_count": 46
+  },
+  "w1_checks_count": 46,
+  "documents_index": "documents.csv",
+  "conformity_matrix": "conformity-matrix.json",
+  "host_scopes": "host-scopes.json"
+}

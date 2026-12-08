@@ -87,23 +87,25 @@ export function FindingsCalendar({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setError(false);
     setLoaded((prev) =>
       prev && prev.mission === missionKey && prev.data.month === month ? prev : null,
     );
     api
-      .getFindingsCalendar(month, mission)
+      .getFindingsCalendar(month, mission, { signal: controller.signal })
       .then((res) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setLoaded({ mission: missionKey, data: res });
           if (res.first_date) setFirstMonth(res.first_date.slice(0, 7));
         }
       })
       .catch(() => {
-        if (!cancelled) setError(true);
+        if (!cancelled && !controller.signal.aborted) setError(true);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [month, mission, missionKey]);
 
@@ -114,7 +116,7 @@ export function FindingsCalendar({
   const today = todayIst();
   const thisMonth = today.slice(0, 7);
   const effectiveFirstMonth = data?.first_date?.slice(0, 7) ?? firstMonth;
-  const canGoBack = !effectiveFirstMonth || month > effectiveFirstMonth;
+  const canGoBack = effectiveFirstMonth != null ? month > effectiveFirstMonth : Boolean(data && !error);
   const canGoForward = month < thisMonth;
 
   return (
@@ -158,7 +160,7 @@ export function FindingsCalendar({
               className={`findings-calendar-day level-${level}${day === selected ? ' is-selected' : ''}${
                 day === today ? ' is-today' : ''
               }`}
-              disabled={n === 0}
+              disabled={n === 0 && day !== selected}
               onClick={() => onSelect(day === selected ? '' : day)}
               title={label}
               aria-label={label}
