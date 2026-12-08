@@ -1,0 +1,217 @@
+{
+  "hook": "Which public purchases consistently attract just one bidder? Round 2 checks the tenders P7 did not reach.",
+  "generated_on": "2026-12-07",
+  "as_of_date": "2026-12-07",
+  "total_tasks": 10000,
+  "fiscal_year_range": [
+    "FY2016-17",
+    "FY2026-27"
+  ],
+  "authorities_covered": 140,
+  "distinct_repeat_winners": 2181,
+  "cleared_control_tasks_embedded": 1000,
+  "by_cohort": {
+    "repeat_winner": {
+      "tasks": 6128
+    },
+    "cleared_control": {
+      "tasks": 1000
+    },
+    "single_bidder": {
+      "tasks": 156
+    },
+    "both": {
+      "tasks": 2716
+    }
+  },
+  "jurisdictions": [
+    {
+      "jurisdiction": "State:Assam",
+      "tasks": 4489,
+      "repeat_winner_tasks": 2333,
+      "cleared_control_tasks": 667,
+      "single_bidder_tasks": 110,
+      "both_tasks": 1379
+    },
+    {
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 4117,
+      "cleared_control_tasks": 333,
+      "repeat_winner_tasks": 2875,
+      "single_bidder_tasks": 46,
+      "both_tasks": 863
+    },
+    {
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 882,
+      "repeat_winner_tasks": 707,
+      "both_tasks": 175
+    },
+    {
+      "jurisdiction": "State:Odisha",
+      "tasks": 512,
+      "both_tasks": 299,
+      "repeat_winner_tasks": 213
+    }
+  ],
+  "years": [
+    {
+      "fiscal_year": "FY2016-17",
+      "tasks": 226,
+      "repeat_winner_tasks": 82,
+      "cleared_control_tasks": 137,
+      "single_bidder_tasks": 6,
+      "both_tasks": 1
+    },
+    {
+      "fiscal_year": "FY2017-18",
+      "tasks": 858,
+      "cleared_control_tasks": 409,
+      "single_bidder_tasks": 46,
+      "repeat_winner_tasks": 401,
+      "both_tasks": 2
+    },
+    {
+      "fiscal_year": "FY2018-19",
+      "tasks": 348,
+      "cleared_control_tasks": 121,
+      "single_bidder_tasks": 52,
+      "repeat_winner_tasks": 142,
+      "both_tasks": 33
+    },
+    {
+      "fiscal_year": "FY2019-20",
+      "tasks": 1467,
+      "both_tasks": 335,
+      "repeat_winner_tasks": 1123,
+      "single_bidder_tasks": 9
+    },
+    {
+      "fiscal_year": "FY2020-21",
+      "tasks": 906,
+      "both_tasks": 310,
+      "repeat_winner_tasks": 547,
+      "cleared_control_tasks": 45,
+      "single_bidder_tasks": 4
+    },
+    {
+      "fiscal_year": "FY2021-22",
+      "tasks": 1081,
+      "cleared_control_tasks": 104,
+      "both_tasks": 300,
+      "repeat_winner_tasks": 650,
+      "single_bidder_tasks": 27
+    },
+    {
+      "fiscal_year": "FY2022-23",
+      "tasks": 1312,
+      "cleared_control_tasks": 146,
+      "both_tasks": 306,
+      "repeat_winner_tasks": 848,
+      "single_bidder_tasks": 12
+    },
+    {
+      "fiscal_year": "FY2023-24",
+      "tasks": 1720,
+      "both_tasks": 515,
+      "cleared_control_tasks": 38,
+      "repeat_winner_tasks": 1167
+    },
+    {
+      "fiscal_year": "FY2024-25",
+      "tasks": 884,
+      "both_tasks": 378,
+      "repeat_winner_tasks": 506
+    },
+    {
+      "fiscal_year": "FY2025-26",
+      "tasks": 1060,
+      "repeat_winner_tasks": 574,
+      "both_tasks": 486
+    },
+    {
+      "fiscal_year": "FY2026-27",
+      "tasks": 138,
+      "repeat_winner_tasks": 88,
+      "both_tasks": 50
+    }
+  ],
+  "top_authorities": [
+    {
+      "authority": "PWD, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 2372
+    },
+    {
+      "authority": "Public Works Roads Department, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 1953
+    },
+    {
+      "authority": "HP Irrigation and Public Health, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 558
+    },
+    {
+      "authority": "HPSEBL, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 518
+    },
+    {
+      "authority": "Municipal Bodies, Odisha",
+      "jurisdiction": "State:Odisha",
+      "tasks": 361
+    },
+    {
+      "authority": "Public Works Building and NH Department, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 349
+    },
+    {
+      "authority": "Bodoland Territorial Council, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 284
+    },
+    {
+      "authority": "Bodoland Territorial Council-PWD, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 266
+    },
+    {
+      "authority": "Directorate of Local Bodies UP, Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 192
+    },
+    {
+      "authority": "Department of Water Resources, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 189
+    },
+    {
+      "authority": "Municipal Corporation Shimla, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 181
+    },
+    {
+      "authority": "National Health Mission, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 165
+    },
+    {
+      "authority": "Directorate of Urban Development, Himachal Pradesh",
+      "jurisdiction": "State:Himachal Pradesh",
+      "tasks": 146
+    },
+    {
+      "authority": "U.P. State Construction and Infrastructure Development Corporation Ltd., Uttar Pradesh",
+      "jurisdiction": "State:Uttar Pradesh",
+      "tasks": 125
+    },
+    {
+      "authority": "Welfare of Plain Tribes and Backward Classes, Assam",
+      "jurisdiction": "State:Assam",
+      "tasks": 106
+    }
+  ],
+  "excludes_tenders_in": "only-one-bid (P7): every tender ID and record selector used there"
+}
