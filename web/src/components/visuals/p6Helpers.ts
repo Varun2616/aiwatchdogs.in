@@ -31,32 +31,29 @@ export function p6NormalizeRecordedStatuses(byStatus?: Record<string, number> | 
   let other = 0;
 
   for (const [rawKey, rawVal] of Object.entries(byStatus || {})) {
-    const n = Math.max(0, Number(rawVal) || 0);
-    if (!n) continue;
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed) || parsed <= 0) continue;
+    const n = parsed;
     const key = rawKey.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    if (key === 'pending' || key.includes('pending')) pending += n;
-    else if (key === 'dropped' || key.includes('drop')) dropped += n;
-    else if (
-      key === 'not_fulfilled' ||
-      key === 'unfulfilled' ||
-      key === 'not_implemented' ||
+    // Match Hub `visuals.rs::classify_p6_status`: check partial, drop, and negative qualifiers
+    // before positive "fulfil"/"implement" substrings.
+    if (key.includes('partly') || key.includes('partial')) {
+      partly += n;
+    } else if (key.includes('drop')) {
+      dropped += n;
+    } else if (
       key.includes('not_fulfil') ||
       key.includes('unfulfil') ||
-      key.includes('not_implement')
+      key.includes('not_implement') ||
+      key.includes('unimplement') ||
+      key.includes('pend')
     ) {
-      other += n;
-    } else if (key.includes('partly') || key.includes('partial')) {
-      partly += n;
-    } else if (
-      key === 'fully_implemented' ||
-      key === 'fulfilled' ||
-      key === 'fimp' ||
-      key === 'implemented' ||
-      key.includes('fulfil') ||
-      key.includes('implement')
-    ) {
+      pending += n;
+    } else if (key === 'fimp' || key.includes('fulfil') || key.includes('implement')) {
       fulfilled += n;
-    } else other += n;
+    } else {
+      other += n;
+    }
   }
 
   return {
@@ -75,12 +72,13 @@ export function p6SummarizeHouses(
   let lokSabha = 0;
   let rajyaSabha = 0;
   for (const [rawKey, val] of Object.entries(byHouse || {})) {
-    const count =
+    const rawCount =
       typeof val === 'number'
-        ? Math.max(0, val)
+        ? val
         : val && typeof val === 'object'
-          ? Math.max(0, Number(val.tasks) || 0)
+          ? Number(val.tasks)
           : 0;
+    const count = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
     const k = rawKey.trim().toLowerCase().replace(/[\s_-]+/g, '');
     if (k === 'loksabha' || k === 'ls') lokSabha += count;
     else if (k === 'rajyasabha' || k === 'rs') rajyaSabha += count;
@@ -108,7 +106,7 @@ export function p6FilterMinistries(
 
 /** Exact ministry prefix token matching every P6 task title (`"${ministry} · ..."`). */
 export function p6MinistryFilterQuery(ministry: string): string {
-  const clean = ministry.trim();
+  const clean = safeStr(ministry).trim();
   return clean ? `${clean} ·` : '';
 }
 

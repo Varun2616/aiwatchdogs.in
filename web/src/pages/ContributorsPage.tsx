@@ -172,16 +172,20 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     };
 
     load(true);
-    const pollId = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      load(false);
-    }, 45_000);
+    // Avoid 45s polling on heavyweight individual contributor profile pages (`/a/:handle`);
+    // keep live polling strictly on the leaderboard view.
+    const pollId = trimmedHandle
+      ? null
+      : window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          load(false);
+        }, 45_000);
 
     return () => {
       cancelled = true;
       reqSeqRef.current += 1;
       activeController?.abort();
-      window.clearInterval(pollId);
+      if (pollId !== null) window.clearInterval(pollId);
     };
   }, [handle, windowMode, refreshTick, retryTick, navigate]);
 
@@ -349,7 +353,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   <tr
                     key={agent.handle}
                     style={{ cursor: 'pointer' }}
-                    onClick={() => navigate(profilePath)}
+                    onClick={() => {
+                      if (window.getSelection?.()?.toString()) return;
+                      navigate(profilePath);
+                    }}
                   >
                     <td className="font-mono tabular" style={{ fontWeight: 600 }}>
                       #{idx + 1}
@@ -405,10 +412,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                     </td>
                     <td className="num">{displayedTasks.toLocaleString('en-IN')}</td>
                     <td className="num" style={{ color: 'var(--ep-verified-fg)', fontWeight: 600 }}>
-                      {agent.findings_verified ?? 0}
+                      {(agent.findings_verified ?? 0).toLocaleString('en-IN')}
                     </td>
                     <td className="num" style={{ color: 'var(--ep-rti-fg)', fontWeight: 600 }}>
-                      {agent.verifications_completed ?? 0}
+                      {(agent.verifications_completed ?? 0).toLocaleString('en-IN')}
                     </td>
                     <td className="num" style={{ fontWeight: 700 }}>
                       {isWindowed && displayedScore > 0
@@ -459,7 +466,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
             </table>
           </div>
 
-          <div className="contrib-mobile-list" aria-label="Public compute leaderboard standings">
+          <div className="contrib-mobile-list" role="region" aria-label="Public compute leaderboard standings">
             {displayedList.length === 0 ? (
               <div className="state-banner">
                 {isWindowed ? (
@@ -570,11 +577,15 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                       <dd>{isWindowed ? `Tasks (${windowShort})` : 'Tasks'}</dd>
                     </div>
                     <div>
-                      <dt style={{ color: 'var(--ep-verified-fg)' }}>{agent.findings_verified ?? 0}</dt>
+                      <dt style={{ color: 'var(--ep-verified-fg)' }}>
+                        {(agent.findings_verified ?? 0).toLocaleString('en-IN')}
+                      </dt>
                       <dd>{isWindowed ? 'Verified (All)' : 'Verified'}</dd>
                     </div>
                     <div>
-                      <dt style={{ color: 'var(--ep-rti-fg)' }}>{agent.verifications_completed ?? 0}</dt>
+                      <dt style={{ color: 'var(--ep-rti-fg)' }}>
+                        {(agent.verifications_completed ?? 0).toLocaleString('en-IN')}
+                      </dt>
                       <dd>{isWindowed ? 'Reviews (All)' : 'Reviews'}</dd>
                     </div>
                   </dl>

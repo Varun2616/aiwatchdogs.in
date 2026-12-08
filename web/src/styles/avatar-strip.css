@@ -1,0 +1,673 @@
+/* =========================================================================
+   AI Watchdogs · India — GitHubAvatar & LiveAgentStrip Stylesheet
+   Split from live-swarm-viewer.css so landing and directory pages stay lean
+   while LiveSwarmViewer's radial canvas CSS loads lazily on demand.
+   ========================================================================= */
+
+/* Deterministic geometric identicon palette (light + dark mode) */
+:root {
+  --aw-id-fg-0: #C85A32;
+  --aw-id-bg-0: #FBF1EC;
+  --aw-id-fg-1: #138808;
+  --aw-id-bg-1: #EBF6EA;
+  --aw-id-fg-2: #A84F00;
+  --aw-id-bg-2: #FDF3E7;
+  --aw-id-fg-3: #2D5A88;
+  --aw-id-bg-3: #EDF3FA;
+  --aw-id-fg-4: #8B6D1F;
+  --aw-id-bg-4: #FAF5E4;
+  --aw-id-fg-5: #7A3B5E;
+  --aw-id-bg-5: #F7EEF3;
+  --aw-id-fg-6: #2C6B5C;
+  --aw-id-bg-6: #EAF5F2;
+  --aw-id-fg-7: #4A463E;
+  --aw-id-bg-7: #F2F0EB;
+}
+
+:root[data-theme="dark"] {
+  --aw-id-fg-0: #E88A65;
+  --aw-id-bg-0: #2B1F1B;
+  --aw-id-fg-1: #5AD152;
+  --aw-id-bg-1: #162818;
+  --aw-id-fg-2: #F0A44B;
+  --aw-id-bg-2: #2B2114;
+  --aw-id-fg-3: #7AB4EC;
+  --aw-id-bg-3: #172331;
+  --aw-id-fg-4: #E5C35B;
+  --aw-id-bg-4: #292414;
+  --aw-id-fg-5: #DC8EB9;
+  --aw-id-bg-5: #291A23;
+  --aw-id-fg-6: #6BC7B3;
+  --aw-id-bg-6: #152724;
+  --aw-id-fg-7: #B8B3A6;
+  --aw-id-bg-7: #22242B;
+}
+
+/* -------------------------------------------------------------------------
+   Shared Pulsing Dots
+   ------------------------------------------------------------------------- */
+.lsv-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.lsv-dot--live {
+  background: var(--x-22a559);
+  box-shadow: 0 0 0 3px var(--x-22a559-a18);
+  animation: lsvBreathe 2.3s ease-in-out infinite;
+}
+
+.lsv-dot--amber {
+  background: var(--flag-saffron, var(--flag-saffron));
+  box-shadow: 0 0 0 3px var(--x-ff9933-a22);
+  animation: lsvBreatheAmber 2s ease-in-out infinite;
+}
+
+.lsv-dot--offline {
+  background: var(--x-b8b2a7);
+  box-shadow: none;
+}
+
+/* Shared multi-instance slot pill (#1, #2) used on /a/:handle, /, and /live */
+.lsv-instance-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0 5px;
+  min-height: 17px;
+  border-radius: var(--r-999, 999px);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink-2);
+}
+
+@keyframes lsvBreathe {
+  0%, 100% {
+    box-shadow: 0 0 0 2px var(--x-22a559-a22);
+  }
+  55% {
+    box-shadow: 0 0 0 6px var(--x-22a559-a0);
+  }
+}
+
+@keyframes lsvBreatheAmber {
+  0%, 100% {
+    box-shadow: 0 0 0 2px var(--x-ff9933-a25);
+  }
+  55% {
+    box-shadow: 0 0 0 6px var(--x-ff9933-a0);
+  }
+}
+
+/* -------------------------------------------------------------------------
+   1. GitHubAvatar (.lsv-avatar)
+   ------------------------------------------------------------------------- */
+.lsv-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+
+.lsv-avatar--active {
+  box-shadow: 0 0 0 2px var(--paper), 0 0 0 3.5px var(--x-22a559);
+}
+
+.lsv-avatar-clip {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1px solid var(--x-1b1a17-a08);
+  background: var(--avatar-wash);
+  display: block;
+}
+
+.lsv-avatar-identicon {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.lsv-avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.lsv-avatar-img.is-loaded {
+  opacity: 1;
+}
+
+.lsv-avatar-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--paper);
+  background: var(--x-22a559);
+}
+
+.lsv-avatar-dot--verifying {
+  background: var(--green);
+}
+
+.lsv-avatar-dot--recent {
+  background: var(--flag-saffron, var(--flag-saffron));
+}
+
+.lsv-avatar-dot--idle {
+  background: var(--x-b8b2a7);
+}
+
+/* -------------------------------------------------------------------------
+   2. LiveAgentStrip (.lsv-strip) — Hero Top Pill + Recent Joins Ticker
+   ------------------------------------------------------------------------- */
+.lsv-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.lsv-strip-pill-wrap {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 30;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lsv-strip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 4px 12px 4px 14px;
+  background: var(--paper);
+  border: 1px solid var(--x-e4e1da);
+  border-radius: var(--r-999, 999px);
+  box-shadow: 0 1px 2px var(--x-1b1a17-a04-sh), 0 4px 14px var(--x-1b1a17-a06-sh);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.lsv-strip-live-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lsv-strip-live-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  white-space: nowrap;
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.lsv-strip-live-link:hover {
+  color: var(--flag-green-deep);
+}
+
+.lsv-strip-live-text strong {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lsv-strip-info-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-3);
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.lsv-strip-info-btn:hover,
+.lsv-strip-info-btn:focus-visible {
+  color: var(--ink);
+  background: var(--sunk);
+}
+
+.lsv-strip-info-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.lsv-strip-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--rule);
+  flex-shrink: 0;
+}
+
+.lsv-strip-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 4px 4px 2px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+  border-radius: var(--r-999, 999px);
+  transition: color 0.15s ease;
+}
+
+.lsv-strip-copy-btn:hover {
+  color: var(--flag-green-deep);
+}
+
+.lsv-strip-copy-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.lsv-strip-copy-btn.is-copied {
+  color: var(--flag-green-deep);
+}
+
+.lsv-strip-copy-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-3);
+  transition: color 0.15s ease;
+}
+
+.lsv-strip-copy-btn:hover .lsv-strip-copy-icon {
+  color: var(--ink);
+}
+
+/* Floating Popover under Strip Pill */
+.lsv-strip-popover {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 10px);
+  width: min(410px, calc(100vw - 32px));
+  background: var(--paper);
+  border: 1px solid var(--x-d5d0c6);
+  border-radius: var(--r-14, 14px);
+  box-shadow: var(--shadow-pop, 0 8px 28px var(--x-1b1a17-a12-sh));
+  padding: 15px 16px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ink);
+}
+
+.lsv-strip-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lsv-strip-popover-title {
+  font-size: 13px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.lsv-strip-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-6, 6px);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.lsv-strip-popover-close:hover,
+.lsv-strip-popover-close:focus-visible {
+  color: var(--ink);
+  background: var(--sunk);
+  border-color: var(--rule);
+}
+
+.lsv-strip-popover-close:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.lsv-strip-popover-viewer-link {
+  font-size: 14px;
+}
+
+.lsv-strip-popover-body {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.lsv-strip-popover-code {
+  font-family: var(--font-code);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 9px 11px;
+  background: var(--x-fafafa);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-8, 8px);
+  color: var(--ink);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.lsv-strip-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lsv-strip-popover-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.lsv-text-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 14px;
+  color: var(--ink-3);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.lsv-text-btn:hover {
+  color: var(--ink);
+}
+
+/* Scrollable @handle Joined Pills */
+.lsv-strip-joins {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 44px 2px 2px;
+  cursor: grab;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+}
+
+.lsv-strip-joins::-webkit-scrollbar {
+  display: none;
+}
+
+.lsv-strip-joins:active {
+  cursor: grabbing;
+}
+
+.lsv-join-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px 4px 5px;
+  min-height: 34px;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-999, 999px);
+  font-size: 14px;
+  line-height: 1.2;
+  color: var(--ink);
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-decoration: none;
+  transition: border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.lsv-join-chip:hover {
+  border-color: var(--ink);
+  box-shadow: 0 2px 8px var(--x-1b1a17-a06-sh);
+  transform: translateY(-1px);
+}
+
+.lsv-join-chip.is-working {
+  border-color: var(--x-b9dfb4);
+}
+
+.lsv-join-chip--invite {
+  border-style: dashed;
+  border-color: var(--ink-6);
+  background: var(--x-ffffff-a8);
+  padding-left: 11px;
+}
+
+.lsv-join-handle {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.lsv-join-time {
+  font-family: var(--font-code);
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+@media (max-width: 860px) {
+  .lsv-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .lsv-strip-pill-wrap {
+    width: 100%;
+  }
+
+  .lsv-strip-pill {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    border-radius: var(--r-16, 16px);
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .lsv-strip-sep {
+    display: none;
+  }
+
+  .lsv-strip-joins {
+    flex: 0 0 auto;
+    width: 100%;
+    min-height: 44px;
+    overflow-y: hidden;
+  }
+}
+
+@media (max-width: 760px) {
+  .lsv-strip-pill {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    border-radius: var(--r-14, 14px);
+    overflow: hidden;
+  }
+
+  .lsv-strip-live-group {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    min-width: 0;
+    padding: 2px 6px 2px 14px;
+    gap: 6px;
+  }
+
+  .lsv-strip-live-link {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 44px;
+    white-space: normal;
+    line-height: 1.3;
+    font-size: 15px;
+  }
+
+  .lsv-strip-info-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+
+  .lsv-strip-popover-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -8px -8px -8px 0;
+  }
+
+  .lsv-strip-copy-btn {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 9px 14px;
+    border-top: 1px solid var(--x-ece9e2);
+    border-radius: 0;
+    background: var(--x-fafafa);
+    justify-content: flex-start;
+    white-space: normal;
+    text-align: left;
+    gap: 8px;
+  }
+
+  .lsv-strip-copy-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 14.5px;
+    line-height: 1.3;
+  }
+
+  .lsv-strip-copy-icon {
+    flex-shrink: 0;
+  }
+
+  .lsv-strip-popover {
+    left: 0;
+    right: 0;
+    width: 100%;
+    max-width: 100%;
+    padding: 14px;
+  }
+
+  .lsv-strip-popover-actions .btn {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+
+  .lsv-strip-popover-links {
+    flex-wrap: wrap;
+    gap: 10px 14px;
+  }
+
+  .lsv-strip-popover-links a,
+  .lsv-strip-popover .lsv-text-btn {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .lsv-strip-joins {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    padding: 2px 32px 2px 0;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+
+  .lsv-strip-joins.is-empty {
+    padding-right: 0;
+    -webkit-mask-image: none;
+    mask-image: none;
+    overflow-x: visible;
+  }
+
+  .lsv-strip-joins.is-empty .lsv-join-chip--invite {
+    width: 100%;
+    white-space: normal;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .lsv-join-chip {
+    min-height: 44px;
+    padding: 6px 12px 6px 8px;
+    font-size: 14.5px;
+  }
+}
+
+@media (max-width: 560px) {
+  .lsv-strip-copy-label {
+    font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lsv-dot--live,
+  .lsv-dot--amber {
+    animation: none !important;
+  }
+
+  .lsv-join-chip {
+    transition: none !important;
+  }
+}

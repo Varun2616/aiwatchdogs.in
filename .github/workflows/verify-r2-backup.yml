@@ -1,0 +1,82 @@
+name: Verify R2 Litestream Backup Restore
+
+# Weekly automated disaster-recovery drill: restores the latest SQLite WAL backup from
+# Cloudflare R2 using the digest-pinned Litestream image parsed from docker-compose.prod.yml
+# and verifies SQLite B-tree integrity, foreign keys, schema version >= 44, non-zero core
+# table counts, and backup freshness (<= 48h).
+#
+# Fails loudly on scheduled runs if required R2 secrets are missing so silent DR blind spots
+# are impossible after Option B cutover.
+
+on:
+  schedule:
+    # Weekly on Sunday 05:00 UTC (10:30 IST)
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      r2_path:
+        description: "Litestream R2 backup prefix path (e.g. prod/aiwatchdogs.db or staging/aiwatchdogs.db)"
+        required: false
+        type: string
+        default: "prod/aiwatchdogs.db"
+      allow_unconfigured_skip:
+        description: "Pre-cutover dry check only: exit 0 if R2 secrets are not yet configured"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-r2-backup
+  cancel-in-progress: false
+
+jobs:
+  restore-drill:
+    name: Litestream R2 Restore & SQLite Integrity Drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run R2 backup restore verification drill
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNCONFIGURED_SKIP: ${{ inputs.allow_unconfigured_skip || 'false' }}
+          LITESTREAM_R2_BUCKET: ${{ secrets.LITESTREAM_R2_BUCKET }}
+          LITESTREAM_R2_PATH: ${{ inputs.r2_path || vars.LITESTREAM_R2_PATH || 'prod/aiwatchdogs.db' }}
+          LITESTREAM_R2_ENDPOINT: ${{ secrets.LITESTREAM_R2_ENDPOINT }}
+          LITESTREAM_ACCESS_KEY_ID: ${{ secrets.LITESTREAM_ACCESS_KEY_ID }}
+          LITESTREAM_SECRET_ACCESS_KEY: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY }}
+          # Unified Discord alert secret (prefers DISCORD_DEPLOY_WEBHOOK matching announce-live-prs.yml,
+          # with legacy fallbacks preserved for smooth secret migration).
+          ALERT_DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_DEPLOY_WEBHOOK || secrets.DISCORD_LIVE_PR_WEBHOOK_URL || secrets.AIWATCHDOGS_DISCORD_WEBHOOK_URL || '' }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          for var in LITESTREAM_R2_BUCKET LITESTREAM_R2_ENDPOINT LITESTREAM_ACCESS_KEY_ID LITESTREAM_SECRET_ACCESS_KEY; do
+            if [ -z "${!var:-}" ]; then
+              MISSING+=("${var}")
+            fi
+          done
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            MSG="Missing required Litestream R2 secrets: ${MISSING[*]}"
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_UNCONFIGURED_SKIP}" = "true" ]; then
+              echo "::notice::${MSG}; skipping because allow_unconfigured_skip=true on workflow_dispatch."
+              exit 0
+            fi
+            echo "::error::${MSG}. Scheduled DR restore drills fail closed when R2 secrets are missing." >&2
+            if [ -n "${ALERT_DISCORD_WEBHOOK_URL}" ] && [[ "${ALERT_DISCORD_WEBHOOK_URL}" =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]; then
+              PAYLOAD="$(jq -nc --arg content "🚨 AI Watchdogs R2 Litestream restore drill FAILED: ${MSG}" '{content: $content, allowed_mentions: {parse: []}}')"
+              curl -fsS --max-time 15 -H "Content-Type: application/json" -d "${PAYLOAD}" "${ALERT_DISCORD_WEBHOOK_URL}" >/dev/null || true
+            fi
+            exit 1
+          fi
+
+          bash ops/verify-restore.sh

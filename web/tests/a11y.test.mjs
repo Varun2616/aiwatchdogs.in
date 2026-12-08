@@ -111,7 +111,7 @@ test('A11y (live DOM): LiveSwarmViewer roster tablist renders valid ARIA tabs, a
 
     assert.equal(moreBtn.getAttribute('aria-expanded'), 'true');
     const html = mounted.container.innerHTML;
-    const tree = assertRenderedA11y(html, 'LiveSwarmViewer roster open', { allowGenericSpanAriaLabel: true });
+    const tree = assertRenderedA11y(html, 'LiveSwarmViewer roster open');
     const tablist = findOne(tree, (el) => el.attrs.role === 'tablist');
     assert.ok(tablist, 'Expected rendered role="tablist"');
     const tabs = findAll(tablist, (el) => el.attrs.role === 'tab');
@@ -369,7 +369,7 @@ test('A11y (rendered): Core document metadata, JoinModal dialog, Footer landmark
   const joinHtml = renderHtml(
     wrapProviders(React.createElement(JoinModal, { open: true, onClose: () => {} })),
   );
-  const joinTree = assertRenderedA11y(joinHtml, 'JoinModal', { allowGenericSpanAriaLabel: true });
+  const joinTree = assertRenderedA11y(joinHtml, 'JoinModal');
   const joinDialog = findOne(joinTree, (el) => el.attrs.role === 'dialog');
   assert.ok(joinDialog);
   assert.equal(joinDialog.attrs['aria-modal'], 'true');
@@ -402,7 +402,7 @@ test('A11y (rendered): Core document metadata, JoinModal dialog, Footer landmark
       }),
     ),
   );
-  const lbTree = assertRenderedA11y(lbHtml, 'PublicLeaderboard', { allowGenericSpanAriaLabel: true });
+  const lbTree = assertRenderedA11y(lbHtml, 'PublicLeaderboard');
   assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tablist'), 'Expected role="tablist" in PublicLeaderboard');
   assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tab'), 'Expected role="tab" in PublicLeaderboard');
 });
@@ -490,7 +490,7 @@ test('DOCD-L14: rendered shell & page views satisfy landmarks, heading hierarchy
         null,
         React.createElement(Header, { onOpenJoin: () => {} }),
         React.createElement('main', { id: 'main-content', tabIndex: -1 }, pageEl),
-        React.createElement(Footer, { visitorCount: 42 }),
+        React.createElement(Footer, { onOpenJoin: () => {} }),
       ),
     );
 

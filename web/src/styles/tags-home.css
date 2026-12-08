@@ -481,12 +481,12 @@
 }
 
 .vote-btn:focus-visible {
-  outline: none;
+  outline: 2px solid var(--navy-ink);
+  outline-offset: -2px;
 }
 
 .vote-btn:focus-visible::before {
-  outline: 2px solid var(--navy-ink);
-  outline-offset: 2px;
+  border-color: var(--navy-ink);
 }
 
 .vote-btn:disabled {
@@ -797,7 +797,6 @@
 .brief-project-card:focus-visible {
   border-color: var(--ink);
   transform: translateY(-1px);
-  outline: none;
 }
 
 .brief-project-top {
@@ -866,7 +865,6 @@
 .brief-explore-card:hover,
 .brief-explore-card:focus-visible {
   border-color: var(--ink);
-  outline: none;
 }
 
 .brief-explore-head {
@@ -1075,10 +1073,6 @@
   .changelog-items {
     overflow-wrap: break-word;
   }
-  .changelog-pr-badge {
-    padding: 4px 10px;
-    min-height: 30px;
-  }
 }
 
 /* -------------------------------------------------------------------------
@@ -1132,6 +1126,13 @@
 
 .changelog-pr-badge:hover {
   opacity: 0.86;
+}
+
+@media (max-width: 760px) {
+  .changelog-pr-badge {
+    padding: 4px 10px;
+    min-height: 36px;
+  }
 }
 
 .changelog-pr-badge--milestone {
@@ -1304,6 +1305,12 @@
   font-size: 13.5px;
   color: var(--ink-muted);
 }
+@media (max-width: 760px) {
+  .findings-calendar-nav {
+    width: 44px;
+    height: 44px;
+  }
+}
 @media (max-width: 520px) {
   .findings-calendar {
     max-width: none;
@@ -1311,6 +1318,6 @@
   }
   .findings-calendar-day,
   .findings-calendar-pad {
-    min-height: 40px;
+    min-height: 44px;
   }
 }

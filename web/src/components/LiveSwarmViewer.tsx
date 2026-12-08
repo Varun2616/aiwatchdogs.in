@@ -481,11 +481,12 @@ export function LiveSwarmViewer({
       : false,
   );
 
-  // Live 1-second ticker for "updated X s ago" (pauses when scrolled offscreen or tab is hidden)
+  // Periodic ticker for "updated X s ago" (pauses when scrolled offscreen or tab is hidden);
+  // radial layout liveness is quantized into 10-second buckets so SVG geometry stays memoized.
   useEffect(() => {
     if (!tabVisible || !inView) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
     return () => window.clearInterval(id);
   }, [tabVisible, inView]);
 
@@ -529,6 +530,8 @@ export function LiveSwarmViewer({
   const liveWindowSeconds = snapshot?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
   const idleWindowSeconds = snapshot?.idle_window_seconds;
 
+  const layoutClockMs = Math.floor(nowMs / 10_000) * 10_000;
+
   // Downgrade stalled nodes whose heartbeats aged past live_window_seconds (or idle_window_seconds
   // for between-lease nodes), collapse duplicate idle ghosts, then sort:
   // freshly-live workers/verifiers first, then recency (last_seen_at / created_at DESC).
@@ -536,24 +539,24 @@ export function LiveSwarmViewer({
     () =>
       sortLiveSwarmNodes(
         (snapshot?.active_nodes ?? []).map((n) =>
-          normalizeNodeLiveState(n, nowMs, liveWindowSeconds, idleWindowSeconds),
+          normalizeNodeLiveState(n, layoutClockMs, liveWindowSeconds, idleWindowSeconds),
         ),
       ),
-    [snapshot?.active_nodes, nowMs, liveWindowSeconds, idleWindowSeconds],
+    [snapshot?.active_nodes, layoutClockMs, liveWindowSeconds, idleWindowSeconds],
   );
 
   const { liveNodes, offlineNodes } = useMemo(() => {
     const live: LiveSwarmNode[] = [];
     const offline: LiveSwarmNode[] = [];
     for (const node of sortedNodes) {
-      if (isNodeFreshlyLive(node, nowMs, liveWindowSeconds, idleWindowSeconds)) {
+      if (isNodeFreshlyLive(node, layoutClockMs, liveWindowSeconds, idleWindowSeconds)) {
         live.push(node);
       } else {
         offline.push(node);
       }
     }
     return { liveNodes: live, offlineNodes: offline };
-  }, [sortedNodes, nowMs, liveWindowSeconds, idleWindowSeconds]);
+  }, [sortedNodes, layoutClockMs, liveWindowSeconds, idleWindowSeconds]);
 
   const { canvasNodes: canvasLiveNodes, overflowNodes: extraLiveNodes } = useMemo(
     () => selectFairRadialNodes(liveNodes, MAX_RADIAL_CANVAS_NODES),
@@ -1274,7 +1277,7 @@ export function LiveSwarmViewer({
         </div>
 
         {/* Mobile / Narrow Viewport Clean Grid Layout (renders ALL liveNodes, never capped at 6) */}
-        <div className="lsv-mobile-grid" aria-label="Live swarm agents">
+        <div className="lsv-mobile-grid" role="region" aria-label="Live swarm agents">
           {mobileItems.map((item) => {
             if (item.kind === 'invite') {
               return (

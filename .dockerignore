@@ -10,6 +10,11 @@ web/.env*
 .vercel
 web/node_modules
 web/dist
+web/tests
+docs
+ops
+*.md
+!THIRD_PARTY_NOTICES.md
 target
 data
 audits

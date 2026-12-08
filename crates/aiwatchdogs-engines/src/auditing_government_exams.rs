@@ -24,6 +24,10 @@ use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG: &str = "auditing-government-exams";
@@ -155,11 +159,28 @@ static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
 });
 
-static ACB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
-static NEUTRAL_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+static DELAY_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(\d{1,4})\s*[-]?\s*(days?|weeks?|months?|years?)\b")
+        .expect("valid static regex")
+});
+
+static DELAY_CONTEXT_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
+        r"(?i)\b(?:postpon(?:ed|ement|ing)|defer(?:red|ment|ring)?|reschedul(?:ed|ing)|re-?schedul(?:ed|ing)|delay(?:ed|ing|s)?|extend(?:ed|ing|s)?|extension|re-?exam(?:ination)?|re-?test|held\s+after|conducted\s+after|shifted\s+by|pushed\s+back|later\s+than|overdue|pending\s+for|after\s+a\s+gap\s+of|gap\s+of|interval\s+of|late\s+by)\b",
+    )
+    .expect("valid static regex")
+});
+
+static NON_DELAY_BOILERPLATE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:age(?:\s+limit|\s+relaxation)?|minimum\s+age|maximum\s+age|experience|work\s+experience|validity(?:\s+period)?|valid\s+(?:for|upto|up\s+to)|objections?|representations?|admit\s+cards?|hall\s+tickets?|within|prior\s+to|before\s+the\s+(?:exam|examination|test)|notice\s+period|application\s+(?:window|period)|duration\s+of\s+(?:the\s+)?(?:exam|examination|test|paper|course|training|probation|debarment|imprisonment)|imprisonment|sentence|punishment|service|tenure|relaxation|cooling[\s-]?off|minimum|maximum|at\s+least|not\s+less\s+than|not\s+more\s+than|e-?dossier|re-?evaluation)\b[^.;:\n]{0,40})$",
+    )
+    .expect("valid static regex")
+});
+
+static NON_DELAY_BOILERPLATE_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[^.;:\n]{0,36}\b(?:of\s+age|old|age\s+limit|experience|validity|prior\s+to|before\s+the\s+(?:exam|examination|test)|from\s+the\s+date\s+of\s+(?:publication|issue|advertisement|notification)|to\s+(?:file|submit|raise|upload)\s+(?:objections?|representations?|documents?|e-?dossier)|imprisonment|jail|probation|training|service|tenure)\b",
     )
     .expect("valid static regex")
 });
@@ -1183,9 +1204,26 @@ fn reason_category_label(reason: &str) -> &str {
     }
 }
 
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 fn nfkc_compat_fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
         match ch {
             '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
                 out.push(' ');
@@ -1210,29 +1248,7 @@ fn nfkc_compat_fold(text: &str) -> String {
 }
 
 fn neutral_text(text: &str) -> String {
-    let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = sanitize_external_neutrality_text(cleaned.as_ref());
-    let mut out = String::with_capacity(src.len());
-    let mut last_end = 0usize;
-    for m in NEUTRAL_WORD_RE.find_iter(&src) {
-        let start = m.start();
-        let end = m.end();
-        let prev_is_alpha = src[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let next_is_alpha = src[end..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !prev_is_alpha && !next_is_alpha {
-            out.push_str(&src[last_end..start]);
-            out.push_str("compliance-review");
-            last_end = end;
-        }
-    }
-    out.push_str(&src[last_end..]);
-    out
+    sanitize_external_neutrality_text(text)
 }
 
 fn safe_https_url(val: Option<&Value>) -> String {
@@ -1242,17 +1258,13 @@ fn safe_https_url(val: Option<&Value>) -> String {
     validate_safe_http_url_opts(&raw, true, false, 2048).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn truncate_chars_with_ellipsis(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        return text.to_string();
-    }
-    let keep = max_len.saturating_sub(1).max(1);
-    let prefix: String = text.chars().take(keep).collect();
-    format!("{}…", prefix.trim_end())
+    truncate_scrubbed_then_neutralize(text, max_len, true)
 }
 
 fn truncate_chars(text: &str, max_len: usize) -> String {
-    text.chars().take(max_len).collect()
+    truncate_scrubbed_then_neutralize(text, max_len, false)
 }
 
 fn clean_exam_text(val: Option<&Value>, max_len: Option<usize>) -> String {
@@ -1279,14 +1291,12 @@ fn clean_exam_str(raw: &str, max_len: Option<usize>) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let scrubbed = scrub_pii(trimmed);
-    let neut = neutral_text(&scrubbed);
-    let collapsed = MULTI_SPACE_RE.replace_all(&neut, " ");
-    let final_s = collapsed.trim();
-    match max_len {
-        Some(limit) => truncate_chars_with_ellipsis(final_s, limit),
-        None => final_s.to_string(),
-    }
+    let processed = match max_len {
+        Some(limit) => truncate_scrubbed_then_neutralize(trimmed, limit, true),
+        None => neutral_text(&scrub_pii(trimmed)),
+    };
+    let collapsed = MULTI_SPACE_RE.replace_all(&processed, " ");
+    collapsed.trim().to_string()
 }
 
 fn canonical_key(name: &str, max_len: usize) -> String {
@@ -1409,6 +1419,89 @@ fn candidate_scale_multiplier(unit: Option<&str>) -> f64 {
     }
 }
 
+fn verify_delay_days_in_segments<'a, I>(delay_days: i64, segments: I) -> bool
+where
+    I: IntoIterator<Item = &'a TextSegment>,
+{
+    if delay_days <= 0 {
+        return false;
+    }
+    for seg in segments {
+        let folded = nfkc_compat_fold(&seg.raw_text);
+        let s0 = P9_REF_ORDINAL_RE.replace_all(&folded, "$1");
+        let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
+        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
+        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
+        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
+        let masked = TIME_SPAN_RE.replace_all(&s4, " ");
+
+        for caps in DELAY_DURATION_RE.captures_iter(&masked) {
+            let Some(num_m) = caps.get(1) else { continue };
+            let Some(unit_m) = caps.get(2) else { continue };
+            let start = num_m.start();
+            let end = unit_m.end();
+            // Reject decimal fractions ("1.5 years"), slash/date fragments ("3/5 days"),
+            // hyphen-attached numbers ("ID-5 days" / "-5 days"), and ratio/clock fragments ("1:5 days").
+            let prev_char = masked[..start].chars().next_back();
+            let prev_prev_char = masked[..start].chars().rev().nth(1);
+            let bad_prefix = match prev_char {
+                Some('.' | '/' | '-') => true,
+                Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
+                _ => false,
+            };
+            if bad_prefix {
+                continue;
+            }
+            let Ok(n) = num_m.as_str().parse::<i64>() else {
+                continue;
+            };
+            let unit = unit_m.as_str().to_ascii_lowercase();
+            let matched = if unit.starts_with("day") {
+                (n - delay_days).abs() <= 1
+            } else if unit.starts_with("week") {
+                (n.saturating_mul(7) - delay_days).abs() <= 3
+            } else if unit.starts_with("month") {
+                (n.saturating_mul(30) - delay_days).abs() <= 15
+            } else if unit.starts_with("year") {
+                (n.saturating_mul(365) - delay_days).abs() <= 30
+            } else {
+                false
+            };
+            if !matched {
+                continue;
+            }
+            // Enforce sentence-scoped delay context and reject boilerplate durations
+            // (age, experience, admit card validity, objection/within/prior windows).
+            let mut ctx_start = start.saturating_sub(140);
+            while ctx_start < start && !masked.is_char_boundary(ctx_start) {
+                ctx_start += 1;
+            }
+            if let Some(rel_sep) = masked[ctx_start..start].rfind(['.', ';', '\n']) {
+                ctx_start += rel_sep + 1;
+            }
+            let mut ctx_end = (end + 140).min(masked.len());
+            while ctx_end > end && !masked.is_char_boundary(ctx_end) {
+                ctx_end -= 1;
+            }
+            if let Some(rel_sep) = masked[end..ctx_end].find(['.', ';', '\n']) {
+                ctx_end = end + rel_sep;
+            }
+            let local_before = &masked[ctx_start..start];
+            let local_after = &masked[end..ctx_end];
+            if NON_DELAY_BOILERPLATE_PREFIX_RE.is_match(local_before)
+                || NON_DELAY_BOILERPLATE_SUFFIX_RE.is_match(local_after)
+            {
+                continue;
+            }
+            if !DELAY_CONTEXT_CUE_RE.is_match(&masked[ctx_start..ctx_end]) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn verify_affected_candidates_in_segments<'a, I>(count: i64, segments: I) -> bool
 where
     I: IntoIterator<Item = &'a TextSegment>,
@@ -1516,6 +1609,10 @@ fn norm_search(text: &str) -> String {
     let ctrl = CTRL_CHARS_RE.replace_all(&qd, " ");
     let collapsed = MULTI_SPACE_RE.replace_all(&ctrl, " ");
     collapsed.trim().to_lowercase()
+}
+
+fn is_valid_evidence_token(norm_tok: &str) -> bool {
+    norm_tok.chars().count() >= 3 && norm_tok.chars().filter(|c| c.is_alphanumeric()).count() >= 2
 }
 
 /// Find the byte span of `norm_tok` inside `norm_text`, enforcing alphanumeric word boundaries
@@ -1928,16 +2025,13 @@ fn split_primary_and_secondary(records: &[Record]) -> (Vec<&Record>, Vec<&Record
     let mut sec_sha: Option<String> = None;
 
     for rec in records {
-        let doc_tag = rec
-            .get("document")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if doc_tag == "secondary" {
+        if record_is_secondary(rec) {
             secondary.push(rec);
             if sec_sha.is_none() {
                 if let Some(s) = rec
                     .get("secondary_sha256")
+                    .or_else(|| rec.get("observed_sha256"))
+                    .or_else(|| rec.get("sha256"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
@@ -2006,43 +2100,29 @@ fn extract_verbatim_window(raw_text: &str, token: &str, window_chars: usize) -> 
     if compact_raw.is_empty() {
         return String::new();
     }
-    let norm_raw = norm_search(&compact_raw);
+    // Scrub DPDP PII on the full un-sliced segment before window extraction so left-edge
+    // anchors ("S/o", "Bank A/c No.") and right-edge tokens are never bisected.
+    let scrubbed_full = scrub_pii(&compact_raw);
+    let norm_raw = norm_search(&scrubbed_full);
     let norm_tok = norm_search(token);
     let matched = if norm_tok.is_empty() {
         None
     } else {
         match_token_in_norm(&norm_tok, &norm_raw)
     };
-    let compact_chars: Vec<char> = compact_raw.chars().collect();
+    let total_chars = scrubbed_full.chars().count();
     let Some((pos_byte, _)) = matched else {
-        let prefix: String = compact_chars.iter().take(window_chars).collect();
-        return clean_exam_str(&prefix, Some(window_chars));
+        return truncate_scrubbed_then_neutralize(&scrubbed_full, window_chars, true);
     };
 
     let pos_chars = norm_raw[..pos_byte].chars().count();
     let norm_len = norm_raw.chars().count().max(1);
-    let ratio = compact_chars.len() as f64 / norm_len as f64;
+    let ratio = total_chars as f64 / norm_len as f64;
     let approx_start = (pos_chars as f64 * ratio) as usize;
     let half = window_chars / 2;
-    let mut start = approx_start.saturating_sub(half);
-    let end = (start + window_chars).min(compact_chars.len());
-    if start > 0 {
-        let search_end = (start + 24).min(compact_chars.len());
-        if let Some(rel_space) = compact_chars[start..search_end]
-            .iter()
-            .position(|&c| c == ' ')
-        {
-            start += rel_space + 1;
-        }
-    }
-    let body: String = compact_chars[start.min(end)..end].iter().collect();
-    let mut snippet = body.trim().to_string();
-    if start > 0 {
-        snippet = format!("…{snippet}");
-    }
-    if end < compact_chars.len() {
-        snippet = format!("{}…", snippet.trim_end());
-    }
+    let start = approx_start.saturating_sub(half);
+    let end = (start + window_chars).min(total_chars);
+    let snippet = slice_scrubbed_char_window(&scrubbed_full, start, end);
     clean_exam_str(&snippet, Some(window_chars + 16))
 }
 
@@ -2076,7 +2156,7 @@ fn verify_evidence_tokens(
     let mut missing = Vec::new();
     for tok in tokens {
         let ntok = norm_search(tok);
-        if !ntok.is_empty() && match_token_in_norm(&ntok, &combined_norm).is_some() {
+        if is_valid_evidence_token(&ntok) && match_token_in_norm(&ntok, &combined_norm).is_some() {
             matched.push(tok.clone());
             matched_pairs.push((tok.clone(), ntok));
         } else {
@@ -2161,13 +2241,15 @@ fn make_unevaluable(
     summary: String,
     case_key: &str,
 ) -> EngineOutput {
+    let safe_case_key = clean_exam_str(case_key, Some(160));
+    let safe_summary = clean_exam_str(&summary, Some(1200));
     meta.insert("verdict".into(), json!("unevaluable"));
     meta.insert("unevaluable_count".into(), json!(1));
     meta.insert("reason".into(), json!(reason));
-    if !case_key.is_empty() || meta.contains_key("case_key") {
-        meta.insert("case_key".into(), json!(case_key));
+    if !safe_case_key.is_empty() || meta.contains_key("case_key") {
+        meta.insert("case_key".into(), json!(safe_case_key));
     }
-    meta.insert("summary".into(), json!(summary));
+    meta.insert("summary".into(), json!(safe_summary));
     meta.insert("omitted_leads".into(), json!(0));
     EngineOutput {
         leads: Vec::new(),
@@ -2219,29 +2301,34 @@ fn build_citation(
     }
 }
 
-fn parse_dedup_evidence_tokens(val: Option<&Value>) -> (Vec<String>, bool) {
+fn parse_dedup_evidence_tokens(val: Option<&Value>) -> (Vec<String>, bool, bool) {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut saw_invalid = false;
     let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return (out, false);
+        return (out, false, false);
     };
     if arr.len() > MAX_EVIDENCE_TOKENS * 4 {
-        return (out, true);
+        return (out, true, false);
     }
     for item in arr {
         let Some(tok) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
         let norm = norm_search(tok);
-        if norm.is_empty() || !seen.insert(norm) {
+        if !is_valid_evidence_token(&norm) {
+            saw_invalid = true;
+            continue;
+        }
+        if !seen.insert(norm) {
             continue;
         }
         if out.len() >= MAX_EVIDENCE_TOKENS {
-            return (out, true);
+            return (out, true, saw_invalid);
         }
         out.push(tok.to_string());
     }
-    (out, false)
+    (out, false, saw_invalid)
 }
 
 /// Run deterministic, fail-closed P9 Indian government examination conduct verification.
@@ -2267,43 +2354,31 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let safe_case_key = clean_exam_str(&case_key, Some(160));
 
-    // Defense-in-depth fail-closed SHA-256 verification if digest flags/hashes were supplied in context.
-    if ctx.get("digest_verified") == Some(&Value::Bool(false))
-        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
-    {
-        let label = if case_key.is_empty() {
+    // Defense-in-depth fail-closed SHA-256 verification across context and record payloads.
+    if let Some(reason) = digest_gate_failure_reason(records, ctx) {
+        let label = if safe_case_key.is_empty() {
             "unknown"
         } else {
-            &case_key
+            &safe_case_key
         };
-        return Ok(make_unevaluable(
-            meta,
-            "digest_verification_failed",
-            format!("P9 unevaluable ({label}): artifact SHA-256 verification failed."),
-            &case_key,
-        ));
+        let msg = match reason {
+            "primary_sha256_mismatch" => {
+                format!("P9 unevaluable ({label}): primary document SHA-256 mismatch.")
+            }
+            "secondary_sha256_mismatch" => {
+                format!("P9 unevaluable ({label}): secondary document SHA-256 mismatch.")
+            }
+            _ => format!("P9 unevaluable ({label}): artifact SHA-256 verification failed."),
+        };
+        return Ok(make_unevaluable(meta, reason, msg, &safe_case_key));
     }
 
     let expected_sha =
         value_as_nonempty_str(ctx.get("expected_sha256")).map(|s| s.to_ascii_lowercase());
     let observed_sha =
         value_as_nonempty_str(ctx.get("observed_sha256")).map(|s| s.to_ascii_lowercase());
-    if let (Some(exp), Some(obs)) = (&expected_sha, &observed_sha) {
-        if exp != obs {
-            let label = if case_key.is_empty() {
-                "unknown"
-            } else {
-                &case_key
-            };
-            return Ok(make_unevaluable(
-                meta,
-                "primary_sha256_mismatch",
-                format!("P9 unevaluable ({label}): primary document SHA-256 mismatch."),
-                &case_key,
-            ));
-        }
-    }
 
     if records.is_empty() || spec.is_empty() || case_key.is_empty() {
         return Ok(make_unevaluable(
@@ -2463,7 +2538,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     if matches!(
         disruption_type.as_str(),
         "postponed" | "rescheduled" | "delayed"
-    ) && event_dt > sched_dt
+    ) && event_dt >= sched_dt
     {
         if let Some(d) = delay_days_early.filter(|&d| d > 0) {
             let derived_delay = (event_dt - sched_dt).num_days();
@@ -2474,17 +2549,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     meta,
                     "delay_days_date_mismatch",
                     format!(
-                        "P9 unevaluable ({case_key}): explicit delay_days ({d}) materially diverges from (actual_or_event_date - scheduled_date) = {derived_delay} days."
+                        "P9 unevaluable ({safe_case_key}): explicit delay_days ({d}) materially diverges from (actual_or_event_date - scheduled_date) = {derived_delay} days."
                     ),
-                    &case_key,
+                    &safe_case_key,
                 ));
             }
         }
     }
 
-    let (schedule_tokens, schedule_tokens_exceeded) =
+    let (schedule_tokens, schedule_tokens_exceeded, schedule_tokens_invalid) =
         parse_dedup_evidence_tokens(spec.get("schedule_evidence_tokens"));
-    let (outcome_tokens, outcome_tokens_exceeded) =
+    let (outcome_tokens, outcome_tokens_exceeded, outcome_tokens_invalid) =
         parse_dedup_evidence_tokens(spec.get("outcome_evidence_tokens"));
 
     if schedule_tokens_exceeded || outcome_tokens_exceeded {
@@ -2493,6 +2568,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "too_many_evidence_tokens",
             format!(
                 "P9 unevaluable ({case_key}): at most {MAX_EVIDENCE_TOKENS} distinct schedule and outcome evidence tokens are allowed."
+            ),
+            &case_key,
+        ));
+    }
+
+    if schedule_tokens_invalid || outcome_tokens_invalid {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_evidence_tokens",
+            format!(
+                "P9 unevaluable ({case_key}): evidence tokens must contain at least 3 characters and at least 2 alphanumeric characters."
             ),
             &case_key,
         ));
@@ -2511,25 +2597,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let (mut primary_records, mut secondary_records, sec_sha_from_recs) =
         split_primary_and_secondary(records);
-
-    // Verify both primary and secondary record-level & context-level observed SHA-256 digests.
-    if let Some(exp) = &expected_sha {
-        for rec in &primary_records {
-            let rec_sha = value_as_nonempty_str(rec.get("observed_sha256"))
-                .or_else(|| value_as_nonempty_str(rec.get("sha256")))
-                .map(|s| s.to_ascii_lowercase());
-            if let Some(rs) = rec_sha {
-                if &rs != exp {
-                    return Ok(make_unevaluable(
-                        meta,
-                        "primary_sha256_mismatch",
-                        format!("P9 unevaluable ({case_key}): primary document SHA-256 mismatch."),
-                        &case_key,
-                    ));
-                }
-            }
-        }
-    }
 
     let expected_sec_sha =
         value_as_nonempty_str(ctx.get("secondary_expected_sha256")).map(|s| s.to_ascii_lowercase());
@@ -2554,16 +2621,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .first()
         .cloned()
         .or(sec_sha_from_recs);
-    if let Some(exp_sec) = &expected_sec_sha {
-        if observed_sec_candidates.iter().any(|obs| obs != exp_sec) {
-            return Ok(make_unevaluable(
-                meta,
-                "secondary_sha256_mismatch",
-                format!("P9 unevaluable ({case_key}): secondary document SHA-256 mismatch."),
-                &case_key,
-            ));
-        }
-    }
 
     let selector_val = spec.get("record_selector");
     if let Some(sv) = selector_val {
@@ -2666,6 +2723,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
+    let raw_retrieval_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ))
+    .unwrap_or_default();
+    let raw_secondary_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ))
+    .unwrap_or_default();
     let retrieval_url = {
         let u = safe_https_url(ctx.get("retrieval_url"));
         if u.is_empty() {
@@ -2682,8 +2749,34 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             u
         }
     };
-    let has_secondary = !secondary_records.is_empty()
-        || (!secondary_url.is_empty() && secondary_url != retrieval_url);
+    let spec_secondary_role_configured =
+        value_as_nonempty_str(spec.get("secondary_role")).is_some();
+    let has_secondary_digest_or_path = first_non_blank_value(
+        ctx,
+        &[
+            "secondary_expected_sha256",
+            "secondary_sha256",
+            "secondary_observed_sha256",
+            "observed_secondary_sha256",
+            "secondary_path",
+        ],
+    )
+    .is_some();
+    let has_secondary_config = (!raw_secondary_url.is_empty()
+        && raw_secondary_url != raw_retrieval_url)
+        || spec_secondary_role_configured
+        || has_secondary_digest_or_path;
+    let has_secondary = !secondary_records.is_empty() || has_secondary_config;
+    if has_secondary_config && secondary_records.is_empty() {
+        return Ok(make_unevaluable(
+            meta,
+            "secondary_document_unloaded",
+            format!(
+                "P9 unevaluable ({case_key}): configured secondary document failed to load (0 secondary records)."
+            ),
+            &case_key,
+        ));
+    }
 
     let schedule_page_hint = positive_u32_strict(selector.get("schedule_page"));
     let outcome_page_hint = positive_u32_strict(selector.get("outcome_page"));
@@ -2728,23 +2821,30 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     if !schedule_ver.all_matched || !outcome_ver.all_matched {
+        let safe_missing_schedule: Vec<String> = schedule_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_exam_str(t, Some(120)))
+            .collect();
+        let safe_missing_outcome: Vec<String> = outcome_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_exam_str(t, Some(120)))
+            .collect();
         meta.insert(
             "missing_schedule_tokens".into(),
-            json!(schedule_ver.missing_tokens),
+            json!(safe_missing_schedule),
         );
-        meta.insert(
-            "missing_outcome_tokens".into(),
-            json!(outcome_ver.missing_tokens),
-        );
+        meta.insert("missing_outcome_tokens".into(), json!(safe_missing_outcome));
         return Ok(make_unevaluable(
             meta,
             "evidence_tokens_not_verified",
             format!(
-                "P9 unevaluable ({case_key}): downloaded official bytes did not verify all required evidence tokens (missing schedule={}, missing outcome={}).",
+                "P9 unevaluable ({safe_case_key}): downloaded official bytes did not verify all required evidence tokens (missing schedule={}, missing outcome={}).",
                 schedule_ver.missing_tokens.len(),
                 outcome_ver.missing_tokens.len(),
             ),
-            &case_key,
+            &safe_case_key,
         ));
     }
 
@@ -2782,11 +2882,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let pri_hit = schedule_tokens
             .iter()
             .chain(outcome_tokens.iter())
-            .any(|t| match_token_in_norm(&norm_search(t), &pri_combined).is_some());
+            .any(|t| {
+                let nt = norm_search(t);
+                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &pri_combined).is_some()
+            });
         let sec_hit = schedule_tokens
             .iter()
             .chain(outcome_tokens.iter())
-            .any(|t| match_token_in_norm(&norm_search(t), &sec_combined).is_some());
+            .any(|t| {
+                let nt = norm_search(t);
+                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &sec_combined).is_some()
+            });
         if !pri_hit || !sec_hit {
             meta.insert("primary_corroborated".into(), json!(pri_hit));
             meta.insert("secondary_corroborated".into(), json!(sec_hit));
@@ -2813,6 +2919,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let exam_slug = value_as_nonempty_str(spec.get("exam_slug"))
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| canonical_key(&exam_name, 80));
+    let safe_exam_slug = clean_exam_str(&exam_slug, Some(120));
     let cycle_or_stage = {
         let s = clean_exam_text(spec.get("cycle_or_stage"), Some(160));
         if s.is_empty() {
@@ -3011,7 +3118,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 &case_key,
             ));
         }
-        if disruption_type == "partial_reexam_or_glitch" && event_dt > effective_as_of {
+        if matches!(
+            disruption_type.as_str(),
+            "partial_reexam_or_glitch" | "cancelled_after_conduct" | "cancelled_before_conduct"
+        ) && event_dt > effective_as_of
+        {
             meta.insert(
                 "actual_or_event_date".into(),
                 json!(event_dt.format("%Y-%m-%d").to_string()),
@@ -3020,7 +3131,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 meta,
                 "notice_date_after_as_of_date",
                 format!(
-                    "P9 unevaluable ({case_key}): partial_reexam_or_glitch actual_or_event_date ({}) is after audit as_of_date ({}) with no prior notice_date.",
+                    "P9 unevaluable ({case_key}): {disruption_type} actual_or_event_date ({}) is after audit as_of_date ({}) with no prior notice_date.",
                     event_dt.format("%Y-%m-%d"),
                     effective_as_of.format("%Y-%m-%d"),
                 ),
@@ -3143,24 +3254,49 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
+    // Verify explicit positive delay_days across ALL non-flawless disruption types:
+    // - When event_dt >= sched_dt, require |delay_days - (event_dt - sched_dt)| <= 1 day, or
+    //   an explicit context-verified delay duration in outcome_segments (never schedule boilerplate).
+    // - When event_dt < sched_dt, delay_days cannot be derived from dates and must be verified
+    //   in outcome_segments.
+    if disruption_type != "flawless_conduct" {
+        if let Some(d) = delay_days.filter(|&d| d > 0) {
+            let derived_delay = (event_dt - sched_dt).num_days();
+            let date_verified = event_dt >= sched_dt && (d - derived_delay).abs() <= 1;
+            if !date_verified && !verify_delay_days_in_segments(d, outcome_segments) {
+                meta.insert("claimed_delay_days".into(), json!(d));
+                meta.insert("derived_delay_days".into(), json!(derived_delay));
+                return Ok(make_unevaluable(
+                    meta,
+                    "delay_days_date_mismatch",
+                    format!(
+                        "P9 unevaluable ({safe_case_key}): explicit delay_days ({d}) diverges from (actual_or_event_date - scheduled_date) = {derived_delay} days and is not verified in official outcome document bytes."
+                    ),
+                    &safe_case_key,
+                ));
+            }
+        }
+    }
+
     // F004: Require documentary numeric match in retrieved document text before using or presenting
-    // spec.affected_candidates_count as documentary evidence or severity escalation.
+    // spec.affected_candidates_count as documentary evidence or severity escalation (do not auto-verify 0).
     let (
         affected_candidates_count,
         affected_candidates_count_verified,
         unverified_affected_candidates_claimed,
     ) = match explicit_candidates_count {
-        Some(c) if c > 0 => {
-            if verify_affected_candidates_in_segments(
-                c,
-                schedule_segments.iter().chain(outcome_segments.iter()),
-            ) {
+        Some(c) => {
+            if c > 0
+                && verify_affected_candidates_in_segments(
+                    c,
+                    schedule_segments.iter().chain(outcome_segments.iter()),
+                )
+            {
                 (Some(c), true, None)
             } else {
                 (None, false, Some(c))
             }
         }
-        Some(c) => (Some(c), true, None),
         None => (None, false, None),
     };
     let statutory_anchor = {
@@ -3237,17 +3373,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let cleared_summary = clean_exam_str(
             &match &outcome_publication_date_iso {
                 Some(pub_iso) if pub_iso != &conduct_date_iso => format!(
-                    "P9 cleared ({case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted on {conduct_date_iso} (post-conduct notice dated {pub_iso}, {outcome_document_ref}): {outcome_summary}"
+                    "P9 cleared ({safe_case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted on {conduct_date_iso} (post-conduct notice dated {pub_iso}, {outcome_document_ref}): {outcome_summary}"
                 ),
                 _ => format!(
-                    "P9 cleared ({case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted as scheduled on {conduct_date_iso} ({outcome_document_ref}): {outcome_summary}"
+                    "P9 cleared ({safe_case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted as scheduled on {conduct_date_iso} ({outcome_document_ref}): {outcome_summary}"
                 ),
             },
             Some(1200),
         );
         meta.insert("verdict".into(), json!("cleared_flawless_conduct"));
-        meta.insert("case_key".into(), json!(case_key));
-        meta.insert("exam_slug".into(), json!(exam_slug));
+        meta.insert("case_key".into(), json!(safe_case_key));
+        meta.insert("exam_slug".into(), json!(safe_exam_slug));
         meta.insert("disruption_type".into(), json!(disruption_type));
         meta.insert("disruption_reason_category".into(), json!(reason_category));
         meta.insert("scheduled_date".into(), json!(scheduled_date_iso));
@@ -3361,6 +3497,9 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             " Documented affected candidates: {} ({affected_candidates_basis}).",
             format_commas(c)
         ),
+        None if unverified_affected_candidates_claimed.is_some() => {
+            " Affected candidate count: not verified in cited official document.".to_string()
+        }
         None => format!(" Affected candidate count: {affected_candidates_basis}."),
     };
 
@@ -3457,8 +3596,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         None,
     );
 
-    let safe_case_key = clean_exam_str(&case_key, Some(160));
-    let safe_exam_slug = clean_exam_str(&exam_slug, Some(120));
     let safe_authority_key = clean_exam_str(&authority_key, Some(120));
 
     let mut anomaly_metrics = Map::new();
@@ -3579,14 +3716,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ruleset_version: None,
     };
 
-    let run_summary = format!(
-        "P9 flagged {case_key} ({exam_name}, {jurisdiction}): {rule_triggered} ({disruption_type} / {reason_category}, severity={severity})."
+    let run_summary = clean_exam_str(
+        &format!(
+            "P9 flagged {safe_case_key} ({exam_name}, {jurisdiction}): {rule_triggered} ({disruption_type} / {reason_category}, severity={severity})."
+        ),
+        Some(1200),
     );
     meta.insert("verdict".into(), json!("flagged_disruption"));
     meta.insert("signal_category".into(), json!(signal_category));
     meta.insert("rule_triggered".into(), json!(rule_triggered));
-    meta.insert("case_key".into(), json!(case_key));
-    meta.insert("exam_slug".into(), json!(exam_slug));
+    meta.insert("case_key".into(), json!(safe_case_key));
+    meta.insert("exam_slug".into(), json!(safe_exam_slug));
     meta.insert("disruption_type".into(), json!(disruption_type));
     meta.insert(
         "declared_disruption_type".into(),
@@ -4337,7 +4477,7 @@ mod tests {
     fn f004_ungrounded_affected_candidates_does_not_escalate_or_emit_count() {
         let mut spec = base_spec("delayed", "administrative_or_logistical", false);
         spec.insert("is_anchor_case".into(), json!(false));
-        spec.insert("delay_days".into(), json!(10));
+        spec.insert("delay_days".into(), json!(1));
         spec.insert("affected_candidates_count".into(), json!(908580));
         spec.insert(
             "affected_candidates_basis".into(),
@@ -4608,11 +4748,18 @@ mod tests {
         );
         ctx.insert("secondary_url".into(), json!("javascript:alert(1)"));
         ctx.insert("expected_sha256".into(), json!(sha));
-        let recs = vec![page_rec(
-            "primary",
-            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024.",
-            None,
-        )];
+        let recs = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "NTA Press Release: UGC-NET examination cancelled on 19.06.2024 following integrity review.",
+                None,
+            ),
+        ];
         let out = run_p9(&recs, &ctx).expect("p9 ei15");
         assert_eq!(out.leads.len(), 1);
         assert_eq!(
@@ -4621,6 +4768,8 @@ mod tests {
         );
         assert_eq!(out.leads[0].artifact_sha256.as_deref(), Some(sha.as_str()));
         for cit in &out.leads[0].citations {
+            let u = cit.source_url.as_deref().unwrap_or("");
+            assert!(!u.contains("javascript:"));
             if cit.source_sha256.is_some() {
                 assert_eq!(
                     cit.source_url.as_deref(),
@@ -4629,6 +4778,14 @@ mod tests {
                 );
             }
         }
+        // Configured secondary_url (even rejected javascript:) with 0 secondary records fails closed.
+        let out_unloaded = run_p9(&recs[..1], &ctx).expect("p9 ei15 unloaded secondary");
+        assert!(out_unloaded.leads.is_empty());
+        assert_eq!(out_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            out_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
     }
 
     #[test]
@@ -4823,5 +4980,503 @@ mod tests {
             out_many.engine_meta.get("reason"),
             Some(&json!("too_many_evidence_tokens"))
         );
+    }
+
+    #[test]
+    fn stack02_p9_digest_gate_delay_days_f004_static_fallback_statutory_and_meta_scrub() {
+        // 1. VB-L70: statutory phrases preserved and truncation never bisects [REDACTED_*] tokens
+        assert_eq!(
+            neutral_text("Inquiry under Prevention of Corruption Act by Anti-Corruption Bureau."),
+            "Inquiry under Prevention of Corruption Act by Anti-Corruption Bureau."
+        );
+        let trunc = truncate_chars_with_ellipsis("Officer [REDACTED_PHONE] called", 16);
+        assert!(
+            !trunc.contains("[REDACTED_") || trunc.contains("[REDACTED_PHONE]"),
+            "must not bisect redaction token: {trunc}"
+        );
+        let trunc_plain = truncate_chars("Officer [REDACTED_PHONE] called", 15);
+        assert!(
+            !trunc_plain.contains("[REDACTED_") || trunc_plain.contains("[REDACTED_PHONE]"),
+            "must not bisect redaction token: {trunc_plain}"
+        );
+
+        // 2. VB-H59: single-doc secondary_digest_verified=false does NOT falsely fail closed,
+        //    while string digest_verified="false" DOES fail closed.
+        let spec_single = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        let recs_single = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024 affecting 9,08,580 candidates.",
+            None,
+        )];
+        let mut ctx_single = Map::new();
+        ctx_single.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_single.clone()),
+        );
+        ctx_single.insert("secondary_digest_verified".into(), json!(false));
+        let out_single = run_p9(&recs_single, &ctx_single).expect("p9 single-doc sec false");
+        assert_eq!(out_single.leads.len(), 1);
+
+        let mut ctx_str_false = Map::new();
+        ctx_str_false.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_single),
+        );
+        ctx_str_false.insert("digest_verified".into(), json!("false"));
+        let out_str_false = run_p9(&recs_single, &ctx_str_false).expect("p9 str false");
+        assert_eq!(out_str_false.unevaluable_count, 1);
+        assert_eq!(
+            out_str_false.engine_meta.get("reason"),
+            Some(&json!("digest_verification_failed"))
+        );
+
+        // 3. VB-M106: event_dt == sched_dt with delay_days=120 fails closed
+        let mut spec_eq = base_spec("postponed", "administrative_or_logistical", false);
+        spec_eq.insert("scheduled_date".into(), json!("2024-06-18"));
+        spec_eq.insert("actual_or_event_date".into(), json!("2024-06-18"));
+        spec_eq.insert("delay_days".into(), json!(120));
+        spec_eq.insert("is_anchor_case".into(), json!(false));
+        let mut ctx_eq = Map::new();
+        ctx_eq.insert("auditing_government_exams".into(), Value::Object(spec_eq));
+        let out_eq = run_p9(&recs_single, &ctx_eq).expect("p9 eq delay");
+        assert_eq!(out_eq.unevaluable_count, 1);
+        assert_eq!(
+            out_eq.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
+
+        // 4. VB-M106: event_dt < sched_dt with unverified delay_days=120 fails closed,
+        //    but verifies when the notice explicitly records "postponed by 90 days".
+        let mut spec_pre = base_spec("postponed", "administrative_or_logistical", false);
+        spec_pre.insert("scheduled_date".into(), json!("2024-06-18"));
+        spec_pre.insert("actual_or_event_date".into(), json!("2024-06-10"));
+        spec_pre.insert("delay_days".into(), json!(90));
+        spec_pre.insert("is_anchor_case".into(), json!(false));
+        spec_pre.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "10.06.2024"]),
+        );
+        let recs_pre_unver = vec![page_rec(
+            "primary",
+            "Public Notice dated 10.06.2024: UGC-NET scheduled on 18.06.2024 stands postponed until further orders.",
+            None,
+        )];
+        let mut ctx_pre = Map::new();
+        ctx_pre.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_pre.clone()),
+        );
+        let out_pre_unver = run_p9(&recs_pre_unver, &ctx_pre).expect("p9 pre unver");
+        assert_eq!(out_pre_unver.unevaluable_count, 1);
+        assert_eq!(
+            out_pre_unver.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
+
+        let recs_pre_ver = vec![page_rec(
+            "primary",
+            "Public Notice dated 10.06.2024: UGC-NET scheduled on 18.06.2024 is postponed by 90 days.",
+            None,
+        )];
+        let out_pre_ver = run_p9(&recs_pre_ver, &ctx_pre).expect("p9 pre ver");
+        assert_eq!(out_pre_ver.leads.len(), 1);
+
+        // 5. VB-M106: affected_candidates_count=0 does not auto-verify, and F004 rejection
+        //    uses static fallback without leaking affected_candidates_basis into lead.summary.
+        let mut spec_zero = base_spec("delayed", "administrative_or_logistical", false);
+        spec_zero.insert("is_anchor_case".into(), json!(false));
+        spec_zero.insert("affected_candidates_count".into(), json!(0));
+        spec_zero.insert(
+            "affected_candidates_basis".into(),
+            json!("Claimed 777777 candidates in external media"),
+        );
+        let mut ctx_zero = Map::new();
+        ctx_zero.insert("auditing_government_exams".into(), Value::Object(spec_zero));
+        let recs_plain = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET scheduled on 18.06.2024 is delayed to 19.06.2024 due to administrative reasons.",
+            None,
+        )];
+        let out_zero = run_p9(&recs_plain, &ctx_zero).expect("p9 zero cand");
+        assert_eq!(out_zero.leads.len(), 1);
+        let zlead = &out_zero.leads[0];
+        assert_eq!(
+            zlead.anomaly_metrics.get("affected_candidates_count"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            zlead
+                .anomaly_metrics
+                .get("affected_candidates_count_verified"),
+            Some(&json!(false))
+        );
+        assert!(!zlead.summary.contains("777777"));
+        assert!(zlead
+            .summary
+            .contains("not verified in cited official document"));
+
+        // 6. VB-H57: case_key and exam_slug with PII/forbidden terms are scrubbed in engine_meta & summary
+        let mut spec_dirty = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_dirty.insert("case_key".into(), json!("fraud-exam-9876543210"));
+        spec_dirty.insert("exam_slug".into(), json!("scam-slug-test@example.com"));
+        let mut ctx_dirty = Map::new();
+        ctx_dirty.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_dirty),
+        );
+        let out_dirty = run_p9(&recs_single, &ctx_dirty).expect("p9 dirty meta");
+        let meta_ck = out_dirty.engine_meta["case_key"].as_str().unwrap_or("");
+        let meta_slug = out_dirty.engine_meta["exam_slug"].as_str().unwrap_or("");
+        let meta_sum = out_dirty.engine_meta["summary"].as_str().unwrap_or("");
+        assert!(!meta_ck.to_ascii_lowercase().contains("fraud"));
+        assert!(!meta_ck.contains("9876543210"));
+        assert!(!meta_slug.to_ascii_lowercase().contains("scam"));
+        assert!(!meta_slug.contains("test@example.com"));
+        assert!(!meta_sum.to_ascii_lowercase().contains("fraud"));
+        assert!(!meta_sum.contains("9876543210"));
+    }
+
+    #[test]
+    fn vb2_h26_h27_h28_h35_h36_m43_p9_fixes() {
+        // 1. VB2-AWD-H26: Punctuation / 1-char evidence tokens fail closed.
+        let mut spec_punct = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_punct.insert("schedule_evidence_tokens".into(), json!([".", ","]));
+        spec_punct.insert("outcome_evidence_tokens".into(), json!(["a", "b"]));
+        let mut ctx_punct = Map::new();
+        ctx_punct.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_punct),
+        );
+        let recs_any = vec![page_rec(
+            "primary",
+            "Notification of holiday schedule, effective immediately across all administrative offices a b.",
+            None,
+        )];
+        let out_punct = run_p9(&recs_any, &ctx_punct).expect("p9 h26");
+        assert_eq!(out_punct.unevaluable_count, 1);
+        assert_eq!(
+            out_punct.engine_meta.get("reason"),
+            Some(&json!("invalid_evidence_tokens"))
+        );
+
+        // 2. VB2-AWD-H27: Left-edge PII anchor scrubbed BEFORE window slicing.
+        let pad_left = "Administrative examination schedule preamble text. ".repeat(10);
+        let pad_right = " Additional official circular compliance text.".repeat(10);
+        let raw_pii = format!(
+            "{pad_left}Petitioner Ramesh Verma S/o Mahesh Verma, R/o House No. 14, Sector 9, Lucknow; Bank A/c No. 123456789012; UGC-NET 19.06.2024 cancelled.{pad_right}"
+        );
+        let win = extract_verbatim_window(&raw_pii, "UGC-NET", 220);
+        assert!(
+            !win.contains("123456789012"),
+            "bank account must be scrubbed before slicing: {win}"
+        );
+        assert!(
+            !win.contains("Mahesh Verma"),
+            "parentage PII must be scrubbed before slicing: {win}"
+        );
+
+        // 3. VB2-AWD-H28: Post-truncation neutrality prevents split statutory title or word crash.
+        let stat_str = format!(
+            "{} Prevention of Corruption Act 1988 stealth review",
+            "A".repeat(142)
+        );
+        let cleaned_stat = clean_exam_str(&stat_str, Some(168));
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&cleaned_stat).is_empty(),
+            "post-truncation text must pass BNS neutrality lint: {cleaned_stat}"
+        );
+
+        // 4. VB2-AWD-H35: delay_days verified for partial_reexam_or_glitch / cancelled_*;
+        //    tight <= 1d tolerance blocks +30d escalation; decimal & schedule boilerplate rejected.
+        let mut spec_glitch =
+            base_spec("partial_reexam_or_glitch", "technical_or_cbt_glitch", false);
+        spec_glitch.insert("scheduled_date".into(), json!("2024-06-18"));
+        spec_glitch.insert("actual_or_event_date".into(), json!("2024-06-18"));
+        spec_glitch.insert("delay_days".into(), json!(1500));
+        spec_glitch.insert("is_anchor_case".into(), json!(false));
+        spec_glitch.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "18.06.2024"]),
+        );
+        let mut ctx_glitch = Map::new();
+        ctx_glitch.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_glitch),
+        );
+        let recs_glitch = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET conducted on 18.06.2024 had a CBT server glitch at one centre.",
+            None,
+        )];
+        let out_glitch = run_p9(&recs_glitch, &ctx_glitch).expect("p9 h35 glitch");
+        assert_eq!(out_glitch.unevaluable_count, 1);
+        assert_eq!(
+            out_glitch.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
+
+        // +30d escalation bypass (34d -> 64d) now fails closed
+        let mut spec_esc = base_spec("postponed", "administrative_or_logistical", false);
+        spec_esc.insert("scheduled_date".into(), json!("2024-06-01"));
+        spec_esc.insert("actual_or_event_date".into(), json!("2024-07-05"));
+        spec_esc.insert("delay_days".into(), json!(64));
+        spec_esc.insert("is_anchor_case".into(), json!(false));
+        spec_esc.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "01.06.2024"]),
+        );
+        spec_esc.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "05.07.2024"]),
+        );
+        let mut ctx_esc = Map::new();
+        ctx_esc.insert("auditing_government_exams".into(), Value::Object(spec_esc));
+        let recs_esc = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET scheduled on 01.06.2024 is postponed to 05.07.2024.",
+            None,
+        )];
+        let out_esc = run_p9(&recs_esc, &ctx_esc).expect("p9 h35 esc");
+        assert_eq!(out_esc.unevaluable_count, 1);
+        assert_eq!(
+            out_esc.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
+
+        // Boilerplate ("Admit card validity: 3 months") & decimal ("1.5 years") must NOT verify delay_days,
+        // and schedule_segments must NOT validate outcome delay_days.
+        let bp_segs = vec![TextSegment {
+            doc_role: "secondary",
+            locator: "page=1".to_string(),
+            page: Some(1),
+            raw_text: "Admit card validity: 3 months. Minimum experience: 1.5 years. File objections within 90 days.".to_string(),
+            norm_text: String::new(),
+        }];
+        assert!(!verify_delay_days_in_segments(90, &bp_segs));
+        assert!(!verify_delay_days_in_segments(1825, &bp_segs));
+
+        // 5. VB2-AWD-H36: cancelled_after_conduct & cancelled_before_conduct without notice_date
+        //    cannot bypass as_of_date when actual_or_event_date > as_of_date.
+        let mut spec_fut_cac = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_fut_cac.insert("scheduled_date".into(), json!("2024-06-10"));
+        spec_fut_cac.insert("actual_or_event_date".into(), json!("2024-07-01"));
+        spec_fut_cac.insert("outcome_document_ref".into(), json!("Official Notice"));
+        spec_fut_cac.insert("outcome_summary".into(), json!("Examination cancelled."));
+        spec_fut_cac.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "10.06.2024"]),
+        );
+        spec_fut_cac.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "cancelled"]),
+        );
+        let mut ctx_fut_cac = Map::new();
+        ctx_fut_cac.insert("as_of_date".into(), json!("2024-06-15"));
+        ctx_fut_cac.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_fut_cac),
+        );
+        let recs_fut_cac = vec![page_rec(
+            "primary",
+            "UGC-NET conducted on 10.06.2024 was subsequently cancelled due to integrity breach.",
+            None,
+        )];
+        let out_fut_cac = run_p9(&recs_fut_cac, &ctx_fut_cac).expect("p9 h36 cac");
+        assert_eq!(out_fut_cac.unevaluable_count, 1);
+        assert_eq!(
+            out_fut_cac.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        let mut spec_fut_cbc = base_spec(
+            "cancelled_before_conduct",
+            "administrative_or_logistical",
+            false,
+        );
+        spec_fut_cbc.insert("scheduled_date".into(), json!("2024-08-01"));
+        spec_fut_cbc.insert("actual_or_event_date".into(), json!("2024-07-15"));
+        spec_fut_cbc.insert("outcome_document_ref".into(), json!("Official Notice"));
+        spec_fut_cbc.insert("outcome_summary".into(), json!("Examination cancelled."));
+        spec_fut_cbc.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "01.08.2024"]),
+        );
+        spec_fut_cbc.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "cancelled"]),
+        );
+        let mut ctx_fut_cbc = Map::new();
+        ctx_fut_cbc.insert("as_of_date".into(), json!("2024-06-15"));
+        ctx_fut_cbc.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_fut_cbc),
+        );
+        let recs_fut_cbc = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled for 01.08.2024 stands cancelled prior to conduct.",
+            None,
+        )];
+        let out_fut_cbc = run_p9(&recs_fut_cbc, &ctx_fut_cbc).expect("p9 h36 cbc");
+        assert_eq!(out_fut_cbc.unevaluable_count, 1);
+        assert_eq!(
+            out_fut_cbc.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // 6. VB2-AWD-M43: Soft-hyphenated / ZWSP cancellation caught by disruption cross-check.
+        let mut spec_shy = base_spec("flawless_conduct", "none_flawless", false);
+        spec_shy.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "June 2024"]),
+        );
+        spec_shy.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "June 2024"]),
+        );
+        let mut ctx_shy = Map::new();
+        ctx_shy.insert("auditing_government_exams".into(), Value::Object(spec_shy));
+        let recs_shy = vec![page_rec(
+            "primary",
+            "The UGC-NET June 2024 examination stands can\u{00AD}celled and with\u{200B}drawn with immediate effect.",
+            None,
+        )];
+        let out_shy = run_p9(&recs_shy, &ctx_shy).expect("p9 m43 soft hyphen");
+        assert_eq!(out_shy.cleared_count, 0);
+        assert_eq!(out_shy.unevaluable_count, 1);
+        assert_eq!(
+            out_shy.engine_meta.get("reason"),
+            Some(&json!("disruption_label_evidence_conflict"))
+        );
+    }
+
+    #[test]
+    fn w3_m09_p9_fails_closed_when_configured_secondary_unloaded() {
+        let primary_only_flagged = vec![page_rec(
+            "primary",
+            "National Testing Agency Public Notice: UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024.",
+            None,
+        )];
+        let primary_only_flawless = vec![page_rec(
+            "primary",
+            "National Testing Agency Public Notice: UGC-NET scheduled 18.06.2024 conducted smoothly on 19.06.2024.",
+            None,
+        )];
+
+        // 1. secondary_expected_sha256 without secondary records fails closed (neither flags nor clears).
+        let mut ctx_sha = Map::new();
+        ctx_sha.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec("flawless_conduct", "none_flawless", false)),
+        );
+        ctx_sha.insert("secondary_expected_sha256".into(), json!("b".repeat(64)));
+        let out_sha = run_p9(&primary_only_flawless, &ctx_sha).expect("p9 sec sha unloaded");
+        assert!(out_sha.leads.is_empty());
+        assert_eq!(out_sha.cleared_count, 0);
+        assert_eq!(out_sha.unevaluable_count, 1);
+        assert_eq!(
+            out_sha.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 2. spec["secondary_role"] configured without secondary records fails closed.
+        let mut spec_role = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_role.insert("secondary_role".into(), json!("outcome_document"));
+        let mut ctx_role = Map::new();
+        ctx_role.insert("auditing_government_exams".into(), Value::Object(spec_role));
+        let out_role = run_p9(&primary_only_flagged, &ctx_role).expect("p9 sec role unloaded");
+        assert!(out_role.leads.is_empty());
+        assert_eq!(out_role.cleared_count, 0);
+        assert_eq!(out_role.unevaluable_count, 1);
+        assert_eq!(
+            out_role.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 3. Rejected non-HTTPS secondary_url without secondary records fails closed.
+        let mut ctx_http = Map::new();
+        ctx_http.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_http.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/schedule.pdf"),
+        );
+        ctx_http.insert(
+            "secondary_url".into(),
+            json!("http://nta.ac.in/insecure-outcome.pdf"),
+        );
+        let out_http = run_p9(&primary_only_flagged, &ctx_http).expect("p9 sec http unloaded");
+        assert!(out_http.leads.is_empty());
+        assert_eq!(out_http.unevaluable_count, 1);
+        assert_eq!(
+            out_http.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 4. secondary_path configured without secondary records fails closed in direct run_p9.
+        let mut ctx_path = Map::new();
+        ctx_path.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_path.insert("secondary_path".into(), json!("/tmp/missing-sec-p9.pdf"));
+        let out_path = run_p9(&primary_only_flagged, &ctx_path).expect("p9 sec path unloaded");
+        assert!(out_path.leads.is_empty());
+        assert_eq!(out_path.unevaluable_count, 1);
+        assert_eq!(
+            out_path.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 5. Same URL for secondary_url and retrieval_url with no other secondary config still works.
+        let mut ctx_same = Map::new();
+        ctx_same.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_same.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/single-notice.pdf"),
+        );
+        ctx_same.insert(
+            "secondary_url".into(),
+            json!("https://nta.ac.in/single-notice.pdf"),
+        );
+        let out_same = run_p9(&primary_only_flagged, &ctx_same).expect("p9 same url");
+        assert_eq!(out_same.leads.len(), 1);
+        assert_eq!(out_same.unevaluable_count, 0);
     }
 }

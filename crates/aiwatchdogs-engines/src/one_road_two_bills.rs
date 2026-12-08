@@ -8,13 +8,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
-use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
-use aiwatchdogs_core::safety::{
-    compute_sha256, sanitize_external_neutrality_text, validate_safe_http_url_opts,
-};
+use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::safety::{compute_sha256, sanitize_external_neutrality_text, scrub_pii};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::registry::{
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize, validate_safe_citation_url,
+};
 use crate::{Context, EngineError, EngineOutput, Record};
 
 pub const ONE_ROAD_TWO_BILLS_METHODOLOGY: &str = "OR1";
@@ -55,15 +57,6 @@ static PAGE_NUMBER_ONLY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(?:page\s*)?(\d{1,4})\s*$").expect("valid"));
 static FIGURE_CHART_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:fig(?:ure)?\.?|chart|graph|exhibit)\s+\d+(?:\.\d+)*\b").expect("valid")
-});
-
-static ACB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid"));
-static FORBIDDEN_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
-    )
-    .expect("valid")
 });
 
 static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -307,27 +300,7 @@ fn find_signal_matches(text: &str, kind: SignalKind) -> Vec<(usize, usize)> {
 }
 
 pub fn neutral_text(text: &str) -> String {
-    let cleaned = ACB_RE.replace_all(text, "Vigilance");
-    let src = sanitize_external_neutrality_text(cleaned.as_ref());
-    let mut out = String::with_capacity(src.len());
-    let mut last = 0usize;
-    for m in FORBIDDEN_TERM_RE.find_iter(&src) {
-        let prev_alpha = src[..m.start()]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let next_alpha = src[m.end()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !prev_alpha && !next_alpha {
-            out.push_str(&src[last..m.start()]);
-            out.push_str("compliance-review");
-            last = m.end();
-        }
-    }
-    out.push_str(&src[last..]);
-    out
+    sanitize_external_neutrality_text(&scrub_pii(text))
 }
 
 fn is_roman_page(s: &str) -> bool {
@@ -1211,21 +1184,29 @@ fn summary_reference(lines: &[&str], window_end: usize, observation: &PageSenten
         nearby_parts.extend(&lines[observation.line + 1..end]);
     }
     let nearby = nearby_parts.join("\n");
-    let words: Vec<String> = observation
-        .text
-        .split_whitespace()
-        .map(regex::escape)
-        .collect();
+    let words: Vec<&str> = observation.text.split_whitespace().collect();
     if words.is_empty() {
         return String::new();
     }
-    let Ok(pat) = Regex::new(&format!("^{}", words.join(r"\s+"))) else {
+    if !nearby.starts_with(words[0]) {
         return String::new();
-    };
-    let Some(m) = pat.find(&nearby) else {
-        return String::new();
-    };
-    let rest = nearby[m.end()..].trim_start();
+    }
+    let mut pos = words[0].len();
+    for word in &words[1..] {
+        let ws_start = pos;
+        while let Some(ch) = nearby[pos..].chars().next() {
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos == ws_start || !nearby[pos..].starts_with(word) {
+            return String::new();
+        }
+        pos += word.len();
+    }
+    let rest = nearby[pos..].trim_start();
     let mut following = rest.lines();
     let first = following.next().unwrap_or("").trim();
     if let Some(caps) = SUMMARY_REFERENCE_RE.captures(first) {
@@ -1287,16 +1268,6 @@ fn extract_agencies(text: &str) -> Vec<String> {
     seen
 }
 
-fn first_non_blank_val<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().find_map(|k| {
-        map.get(*k).filter(|v| match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        })
-    })
-}
-
 fn non_empty_sha_lower(raw: Option<&Value>) -> Option<String> {
     let s = raw.and_then(Value::as_str)?.trim().to_lowercase();
     if s.is_empty() {
@@ -1315,11 +1286,9 @@ fn parse_strict_i64(raw: Option<&Value>) -> Option<i64> {
 }
 
 fn safe_url(raw: Option<&Value>) -> String {
-    let text = raw.and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if text.is_empty() {
-        return String::new();
-    }
-    validate_safe_http_url_opts(text, true, false, 2048).unwrap_or_default()
+    raw.and_then(Value::as_str)
+        .and_then(validate_safe_citation_url)
+        .unwrap_or_default()
 }
 
 fn severity_for(amount_inr: f64, signal_category: &str) -> Severity {
@@ -1355,11 +1324,12 @@ fn entity_label(actor: &str, report_title: &str, sector: &str, para_number: &str
     let room = MAX_ENTITY_LENGTH
         .saturating_sub(suffix.chars().count() + 1)
         .max(20);
-    let prefix: String = base.chars().take(room).collect();
-    format!("{}…{suffix}", prefix.trim_end())
-        .chars()
-        .take(MAX_ENTITY_LENGTH)
-        .collect()
+    let prefix = truncate_scrubbed_then_neutralize(&base, room, false);
+    truncate_scrubbed_then_neutralize(
+        &format!("{}…{suffix}", prefix.trim_end()),
+        MAX_ENTITY_LENGTH,
+        false,
+    )
 }
 
 fn format_commas(value: f64, decimals: usize) -> String {
@@ -1392,17 +1362,31 @@ fn format_inr(amount_inr: f64) -> String {
     }
 }
 
+fn amount_to_cents_i128(amt: f64) -> Option<i128> {
+    if !amt.is_finite() || amt <= 0.0 {
+        return None;
+    }
+    let scaled = amt * 100.0;
+    if !scaled.is_finite() || scaled >= 1e36 {
+        return None;
+    }
+    let rounded = scaled.round();
+    if !rounded.is_finite() || rounded >= 1e36 {
+        return None;
+    }
+    Some(rounded as i128)
+}
+
 fn aggregate_exposure_inr(leads: &[AuditLead]) -> f64 {
-    let mut amounts = Vec::new();
-    let mut detailed: HashSet<(String, i64)> = HashSet::new();
-    let mut summaries: Vec<(String, i64, f64)> = Vec::new();
-    let mut seen_summaries: HashSet<(String, i64)> = HashSet::new();
+    let mut amounts_cents: Vec<i128> = Vec::new();
+    let mut detailed: HashSet<(String, i128)> = HashSet::new();
+    let mut summaries: Vec<(String, i128)> = Vec::new();
+    let mut seen_summaries: HashSet<(String, i128)> = HashSet::new();
 
     for lead in leads {
-        let amt = lead.monetary_exposure_inr;
-        if !amt.is_finite() || amt <= 0.0 {
+        let Some(cents) = amount_to_cents_i128(lead.monetary_exposure_inr) else {
             continue;
-        }
+        };
         let key = lead
             .anomaly_metrics
             .get("exposure_reference_key")
@@ -1411,11 +1395,10 @@ fn aggregate_exposure_inr(leads: &[AuditLead]) -> f64 {
             .anomaly_metrics
             .get("exposure_reference_kind")
             .and_then(Value::as_str);
-        let cents = (amt * 100.0).round() as i64;
         if let Some(k) = key.filter(|k| SHA256_RE.is_match(k)) {
             if kind == Some("summary") {
                 if seen_summaries.insert((k.to_string(), cents)) {
-                    summaries.push((k.to_string(), cents, amt));
+                    summaries.push((k.to_string(), cents));
                 }
                 continue;
             }
@@ -1423,15 +1406,18 @@ fn aggregate_exposure_inr(leads: &[AuditLead]) -> f64 {
                 detailed.insert((k.to_string(), cents));
             }
         }
-        amounts.push(amt);
+        amounts_cents.push(cents);
     }
-    let mut total: f64 = amounts.into_iter().sum();
-    for (k, cents, amt) in summaries {
+    let mut total_cents: i128 = 0;
+    for cents in amounts_cents {
+        total_cents = total_cents.saturating_add(cents);
+    }
+    for (k, cents) in summaries {
         if !detailed.contains(&(k, cents)) {
-            total += amt;
+            total_cents = total_cents.saturating_add(cents);
         }
     }
-    (total * 100.0).round() / 100.0
+    clamp_nonneg_finite((total_cents as f64) / 100.0)
 }
 
 enum WindowOutcome {
@@ -1771,20 +1757,19 @@ fn evaluate_window(
         ActorResolution::Unresolved => {}
     }
 
-    let mut excerpt = neutral_text(&evidence);
-    if excerpt.chars().count() > MAX_EXCERPT_CHARS {
-        let chars: Vec<char> = excerpt.chars().collect();
-        let trigger_end_char = find_signal_matches(&excerpt, signal_kind)
+    let scrubbed_evidence = scrub_pii(&evidence);
+    let excerpt = if scrubbed_evidence.chars().count() > MAX_EXCERPT_CHARS {
+        let total_chars = scrubbed_evidence.chars().count();
+        let trigger_end_char = find_signal_matches(&scrubbed_evidence, signal_kind)
             .first()
-            .map(|&(_, end_b)| excerpt[..end_b].chars().count())
+            .map(|&(_, end_b)| scrubbed_evidence[..end_b].chars().count())
             .unwrap_or(0);
         let start_c = trigger_end_char.saturating_sub(MAX_EXCERPT_CHARS / 2);
-        let end_c = (start_c + MAX_EXCERPT_CHARS - 2).min(chars.len());
-        let slice: String = chars[start_c..end_c].iter().collect();
-        let lead_ell = if start_c > 0 { "…" } else { "" };
-        let trail_ell = if end_c < chars.len() { "…" } else { "" };
-        excerpt = format!("{lead_ell}{}{trail_ell}", slice.trim());
-    }
+        let end_c = (start_c + MAX_EXCERPT_CHARS - 2).min(total_chars);
+        slice_scrubbed_char_window(&scrubbed_evidence, start_c, end_c)
+    } else {
+        sanitize_external_neutrality_text(&scrubbed_evidence)
+    };
 
     let ref_section = if is_summary {
         summary_reference(
@@ -1812,7 +1797,14 @@ fn evaluate_window(
         actor,
         actor_source,
         amount_disclosed,
-        amount_inr: (amount_inr * 100.0).round() / 100.0,
+        amount_inr: {
+            let scaled = amount_inr * 100.0;
+            if amount_inr.is_finite() && amount_inr >= 0.0 && scaled.is_finite() {
+                clamp_nonneg_finite(scaled.round() / 100.0)
+            } else {
+                0.0
+            }
+        },
         reference_kind: if is_summary { "summary" } else { "detail" },
         reference_section: ref_section,
         excerpt,
@@ -1882,15 +1874,17 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .unwrap_or(""),
     );
 
-    let validated_retrieval_url =
-        safe_url(first_non_blank_val(ctx, &["retrieval_url", "dataset_url"]));
+    let validated_retrieval_url = safe_url(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ));
     let has_retrieval_url = !validated_retrieval_url.is_empty();
     let source_url = if has_retrieval_url {
         validated_retrieval_url
     } else {
         "https://cag.gov.in/en/audit-report".to_string()
     };
-    let mut landing_url = safe_url(first_non_blank_val(
+    let mut landing_url = safe_url(first_non_blank_value(
         ctx,
         &["source_landing_page", "source_url"],
     ));
@@ -1899,39 +1893,8 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
     let expected_sha256 = non_empty_sha_lower(ctx.get("expected_sha256")).unwrap_or_default();
     let observed_sha256 = non_empty_sha_lower(ctx.get("observed_sha256")).unwrap_or_default();
-    let secondary_expected_sha256 =
-        non_empty_sha_lower(ctx.get("secondary_expected_sha256")).unwrap_or_default();
-    let primary_rec_sha_mismatch = !expected_sha256.is_empty()
-        && records.iter().any(|rec| {
-            ["observed_sha256", "sha256"].iter().any(|k| {
-                non_empty_sha_lower(rec.get(*k))
-                    .is_some_and(|s| !expected_sha256.eq_ignore_ascii_case(&s))
-            })
-        });
-    let primary_sha_mismatch = primary_rec_sha_mismatch
-        || (!expected_sha256.is_empty()
-            && !observed_sha256.is_empty()
-            && !expected_sha256.eq_ignore_ascii_case(&observed_sha256));
-    let secondary_sha_mismatch = !secondary_expected_sha256.is_empty()
-        && ["secondary_observed_sha256", "secondary_sha256"]
-            .iter()
-            .any(|k| {
-                non_empty_sha_lower(ctx.get(*k))
-                    .is_some_and(|s| !secondary_expected_sha256.eq_ignore_ascii_case(&s))
-            });
 
-    if ctx.get("digest_verified") == Some(&Value::Bool(false))
-        || ctx.get("secondary_digest_verified") == Some(&Value::Bool(false))
-        || primary_sha_mismatch
-        || secondary_sha_mismatch
-    {
-        let reason = if primary_sha_mismatch {
-            "primary_sha256_mismatch"
-        } else if secondary_sha_mismatch {
-            "secondary_sha256_mismatch"
-        } else {
-            "digest_verification_failed"
-        };
+    if let Some(reason) = digest_gate_failure_reason(records, ctx) {
         let uneval = windows.len().max(1);
         let mut meta = Map::new();
         meta.insert("verdict".into(), json!("unevaluable"));
@@ -2011,12 +1974,24 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
 
     let mut pages: BTreeMap<i64, String> = BTreeMap::new();
     for rec in records {
+        if record_is_secondary(rec) {
+            continue;
+        }
         if let Some(pg) = parse_strict_i64(rec.get("page")) {
-            let txt = first_non_blank_val(rec, &["raw_text", "text"])
+            let txt = first_non_blank_value(rec, &["raw_text", "text"])
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            pages.insert(pg, txt);
+                .unwrap_or("");
+            pages
+                .entry(pg)
+                .and_modify(|existing| {
+                    if !txt.is_empty() {
+                        if !existing.is_empty() && !existing.ends_with('\n') {
+                            existing.push('\n');
+                        }
+                        existing.push_str(txt);
+                    }
+                })
+                .or_insert_with(|| txt.to_string());
         }
     }
 
@@ -2063,13 +2038,14 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 } else {
                     String::new()
                 };
-                let title: String = neutral_text(&format!(
-                    "{entity}: CAG {report_no} p.{} records {signal_label}{amt_clause}",
-                    wl.page
-                ))
-                .chars()
-                .take(190)
-                .collect();
+                let title = truncate_scrubbed_then_neutralize(
+                    &format!(
+                        "{entity}: CAG {report_no} p.{} records {signal_label}{amt_clause}",
+                        wl.page
+                    ),
+                    190,
+                    false,
+                );
 
                 let agencies_text = if wl.agencies_mentioned.is_empty() {
                     String::new()
@@ -2589,5 +2565,122 @@ mod tests {
         let res = crate::registry::run_engine("OR1", &[rec], &ctx)
             .expect("OR1 via registry::run_engine must pass neutrality lint");
         assert_eq!(res.leads.len(), 1);
+    }
+
+    #[test]
+    fn stack02_or1_digest_gate_linear_summary_ref_concat_pages_i128_exposure_and_statutory_preservation(
+    ) {
+        // 1. VB-L70: exempt statutory phrase is preserved verbatim by neutral_text.
+        assert_eq!(
+            neutral_text(
+                "Inquiry under Prevention of Corruption Act, 1988 and Anti-Corruption Bureau"
+            ),
+            "Inquiry under Prevention of Corruption Act, 1988 and Anti-Corruption Bureau"
+        );
+
+        // 2. VB-H59 (AW-012) & VB-M108: single-doc secondary_digest_verified: false succeeds,
+        //    duplicate page records concatenate instead of overwriting, and long summary sentence
+        //    matches linearly without dynamic Regex::new.
+        let long_prefix = "rural road construction contract ".repeat(120);
+        let recs: Vec<Record> = vec![
+            serde_json::from_value(json!({
+                "page": 2,
+                "raw_text": "Executive Summary"
+            }))
+            .expect("sum1"),
+            serde_json::from_value(json!({
+                "page": 2,
+                "raw_text": format!("Double payment of Rs. 8.50 crore occurred in {long_prefix}works.\n(Para 4.2.1)")
+            }))
+            .expect("sum2"),
+            serde_json::from_value(json!({
+                "page": 20,
+                "raw_text": "4.2.1 Duplicate Billing in Rural Roads\nAudit observed double payment of Rs. 8.50 crore for the same road work."
+            }))
+            .expect("det"),
+        ];
+        let mut ctx = base_ctx(2, 4);
+        ctx.insert("digest_verified".into(), json!(true));
+        ctx.insert("secondary_digest_verified".into(), json!(false));
+        ctx.get_mut("one_road_two_bills")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(
+                "windows".into(),
+                json!([
+                    {"key": "w-sum", "page": 2, "block_index": 0, "line_start": 1, "line_end": 4},
+                    {"key": "w-det", "page": 20, "block_index": 0, "line_start": 0, "line_end": 3}
+                ]),
+            );
+        let out = run_or1(&recs, &ctx).expect("or1 aw012 + concat + linear summary_ref");
+        assert_eq!(out.leads.len(), 2);
+        assert!(
+            (out.monetary_audited_inr - 85_000_000.0).abs() < 1.0,
+            "linear summary_reference must deduplicate long summary vs detail to 8.50 Cr, got {}",
+            out.monetary_audited_inr
+        );
+
+        // 3. VB-M108: aggregate_exposure_inr uses i128 cents without i64 saturation or Inf overflow.
+        let mut l1 = AuditLead {
+            monetary_exposure_inr: 1.0e18,
+            ..Default::default()
+        };
+        l1.anomaly_metrics
+            .insert("exposure_reference_key".into(), json!("a".repeat(64)));
+        l1.anomaly_metrics
+            .insert("exposure_reference_kind".into(), json!("detail"));
+        let mut l2 = AuditLead {
+            monetary_exposure_inr: 2.0e18,
+            ..Default::default()
+        };
+        l2.anomaly_metrics
+            .insert("exposure_reference_key".into(), json!("a".repeat(64)));
+        l2.anomaly_metrics
+            .insert("exposure_reference_kind".into(), json!("summary"));
+        let l_overflow = AuditLead {
+            monetary_exposure_inr: 1.0e307,
+            ..Default::default()
+        };
+        let agg = aggregate_exposure_inr(&[l1, l2, l_overflow]);
+        assert!(agg.is_finite());
+        assert!((agg - 3.0e18).abs() < 1.0e10, "expected 3e18, got {agg}");
+    }
+
+    #[test]
+    fn vb2_h27_h28_or1_scrubs_pii_before_window_slicing_and_neutralizes_after() {
+        // Left-edge PII anchor (Bank A/c No.) and right-edge Aadhaar + split "Prevention of Corruption Act"
+        let prefix = "Background audit note for highway project. ".repeat(6);
+        let suffix =
+            "Additional compliance details regarding public infrastructure expenditure. ".repeat(5);
+        let page_text = format!(
+            "2.1 Road Works Audit\n{prefix}Bank A/c No. 123456789012 paid twice via duplicate payment of Rs. 2.50 crore to contractor under Prevention of Corruption Act 1988, Aadhaar 2345 6789 0124 and stealth review. {suffix}"
+        );
+        let rec: Record = serde_json::from_value(json!({
+            "page": 5,
+            "raw_text": page_text
+        }))
+        .unwrap();
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://cag.gov.in/report.pdf",
+            "expected_sha256": "a".repeat(64),
+            "one_road_two_bills": {
+                "report": {
+                    "cag_id": "CAG-TEST",
+                    "report_no": "Report No. 1 of 2024",
+                    "year": "2024",
+                    "title": "Performance Audit of Highway Works",
+                    "sector": "Roads"
+                },
+                "windows": [{"key": "w1", "page": 5, "block_index": 0, "line_start": 0, "line_end": 5}]
+            }
+        }))
+        .unwrap();
+        let res = crate::registry::run_engine("OR1", &[rec], &ctx)
+            .expect("OR1 must pass registry PII and neutrality lints");
+        assert_eq!(res.leads.len(), 1);
+        let exc = res.leads[0].citations[0].excerpt.as_deref().unwrap_or("");
+        assert!(!exc.contains("123456789012"), "bank account leaked: {exc}");
+        assert!(!exc.contains("2345 6789"), "Aadhaar prefix leaked: {exc}");
+        assert!(aiwatchdogs_core::safety::scan_forbidden_terms(exc).is_empty());
     }
 }

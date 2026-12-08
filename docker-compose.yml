@@ -15,12 +15,22 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=64m
+      - /tmp:noexec,nosuid,size=256m
     pids_limit: 256
     mem_limit: 768m
     cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     environment:
       AIWATCHDOGS_ENV: ${AIWATCHDOGS_ENV:-production}
+      AIWATCHDOGS_SINGLE_NODE: ${AIWATCHDOGS_SINGLE_NODE:-0}
+      AIWATCHDOGS_SQLITE_SYNCHRONOUS: ${AIWATCHDOGS_SQLITE_SYNCHRONOUS:-}
+      AIWATCHDOGS_SQLITE_READ_CONNECTIONS: ${AIWATCHDOGS_SQLITE_READ_CONNECTIONS:-}
+      AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT: ${AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT:-}
+      CSC_SQLITE_WAL_AUTOCHECKPOINT: ${CSC_SQLITE_WAL_AUTOCHECKPOINT:-}
       AIWATCHDOGS_CACHE_DIR: ${AIWATCHDOGS_CACHE_DIR:-/tmp/aiwatchdogs-cache}
       AIWATCHDOGS_DB_PATH: /app/data/aiwatchdogs.db
       AIWATCHDOGS_PROJECTS_DIR: /app/projects
@@ -42,10 +52,13 @@ services:
       # Optional release feed (data.gov.in OGD API) & release alert notifications:
       AIWATCHDOGS_DATA_GOV_IN_API_KEY: ${AIWATCHDOGS_DATA_GOV_IN_API_KEY:-}
       AIWATCHDOGS_DISCORD_WEBHOOK_URL: ${AIWATCHDOGS_DISCORD_WEBHOOK_URL:-}
+      AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK: ${AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK:-}
       AIWATCHDOGS_TELEGRAM_BOT_TOKEN: ${AIWATCHDOGS_TELEGRAM_BOT_TOKEN:-}
       AIWATCHDOGS_TELEGRAM_CHAT_ID: ${AIWATCHDOGS_TELEGRAM_CHAT_ID:-}
       AIWATCHDOGS_DISABLE_RELEASE_TASKS: ${AIWATCHDOGS_DISABLE_RELEASE_TASKS:-}
       AIWATCHDOGS_RELEASE_DAILY_TASK_CAP: ${AIWATCHDOGS_RELEASE_DAILY_TASK_CAP:-}
+      AIWATCHDOGS_RELEASE_PER_FEED_SCAN_CAP: ${AIWATCHDOGS_RELEASE_PER_FEED_SCAN_CAP:-}
+      AIWATCHDOGS_RELEASE_SCAN_TASK_CAP: ${AIWATCHDOGS_RELEASE_SCAN_TASK_CAP:-}
       # Optional GitHub device-flow verification, extra host allowlist & CORS origins:
       AIWATCHDOGS_GITHUB_CLIENT_ID: ${AIWATCHDOGS_GITHUB_CLIENT_ID:-}
       AIWATCHDOGS_ALLOWED_HOSTS: ${AIWATCHDOGS_ALLOWED_HOSTS:-}
@@ -89,17 +102,17 @@ services:
     volumes:
       - aiwatchdogs_data:/app/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
+      interval: 10s
       timeout: 5s
-      start_period: 60s
-      retries: 3
+      start_period: 300s
+      retries: 6
 
   # One-shot volume permission initializer so Caddy runs strictly non-root (UID 1000) with zero capabilities.
   caddy-init:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: aiwatchdogs-caddy-init
-    profiles: ["tls", "prod"]
+    profiles: ["tls", "prod", "tunnel"]
     restart: "no"
     user: "0:0"
     cap_drop:
@@ -112,7 +125,12 @@ services:
     pids_limit: 32
     mem_limit: 64m
     cpus: "0.25"
-    entrypoint: ["chown", "-R", "1000:1000", "/data", "/config"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    entrypoint: ["chown", "1000:1000", "/data", "/config"]
     volumes:
       - caddy_data:/data
       - caddy_config:/config
@@ -125,8 +143,9 @@ services:
     profiles: ["tls", "prod"]
     restart: unless-stopped
     user: "1000:1000"
+    # Option B Full (Strict) never connects to origin port 80; keep port 80 closed by default.
+    # Direct non-Cloudflare self-hosters wanting HTTP->HTTPS redirects may uncomment "80:80".
     ports:
-      - "80:80"
       - "443:443"
       - "443:443/udp"
     networks:
@@ -145,6 +164,11 @@ services:
     pids_limit: 256
     mem_limit: 256m
     cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -155,7 +179,7 @@ services:
       hub:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 && nc -z 127.0.0.1 443"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 443"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -175,13 +199,21 @@ services:
     security_opt:
       - no-new-privileges:true
     read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=8m
     pids_limit: 32
     mem_limit: 64m
     cpus: "0.25"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       CRON_SECRET: ${CRON_SECRET:-}
       AIWATCHDOGS_RELEASES_SECRET: ${AIWATCHDOGS_RELEASES_SECRET:-}
       RELEASE_SCAN_INTERVAL_SECONDS: ${RELEASE_SCAN_INTERVAL_SECONDS:-900}
+      RELEASE_SCAN_STARTUP_JITTER_MAX_SECONDS: ${RELEASE_SCAN_STARTUP_JITTER_MAX_SECONDS:-60}
     command:
       - sh
       - -c
@@ -219,10 +251,53 @@ services:
           done
           printf '%s' "$$out"
         }
+        sleep_with_heartbeat() {
+          rem="$$1"
+          while [ "$$rem" -gt 0 ]; do
+            touch /tmp/scheduler.alive
+            if [ "$$rem" -gt 60 ]; then
+              step=60
+            else
+              step="$$rem"
+            fi
+            sleep "$$step"
+            rem=$$((rem - step))
+          done
+          touch /tmp/scheduler.alive
+        }
+        RAW_INTERVAL="$${RELEASE_SCAN_INTERVAL_SECONDS:-900}"
+        case "$$RAW_INTERVAL" in
+          ''|*[!0-9]*)
+            echo "release-scheduler: invalid RELEASE_SCAN_INTERVAL_SECONDS='$$RAW_INTERVAL'; clamping to 300s" >&2
+            INTERVAL=300
+            ;;
+          *)
+            if [ "$$RAW_INTERVAL" -lt 300 ]; then
+              echo "release-scheduler: RELEASE_SCAN_INTERVAL_SECONDS=$$RAW_INTERVAL below floor; clamping to 300s" >&2
+              INTERVAL=300
+            else
+              INTERVAL="$$RAW_INTERVAL"
+            fi
+            ;;
+        esac
+        RAW_JITTER="$${RELEASE_SCAN_STARTUP_JITTER_MAX_SECONDS:-60}"
+        case "$$RAW_JITTER" in
+          ''|*[!0-9]*) JITTER_MAX=60 ;;
+          *) JITTER_MAX="$$RAW_JITTER" ;;
+        esac
+        touch /tmp/scheduler.alive
+        if [ "$$JITTER_MAX" -gt 0 ]; then
+          RAND_NUM="$$(od -An -tu2 -N2 /dev/urandom 2>/dev/null | tr -dc '0-9')"
+          [ -n "$$RAND_NUM" ] || RAND_NUM=17
+          JITTER=$$((15 + (RAND_NUM % JITTER_MAX)))
+          echo "release-scheduler: waiting $${JITTER}s startup jitter before initial scan (interval=$${INTERVAL}s)" >&2
+          sleep_with_heartbeat "$$JITTER"
+        fi
         NL="$$(printf '\n_')"
         NL="$${NL%_}"
         CR="$$(printf '\r')"
         while true; do
+          touch /tmp/scheduler.alive
           TOKEN="$${CRON_SECRET:-$${AIWATCHDOGS_RELEASES_SECRET:-}}"
           if [ -n "$$TOKEN" ]; then
             case "$$TOKEN" in
@@ -239,8 +314,14 @@ services:
           else
             echo "release-scheduler: CRON_SECRET and AIWATCHDOGS_RELEASES_SECRET are unset; skipping scan" >&2
           fi
-          sleep "$${RELEASE_SCAN_INTERVAL_SECONDS:-900}"
+          sleep_with_heartbeat "$$INTERVAL"
         done
+    healthcheck:
+      test: ["CMD-SHELL", "NOW=$$(date +%s); MTIME=$$(stat -c %Y /tmp/scheduler.alive 2>/dev/null || echo 0); [ $$((NOW - MTIME)) -le 240 ]"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     depends_on:
       hub:
         condition: service_healthy

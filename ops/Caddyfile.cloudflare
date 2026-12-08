@@ -1,0 +1,111 @@
+# Option B (Mode B1) Caddy Reverse Proxy for aiwatchdogs.in behind Cloudflare Free Proxy
+# Uses Cloudflare 15-Year Origin CA certificates (`Full (Strict)` SSL mode) and preserves
+# `CF-Connecting-IP` alongside `X-Real-IP {remote_host}` so `aiwatchdogs-hub` verifies BOTH
+# the trusted proxy peer (`172.28.0.250`) AND that `X-Real-IP` belongs to an official
+# Cloudflare CIDR before trusting `CF-Connecting-IP`.
+
+{
+	admin off
+	auto_https disable_redirects
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			# Align idle timeout (>= 310s) with Hub SSE stream max_duration (300s).
+			idle 315s
+		}
+	}
+}
+
+http://aiwatchdogs.in, http://www.aiwatchdogs.in {
+	header {
+		-Server
+	}
+	redir https://aiwatchdogs.in{uri} permanent
+}
+
+https://www.aiwatchdogs.in {
+	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+	}
+	redir https://aiwatchdogs.in{uri} permanent
+}
+
+https://aiwatchdogs.in {
+	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://www.googletagmanager.com/gtag/js; script-src-attr 'none'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://github.com https://avatars.githubusercontent.com; font-src 'self'; media-src 'self' https://media.aiwatchdogs.in; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+		Cross-Origin-Opener-Policy "same-origin"
+		?Cross-Origin-Resource-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		-Server
+	}
+
+	@public_cross_origin_assets path_regexp ^/(?:og-[^/]+\.(?:png|jpg|jpeg|webp)|logo[^/]*\.(?:png|svg)|favicon\.(?:svg|ico)|apple-touch-icon[^/]*\.png|agents/[^/]+\.(?:svg|png))$
+	header @public_cross_origin_assets {
+		defer
+		Cross-Origin-Resource-Policy "cross-origin"
+	}
+
+	# Unbuffered Server-Sent Events streams (do not gzip-buffer live SSE chunks)
+	@sse_streams path /api/stream /v1/events/stream
+	handle @sse_streams {
+		reverse_proxy hub:8000 {
+			flush_interval -1
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				read_timeout 315s
+			}
+		}
+	}
+
+	# Long-running release scan endpoint (Hub allows up to 180s handler timeout)
+	handle /api/releases/scan {
+		request_body {
+			max_size 2MB
+		}
+		encode zstd gzip
+		reverse_proxy hub:8000 {
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 190s
+			}
+		}
+	}
+
+	# API, onboarding endpoints (/join.txt, /join.sh), and built React SPA
+	handle {
+		request_body {
+			max_size 2MB
+		}
+		encode zstd gzip
+		reverse_proxy hub:8000 {
+			lb_try_duration 3s
+			lb_try_interval 250ms
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 65s
+			}
+		}
+	}
+}

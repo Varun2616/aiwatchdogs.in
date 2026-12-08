@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -48,6 +48,14 @@ jobs:
       - name: Run Rust workspace test suite
         run: cargo test --locked --workspace
 
+      - name: Check & lint SQLite-only VPS Hub build (--no-default-features)
+        run: |
+          cargo check --locked -p aiwatchdogs-hub --no-default-features --all-targets
+          cargo clippy --locked -p aiwatchdogs-hub --no-default-features --all-targets -- -D warnings
+
+      - name: Run SQLite-only VPS Hub unit tests (--no-default-features)
+        run: cargo test --locked -p aiwatchdogs-hub --no-default-features --lib
+
       - name: Validate project manifests (projects/*.json)
         run: cargo run --release --locked --bin aiwatchdogs -- project validate
 
@@ -60,8 +68,8 @@ jobs:
     timeout-minutes: 35
     services:
       postgres:
-        # Intentionally tracks latest PostgreSQL 16 Alpine patch releases for CI migration/concurrency testing (major version pinned to 16).
-        image: postgres:16-alpine
+        # Digest-pinned PostgreSQL 16 Alpine image for deterministic CI migration/concurrency testing.
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -75,7 +83,7 @@ jobs:
           --health-retries=10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -399,12 +407,12 @@ jobs:
         working-directory: web
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -419,7 +427,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -443,11 +451,103 @@ jobs:
       - name: Lint GitHub Actions workflows with actionlint
         run: actionlint -color
 
-      - name: Validate YAML syntax and unit-test announce-live-prs.yml logic
+      - name: Validate YAML syntax, Dockerfile policy, and announce-live-prs.yml logic
         shell: bash
         run: |
           set -euo pipefail
           make test-workflows
+
+      - name: Lint ops shell scripts (bash -n & shellcheck)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n ops/*.sh
+          shellcheck -s bash ops/*.sh
+
+      - name: Compile-check and unit-test ops migration/rollback scripts & ops hardening tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile ops/migrate-neon-to-sqlite.py ops/rollback-sqlite-to-neon.py ops/test_migrations.py ops/tests/test_*.py
+          python3 -m unittest ops/test_migrations.py
+          python3 -m unittest discover -s ops/tests -p 'test_*.py' -v
+
+      - name: Validate Caddyfiles (root, Option B Cloudflare & Option B Tunnel) with pinned Caddy image
+        shell: bash
+        run: |
+          set -euo pipefail
+          CADDY_IMAGE="$(python3 -c 'import yaml; d=yaml.safe_load(open("docker-compose.yml", encoding="utf-8")); print(d["services"]["caddy"]["image"])')"
+          if ! [[ "${CADDY_IMAGE}" =~ ^caddy:.*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: unexpected unpinned Caddy image '${CADDY_IMAGE}'" >&2
+            exit 1
+          fi
+          TMP_CERTS="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CERTS}"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "${TMP_CERTS}/origin.key" \
+            -out "${TMP_CERTS}/origin.pem" \
+            -days 1 -subj "/CN=aiwatchdogs.in" >/dev/null 2>&1
+          chmod 0755 "${TMP_CERTS}"
+          chmod 0644 "${TMP_CERTS}/origin.pem" "${TMP_CERTS}/origin.key"
+          docker run --rm --user 1000:1000 -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm --user 1000:1000 \
+            -v "${PWD}/ops/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro" \
+            -v "${TMP_CERTS}:/etc/caddy/certs:ro" \
+            "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm --user 1000:1000 -v "${PWD}/ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" \
+            "${CADDY_IMAGE}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          # Assert adapted Caddy JSON evaluates www.aiwatchdogs.in 301 redirect BEFORE any reverse_proxy
+          # (prevents Caddy path-first handle sorting from routing /api/releases/scan ahead of @www).
+          docker run --rm --user 1000:1000 -v "${PWD}/ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" \
+            "${CADDY_IMAGE}" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+            > "${TMP_CERTS}/tunnel-adapted.json"
+          python3 - "${TMP_CERTS}/tunnel-adapted.json" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              cfg = json.load(fh)
+          servers = (cfg.get("apps") or {}).get("http", {}).get("servers") or {}
+          assert servers, f"no http servers in adapted Caddyfile.tunnel: {cfg}"
+
+          def collect_handlers(route_or_handler):
+              out = []
+              if isinstance(route_or_handler, dict):
+                  if "handler" in route_or_handler:
+                      out.append(route_or_handler)
+                  for key in ("handle", "routes"):
+                      for child in route_or_handler.get(key) or []:
+                          out.extend(collect_handlers(child))
+              return out
+
+          www_idx = None
+          proxy_idx = None
+          for srv in servers.values():
+              for idx, route in enumerate(srv.get("routes") or []):
+                  matches = route.get("match") or []
+                  hosts = [h.lower() for m in matches for h in (m.get("host") or [])]
+                  handlers = collect_handlers(route)
+                  has_301_apex = any(
+                      h.get("handler") == "static_response"
+                      and str(h.get("status_code")) == "301"
+                      and any(
+                          loc.startswith("https://aiwatchdogs.in")
+                          for loc in {k.lower(): v for k, v in (h.get("headers") or {}).items()}.get("location", [])
+                      )
+                      for h in handlers
+                  )
+                  has_proxy = any(h.get("handler") == "reverse_proxy" for h in handlers)
+                  if "www.aiwatchdogs.in" in hosts and has_301_apex and not has_proxy and route.get("terminal") is True:
+                      if www_idx is None:
+                          www_idx = idx
+                  if has_proxy and proxy_idx is None:
+                      proxy_idx = idx
+
+          assert www_idx is not None, "missing terminal 301 redirect route for www.aiwatchdogs.in in Caddyfile.tunnel"
+          assert proxy_idx is not None, "missing reverse_proxy route in Caddyfile.tunnel"
+          assert www_idx < proxy_idx, f"www redirect route ({www_idx}) must precede reverse_proxy route ({proxy_idx})"
+          print(f"Caddyfile.tunnel route-order check OK (www_idx={www_idx} < proxy_idx={proxy_idx})")
+          PY
 
       - name: Run UB1/P1 editorial correction script unit tests
         run: python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
@@ -458,60 +558,71 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      checks: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify SQLite WAL advisory tracking parity (RUSTSEC-2026-0459)
+      - name: Verify .cargo/audit.toml advisory ignore set parity & hygiene
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import re
           import sys
+          import tomllib
 
-          lock = open("Cargo.lock", encoding="utf-8").read()
-          audit_toml = open(".cargo/audit.toml", encoding="utf-8").read()
-          ci_yml = open(".github/workflows/ci.yml", encoding="utf-8").read()
+          EXPECTED_IGNORES = {"RUSTSEC-2026-0543"}
+          RESOLVED_ADVISORIES = {
+              "RUSTSEC-2026-0459",  # libsqlite3-sys < 0.39 (resolved by rusqlite 0.43 / libsqlite3-sys 0.40)
+              "RUSTSEC-2023-0071",  # rsa 0.9 (resolved by sqlx 0.9 / crowdsourcecompute 2.9.0)
+              "RUSTSEC-2026-0192",  # ttf-parser (resolved by lopdf 0.47)
+          }
 
-          m_sqlite = re.search(r'\[\[package\]\]\s+name = "libsqlite3-sys"\s+version = "([^"]+)"', lock)
-          m_rusqlite = re.search(r'\[\[package\]\]\s+name = "rusqlite"\s+version = "([^"]+)"', lock)
-          assert m_sqlite and m_rusqlite, "Missing libsqlite3-sys or rusqlite in Cargo.lock"
-          sqlite_ver = tuple(int(x) for x in m_sqlite.group(1).split(".")[:2])
-          rusqlite_ver = m_rusqlite.group(1)
-
-          in_audit_toml = "RUSTSEC-2026-0459" in audit_toml
-          in_ci_ignore = bool(re.search(r"(?m)^\s*ignore:\s*[^\n]*RUSTSEC-2026-0459", ci_yml))
-          if in_audit_toml != in_ci_ignore:
-              print("ERROR: RUSTSEC-2026-0459 ignore out of sync between .cargo/audit.toml and ci.yml", file=sys.stderr)
+          with open(".cargo/audit.toml", "rb") as fh:
+              cfg = tomllib.load(fh)
+          raw_ignores = (cfg.get("advisories") or {}).get("ignore") or []
+          if not isinstance(raw_ignores, list) or not all(isinstance(x, str) for x in raw_ignores):
+              print("ERROR: .cargo/audit.toml advisories.ignore must be a list of strings", file=sys.stderr)
               sys.exit(1)
-          if sqlite_ver >= (0, 39) and (in_audit_toml or in_ci_ignore):
+
+          for adv in raw_ignores:
+              if not re.match(r"^RUSTSEC-[0-9]{4}-[0-9]{4}$", adv):
+                  print(f"ERROR: invalid advisory ID in .cargo/audit.toml: {adv!r}", file=sys.stderr)
+                  sys.exit(1)
+
+          actual_ignores = set(raw_ignores)
+          if len(actual_ignores) != len(raw_ignores):
+              print("ERROR: duplicate entries in .cargo/audit.toml advisories.ignore", file=sys.stderr)
+              sys.exit(1)
+
+          stale = actual_ignores & RESOLVED_ADVISORIES
+          if stale:
+              print(f"ERROR: resolved advisories still present in .cargo/audit.toml: {sorted(stale)}", file=sys.stderr)
+              sys.exit(1)
+
+          if actual_ignores != EXPECTED_IGNORES:
               print(
-                  f"ERROR: libsqlite3-sys {m_sqlite.group(1)} resolves RUSTSEC-2026-0459; remove stale ignore",
+                  f"ERROR: .cargo/audit.toml ignore set {sorted(actual_ignores)} != CI expected {sorted(EXPECTED_IGNORES)}. "
+                  "Any new RustSec ignore requires explicit review in both .cargo/audit.toml and .github/workflows/ci.yml.",
                   file=sys.stderr,
               )
               sys.exit(1)
-          print(
-              f"SQLite WAL advisory tracking OK: rusqlite={rusqlite_ver}, libsqlite3-sys={m_sqlite.group(1)}, "
-              f"tracked_ignore={in_audit_toml}"
-          )
+
+          print(f"RustSec ignore parity OK (single source of truth .cargo/audit.toml): {sorted(actual_ignores)}")
           PY
 
-      - name: Audit Cargo.lock dependencies (RustSec)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - name: Install cargo-audit CLI (works on external fork PRs with read-only GITHUB_TOKEN)
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2026-0543: informational unmaintained advisory for chrono 0.4 (direct + sqlx/crowdsourcecompute/lopdf)
-          # Note: RUSTSEC-2026-0459 (libsqlite3-sys) and RUSTSEC-2023-0071 (rsa) were resolved by upgrading
-          # crowdsourcecompute v2.0.0 + workspace to rusqlite 0.43 (libsqlite3-sys 0.40) and sqlx 0.9.
-          # Note: RUSTSEC-2026-0192 (ttf-parser) was resolved by upgrading lopdf to 0.47.
-          ignore: RUSTSEC-2026-0543
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock dependencies (cargo audit using .cargo/audit.toml)
+        run: cargo audit
 
       - name: Setup Node 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -527,56 +638,170 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate Docker Compose configuration (default & --profile tls)
+      - name: Validate Docker Compose configuration (default, --profile tls & Option B prod overlays)
         run: |
           docker compose config -q
           docker compose --profile tls config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tls config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tunnel config -q
 
-      - name: Verify Dockerfiles pin base images by digest, ship zero Python, run non-root, and have no missing datasets/ copy
+      - name: Verify Dockerfiles pin base images by digest, ship zero Python, end on USER aiwatchdogs, and forbid datasets/ copy
         shell: bash
         run: |
           set -euo pipefail
-          for df in Dockerfile Dockerfile.vercel; do
-            if grep -En '^FROM[[:space:]]+.*:latest([[:space:]]|$)' "$df"; then
-              echo "ERROR: $df uses mutable :latest base image tag" >&2
-              exit 1
-            fi
-            if grep -Ein '^FROM[[:space:]]+.*python' "$df"; then
-              echo "ERROR: $df uses prohibited Python base image" >&2
-              exit 1
-            fi
-            if grep -En 'COPY[[:space:]]+datasets/' "$df"; then
-              echo "ERROR: $df copies prohibited datasets/ path" >&2
-              exit 1
-            fi
-            while IFS= read -r from_line; do
-              if ! printf '%s\n' "$from_line" | grep -Eq '^FROM[[:space:]]+[^[:space:]]+@sha256:[0-9a-f]{64}([[:space:]]+AS[[:space:]]+[A-Za-z0-9._-]+)?$'; then
-                echo "ERROR: $df has FROM stage not pinned by @sha256 digest: $from_line" >&2
-                exit 1
-              fi
-            done < <(grep -E '^FROM[[:space:]]+' "$df")
-            if ! grep -Eq '^USER[[:space:]]+aiwatchdogs$' "$df"; then
-              echo "ERROR: $df does not switch to non-root USER aiwatchdogs" >&2
-              exit 1
-            fi
-          done
+          python3 - <<'PY'
+          import re
+          import shlex
+          import sys
 
-      - name: Build production native Rust Docker images (self-host & Vercel)
-        run: |
-          docker build -t aiwatchdogs-hub:ci .
-          docker build -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
+          DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
-      - name: Verify non-root UID and poppler-utils (pdftotext) in both container images
+          def logical_lines(text: str) -> list[str]:
+              out = []
+              buf = ""
+              for raw in text.splitlines():
+                  stripped = raw.strip()
+                  if not buf and (not stripped or stripped.startswith("#")):
+                      continue
+                  if stripped.endswith("\\"):
+                      buf += stripped[:-1] + " "
+                  else:
+                      buf += stripped
+                      out.append(buf.strip())
+                      buf = ""
+              if buf.strip():
+                  out.append(buf.strip())
+              return out
+
+          for df in ("Dockerfile", "Dockerfile.vercel", "Dockerfile.vps"):
+              lines = logical_lines(open(df, encoding="utf-8").read())
+              stages: list[dict] = []
+              stage_names: set[str] = set()
+              for line in lines:
+                  parts = shlex.split(line)
+                  if not parts:
+                      continue
+                  instr = parts[0].upper()
+                  rest = parts[1:]
+                  if instr == "FROM":
+                      idx = 0
+                      while idx < len(rest) and rest[idx].startswith("--"):
+                          idx += 1
+                      if idx >= len(rest):
+                          print(f"ERROR: {df} malformed FROM: {line}", file=sys.stderr)
+                          sys.exit(1)
+                      img = rest[idx]
+                      alias = None
+                      if idx + 2 < len(rest) and rest[idx + 1].upper() == "AS":
+                          alias = rest[idx + 2]
+                      if ":latest" in img.lower():
+                          print(f"ERROR: {df} uses mutable :latest base image: {line}", file=sys.stderr)
+                          sys.exit(1)
+                      if "python" in img.lower():
+                          print(f"ERROR: {df} uses prohibited Python base image: {line}", file=sys.stderr)
+                          sys.exit(1)
+                      if img not in stage_names and not DIGEST_RE.match(img):
+                          print(f"ERROR: {df} FROM stage not pinned by @sha256 digest: {line}", file=sys.stderr)
+                          sys.exit(1)
+                      if alias:
+                          stage_names.add(alias)
+                      stages.append({"image": img, "alias": alias, "final_user": None})
+                  elif instr == "COPY":
+                      args = [a for a in rest if not a.startswith("--")]
+                      if any(a == "datasets" or a.startswith("datasets/") or "/datasets/" in a for a in args[:-1]):
+                          print(f"ERROR: {df} copies prohibited datasets/ path: {line}", file=sys.stderr)
+                          sys.exit(1)
+                  elif instr == "USER":
+                      if not stages or not rest:
+                          print(f"ERROR: {df} invalid USER instruction: {line}", file=sys.stderr)
+                          sys.exit(1)
+                      stages[-1]["final_user"] = rest[0]
+
+              if not stages:
+                  print(f"ERROR: {df} contains no FROM stages", file=sys.stderr)
+                  sys.exit(1)
+              final_user = stages[-1]["final_user"]
+              if final_user != "aiwatchdogs":
+                  print(
+                      f"ERROR: {df} final stage must end with USER aiwatchdogs, got {final_user!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          print("Dockerfile policy checks OK (Dockerfile, Dockerfile.vercel, Dockerfile.vps)")
+          PY
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build production native Rust Docker images (self-host, Option B VPS & Vercel)
         run: |
-          for img in aiwatchdogs-hub:ci aiwatchdogs-hub:vercel-ci; do
+          docker buildx build --load \
+            --cache-from type=gha,scope=docker-selfhost \
+            --cache-to type=gha,mode=max,scope=docker-selfhost \
+            -t aiwatchdogs-hub:ci .
+          docker buildx build --load \
+            --cache-from type=gha,scope=docker-vps \
+            --cache-to type=gha,mode=max,scope=docker-vps \
+            --build-arg VITE_MEDIA_BASE_URL=https://media.aiwatchdogs.in \
+            -f Dockerfile.vps -t aiwatchdogs-hub:vps-ci .
+          docker buildx build --load \
+            --cache-from type=gha,scope=docker-vercel \
+            --cache-to type=gha,mode=max,scope=docker-vercel \
+            -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
+
+      - name: Verify non-root UID 1000, prebuilt catalog index, stripped VPS bloat & poppler-utils
+        run: |
+          for img in aiwatchdogs-hub:ci aiwatchdogs-hub:vps-ci aiwatchdogs-hub:vercel-ci; do
             UID_OUT="$(docker run --rm --entrypoint id "$img" -u)"
-            test "$UID_OUT" != "0"
-            docker run --rm --entrypoint pdftotext "$img" -v
+            GID_OUT="$(docker run --rm --entrypoint id "$img" -g)"
+            test "$UID_OUT" = "1000"
+            test "$GID_OUT" = "1000"
           done
+          docker run --rm --entrypoint pdftotext aiwatchdogs-hub:ci -v
+          docker run --rm --entrypoint sh aiwatchdogs-hub:vps-ci -c '
+            test -s /app/projects/_catalog_index.json &&
+            test ! -e /app/projects/README.md &&
+            test ! -e /app/projects/_template.json &&
+            test ! -e /app/web/dist/media/how-it-works.mp4 &&
+            test ! -e /app/web/dist/media/join-the-swarm.mp4
+          '
+          docker run --rm --entrypoint sh aiwatchdogs-hub:vercel-ci -c 'test -s /app/projects/_catalog_index.json'
+
+      - name: Boot hardened Option B VPS container (Dockerfile.vps) and verify /health?live=1, /join.sh & CrowdsourceCompute endpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name awd-ci-vps -p 18002:8000 \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
+            --read-only \
+            --tmpfs /tmp:noexec,nosuid,size=64m \
+            --memory 768m \
+            -v /app/data \
+            -e AIWATCHDOGS_ENV=production \
+            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
+            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
+            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
+            aiwatchdogs-hub:vps-ci
+          trap 'docker logs awd-ci-vps || true; docker rm -fv awd-ci-vps || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:18002/health?live=1" | grep -q '"db_ok":true'; then
+              JOIN_SH="$(curl -fsS http://127.0.0.1:18002/join.sh)"
+              test -n "$JOIN_SH"
+              printf '%s\n' "$JOIN_SH" | sh -n
+              curl -fsS http://127.0.0.1:18002/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
+              curl -fsS http://127.0.0.1:18002/v1/projects | grep -q '"projects"'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Option B VPS container failed /health?live=1 readiness check"
+          exit 1
 
       - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash

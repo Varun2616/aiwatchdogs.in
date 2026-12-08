@@ -2,7 +2,7 @@ import { Check, Copy, ExternalLink, Shield, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { buildCanonicalJoinPrompt, copyToClipboard, getCanonicalOrigin } from '../utils';
-import { SupportedAgentPills } from './EyebrowBar';
+import { SupportedAgentPills } from './SupportedAgentPills';
 import { SocialPillList } from './SocialLinks';
 import { useToast } from './Toast';
 
@@ -126,7 +126,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
                 <li>
                   <strong>Live Hub, ₹0 by default (<code className="font-mono">--provider rule-engine</code>):</strong>{' '}
                   claims live tasks from <code className="font-mono">{canonicalHub}</code> and runs
-                  reproducible deterministic Python checks with <strong>zero</strong> paid LLM API
+                  reproducible deterministic Rust checks with <strong>zero</strong> paid LLM API
                   calls, following your agent&apos;s normal confirmation flow.
                 </li>
                 <li>

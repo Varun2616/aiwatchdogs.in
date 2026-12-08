@@ -141,41 +141,30 @@ pub struct Citation {
 
 impl Citation {
     /// Return a copy with X1 alias fields (`source`, `quote`, `sha256`) normalized
-    /// into canonical fields (`source_url`, `excerpt`, `source_sha256`).
+    /// into canonical fields (`source_url`, `excerpt`, `source_sha256`) and blank
+    /// whitespace-only canonical strings trimmed/cleared to `None`.
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
-        if out
-            .source_url
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(src) = out.source.take().filter(|s| !s.trim().is_empty()) {
-                out.source_url = Some(src);
-            }
+        let clean_opt = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+        };
+        out.source_url = clean_opt(out.source_url);
+        out.excerpt = clean_opt(out.excerpt);
+        out.source_sha256 = clean_opt(out.source_sha256);
+        out.locator = clean_opt(out.locator);
+        out.role = clean_opt(out.role);
+
+        if out.source_url.is_none() {
+            out.source_url = clean_opt(out.source.take());
         }
-        if out
-            .excerpt
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(q) = out.quote.take().filter(|s| !s.trim().is_empty()) {
-                out.excerpt = Some(q);
-            }
+        if out.excerpt.is_none() {
+            out.excerpt = clean_opt(out.quote.take());
         }
-        if out
-            .source_sha256
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(h) = out.sha256.take().filter(|s| !s.trim().is_empty()) {
-                out.source_sha256 = Some(h);
-            }
+        if out.source_sha256.is_none() {
+            out.source_sha256 = clean_opt(out.sha256.take());
         }
         out.source = None;
         out.quote = None;
@@ -306,76 +295,83 @@ pub struct LoadedDataset {
 }
 
 impl LoadedDataset {
-    /// Populate `observed_sha256` and default `provenance` map if empty.
+    /// Populate `observed_sha256` and backfill any missing canonical provenance keys
+    /// (including secondary provenance metadata when present) without clobbering existing entries.
     pub fn populate_observed_provenance(&mut self) {
         if self.observed_sha256.is_empty() {
             self.observed_sha256 = self.sha256.clone();
         }
-        if self.provenance.is_empty() {
-            let mut p = Map::new();
-            p.insert(
-                "official_publisher".into(),
+        let p = &mut self.provenance;
+        p.entry("official_publisher".to_string())
+            .or_insert_with(|| {
                 self.official_publisher
                     .clone()
                     .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            p.insert(
-                "source_landing_page".into(),
+                    .unwrap_or(Value::Null)
+            });
+        p.entry("source_landing_page".to_string())
+            .or_insert_with(|| {
                 self.source_landing_page
                     .clone()
                     .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            p.insert(
-                "mirror_name".into(),
-                self.mirror_name
+                    .unwrap_or(Value::Null)
+            });
+        p.entry("mirror_name".to_string()).or_insert_with(|| {
+            self.mirror_name
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        });
+        p.entry("retrieval_url".to_string()).or_insert_with(|| {
+            Value::String(
+                self.retrieval_url
                     .clone()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            p.insert(
-                "retrieval_url".into(),
-                Value::String(
-                    self.retrieval_url
-                        .clone()
-                        .unwrap_or_else(|| self.source_ref.clone()),
-                ),
-            );
-            if let Some(ref final_url) = self.final_url {
-                p.insert("final_url".into(), Value::String(final_url.clone()));
-            }
-            p.insert(
-                "observed_sha256".into(),
-                Value::String(self.observed_sha256.clone()),
-            );
-            p.insert(
-                "expected_sha256".into(),
-                self.expected_sha256
-                    .clone()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            p.insert(
-                "digest_verified".into(),
-                self.digest_verified.map(Value::Bool).unwrap_or(Value::Null),
-            );
-            p.insert("byte_size".into(), Value::Number(self.byte_size.into()));
-            p.insert(
-                "fetched_at".into(),
-                self.fetched_at
-                    .clone()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            p.insert(
-                "source_locator".into(),
-                self.source_locator
-                    .clone()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            self.provenance = p;
+                    .unwrap_or_else(|| self.source_ref.clone()),
+            )
+        });
+        if let Some(ref final_url) = self.final_url {
+            p.entry("final_url".to_string())
+                .or_insert_with(|| Value::String(final_url.clone()));
+        }
+        p.entry("observed_sha256".to_string())
+            .or_insert_with(|| Value::String(self.observed_sha256.clone()));
+        p.entry("expected_sha256".to_string()).or_insert_with(|| {
+            self.expected_sha256
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        });
+        p.entry("digest_verified".to_string())
+            .or_insert_with(|| self.digest_verified.map(Value::Bool).unwrap_or(Value::Null));
+        p.entry("byte_size".to_string())
+            .or_insert_with(|| Value::Number(self.byte_size.into()));
+        p.entry("fetched_at".to_string()).or_insert_with(|| {
+            self.fetched_at
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        });
+        p.entry("source_locator".to_string()).or_insert_with(|| {
+            self.source_locator
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        });
+        if let Some(ref sec_sha) = self.secondary_sha256 {
+            p.entry("secondary_sha256".to_string())
+                .or_insert_with(|| Value::String(sec_sha.clone()));
+        }
+        if let Some(ref sec_exp) = self.secondary_expected_sha256 {
+            p.entry("secondary_expected_sha256".to_string())
+                .or_insert_with(|| Value::String(sec_exp.clone()));
+        }
+        if let Some(sec_ver) = self.secondary_digest_verified {
+            p.entry("secondary_digest_verified".to_string())
+                .or_insert_with(|| Value::Bool(sec_ver));
+        }
+        if let Some(ref sec_prov) = self.secondary_provenance {
+            p.entry("secondary_provenance".to_string())
+                .or_insert_with(|| sec_prov.clone());
         }
     }
 }
@@ -677,5 +673,50 @@ mod tests {
         }))
         .expect("deserialize EngineRunResult");
         assert_eq!(run.engine_version, "3.1.0");
+    }
+
+    #[test]
+    fn stack01_vb_l38_provenance_backfill_and_citation_whitespace_trimming() {
+        let mut ds = LoadedDataset {
+            sha256: "a".repeat(64),
+            byte_size: 1024,
+            source_ref: "https://example.gov.in/primary.pdf".into(),
+            secondary_sha256: Some("b".repeat(64)),
+            secondary_expected_sha256: Some("b".repeat(64)),
+            secondary_digest_verified: Some(true),
+            secondary_provenance: Some(serde_json::json!({"role": "secondary"})),
+            ..Default::default()
+        };
+        ds.provenance
+            .insert("custom_key".into(), serde_json::json!("keep_me"));
+        ds.populate_observed_provenance();
+        assert_eq!(ds.provenance["custom_key"], serde_json::json!("keep_me"));
+        assert_eq!(
+            ds.provenance["observed_sha256"],
+            serde_json::json!("a".repeat(64))
+        );
+        assert_eq!(
+            ds.provenance["secondary_sha256"],
+            serde_json::json!("b".repeat(64))
+        );
+        assert_eq!(
+            ds.provenance["secondary_digest_verified"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            ds.provenance["secondary_provenance"],
+            serde_json::json!({"role": "secondary"})
+        );
+
+        let blank_cit = Citation {
+            source_url: Some("   ".into()),
+            excerpt: Some("\t ".into()),
+            source_sha256: Some("  ".into()),
+            ..Default::default()
+        };
+        let norm = blank_cit.normalized();
+        assert!(norm.source_url.is_none());
+        assert!(norm.excerpt.is_none());
+        assert!(norm.source_sha256.is_none());
     }
 }

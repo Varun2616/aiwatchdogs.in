@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -230,6 +231,7 @@ export function AgentModeToggle({
   variant?: 'header' | 'footer' | 'compact';
 }) {
   const { currentMarkdownPath } = useAgentView();
+  const tipId = useId();
   const label = 'View as Agent';
 
   return (
@@ -240,6 +242,7 @@ export function AgentModeToggle({
         rel="noopener noreferrer"
         className={`av-toggle av-toggle--${variant}`}
         aria-label={`${label} (${currentMarkdownPath})`}
+        aria-describedby={variant !== 'compact' ? tipId : undefined}
       >
         <AgentGlyph size={variant === 'compact' ? 15 : 17} />
         {variant === 'compact' ? (
@@ -247,7 +250,7 @@ export function AgentModeToggle({
         ) : null}
       </a>
       {variant !== 'compact' ? (
-        <span className={`av-toggle-tip av-toggle-tip--${variant}`} role="tooltip">
+        <span id={tipId} className={`av-toggle-tip av-toggle-tip--${variant}`} role="tooltip">
           {label}
         </span>
       ) : null}
@@ -276,7 +279,12 @@ export function AgentViewPanel() {
 
   useEffect(() => {
     let cancelled = false;
+    let timedOut = false;
     const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15_000);
     setLoading(true);
     setError(null);
 
@@ -295,23 +303,31 @@ export function AgentViewPanel() {
           /^\s*(?:<!doctype\s+html|<html\b)/i.test(text)
         ) {
           throw new Error(
-            `Markdown endpoint ${currentMarkdownPath} is unavailable on this static dev server.`,
+            `Markdown document ${currentMarkdownPath} is temporarily unavailable.`,
           );
         }
         if (cancelled) return;
         setMarkdown(text);
       })
       .catch((err) => {
-        if (cancelled || controller.signal.aborted) return;
+        if (cancelled) return;
+        if (timedOut) {
+          setError(`Request timed out while loading ${currentMarkdownPath}.`);
+          setMarkdown('');
+          return;
+        }
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Unable to load Markdown document.');
         setMarkdown('');
       })
       .finally(() => {
+        window.clearTimeout(timeoutId);
         if (!cancelled) setLoading(false);
       });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [currentMarkdownPath]);

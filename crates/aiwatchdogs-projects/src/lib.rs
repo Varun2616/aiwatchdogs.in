@@ -9,8 +9,9 @@ pub use catalog::{
     canonical_project_code, default_projects_dir, export_csc_manifest,
     export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers,
     list_project_headers, load_projects, project_codes_by_slug, project_paths, slug_aliases,
-    try_files_fingerprint, try_load_projects, try_project_paths, CatalogLoadResult,
-    InvalidProjectFile, ProjectFile, ProjectHeader, AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+    try_files_fingerprint, try_fingerprint_and_headers, try_load_projects, try_project_paths,
+    write_catalog_index, CatalogIndex, CatalogIndexFileMeta, CatalogLoadResult, InvalidProjectFile,
+    ProjectFile, ProjectHeader, AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG, CATALOG_INDEX_FILENAME,
     GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG, INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
     ONE_ROAD_TWO_BILLS_PROJECT_SLUG, ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
     ONLY_ONE_BID_PROJECT_SLUG, PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG, POLICE_FINANCES_PROJECT_SLUG,
@@ -19,9 +20,11 @@ pub use catalog::{
 pub use crowdsourcecompute::models::ProjectManifest;
 pub use redos::{is_unsafe_regex, MAX_PATTERN_LEN};
 pub use schema::{
-    decode_url_path_fully, filter_completed_ub_payload, former_slugs, is_hub_spawned_task,
+    decode_url_path_checked, decode_url_path_fully, filter_completed_ub_payload, former_slugs,
+    is_disallowed_bare_public_suffix, is_hub_spawned_task, is_valid_s1_allowed_domain,
     project_mission_id, project_task_id, ub_line_keys, ub_line_stage, validate_github_immutability,
-    validate_project, validate_url_clean, AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+    validate_p10_contempt_chronology, validate_p9_delayed_nonzero, validate_project,
+    validate_project_strict, validate_url_clean, AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
     CANONICAL_PROJECT_CODES, COMMIT_SHA40_RE, DEFAULT_PRIORITY, ENLISTED_PR_URL_RE,
     FORBIDDEN_CONTEXT_KEYS, INNOCENT_BUT_LOCKED_UP_METHODOLOGY, KNOWN_METHODOLOGIES,
     MAX_FORMER_SLUGS, MAX_PART_WINDOW_LINES, MAX_PROJECT_TASKS, MAX_WEBSITE_PROJECT_TASKS,
@@ -29,9 +32,9 @@ pub use schema::{
     P10_TASK_ID_RE, P7_TASK_ID_RE, P8_TASK_ID_RE, P9_TASK_ID_RE,
     PARLIAMENTS_TO_DO_LIST_METHODOLOGY, PINNED_GITHUB_RAW_PATH_RE, PROJECT_CODE_RE,
     PROJECT_ID_PREFIX, PROJECT_TASK_ID_PREFIX, READING_EXTRACTION_METHODOLOGY, REQUIRED_TOP_LEVEL,
-    RESERVED_MISSION_SLUGS, SHA256_RE, SLUG_RE, SOVEREIGN_LIES_METHODOLOGY,
-    SWARM_CROSS_CHECK_METHODOLOGY, SWARM_DISCOVERY_METHODOLOGY, TASK_ID_RE,
-    UNION_BUDGET_METHODOLOGY, VALID_PILLARS, VALID_QUANTITY_TYPES, VALID_STATUSES,
+    RESERVED_MISSION_SLUGS, S1_BARE_PUBLIC_SUFFIXES, SHA256_RE, SLUG_RE,
+    SOVEREIGN_LIES_METHODOLOGY, SWARM_CROSS_CHECK_METHODOLOGY, SWARM_DISCOVERY_METHODOLOGY,
+    TASK_ID_RE, UNION_BUDGET_METHODOLOGY, VALID_PILLARS, VALID_QUANTITY_TYPES, VALID_STATUSES,
 };
 
 #[cfg(test)]
@@ -2026,5 +2029,569 @@ mod tests {
         assert_eq!(loaded14.valid[0].slug(), "normal-proj");
         assert_eq!(loaded14.invalid.len(), 1);
         assert_eq!(loaded14.invalid[0].filename, "oversized-proj.json");
+    }
+
+    #[test]
+    fn catalog_index_matches_fingerprint_headers_and_invalidates_on_change() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+        fs::write(
+            pdir.join("alpha-proj.json"),
+            make_valid_project("alpha-proj", "M5", "active").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("beta-proj.json"),
+            make_valid_project("beta-proj", "M5", "paused").to_string(),
+        )
+        .unwrap();
+
+        let direct_fp = try_files_fingerprint(pdir).expect("direct fp");
+        let direct_headers = list_project_headers(pdir);
+
+        // Single-pass without index matches direct helpers identically.
+        let (sp_fp, sp_headers) = try_fingerprint_and_headers(pdir).expect("single pass");
+        assert_eq!(sp_fp, direct_fp);
+        assert_eq!(sp_headers, direct_headers);
+
+        // Build `_catalog_index.json`; it must be ignored by try_project_paths and reused cleanly.
+        let written = write_catalog_index(pdir).expect("write index");
+        assert_eq!(written.fingerprint_hex, direct_fp);
+        assert_eq!(written.headers, direct_headers);
+        assert!(pdir.join(CATALOG_INDEX_FILENAME).is_file());
+        assert_eq!(try_project_paths(pdir).unwrap().len(), 2);
+
+        let (idx_fp, idx_headers) = try_fingerprint_and_headers(pdir).expect("from index");
+        assert_eq!(idx_fp, direct_fp);
+        assert_eq!(idx_headers, direct_headers);
+
+        // Mutating a manifest file size immediately invalidates the stale index and recomputes.
+        let mut updated = make_valid_project("alpha-proj", "M5", "active");
+        updated["title"] = json!("Updated Public Audit Check Title With Different Length");
+        fs::write(pdir.join("alpha-proj.json"), updated.to_string()).unwrap();
+
+        let (recomputed_fp, recomputed_headers) =
+            try_fingerprint_and_headers(pdir).expect("recompute after edit");
+        assert_ne!(recomputed_fp, direct_fp);
+        assert_eq!(recomputed_fp, try_files_fingerprint(pdir).unwrap());
+        assert_eq!(
+            recomputed_headers
+                .iter()
+                .find(|h| h.slug == "alpha-proj")
+                .unwrap()
+                .title,
+            "Updated Public Audit Check Title With Different Length"
+        );
+    }
+
+    #[test]
+    fn stack01_projects_security_and_schema_regressions() {
+        // VB-H31: scan_terms_fast parity on multi-space/tab/newline/spaced-punct obfuscations
+        for obfuscated in [
+            "s  c  a  m",
+            "s\tc\ta\tm",
+            "s\nc\na\nm",
+            "f - r - a - u - d",
+            "s . c . a . m",
+            "b / r / i / b / e",
+            "s,c,a,m",
+            "f|r|a|u|d",
+        ] {
+            let mut p = make_valid_project("obf-bns", "M5", "active");
+            p["summary"] = json!(format!(
+                "Audit review of {obfuscated} indicators in budget."
+            ));
+            let errs = validate_project(&p, Some("obf-bns"));
+            assert!(
+                errs.iter().any(|e| e.contains("accusatory term")),
+                "Expected BNS Sec 356 error for {obfuscated:?}, got {errs:?}"
+            );
+        }
+
+        // VB-H32: nested sensitive ancestor keys, R/o numeric addresses, invisible chars
+        for (label, ctx_val) in [
+            (
+                "nested bank_account",
+                json!({"bank_account": {"raw": "123456789012"}}),
+            ),
+            ("nested pan", json!({"pan": {"raw": "abcde1234f"}})),
+            ("nested passport", json!({"passport": {"no": "A1234567"}})),
+            (
+                "numeric R/o address",
+                json!({"note": "R/o 42/B Sector 14 Gurugram"}),
+            ),
+            (
+                "invisible-char R/o",
+                json!({"note": "R\u{200b}/o Jojran Talab"}),
+            ),
+        ] {
+            let mut p = make_valid_project("pii-nested", "M5", "active");
+            p["tasks"][0]["payload"]["context"] = ctx_val;
+            let errs = validate_project(&p, Some("pii-nested"));
+            assert!(
+                errs.iter().any(|e| e.contains("Remove personal data")),
+                "Expected PII rejection for {label}, got {errs:?}"
+            );
+        }
+
+        // VB-H33: S1 allowed_domains rejects bare githubusercontent.com & mutable GitHub URLs
+        for bad_dom in [
+            "githubusercontent.com",
+            "media.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "github.com",
+            "api.github.com",
+            "s3.ap-south-1.amazonaws.com",
+            "r2.dev",
+        ] {
+            assert!(
+                !is_valid_s1_allowed_domain(bad_dom),
+                "Expected disallowed S1 domain: {bad_dom}"
+            );
+        }
+        assert!(is_valid_s1_allowed_domain("github.com/org/repo"));
+        assert!(is_valid_s1_allowed_domain(
+            "raw.githubusercontent.com/org/repo"
+        ));
+        for bad_gh in [
+            "https://media.githubusercontent.com/media/org/repo/main/f.csv",
+            "https://github.com/org/repo/blob/main/data.csv",
+            "https://github.com/org/repo/tarball",
+            "https://github.com/org/repo/zipball",
+            "https://github.com/org/repo/tree/main/src",
+            "https://github.com/org/repo/blame/main/a.csv",
+            "https://api.github.com/repos/org/repo/readme",
+            "https://api.github.com/gists/deadbeef1234",
+            "https://gist.github.com/alice/deadbeef1234",
+            &format!(
+                "https://raw.githubusercontent.com/org/repo/{COMMIT_40}/%2525252e%2525252e/main/x.csv"
+            ),
+        ] {
+            assert!(
+                validate_github_immutability(bad_gh).is_some(),
+                "Expected GitHub immutability rejection: {bad_gh}"
+            );
+        }
+
+        // VB-M58: Hub-internal lineage/lifecycle & digest keys rejected in manifests
+        let mut p_m58 = make_valid_project("hub-lineage", "M5", "active");
+        p_m58["tasks"][0]["task_type"] = json!("peer_verify");
+        p_m58["tasks"][0]["work_type"] = json!("run_check");
+        p_m58["tasks"][0]["payload"]["hub_spawned"] = json!(true);
+        p_m58["tasks"][0]["payload"]["context"] = json!({"observed_sha256": SHA_A});
+        let errs_m58 = validate_project(&p_m58, Some("hub-lineage"));
+        assert!(
+            errs_m58.iter().any(|e| e.contains("task_type")),
+            "{errs_m58:?}"
+        );
+        assert!(
+            errs_m58.iter().any(|e| e.contains("work_type")),
+            "{errs_m58:?}"
+        );
+        assert!(
+            errs_m58.iter().any(|e| e.contains("hub_spawned")),
+            "{errs_m58:?}"
+        );
+        assert!(
+            errs_m58.iter().any(|e| e.contains("observed_sha256")),
+            "{errs_m58:?}"
+        );
+        assert!(is_hub_spawned_task(
+            "prj-x",
+            &json!({"corroborates_task_ids": ["t1"]})
+        ));
+        assert!(is_hub_spawned_task(
+            "prj-x",
+            &json!({"context": {"trigger_reading_task_id": "t2"}})
+        ));
+
+        // VB-M61: tasks[0].id neutrality + UB1 nested extra.name must NOT bypass neutrality
+        let mut p_id = make_valid_project("id-neutrality", "M5", "active");
+        p_id["tasks"][0]["id"] = json!("ministry-corrupt-scam-001");
+        assert!(validate_project(&p_id, Some("id-neutrality"))
+            .iter()
+            .any(|e| e.contains("tasks[0].id") && e.contains("accusatory term")));
+
+        let mut ub1 = make_valid_project("ub1-nested-name", "UB1", "active");
+        ub1["tasks"][0]["payload"]["context"] = json!({
+            "union_budget": {
+                "financial_year": "2024-25",
+                "estimates_document": {"budget": "2025-26", "demand_no": 42},
+                "lines": [{
+                    "key": "l1",
+                    "estimates": [{
+                        "number": "1.01",
+                        "name": "Losses due to Frauds",
+                        "extra": {"name": "Corrupt officer bribery"}
+                    }]
+                }]
+            }
+        });
+        assert!(validate_project(&ub1, Some("ub1-nested-name"))
+            .iter()
+            .any(|e| e.contains("extra.name") && e.contains("accusatory term")));
+
+        // VB-M62: P1 shorthand (omitted parts) validates pattern & ReDoS
+        let mut p1 = make_valid_project("p1-shorthand", "P1", "active");
+        p1["tasks"][0]["payload"]["context"] = json!({
+            "budget_lines": [{"key": "line1", "pattern": "(a+)+$"}]
+        });
+        assert!(validate_project(&p1, Some("p1-shorthand"))
+            .iter()
+            .any(|e| e.contains("ReDoS")));
+
+        // VB-M63 + VF-M09: P10 timely_release_or_compliant with overrun_days=0 contradicting dates
+        // and strict contempt chronology
+        let mut p10 = make_valid_project("p10-chrono", "P10", "active");
+        p10["tasks"][0]["id"] = json!("p10-court-2024-test-case-0001");
+        p10["tasks"][0]["financial_quantity_type"] = json!("custody_overrun_and_contempt");
+        p10["tasks"][0]["payload"]["context"] = json!({
+            "innocent_but_locked_up": {
+                "case_key": "p10-test-case-0001",
+                "portal_category": "court_portal",
+                "court_tier": "high_court",
+                "overrun_mechanism": "timely_release_or_compliant",
+                "year": 2024,
+                "jurisdiction": "State:Karnataka",
+                "state_ut": "Karnataka",
+                "case_title": "Test Custody Review Case",
+                "document_ref": "Order dated 2024-05-01",
+                "document_date": "2024-05-01",
+                "acquittal_court": "High Court of Karnataka",
+                "acquittal_case_number": "WP 100/2024",
+                "acquittal_order_type": "acquittal",
+                "acquittal_order_date": "2024-01-01",
+                "acquittal_quote": "Acquitted and directed to be released forthwith.",
+                "prison_name": "Central Prison Bengaluru",
+                "custody_authority": "Karnataka Prisons Department",
+                "non_release_reason": "Compliance check recorded.",
+                "overrun_window": "2024-01-01 to 2025-01-01",
+                "overrun_days": 0,
+                "release_date": "2025-01-01",
+                "contempt_filing_date": "2023-11-01",
+                "contempt_order_date": "2023-12-01",
+                "judicial_direction_summary": "Court noted release compliance.",
+                "is_anchor_case": false,
+                "stage_1_acquittal_verified": true,
+                "stage_2_continued_detention_verified": false,
+                "stage_3_contempt_verified": false,
+                "stage_4_release_verified": true,
+                "release_verified": true,
+                "custody_order_evidence_tokens": ["WP 100/2024", "High Court of Karnataka"],
+                "contempt_or_outcome_evidence_tokens": ["release compliance", "Central Prison"]
+            }
+        });
+        let p10_errs = validate_project(&p10, Some("p10-chrono"));
+        assert!(
+            p10_errs
+                .iter()
+                .any(|e| e.contains("timely_release_or_compliant")),
+            "VB-M63 must reject overrun_days=0 when date gap > 1 day: {p10_errs:?}"
+        );
+        let p10_strict = validate_project_strict(&p10, Some("p10-chrono"));
+        assert!(
+            p10_strict
+                .iter()
+                .any(|e| e.contains("contempt_filing_date")),
+            "VF-M09 strict rule must reject contempt_filing_date < acquittal_order_date: {p10_strict:?}"
+        );
+        assert!(
+            p10_strict
+                .iter()
+                .any(|e| e.contains("contempt_order_date")),
+            "VF-M09 strict rule must reject contempt_order_date < acquittal_order_date: {p10_strict:?}"
+        );
+
+        // VF-M10: strict P9 rule rejects delay_days == 0 when disruption_type == "delayed"
+        let mut p9_errs = Vec::new();
+        let p9_spec: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "disruption_type": "delayed",
+            "delay_days": 0
+        }))
+        .unwrap();
+        validate_p9_delayed_nonzero(&p9_spec, "tasks[0]", &mut p9_errs);
+        assert!(
+            p9_errs.iter().any(|e| e.contains("delay_days")),
+            "VF-M10 must reject delayed with delay_days=0"
+        );
+
+        // VB-M65: unpinned archive_url / fallback_urls & malformed secondary_expected_sha256
+        let mut s1 = make_valid_project("s1-archive-pin", "S1", "active");
+        s1["tasks"][0]["payload"] = json!({
+            "archive_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/a.csv"),
+            "secondary_expected_sha256": "not-a-sha",
+            "official_publisher": "Ministry of Finance",
+            "source_landing_page": "https://www.indiabudget.gov.in/",
+            "context": {
+                "discovery": {
+                    "audit_question": "Find official budget expenditure statements.",
+                    "seed_urls": ["https://www.indiabudget.gov.in/"]
+                }
+            }
+        });
+        let s1_errs = validate_project(&s1, Some("s1-archive-pin"));
+        assert!(
+            s1_errs.iter().any(|e| e.contains("expected_sha256")),
+            "{s1_errs:?}"
+        );
+        assert!(
+            s1_errs
+                .iter()
+                .any(|e| e.contains("secondary_expected_sha256")),
+            "{s1_errs:?}"
+        );
+
+        // VB-L41, VB-L42, VB-L43: UB1 trimmed dup keys, empty lines, HTML entity URL, canonical code
+        let mut p_code = make_valid_project("not-police-slug", "M5", "active");
+        p_code["project_code"] = json!("P1");
+        p_code["sources"][0]["url"] = json!("https://www.indiabudget.gov.in/?a=1&amp;b=2");
+        let code_errs = validate_project(&p_code, Some("not-police-slug"));
+        assert!(
+            code_errs
+                .iter()
+                .any(|e| e.contains("reserved for canonical")),
+            "VB-L43 must reject claiming canonical P1: {code_errs:?}"
+        );
+        assert!(
+            code_errs.iter().any(|e| e.contains("HTML entity")),
+            "VB-L42 must reject HTML entity in sources[0].url: {code_errs:?}"
+        );
+        let (_, has_rem) = filter_completed_ub_payload(
+            &json!({"context": {"union_budget": {"lines": []}}}),
+            &HashSet::new(),
+        );
+        assert!(
+            !has_rem,
+            "VB-L41 empty UB1 lines must return has_remaining=false"
+        );
+    }
+
+    #[test]
+    fn stack01_catalog_index_header_nulls_and_csc_export_regressions() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+        let mut good = make_valid_project("valid-real", "M5", "active");
+        good["project_code"] = json!("P55");
+        fs::write(pdir.join("valid-real.json"), good.to_string()).unwrap();
+
+        // VB-M60: Explicit null fields in invalid draft must NOT pass header parsing or strip P55
+        let mut bad_null = make_valid_project("bad-null-draft", "M5", "active");
+        bad_null["project_code"] = json!("P55");
+        bad_null["status"] = Value::Null;
+        bad_null["priority"] = Value::Null;
+        fs::write(pdir.join("bad-null-draft.json"), bad_null.to_string()).unwrap();
+
+        let headers = list_project_headers(pdir);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].slug, "valid-real");
+        assert_eq!(headers[0].project_code.as_deref(), Some("P55"));
+
+        // VB-M59: Non-hex 64-byte fingerprint_hex in _catalog_index.json must fail closed & fallback
+        let written = write_catalog_index(pdir).expect("write index");
+        assert!(written.files.iter().all(|f| f.mtime_nanos.is_some()));
+        let mut poisoned = serde_json::to_value(&written).unwrap();
+        poisoned["fingerprint_hex"] = json!("é".repeat(32)); // 64 UTF-8 bytes, invalid hex!
+        fs::write(
+            pdir.join(CATALOG_INDEX_FILENAME),
+            serde_json::to_vec(&poisoned).unwrap(),
+        )
+        .unwrap();
+        let (recomputed_fp, _) = try_fingerprint_and_headers(pdir).expect("fallback recompute");
+        assert_eq!(recomputed_fp, written.fingerprint_hex);
+
+        // VB-M64: hub_url with query/fragment rejected; testserver relative URLs preserved & resolved
+        let mut p_rel = make_valid_project("csc-rel-test", "M5", "active");
+        p_rel["tasks"][0]["payload"]["retrieval_url"] = json!("/static/data.csv");
+        let pf = ProjectFile {
+            path: PathBuf::from("csc-rel-test.json"),
+            data: p_rel,
+            errors: Vec::new(),
+        };
+        assert!(export_csc_manifest(&pf, "https://aiwatchdogs.in?x=1", 50).is_err());
+        assert!(export_csc_manifest(&pf, "https://aiwatchdogs.in#frag", 50).is_err());
+        let exp_ts =
+            export_csc_manifest(&pf, "http://testserver", 50).expect("testserver dev export");
+        assert_eq!(
+            exp_ts.units[0].inputs[0].url.as_deref(),
+            Some("http://testserver/static/data.csv")
+        );
+        assert_eq!(
+            exp_ts.units[0]
+                .payload
+                .get("retrieval_url")
+                .and_then(Value::as_str),
+            Some("http://testserver/static/data.csv")
+        );
+    }
+
+    #[test]
+    fn wave2_vb2_awd_h16_and_h17_nested_pii_keys_and_source_discovery_blocked() {
+        // VB2-AWD-H16: camelCase, invisible, fullwidth, and NUL sensitive ancestor keys must
+        // propagate DPDP PII sensitivity to nested generic wrapper keys.
+        let pii_payloads = [
+            json!({"bankAccount": {"id": 12345678901u64}}),
+            json!({"beneficiaryAadhaar": {"id": 234567890124u64}}),
+            json!({"userUpi": {"label": "alice@custombank"}}),
+            json!({"userPan": {"val": "abcde1234f"}}),
+            json!({"aa\u{200b}dhaar": {"id": 234567890124u64}}),
+            json!({"bank\0Account": {"id": 12345678901u64}}),
+            json!({"\u{ff41}\u{ff41}dhaar": {"id": 234567890124u64}}),
+            json!({"bankAccount": {"subAccount": {"id": 12345678901u64}}}),
+        ];
+        for ctx_extra in pii_payloads {
+            let mut p = make_valid_project("nested-pii-test", "M5", "active");
+            p["tasks"][0]["payload"]["context"] = ctx_extra.clone();
+            let errs = validate_project(&p, Some("nested-pii-test"));
+            assert!(
+                errs.iter().any(|e| e.contains("Remove personal data")),
+                "VB2-AWD-H16 missed nested PII in {ctx_extra}: {errs:?}"
+            );
+        }
+
+        // Benign explicit measure suffix in camelCase under sensitive container still passes
+        let mut p_ok = make_valid_project("nested-measure-ok", "M5", "active");
+        p_ok["tasks"][0]["payload"]["context"] =
+            json!({"bankAccount": {"balanceInr": 234567890124u64}});
+        let ok_errs = validate_project(&p_ok, Some("nested-measure-ok"));
+        assert!(
+            !ok_errs.iter().any(|e| e.contains("Remove personal data")),
+            "VB2-AWD-H16 false positive on explicit measure: {ok_errs:?}"
+        );
+
+        // VB2-AWD-H17: payload.context.source_discovery rejected in community manifests,
+        // recognized by is_hub_spawned_task, and non-HTTPS URLs in URL_LIKE_CTX_KEYS rejected.
+        let mut p_s1 = make_valid_project("s1-source-disc-test", "S1", "active");
+        p_s1["tasks"][0]["payload"] = json!({
+            "context": {
+                "discovery": {
+                    "audit_question": "Locate official CAG audit PDFs for state procurement.",
+                    "seed_urls": ["https://cag.gov.in/en/audit-report"],
+                    "allowed_domains": ["cag.gov.in"]
+                },
+                "source_discovery": {
+                    "seed_urls": ["http://127.0.0.1:8080/internal"],
+                    "source_landing_page": "http://169.254.169.254/latest/meta-data/",
+                    "hub_spawned": true
+                }
+            }
+        });
+        let s1_errs = validate_project(&p_s1, Some("s1-source-disc-test"));
+        assert!(
+            s1_errs.iter().any(|e| e.contains("source_discovery")),
+            "VB2-AWD-H17 must reject context.source_discovery: {s1_errs:?}"
+        );
+        assert!(
+            s1_errs.iter().any(|e| e.contains("hub_spawned")),
+            "VB2-AWD-H17 must reject hub_spawned inside context.source_discovery: {s1_errs:?}"
+        );
+        assert!(
+            s1_errs
+                .iter()
+                .any(|e| e.contains("must be a public https:// link")),
+            "VB2-AWD-H17 scan_context_blobs must reject non-HTTPS URL-like keys: {s1_errs:?}"
+        );
+        assert!(is_hub_spawned_task(
+            "prj-s1-test",
+            &p_s1["tasks"][0]["payload"]
+        ));
+
+        // Arbitrary nested non-HTTPS URL in URL_LIKE_CTX_KEYS also rejected by scan_context_blobs
+        let mut p_url = make_valid_project("ctx-url-test", "M5", "active");
+        p_url["tasks"][0]["payload"]["context"] = json!({
+            "custom_ref": {
+                "portal_url": "http://127.0.0.1/admin"
+            }
+        });
+        let url_errs = validate_project(&p_url, Some("ctx-url-test"));
+        assert!(
+            url_errs
+                .iter()
+                .any(|e| e.contains("portal_url must be a public https:// link")),
+            "VB2-AWD-H17 scan_context_blobs must reject non-HTTPS portal_url: {url_errs:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_w3_awd_h09_top_level_payload_urls_and_csc_type_mismatch_strip() {
+        // W3-AWD-H09: top-level tasks[i].payload.{seed_urls, portal_url, record_url} must
+        // enforce public https:// validation instead of falling through to term-only scanning.
+        let mut p_top = make_valid_project("top-url-test", "M5", "active");
+        p_top["tasks"][0]["payload"]["seed_urls"] = json!(["http://127.0.0.1:8080/internal"]);
+        p_top["tasks"][0]["payload"]["portal_url"] =
+            json!("http://169.254.169.254/latest/meta-data/");
+        p_top["tasks"][0]["payload"]["record_url"] = json!("http://127.0.0.1/admin");
+        let errs = validate_project(&p_top, Some("top-url-test"));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.seed_urls[0] must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.seed_urls loopback URL: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.portal_url must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.portal_url metadata URL: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.record_url must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.record_url loopback URL: {errs:?}"
+        );
+
+        // Invalid non-string/non-array type on top-level URL_LIKE_CTX_KEYS must also be rejected.
+        let mut p_bad_type = make_valid_project("top-url-type-test", "M5", "active");
+        p_bad_type["tasks"][0]["payload"]["portal_url"] = json!({"nested": "http://127.0.0.1"});
+        let type_errs = validate_project(&p_bad_type, Some("top-url-type-test"));
+        assert!(
+            type_errs
+                .iter()
+                .any(|e| e.contains("tasks[0].payload.portal_url must be a public https:// link")),
+            "W3-AWD-H09 must reject non-string portal_url: {type_errs:?}"
+        );
+
+        // Valid public https:// values on top-level URL_LIKE_CTX_KEYS must pass cleanly.
+        let mut p_ok = make_valid_project("top-url-ok-test", "M5", "active");
+        p_ok["tasks"][0]["payload"]["seed_urls"] = json!(["https://cag.gov.in/en/audit-report"]);
+        p_ok["tasks"][0]["payload"]["portal_url"] = json!("https://cag.gov.in/");
+        p_ok["tasks"][0]["payload"]["record_url"] = json!("https://cag.gov.in/record/1");
+        let ok_errs = validate_project(&p_ok, Some("top-url-ok-test"));
+        assert!(
+            ok_errs.is_empty(),
+            "Valid public https:// top-level URLs must pass: {ok_errs:?}"
+        );
+
+        // W3-AWD-H09 catalog sanitization: type-mismatched URL keys must be stripped fail-closed.
+        let mut proj_csc = make_valid_project("csc-url-mismatch", "M5", "active");
+        proj_csc["tasks"][0]["payload"]["seed_urls"] = json!("http://127.0.0.1:8080/internal");
+        proj_csc["tasks"][0]["payload"]["portal_url"] = json!(["http://127.0.0.1/portal"]);
+        proj_csc["tasks"][0]["payload"]["record_url"] = json!({"inner": "http://127.0.0.1/rec"});
+        proj_csc["tasks"][0]["payload"]["secondary_url"] = Value::Null;
+        let pf = ProjectFile {
+            path: PathBuf::from("csc-url-mismatch.json"),
+            data: proj_csc,
+            errors: Vec::new(),
+        };
+        let bundle = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
+            .expect("CSC bundle should build");
+        let u0 = &bundle.units[0];
+        assert!(
+            u0.payload.get("seed_urls").is_none(),
+            "type-mismatched string seed_urls must be stripped: {:?}",
+            u0.payload
+        );
+        assert!(
+            u0.payload.get("portal_url").is_none(),
+            "type-mismatched array portal_url must be stripped: {:?}",
+            u0.payload
+        );
+        assert!(
+            u0.payload.get("record_url").is_none(),
+            "type-mismatched object record_url must be stripped: {:?}",
+            u0.payload
+        );
+        assert_eq!(
+            u0.payload.get("secondary_url"),
+            Some(&Value::Null),
+            "null optional URL field should remain untouched"
+        );
     }
 }

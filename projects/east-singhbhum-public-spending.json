@@ -45,7 +45,7 @@
       "title": "Run deterministic arithmetic reconciliation on district expenditure allocations",
       "type": "run_check",
       "estimated_tokens": 150000,
-      "estimate_basis": "Executing zero-dollar Python check script reconciling sub-project disbursements against head totals (3 turns x 50,000 context)"
+      "estimate_basis": "Executing zero-dollar deterministic Rust check reconciling sub-project disbursements against head totals (3 turns x 50,000 context)"
     },
     {
       "title": "Cross-check tender award amounts against completed work inspection reports",

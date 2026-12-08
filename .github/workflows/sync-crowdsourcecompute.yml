@@ -1,22 +1,24 @@
 name: Sync crowdsourcecompute Dependency
 
 # Automatically propagates new commits from public aiwatchdogsindia/crowdsourcecompute
-# into aiwatchdogs.in (Cargo.toml, Cargo.lock, templates.rs installer pins, README.md),
-# verifying formatting, full workspace compilation, and template/pin unit tests first.
+# into aiwatchdogs.in (Cargo.toml, Cargo.lock, templates.rs installer pins, README.md)
+# via a strictly isolated two-job Auto-PR workflow:
 #
-# Modes:
-# - Zero-token Auto-PR mode (default when AIWATCHDOGS_SYNC_TOKEN is unset): pushes the
-#   verified update to `chore/sync-crowdsourcecompute` and opens/updates a PR against `main`
-#   (skipping as a clean no-op if an open PR already targets the same commit & install.sh SHA-256).
-# - Direct-push mode (optional when repo-admin PAT AIWATCHDOGS_SYNC_TOKEN is set): pushes
-#   directly to `main` and triggers Vercel Container Runtime deployment to https://aiwatchdogs.in.
+#   Job 1 (`prepare-sync`): `contents: read` ONLY (zero write tokens/secrets). Resolves
+#   upstream main, runs `cargo update/check/test`, enforces a strict file allowlist, and
+#   uploads a plain unified patch artifact + verified metadata.
+#   Job 2 (`open-pr`): Fresh VM with `contents: write` + `pull-requests: write` and ZERO
+#   `cargo` execution. Re-validates the allowlisted patch SHA-256 and paths, opens/updates
+#   the PR on `chore/sync-crowdsourcecompute`, and requires full CI + human review before merge.
+#
+# Direct-to-main pushes and repo-admin PATs are intentionally prohibited.
 on:
   repository_dispatch:
     types: [crowdsourcecompute-updated]
   schedule:
-    # Zero-secret fallback poller so upstream crowdsourcecompute commits are picked up
-    # automatically within 15 minutes with zero personal tokens configured.
-    - cron: "*/15 * * * *"
+    # Zero-secret fallback poller every 6 hours (repository_dispatch still triggers immediate
+    # sync on upstream main pushes while cutting idle scheduled workflow runs by 96%).
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       target_rev:
@@ -25,22 +27,32 @@ on:
         type: string
         default: ""
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: sync-crowdsourcecompute
   cancel-in-progress: false
 
 jobs:
-  sync:
-    name: Sync Pinned crowdsourcecompute Rev & Verify
+  prepare-sync:
+    name: Prepare & Verify crowdsourcecompute Sync Patch (Read-Only)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      needs_sync: ${{ steps.check.outputs.needs_sync }}
+      has_patch: ${{ steps.package.outputs.has_patch }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
+      target_rev: ${{ steps.check.outputs.target_rev }}
+      prev_rev: ${{ steps.check.outputs.prev_rev }}
+      prev_install_sh_sha256: ${{ steps.check.outputs.prev_install_sh_sha256 }}
+      install_sh_sha256: ${{ steps.check.outputs.install_sh_sha256 }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      patch_sha256: ${{ steps.package.outputs.patch_sha256 }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 20
@@ -52,7 +64,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SYNC_MODE: ${{ secrets.AIWATCHDOGS_SYNC_TOKEN != '' && 'direct' || 'pr' }}
           SYNC_BRANCH: chore/sync-crowdsourcecompute
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TARGET_REV: ${{ inputs.target_rev || '' }}
@@ -177,6 +188,11 @@ jobs:
                   and readme_matches(readme, target_rev, install_sh_sha256)
               )
 
+          base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not SHA40_RE.match(base_sha):
+              print(f"ERROR: unexpected local HEAD SHA '{base_sha}'", file=sys.stderr)
+              sys.exit(1)
+
           cargo_toml = open("Cargo.toml", encoding="utf-8").read()
           templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
           cargo_lock = open("Cargo.lock", encoding="utf-8").read() if os.path.exists("Cargo.lock") else None
@@ -189,7 +205,6 @@ jobs:
           cargo_rev, tpl_rev, _, tpl_sha256 = local_pins
 
           repo = os.environ["REPO"].strip()
-          sync_mode = os.environ.get("SYNC_MODE", "pr").strip()
           sync_branch = os.environ.get("SYNC_BRANCH", "chore/sync-crowdsourcecompute").strip()
           event_name = os.environ.get("EVENT_NAME", "").strip()
           input_rev = os.environ.get("INPUT_TARGET_REV", "").strip().lower()
@@ -209,9 +224,6 @@ jobs:
               if not SHA40_RE.match(main_head):
                   print(f"ERROR: unexpected upstream main SHA '{main_head}'", file=sys.stderr)
                   sys.exit(1)
-              # If repository_dispatch arrives right after an upstream push to main before
-              # GitHub's commits/main API reflects it, re-poll commits/main briefly. Never
-              # adopt arbitrary non-main branch/PR commits via compare(...).status == "ahead".
               if event_name == "repository_dispatch" and SHA40_RE.match(payload_sha) and payload_sha != main_head:
                   for _ in range(3):
                       time.sleep(5)
@@ -226,7 +238,7 @@ jobs:
               try:
                   cmp_local = gh_api(f"repos/{UPSTREAM_REPO}/compare/{target_rev}...{cargo_rev}")
                   if cmp_local.get("status") == "ahead":
-                      write_output({"needs_sync": "false", "sync_mode": sync_mode})
+                      write_output({"needs_sync": "false"})
                       write_summary([
                           "### crowdsourcecompute Auto-Sync",
                           "",
@@ -239,7 +251,7 @@ jobs:
           install_url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{target_rev}/scripts/install.sh"
           req = urllib.request.Request(
               install_url,
-              headers={"User-Agent": "aiwatchdogs-sync-workflow/1.0"},
+              headers={"User-Agent": "aiwatchdogs-sync-workflow/2.0"},
           )
           with urllib.request.urlopen(req, timeout=30) as resp:
               if resp.status != 200:
@@ -263,7 +275,7 @@ jobs:
                   pass
 
           if is_synced(cargo_toml, templates_rs, readme_local, cargo_lock, target_rev, install_sh_sha256):
-              write_output({"needs_sync": "false", "sync_mode": sync_mode})
+              write_output({"needs_sync": "false"})
               write_summary([
                   "### crowdsourcecompute Auto-Sync",
                   "",
@@ -271,58 +283,56 @@ jobs:
               ])
               sys.exit(0)
 
-          # Anti-spam check in zero-token Auto-PR mode: if an open sync PR already targets
-          # the exact same target_rev + install.sh SHA-256, exit cleanly as a no-op so the
-          # 15-minute cron never spams duplicate force-pushes or notifications while awaiting merge.
-          existing_pr_number = ""
-          if sync_mode == "pr":
-              owner = repo.split("/", 1)[0]
-              try:
-                  open_prs = gh_api(f"repos/{repo}/pulls?state=open&head={owner}:{sync_branch}&base=main")
-              except subprocess.CalledProcessError:
-                  open_prs = []
-              if open_prs:
-                  pr = open_prs[0]
-                  existing_pr_number = str(pr.get("number") or "")
-                  pr_url = str(pr.get("html_url") or "")
-                  pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
-                  if SHA40_RE.match(pr_head_sha):
+          # Anti-spam check: if an open sync PR already targets the exact same target_rev
+          # and install.sh SHA-256, exit cleanly without rebuilding or re-pushing.
+          owner = repo.split("/", 1)[0]
+          try:
+              open_prs = gh_api(f"repos/{repo}/pulls?state=open&head={owner}:{sync_branch}&base=main")
+          except subprocess.CalledProcessError:
+              open_prs = []
+          if open_prs:
+              pr = open_prs[0]
+              existing_pr_number = str(pr.get("number") or "")
+              pr_url = str(pr.get("html_url") or "")
+              pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
+              if SHA40_RE.match(pr_head_sha):
+                  try:
+                      pr_cargo = gh_api_raw(f"repos/{repo}/contents/Cargo.toml?ref={pr_head_sha}")
+                      pr_tpl = gh_api_raw(
+                          f"repos/{repo}/contents/crates/aiwatchdogs-hub/src/templates.rs?ref={pr_head_sha}"
+                      )
+                      pr_lock = gh_api_raw(f"repos/{repo}/contents/Cargo.lock?ref={pr_head_sha}")
                       try:
-                          pr_cargo = gh_api_raw(f"repos/{repo}/contents/Cargo.toml?ref={pr_head_sha}")
-                          pr_tpl = gh_api_raw(
-                              f"repos/{repo}/contents/crates/aiwatchdogs-hub/src/templates.rs?ref={pr_head_sha}"
-                          )
-                          pr_lock = gh_api_raw(f"repos/{repo}/contents/Cargo.lock?ref={pr_head_sha}")
-                          try:
-                              pr_readme = gh_api_raw(f"repos/{repo}/contents/README.md?ref={pr_head_sha}")
-                          except subprocess.CalledProcessError:
-                              pr_readme = None
-                          if is_synced(pr_cargo, pr_tpl, pr_readme, pr_lock, target_rev, install_sh_sha256):
-                              write_output({"needs_sync": "false", "sync_mode": sync_mode})
-                              write_summary([
-                                  "### crowdsourcecompute Auto-Sync",
-                                  "",
-                                  f"- Open PR #{existing_pr_number} ({pr_url}) on `{sync_branch}` already targets `{target_rev[:12]}` (`install.sh` SHA-256 `{install_sh_sha256[:16]}...`). Skipping duplicate push.",
-                              ])
-                              sys.exit(0)
+                          pr_readme = gh_api_raw(f"repos/{repo}/contents/README.md?ref={pr_head_sha}")
                       except subprocess.CalledProcessError:
-                          pass
+                          pr_readme = None
+                      if is_synced(pr_cargo, pr_tpl, pr_readme, pr_lock, target_rev, install_sh_sha256):
+                          write_output({"needs_sync": "false"})
+                          write_summary([
+                              "### crowdsourcecompute Auto-Sync",
+                              "",
+                              f"- Open PR #{existing_pr_number} ({pr_url}) on `{sync_branch}` already targets `{target_rev[:12]}` (`install.sh` SHA-256 `{install_sh_sha256[:16]}...`). Skipping duplicate push.",
+                          ])
+                          sys.exit(0)
+                  except subprocess.CalledProcessError:
+                      pass
 
+          install_sh_changed = "true" if tpl_sha256 != install_sh_sha256 else "false"
           write_output({
               "needs_sync": "true",
-              "sync_mode": sync_mode,
-              "existing_pr_number": existing_pr_number,
+              "base_sha": base_sha,
               "target_rev": target_rev,
               "short_rev": target_rev[:12],
               "prev_rev": cargo_rev,
               "prev_install_sh_sha256": tpl_sha256,
               "install_sh_sha256": install_sh_sha256,
+              "install_sh_changed": install_sh_changed,
               "release_tag": release_tag,
           })
           print(
-              f"Sync required (mode={sync_mode}): Cargo.toml {cargo_rev[:12]} -> {target_rev[:12]}, "
+              f"Sync required (PR-only isolated flow): Cargo.toml {cargo_rev[:12]} -> {target_rev[:12]}, "
               f"templates.rs {tpl_rev[:12]} -> {target_rev[:12]}, "
-              f"install.sh sha256 {tpl_sha256[:12]} -> {install_sh_sha256[:12]}"
+              f"install.sh sha256 {tpl_sha256[:12]} -> {install_sh_sha256[:12]} (changed={install_sh_changed})"
           )
           PY
 
@@ -450,33 +460,379 @@ jobs:
           cargo check --locked --workspace --all-targets
           cargo test --locked -p aiwatchdogs-hub --lib templates::tests
 
-      - name: Commit and publish verified sync (Auto-PR by default, or direct push with PAT)
-        id: push
+      - name: Package strictly allowlisted unified patch artifact
+        id: package
         if: steps.check.outputs.needs_sync == 'true'
         shell: bash
         env:
-          SYNC_TOKEN: ${{ secrets.AIWATCHDOGS_SYNC_TOKEN }}
-          DEFAULT_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SYNC_BRANCH: chore/sync-crowdsourcecompute
+          BASE_SHA: ${{ steps.check.outputs.base_sha }}
           TARGET_REV: ${{ steps.check.outputs.target_rev }}
           SHORT_REV: ${{ steps.check.outputs.short_rev }}
           PREV_REV: ${{ steps.check.outputs.prev_rev }}
           PREV_INSTALL_SH_SHA256: ${{ steps.check.outputs.prev_install_sh_sha256 }}
           INSTALL_SH_SHA256: ${{ steps.check.outputs.install_sh_sha256 }}
+          INSTALL_SH_CHANGED: ${{ steps.check.outputs.install_sh_changed }}
           RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
 
-          git add Cargo.toml Cargo.lock crates/aiwatchdogs-hub/src/templates.rs README.md
-          if git diff --cached --quiet; then
-            {
-              echo "direct_pushed=false"
-              echo "pr_updated=false"
-            } >> "${GITHUB_OUTPUT}"
-            echo "No staged changes after sync; skipping commit."
-            exit 0
-          fi
+          ALLOWLIST = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "crates/aiwatchdogs-hub/src/templates.rs",
+              "README.md",
+          }
+
+          status_lines = subprocess.check_output(
+              ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+              text=True,
+          ).splitlines()
+
+          changed_files = []
+          for line in status_lines:
+              if not line:
+                  continue
+              xy = line[:2]
+              path = line[3:]
+              if xy != " M" or path not in ALLOWLIST:
+                  print(
+                      f"ERROR: unexpected working-tree change outside allowlist: {line!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              changed_files.append(path)
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          if not changed_files:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write("has_patch=false\n")
+                  fh.write("patch_sha256=\n")
+              print("No allowlisted file changes after sync; skipping artifact upload.")
+              sys.exit(0)
+
+          os.makedirs("sync-artifact", exist_ok=True)
+          patch_bytes = subprocess.check_output(
+              ["git", "diff", "--no-ext-diff", "--"] + sorted(changed_files)
+          )
+          patch_path = os.path.join("sync-artifact", "sync.patch")
+          with open(patch_path, "wb") as fh:
+              fh.write(patch_bytes)
+
+          patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
+          meta = {
+              "base_sha": os.environ["BASE_SHA"],
+              "target_rev": os.environ["TARGET_REV"],
+              "short_rev": os.environ["SHORT_REV"],
+              "prev_rev": os.environ["PREV_REV"],
+              "prev_install_sh_sha256": os.environ["PREV_INSTALL_SH_SHA256"],
+              "install_sh_sha256": os.environ["INSTALL_SH_SHA256"],
+              "install_sh_changed": os.environ["INSTALL_SH_CHANGED"] == "true",
+              "release_tag": os.environ.get("RELEASE_TAG", ""),
+              "changed_files": sorted(changed_files),
+              "patch_sha256": patch_sha256,
+          }
+          with open(os.path.join("sync-artifact", "metadata.json"), "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write("has_patch=true\n")
+              fh.write(f"patch_sha256={patch_sha256}\n")
+          print(f"Packaged allowlisted patch ({len(patch_bytes)} bytes, sha256={patch_sha256[:16]}...) for {sorted(changed_files)}")
+          PY
+
+      - name: Upload allowlisted sync patch artifact
+        if: steps.check.outputs.needs_sync == 'true' && steps.package.outputs.has_patch == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crowdsourcecompute-sync-patch
+          path: |
+            sync-artifact/sync.patch
+            sync-artifact/metadata.json
+          if-no-files-found: error
+          retention-days: 1
+
+  open-pr:
+    name: Apply Verified Patch & Open Sync PR (No Cargo Execution)
+    needs: prepare-sync
+    if: needs.prepare-sync.outputs.needs_sync == 'true' && needs.prepare-sync.outputs.has_patch == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout exact base commit in fresh isolated VM
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-sync.outputs.base_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download verified sync patch artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crowdsourcecompute-sync-patch
+          path: .sync-artifact
+
+      - name: Validate allowlisted patch, push PR branch, and open/update PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SYNC_BRANCH: chore/sync-crowdsourcecompute
+          BASE_SHA: ${{ needs.prepare-sync.outputs.base_sha }}
+          TARGET_REV: ${{ needs.prepare-sync.outputs.target_rev }}
+          PREV_REV: ${{ needs.prepare-sync.outputs.prev_rev }}
+          PREV_INSTALL_SH_SHA256: ${{ needs.prepare-sync.outputs.prev_install_sh_sha256 }}
+          INSTALL_SH_SHA256: ${{ needs.prepare-sync.outputs.install_sh_sha256 }}
+          RELEASE_TAG: ${{ needs.prepare-sync.outputs.release_tag }}
+          EXPECTED_PATCH_SHA256: ${{ needs.prepare-sync.outputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+
+          # 1. Treat ALL Job 1 outputs & artifacts as untrusted input: validate formats, verify
+          #    actual pre-apply pins from checked-out base_sha, check patch SHA-256 & strict allowlist.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ALLOWLIST = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "crates/aiwatchdogs-hub/src/templates.rs",
+              "README.md",
+          }
+          SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+          SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+          TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*$")
+
+          def parse_pins(cargo_toml: str, templates_rs: str):
+              m_cargo = re.search(
+                  r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"',
+                  cargo_toml,
+              )
+              m_tpl_commit = re.search(
+                  r'pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})";',
+                  templates_rs,
+              )
+              m_tpl_url = re.search(
+                  r'pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.sh";',
+                  templates_rs,
+              )
+              m_tpl_sha256 = re.search(
+                  r'pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})";',
+                  templates_rs,
+              )
+              if not (m_cargo and m_tpl_commit and m_tpl_url and m_tpl_sha256):
+                  print("ERROR: failed to parse pins from Cargo.toml or templates.rs", file=sys.stderr)
+                  sys.exit(1)
+              return (
+                  m_cargo.group(1),
+                  m_tpl_commit.group(1),
+                  m_tpl_url.group(1),
+                  m_tpl_sha256.group(1),
+              )
+
+          for key in ("BASE_SHA", "TARGET_REV", "PREV_REV"):
+              if not SHA40_RE.match(os.environ.get(key, "")):
+                  print(f"ERROR: invalid 40-hex {key}", file=sys.stderr)
+                  sys.exit(1)
+          for key in ("PREV_INSTALL_SH_SHA256", "INSTALL_SH_SHA256", "EXPECTED_PATCH_SHA256"):
+              if not SHA64_RE.match(os.environ.get(key, "")):
+                  print(f"ERROR: invalid 64-hex {key}", file=sys.stderr)
+                  sys.exit(1)
+          release_tag = os.environ.get("RELEASE_TAG", "")
+          if release_tag and not TAG_RE.match(release_tag):
+              print(f"ERROR: invalid RELEASE_TAG {release_tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          # Independently verify pre-apply pins from clean base_sha checkout (never trust Job 1 outputs).
+          pre_cargo_rev, _, _, pre_tpl_sha256 = parse_pins(
+              open("Cargo.toml", encoding="utf-8").read(),
+              open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read(),
+          )
+          if pre_cargo_rev != os.environ["PREV_REV"]:
+              print(
+                  f"ERROR: Job 1 PREV_REV ({os.environ['PREV_REV']}) != checked-out Cargo.toml rev ({pre_cargo_rev})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if pre_tpl_sha256 != os.environ["PREV_INSTALL_SH_SHA256"]:
+              print(
+                  f"ERROR: Job 1 PREV_INSTALL_SH_SHA256 ({os.environ['PREV_INSTALL_SH_SHA256']}) != checked-out templates.rs ({pre_tpl_sha256})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          patch_path = os.path.join(".sync-artifact", "sync.patch")
+          meta_path = os.path.join(".sync-artifact", "metadata.json")
+          patch_bytes = open(patch_path, "rb").read()
+          actual_sha = hashlib.sha256(patch_bytes).hexdigest()
+          if actual_sha != os.environ["EXPECTED_PATCH_SHA256"]:
+              print(
+                  f"ERROR: sync.patch SHA-256 mismatch: expected {os.environ['EXPECTED_PATCH_SHA256']}, got {actual_sha}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          meta = json.load(open(meta_path, encoding="utf-8"))
+          for field, env_key in (
+              ("base_sha", "BASE_SHA"),
+              ("target_rev", "TARGET_REV"),
+              ("prev_rev", "PREV_REV"),
+              ("prev_install_sh_sha256", "PREV_INSTALL_SH_SHA256"),
+              ("install_sh_sha256", "INSTALL_SH_SHA256"),
+              ("patch_sha256", "EXPECTED_PATCH_SHA256"),
+          ):
+              if meta.get(field) != os.environ[env_key]:
+                  print(f"ERROR: metadata.json mismatch for {field}", file=sys.stderr)
+                  sys.exit(1)
+
+          patch_text = patch_bytes.decode("utf-8")
+          for forbidden in (
+              "\nGIT binary patch\n",
+              "\nnew file mode ",
+              "\ndeleted file mode ",
+              "\nold mode ",
+              "\nnew mode ",
+              "\nrename from ",
+              "\nrename to ",
+              "\ncopy from ",
+              "\ncopy to ",
+          ):
+              if forbidden in "\n" + patch_text:
+                  print(f"ERROR: forbidden git diff header in sync.patch: {forbidden.strip()}", file=sys.stderr)
+                  sys.exit(1)
+
+          header_paths = set()
+          for line in patch_text.splitlines():
+              if line.startswith("diff --git "):
+                  m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+                  if not m or m.group(1) != m.group(2) or m.group(1) not in ALLOWLIST:
+                      print(f"ERROR: disallowed diff header: {line!r}", file=sys.stderr)
+                      sys.exit(1)
+                  header_paths.add(m.group(1))
+
+          numstat = subprocess.check_output(["git", "apply", "--numstat", patch_path], text=True)
+          stat_paths = set()
+          for line in numstat.splitlines():
+              parts = line.split("\t", 2)
+              if len(parts) != 3 or parts[2] not in ALLOWLIST:
+                  print(f"ERROR: disallowed numstat entry: {line!r}", file=sys.stderr)
+                  sys.exit(1)
+              stat_paths.add(parts[2])
+
+          if not stat_paths or stat_paths != header_paths or stat_paths != set(meta.get("changed_files") or []):
+              print(
+                  f"ERROR: patch path set mismatch: headers={sorted(header_paths)} numstat={sorted(stat_paths)} meta={meta.get('changed_files')}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified pre-apply pins, sync.patch integrity & strict file allowlist: {sorted(stat_paths)}")
+          PY
+
+          git apply --index .sync-artifact/sync.patch
+          rm -rf .sync-artifact
+
+          # 2. Independently verify post-apply working tree, pins, and compute authoritative
+          #    INSTALL_SH_CHANGED directly from actual pre- vs post-apply templates.rs!
+          VERIFIED_META="$(python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ALLOWLIST = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "crates/aiwatchdogs-hub/src/templates.rs",
+              "README.md",
+          }
+          lines = subprocess.check_output(
+              ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+              text=True,
+          ).splitlines()
+          if not lines:
+              print("ERROR: nothing staged after git apply", file=sys.stderr)
+              sys.exit(1)
+          for line in lines:
+              if line[:2] != "M " or line[3:] not in ALLOWLIST:
+                  print(f"ERROR: unexpected staged entry after git apply: {line!r}", file=sys.stderr)
+                  sys.exit(1)
+
+          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
+          templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
+          cargo_lock = open("Cargo.lock", encoding="utf-8").read()
+
+          m_cargo = re.search(r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"', cargo_toml)
+          m_tpl_commit = re.search(r'pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})";', templates_rs)
+          m_tpl_url = re.search(
+              r'pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.sh";',
+              templates_rs,
+          )
+          m_tpl_sha256 = re.search(r'pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})";', templates_rs)
+          if not (m_cargo and m_tpl_commit and m_tpl_url and m_tpl_sha256):
+              print("ERROR: failed to parse post-apply pins from Cargo.toml or templates.rs", file=sys.stderr)
+              sys.exit(1)
+
+          target_rev = os.environ["TARGET_REV"]
+          expected_sha256 = os.environ["INSTALL_SH_SHA256"]
+          prev_sha256 = os.environ["PREV_INSTALL_SH_SHA256"]
+          post_cargo_rev = m_cargo.group(1)
+          post_tpl_commit = m_tpl_commit.group(1)
+          post_tpl_url_rev = m_tpl_url.group(1)
+          post_tpl_sha256 = m_tpl_sha256.group(1)
+
+          if not (post_cargo_rev == post_tpl_commit == post_tpl_url_rev == target_rev):
+              print(
+                  f"ERROR: post-apply rev mismatch: cargo={post_cargo_rev}, tpl_commit={post_tpl_commit}, "
+                  f"tpl_url={post_tpl_url_rev}, expected={target_rev}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if post_tpl_sha256 != expected_sha256:
+              print(
+                  f"ERROR: post-apply CSC_INSTALL_SH_SHA256 ({post_tpl_sha256}) != expected ({expected_sha256})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          expected_lock = f"git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev={target_rev}#{target_rev}"
+          if expected_lock not in cargo_lock:
+              print(f"ERROR: post-apply Cargo.lock missing {expected_lock}", file=sys.stderr)
+              sys.exit(1)
+
+          if os.path.exists("README.md"):
+              readme = open("README.md", encoding="utf-8").read()
+              sh_urls = re.findall(
+                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.(?:sh|ps1)",
+                  readme,
+              )
+              sh_hashes = re.findall(
+                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/[0-9a-f]{40}/scripts/install\.sh -o \"\$TMP_CSC\" && printf '%s  %s\\n' '([0-9a-f]{64})'",
+                  readme,
+              )
+              if not all(u == target_rev for u in sh_urls) or not all(h == post_tpl_sha256 for h in sh_hashes):
+                  print("ERROR: post-apply README.md installer pins diverge from templates.rs", file=sys.stderr)
+                  sys.exit(1)
+
+          changed = "true" if post_tpl_sha256 != prev_sha256 else "false"
+          print(changed)
+          PY
+          )"
+          SHORT_REV="${TARGET_REV:0:12}"
+          INSTALL_SH_CHANGED="${VERIFIED_META}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -485,70 +841,31 @@ jobs:
             -m "Synced pinned crowdsourcecompute rev from ${PREV_REV:0:12} to ${TARGET_REV}." \
             -m "Verified install.sh SHA-256: ${INSTALL_SH_SHA256}${RELEASE_TAG:+ (latest release: ${RELEASE_TAG})}."
 
-          if [ -n "${SYNC_TOKEN}" ]; then
-            # Optional direct-push mode when repo-admin AIWATCHDOGS_SYNC_TOKEN is configured.
-            pushed="false"
-            for attempt in 1 2 3; do
-              if GH_TOKEN="${SYNC_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:main; then
-                pushed="true"
-                break
-              fi
-              if [ "${attempt}" -eq 3 ]; then
-                echo "Push attempt ${attempt} failed; skipping redundant rebase/check on final attempt." >&2
-                break
-              fi
-              echo "Push attempt ${attempt} failed (likely non-fast-forward); rebasing onto origin/main..."
-              GH_TOKEN="${SYNC_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin main
-              if ! git rebase origin/main; then
-                git rebase --abort || true
-                echo "::error::Rebase conflict while syncing crowdsourcecompute to ${SHORT_REV}; will retry on next scheduled run." >&2
-                exit 1
-              fi
-              if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
-                {
-                  echo "direct_pushed=false"
-                  echo "pr_updated=false"
-                } >> "${GITHUB_OUTPUT}"
-                echo "origin/main already contains this crowdsourcecompute sync; nothing to push."
-                exit 0
-              fi
-              env -u SYNC_TOKEN -u DEFAULT_TOKEN -u GH_TOKEN -u GITHUB_TOKEN cargo check --locked --workspace --all-targets
-              env -u SYNC_TOKEN -u DEFAULT_TOKEN -u GH_TOKEN -u GITHUB_TOKEN cargo test --locked -p aiwatchdogs-hub --lib templates::tests
-            done
-
-            if [ "${pushed}" != "true" ]; then
-              echo "::error::Failed to push crowdsourcecompute sync commit after 3 attempts." >&2
-              exit 1
+          pushed="false"
+          for attempt in 1 2 3; do
+            REMOTE_LINE="$(git -c credential.helper= -c credential.helper='!gh auth git-credential' ls-remote --heads origin "${SYNC_BRANCH}")"
+            EXPECTED_REMOTE_SHA="$(awk '{print $1}' <<<"${REMOTE_LINE}")"
+            if git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+              push --force-with-lease="refs/heads/${SYNC_BRANCH}:${EXPECTED_REMOTE_SHA}" origin "HEAD:refs/heads/${SYNC_BRANCH}"; then
+              pushed="true"
+              break
             fi
-
-            {
-              echo "direct_pushed=true"
-              echo "pr_updated=false"
-            } >> "${GITHUB_OUTPUT}"
-            {
-              echo "### crowdsourcecompute Auto-Sync Deployed (Direct Push)"
-              echo ""
-              echo "- Updated \`crowdsourcecompute\` pin: \`${PREV_REV:0:12}\` -> \`${TARGET_REV}\`"
-              echo "- Verified \`scripts/install.sh\` SHA-256: \`${INSTALL_SH_SHA256}\`"
-              if [ -n "${RELEASE_TAG}" ]; then
-                echo "- Latest upstream release tag: \`${RELEASE_TAG}\`"
-              fi
-              echo "- Pushed verified commit directly to \`main\`; Vercel Container Runtime (\`Dockerfile.vercel\`) will deploy automatically to \`https://aiwatchdogs.in\`."
-            } >> "${GITHUB_STEP_SUMMARY}"
-            exit 0
+            if [ "${attempt}" -eq 3 ]; then
+              echo "PR branch push attempt ${attempt} failed; aborting." >&2
+              break
+            fi
+            echo "PR branch push attempt ${attempt} failed; retrying with refreshed lease..." >&2
+            sleep 3
+          done
+          if [ "${pushed}" != "true" ]; then
+            echo "::error::Failed to push ${SYNC_BRANCH} after 3 attempts." >&2
+            exit 1
           fi
-
-          # Default zero-token Auto-PR mode: push dedicated bot branch using GITHUB_TOKEN
-          # and open/update a PR against protected main (never attempts direct push to main).
-          REMOTE_LINE="$(GH_TOKEN="${DEFAULT_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' ls-remote --heads origin "${SYNC_BRANCH}")"
-          EXPECTED_REMOTE_SHA="$(awk '{print $1}' <<<"${REMOTE_LINE}")"
-          GH_TOKEN="${DEFAULT_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' \
-            push --force-with-lease="refs/heads/${SYNC_BRANCH}:${EXPECTED_REMOTE_SHA}" origin "HEAD:refs/heads/${SYNC_BRANCH}"
 
           if [ "${PREV_INSTALL_SH_SHA256}" = "${INSTALL_SH_SHA256}" ]; then
             INSTALL_STATUS="unchanged (\`${INSTALL_SH_SHA256}\`)"
           else
-            INSTALL_STATUS="updated (\`${PREV_INSTALL_SH_SHA256}\` -> \`${INSTALL_SH_SHA256}\`)"
+            INSTALL_STATUS="**CHANGED** (\`${PREV_INSTALL_SH_SHA256}\` -> \`${INSTALL_SH_SHA256}\`)"
           fi
 
           PR_TITLE="chore(deps): sync crowdsourcecompute to ${SHORT_REV}"
@@ -558,6 +875,14 @@ jobs:
           write_pr_body() {
             local pr_ref="$1"
             {
+              if [ "${INSTALL_SH_CHANGED}" = "true" ]; then
+                echo "> [!CAUTION]"
+                echo "> **HUMAN SECURITY REVIEW REQUIRED — \`CSC_INSTALL_SH_SHA256\` CHANGED**"
+                echo "> This PR updates the pinned SHA-256 digest of upstream \`scripts/install.sh\` served via \`https://aiwatchdogs.in/join.sh\`."
+                echo "> Before approving or merging, a maintainer MUST inspect the exact upstream diff of \`scripts/install.sh\`:"
+                echo "> https://github.com/aiwatchdogsindia/crowdsourcecompute/compare/${PREV_REV}...${TARGET_REV}"
+                echo ""
+              fi
               echo "## Automated \`crowdsourcecompute\` Sync"
               echo ""
               echo "- **Upstream commit:** [\`${TARGET_REV}\`](https://github.com/aiwatchdogsindia/crowdsourcecompute/commit/${TARGET_REV}) (compare [\`${PREV_REV:0:12}...${SHORT_REV}\`](https://github.com/aiwatchdogsindia/crowdsourcecompute/compare/${PREV_REV}...${TARGET_REV}))"
@@ -565,23 +890,23 @@ jobs:
                 echo "- **Latest upstream release tag:** \`${RELEASE_TAG}\`"
               fi
               echo "- **\`scripts/install.sh\` SHA-256:** ${INSTALL_STATUS}"
-              echo "- **Updated files:** \`Cargo.toml\`, \`Cargo.lock\`, \`crates/aiwatchdogs-hub/src/templates.rs\`, \`README.md\`"
+              echo "- **Updated files (strict allowlist):** \`Cargo.toml\`, \`Cargo.lock\`, \`crates/aiwatchdogs-hub/src/templates.rs\`, \`README.md\`"
               echo ""
-              echo "### Pre-PR Verification (Passed in \`sync-crowdsourcecompute.yml\`)"
+              echo "### Pre-PR Verification (Passed in Isolated Read-Only \`prepare-sync\` Job)"
               echo "- \`cargo fmt --all -- --check\`"
               echo "- \`cargo check --locked --workspace --all-targets\`"
               echo "- \`cargo test --locked -p aiwatchdogs-hub --lib templates::tests\`"
               echo ""
-              echo "### Merge & Deploy to \`https://aiwatchdogs.in\`"
-              echo "Click **Merge pull request** on GitHub, or run:"
+              echo "### Review, CI & Merge Gate"
+              echo "Wait for all required CI checks (\`ci.yml\`, \`cargo audit\`, \`postgres-integration\`, \`container-smoke\`) and human review to pass, then click **Squash and merge** on GitHub or run:"
               echo '```bash'
-              echo "gh pr merge --admin --squash ${pr_ref} -R ${REPO}"
+              echo "gh pr merge --squash ${pr_ref} -R ${REPO}"
               echo '```'
-              echo "Merging into \`main\` automatically triggers full CI and Vercel Container Runtime (\`Dockerfile.vercel\`) deployment to \`https://aiwatchdogs.in\` (~5–7 min)."
+              echo "Never bypass required CI checks or branch protection. Merging into \`main\` triggers Option B VPS rollout via \`deploy-vps.yml\`."
             } > "${BODY_FILE}"
           }
 
-          EXISTING_PR="$(GH_TOKEN="${DEFAULT_TOKEN}" gh pr list \
+          EXISTING_PR="$(gh pr list \
             --repo "${REPO}" \
             --head "${SYNC_BRANCH}" \
             --base main \
@@ -593,14 +918,14 @@ jobs:
             PR_NUMBER="$(jq -r '.number' <<<"${EXISTING_PR}")"
             PR_URL="$(jq -r '.url' <<<"${EXISTING_PR}")"
             write_pr_body "${PR_NUMBER}"
-            GH_TOKEN="${DEFAULT_TOKEN}" gh pr edit "${PR_NUMBER}" \
+            gh pr edit "${PR_NUMBER}" \
               --repo "${REPO}" \
               --title "${PR_TITLE}" \
               --body-file "${BODY_FILE}" >/dev/null
             PR_ACTION="Updated existing"
           else
             write_pr_body "<PR_NUMBER>"
-            PR_URL="$(GH_TOKEN="${DEFAULT_TOKEN}" gh pr create \
+            PR_URL="$(gh pr create \
               --repo "${REPO}" \
               --base main \
               --head "${SYNC_BRANCH}" \
@@ -609,7 +934,7 @@ jobs:
             PR_NUMBER="${PR_URL##*/}"
             if [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
               write_pr_body "${PR_NUMBER}"
-              GH_TOKEN="${DEFAULT_TOKEN}" gh pr edit "${PR_NUMBER}" \
+              gh pr edit "${PR_NUMBER}" \
                 --repo "${REPO}" \
                 --body-file "${BODY_FILE}" >/dev/null || true
             fi
@@ -617,35 +942,16 @@ jobs:
           fi
 
           {
-            echo "direct_pushed=false"
-            echo "pr_updated=true"
-          } >> "${GITHUB_OUTPUT}"
-          {
             echo "### crowdsourcecompute Auto-Sync PR Ready"
             echo ""
             echo "- ${PR_ACTION} PR: ${PR_URL}"
             echo "- Updated \`crowdsourcecompute\` pin: \`${PREV_REV:0:12}\` -> \`${TARGET_REV}\`"
             echo "- \`scripts/install.sh\` SHA-256: ${INSTALL_STATUS}"
+            if [ "${INSTALL_SH_CHANGED}" = "true" ]; then
+              echo "- **Action required:** Manually review upstream \`scripts/install.sh\` diff before merging."
+            fi
             if [ -n "${RELEASE_TAG}" ]; then
               echo "- Latest upstream release tag: \`${RELEASE_TAG}\`"
             fi
-            echo "- Merge the PR on GitHub (or \`gh pr merge --admin --squash ${PR_NUMBER:-<num>} -R ${REPO}\`) to auto-deploy via Vercel to \`https://aiwatchdogs.in\`."
+            echo "- After CI checks and human review pass, merge via GitHub UI or \`gh pr merge --squash ${PR_NUMBER:-<num>} -R ${REPO}\`."
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Trigger optional Vercel Deploy Hook (belt-and-suspenders, direct push only)
-        if: steps.push.outputs.direct_pushed == 'true'
-        shell: bash
-        env:
-          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
-        run: |
-          set -euo pipefail
-          if [ -z "${VERCEL_DEPLOY_HOOK_URL}" ]; then
-            echo "::notice::VERCEL_DEPLOY_HOOK_URL secret is not set; relying on vercel[bot] GitHub App auto-deploy on main push."
-            exit 0
-          fi
-          if ! [[ "${VERCEL_DEPLOY_HOOK_URL}" =~ ^https://api\.vercel\.com/v1/integrations/deploy/ ]]; then
-            echo "::error::VERCEL_DEPLOY_HOOK_URL does not match expected https://api.vercel.com/v1/integrations/deploy/ prefix." >&2
-            exit 1
-          fi
-          curl -fsS --max-time 30 -X POST "${VERCEL_DEPLOY_HOOK_URL}" >/dev/null
-          echo "Triggered optional Vercel Deploy Hook for production deployment."

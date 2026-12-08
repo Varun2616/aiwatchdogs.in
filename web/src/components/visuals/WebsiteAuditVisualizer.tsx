@@ -5,7 +5,7 @@ import {
   RotateCcw,
   Search,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { api } from '../../api/client';
 import { TASK_TAGS, WEBSITE_OUTCOME_TAGS, WORK_TYPE_TAGS } from '../../lib/tags';
 import type {
@@ -24,6 +24,7 @@ import {
   safeStr,
   safeNum,
   calcPct,
+  fmtCount,
   fmtPct,
   formatReasonLabel,
 } from './shared';
@@ -79,9 +80,38 @@ const APPLICABILITY_LABELS: Record<string, string> = {
 function formatApplicabilityLabel(raw?: string | null): string {
   const key = (raw || '').trim();
   if (!key) return '';
-  if (APPLICABILITY_LABELS[key]) return APPLICABILITY_LABELS[key];
+  if (Object.hasOwn(APPLICABILITY_LABELS, key)) return APPLICABILITY_LABELS[key];
   const spaced = key.replace(/_/g, ' ');
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+/**
+ * Only host-level unreachability reasons may be divided by `hostsUnassessable`.
+ * Subpage or observed-host reasons (e.g. contact_unavailable, rti_unavailable, or
+ * arbitrary observed-host counts exceeding hostsUnassessable) are reported strictly
+ * against `hostsTotal` so shares never exceed 100% of unreachable hosts.
+ */
+const UNASSESSABLE_HOST_REASONS = new Set([
+  'robots_restricted',
+  'fetch_failed',
+  'unsupported_page',
+  'timeout',
+  'dns_failed',
+  'tls_error',
+  'http_error',
+  'unreachable',
+  'blocked',
+]);
+
+function resolveMatrixEndpoint(rawEndpoint: string | null | undefined, slug?: string | null): string | null {
+  const clean = safeInternalPath(rawEndpoint);
+  if (clean) {
+    const pathOnly = clean.split(/[?#]/)[0].toLowerCase();
+    if (pathOnly.startsWith('/api/') && (pathOnly.endsWith('/matrix') || pathOnly.endsWith('.json'))) {
+      return clean;
+    }
+  }
+  return slug ? `/api/missions/${encodeURIComponent(slug)}/matrix` : null;
 }
 
 function classifyFramework(framework?: string | null): Exclude<FrameworkFilter, 'all'> {
@@ -128,14 +158,15 @@ export function WebsiteAuditVisualizer({
     hovered: W1CellSelection | null;
   }>({ pinned: null, hovered: null });
   const pinnedCell = cellState.pinned;
-  const activeCell = cellState.pinned ?? cellState.hovered;
+  const activeCell = cellState.hovered ?? cellState.pinned;
 
   const [reasonState, setReasonState] = useState<{
     pinned: string | null;
     hovered: string | null;
   }>({ pinned: null, hovered: null });
   const pinnedReason = reasonState.pinned;
-  const activeReason = reasonState.pinned ?? reasonState.hovered;
+  const activeReason = reasonState.hovered ?? reasonState.pinned;
+  const tooltipBaseId = useId();
 
   const setHoveredCell = (cell: W1CellSelection | null) => {
     setCellState((prev) =>
@@ -196,13 +227,14 @@ export function WebsiteAuditVisualizer({
     () => safeArr<VisualWebsiteMatrixItem>(web?.matrix),
     [web?.matrix],
   );
-  const explicitMatrixEndpoint = safeInternalPath(web?.matrix_endpoint);
-  const matrixEndpoint =
-    explicitMatrixEndpoint ||
-    (mission.slug ? `/api/missions/${encodeURIComponent(mission.slug)}/matrix` : null);
+  const matrixEndpoint = resolveMatrixEndpoint(web?.matrix_endpoint, mission.slug);
 
   useEffect(() => {
-    if (inlineMatrixItems.length > 0 || !matrixEndpoint) return;
+    if (inlineMatrixItems.length > 0 || !matrixEndpoint) {
+      setMatrixLoading(false);
+      setMatrixError(null);
+      return;
+    }
     const controller = new AbortController();
     let cancelled = false;
     setMatrixLoading(true);
@@ -237,12 +269,12 @@ export function WebsiteAuditVisualizer({
   const activeFetchedMatrix =
     fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint ? fetchedMatrix : null;
 
-  const batchesDone = web?.batches_done ?? mission.completed_tasks ?? 0;
-  const batchesTotal = web?.batches_total ?? mission.total_tasks ?? 1000;
-  const hostsObserved = web?.hosts_observed ?? 0;
-  const hostsUnassessable = web?.hosts_unassessable ?? 0;
-  const hostsTotal = web?.hosts_total ?? hostsObserved + hostsUnassessable;
-  const totalDirectoryHosts = web?.total_directory_hosts ?? 0;
+  const batchesDone = Math.max(0, safeNum(web?.batches_done ?? mission.completed_tasks, 0));
+  const batchesTotal = Math.max(0, safeNum(web?.batches_total ?? mission.total_tasks, 0));
+  const hostsObserved = Math.max(0, safeNum(web?.hosts_observed, 0));
+  const hostsUnassessable = Math.max(0, safeNum(web?.hosts_unassessable, 0));
+  const hostsTotal = Math.max(0, safeNum(web?.hosts_total, hostsObserved + hostsUnassessable));
+  const totalDirectoryHosts = Math.max(0, safeNum(web?.total_directory_hosts, 0));
   const hasObservations = batchesDone > 0 && hostsTotal > 0;
 
   const matrixSummary = web?.matrix_summary ?? activeFetchedMatrix?.matrix_summary;
@@ -266,7 +298,7 @@ export function WebsiteAuditVisualizer({
   const unreachableTag = WEBSITE_OUTCOME_TAGS.unreachable;
 
   const hintByKey = useMemo(
-    () => Object.fromEntries(DEFAULT_W1_CHECKPOINTS.map((c) => [c.key, c.hint])),
+    () => new Map<string, string>(DEFAULT_W1_CHECKPOINTS.map((c) => [c.key, c.hint])),
     [],
   );
 
@@ -274,36 +306,38 @@ export function WebsiteAuditVisualizer({
   // framework/section filters, checkpoint IDs, and labels still work even when legacy
   // hub payloads omit check-level metadata (WV-06).
   const checkMetaFromMatrix = useMemo(() => {
-    const map: Record<
+    const map = new Map<
       string,
       { section?: string; framework?: string; checkpointIds: string[]; description?: string }
-    > = {};
+    >();
     for (const sec of rawSections) {
       for (const k of safeArr<string>(sec.w1_check_keys)) {
-        if (!map[k]) {
-          map[k] = { section: sec.id, framework: sec.framework, checkpointIds: [] };
+        const existing = map.get(k);
+        if (!existing) {
+          map.set(k, { section: sec.id, framework: sec.framework, checkpointIds: [] });
         } else {
-          if (!map[k].section) map[k].section = sec.id;
-          if (!map[k].framework && sec.framework) map[k].framework = sec.framework;
+          if (!existing.section) existing.section = sec.id;
+          if (!existing.framework && sec.framework) existing.framework = sec.framework;
         }
       }
     }
     for (const item of rawMatrixItems) {
       for (const k of safeArr<string>(item.w1_check_keys)) {
-        if (!map[k]) {
-          map[k] = {
+        const existing = map.get(k);
+        if (!existing) {
+          map.set(k, {
             section: item.section_id,
             framework: item.framework,
             checkpointIds: item.id ? [item.id] : [],
             description: item.title,
-          };
+          });
         } else {
-          if (!map[k].section && item.section_id) map[k].section = item.section_id;
-          if (!map[k].framework && item.framework) map[k].framework = item.framework;
-          if (item.id && !map[k].checkpointIds.includes(item.id)) {
-            map[k].checkpointIds.push(item.id);
+          if (!existing.section && item.section_id) existing.section = item.section_id;
+          if (!existing.framework && item.framework) existing.framework = item.framework;
+          if (item.id && !existing.checkpointIds.includes(item.id)) {
+            existing.checkpointIds.push(item.id);
           }
-          if (!map[k].description && item.title) map[k].description = item.title;
+          if (!existing.description && item.title) existing.description = item.title;
         }
       }
     }
@@ -314,7 +348,7 @@ export function WebsiteAuditVisualizer({
     const rawCps = safeArr<VisualWebsiteCheckpoint>(web?.checkpoints);
     if (rawCps.length > 0) {
       return rawCps.map((cp) => {
-        const meta = checkMetaFromMatrix[cp.key];
+        const meta = checkMetaFromMatrix.get(cp.key);
         const rawLabel = safeStr(cp.label).trim();
         const isRawKeyLabel =
           !rawLabel || rawLabel.toLowerCase() === cp.key.replace(/_/g, ' ').toLowerCase();
@@ -329,7 +363,7 @@ export function WebsiteAuditVisualizer({
               : meta && meta.checkpointIds.length > 0
                 ? meta.checkpointIds
                 : undefined,
-          description: cp.description || hintByKey[cp.key] || meta?.description,
+          description: cp.description || hintByKey.get(cp.key) || meta?.description,
         };
       });
     }
@@ -345,7 +379,7 @@ export function WebsiteAuditVisualizer({
     }
     if (matrixKeys.length > 0) {
       return matrixKeys.map((key) => {
-        const meta = checkMetaFromMatrix[key];
+        const meta = checkMetaFromMatrix.get(key);
         return {
           key,
           label: humanizeW1CheckKey(key),
@@ -353,7 +387,7 @@ export function WebsiteAuditVisualizer({
           framework: meta?.framework,
           checkpoint_ids:
             meta && meta.checkpointIds.length > 0 ? meta.checkpointIds : undefined,
-          description: hintByKey[key] || meta?.description,
+          description: hintByKey.get(key) || meta?.description,
           observed: 0,
           not_observed: 0,
           unassessable: 0,
@@ -382,8 +416,10 @@ export function WebsiteAuditVisualizer({
 
   // Live per-check applicable compliance % (excluding not_applicable) used to join onto
   // Panel A sections and Panel C automated rows whenever the static matrix returns null (WV-06, WV-07).
+  // Unrun checks (all-zero counts emitted by hub with observed_pct: 0.0) are excluded so they remain
+  // "Pending" instead of dragging section averages down with fabricated 0.0% values (VF-H04).
   const liveObsByKey = useMemo(() => {
-    const out: Record<string, { obsPct: number; applicableCount: number }> = {};
+    const out = new Map<string, { obsPct: number; applicableCount: number }>();
     if (!hasObservations) return out;
     for (const cp of checkpoints) {
       const obsCount = safeNum(cp.observed);
@@ -392,16 +428,24 @@ export function WebsiteAuditVisualizer({
       const naCount = safeNum(cp.not_applicable);
       const applicableTotal = obsCount + notObsCount + unassCount;
       const rowTotal = applicableTotal + naCount;
+      const hasLegacyPctOnly =
+        rowTotal === 0 &&
+        cp.observed == null &&
+        cp.not_observed == null &&
+        cp.unassessable == null &&
+        cp.not_applicable == null &&
+        cp.observed_pct != null &&
+        Number.isFinite(Number(cp.observed_pct));
       if (applicableTotal > 0) {
-        out[cp.key] = {
+        out.set(cp.key, {
           obsPct: calcPct(obsCount, applicableTotal),
           applicableCount: applicableTotal,
-        };
-      } else if (rowTotal === 0 && cp.observed_pct != null && Number.isFinite(Number(cp.observed_pct))) {
-        out[cp.key] = {
+        });
+      } else if (hasLegacyPctOnly) {
+        out.set(cp.key, {
           obsPct: safeNum(cp.observed_pct),
           applicableCount: 0,
-        };
+        });
       }
     }
     return out;
@@ -414,7 +458,7 @@ export function WebsiteAuditVisualizer({
       }
       const keys = safeArr<string>(sec.w1_check_keys);
       const vals = keys
-        .map((k) => liveObsByKey[k]?.obsPct)
+        .map((k) => liveObsByKey.get(k)?.obsPct)
         .filter((v): v is number => v != null && Number.isFinite(v));
       if (vals.length === 0) return sec;
       const avg = vals.reduce((sum, v) => sum + v, 0) / vals.length;
@@ -429,7 +473,7 @@ export function WebsiteAuditVisualizer({
       }
       const keys = safeArr<string>(item.w1_check_keys);
       const entries = keys
-        .map((k) => liveObsByKey[k])
+        .map((k) => liveObsByKey.get(k))
         .filter((e): e is { obsPct: number; applicableCount: number } => Boolean(e));
       if (entries.length === 0) return item;
       const avg = entries.reduce((sum, e) => sum + e.obsPct, 0) / entries.length;
@@ -448,7 +492,7 @@ export function WebsiteAuditVisualizer({
   }, [rawMatrixItems, liveObsByKey]);
 
   const sectionById = useMemo(
-    () => Object.fromEntries(sections.map((s) => [s.id, s])),
+    () => new Map<string, VisualWebsiteSection>(sections.map((s) => [s.id, s])),
     [sections],
   );
 
@@ -477,7 +521,7 @@ export function WebsiteAuditVisualizer({
   const filteredCheckpoints = useMemo(() => {
     let list = checkpoints;
     if (selectedSectionId !== 'all') {
-      const sec = sectionById[selectedSectionId];
+      const sec = sectionById.get(selectedSectionId);
       const secKeySet = sec?.w1_check_keys?.length ? new Set(sec.w1_check_keys) : null;
       list = list.filter(
         (cp) => cp.section === selectedSectionId || (secKeySet ? secKeySet.has(cp.key) : false),
@@ -542,7 +586,7 @@ export function WebsiteAuditVisualizer({
     const nextSec = selectedSectionId === secId ? 'all' : secId;
     setSelectedSectionId(nextSec);
     if (nextSec !== 'all' && frameworkFilter !== 'all') {
-      const sec = sectionById[nextSec];
+      const sec = sectionById.get(nextSec);
       if (sec && classifyFramework(sec.framework) !== frameworkFilter) {
         setFrameworkFilter('all');
       }
@@ -553,7 +597,7 @@ export function WebsiteAuditVisualizer({
   const handleSelectFramework = (fw: FrameworkFilter) => {
     setFrameworkFilter(fw);
     if (fw !== 'all' && selectedSectionId !== 'all') {
-      const sec = sectionById[selectedSectionId];
+      const sec = sectionById.get(selectedSectionId);
       if (sec && classifyFramework(sec.framework) !== fw) {
         setSelectedSectionId('all');
       }
@@ -574,7 +618,35 @@ export function WebsiteAuditVisualizer({
     setShowAllMatrix(false);
   };
 
-  const totalCheckpointsCount = matrixSummary?.total_checkpoints ?? checkpoints.length;
+  const derivedMatrixCounts = useMemo(() => {
+    let gigw = 0;
+    let rti = 0;
+    let statutory = 0;
+    let auto = 0;
+    let agent = 0;
+    let internal = 0;
+    for (const item of matrixItems) {
+      const fw = classifyFramework(item.framework);
+      if (fw === 'gigw') gigw += 1;
+      else if (fw === 'rti') rti += 1;
+      else statutory += 1;
+      if (item.verification_mode === 'automated_http_html') auto += 1;
+      else if (item.verification_mode === 'agent_inspection') agent += 1;
+      else if (item.verification_mode === 'internal_governance') internal += 1;
+    }
+    return {
+      total: safeNum(matrixSummary?.total_checkpoints, matrixItems.length),
+      gigw: safeNum(matrixSummary?.gigw_checkpoints, gigw),
+      rti: safeNum(matrixSummary?.rti_checkpoints, rti),
+      statutory: safeNum(matrixSummary?.statutory_other_checkpoints, statutory),
+      auto: safeNum(matrixSummary?.automated_http_html, auto),
+      agent: safeNum(matrixSummary?.agent_inspection, agent),
+      internal: safeNum(matrixSummary?.internal_governance, internal),
+      w1AutomatedChecks: safeNum(matrixSummary?.w1_automated_checks_count, checkpoints.length),
+    };
+  }, [matrixSummary, matrixItems, checkpoints.length]);
+
+  const totalCheckpointsCount = safeNum(matrixSummary?.total_checkpoints, checkpoints.length);
 
   return (
     <section className="card card-pad pv-results" aria-label="GIGW 3.0 and RTI conformity audit results">
@@ -589,27 +661,27 @@ export function WebsiteAuditVisualizer({
           </span>
           <h2 className="pv-results-title">
             {hasRichMatrix
-              ? `${totalCheckpointsCount.toLocaleString('en-IN')}-checkpoint .gov.in conformity matrix`
-              : `${checkpoints.length}-checkpoint .gov.in disclosure profile`}
+              ? `${fmtCount(totalCheckpointsCount)}-checkpoint .gov.in conformity matrix`
+              : `${fmtCount(checkpoints.length)}-checkpoint .gov.in disclosure profile`}
           </h2>
         </div>
 
         <div className="pv-summary-pills tabular">
           <span className="tag-mono">
-            Batches {TASK_TAGS.done.label}: {batchesDone}/{batchesTotal} (
+            Batches {TASK_TAGS.done.label}: {fmtCount(batchesDone)}/{fmtCount(batchesTotal)} (
             {fmtPct(calcPct(batchesDone, batchesTotal))})
           </span>
           {totalDirectoryHosts > 0 ? (
             <span className="tag-mono">
-              {totalDirectoryHosts.toLocaleString('en-IN')} .gov.in domains
+              {fmtCount(totalDirectoryHosts)} .gov.in domains
             </span>
           ) : null}
           <span className={foundTag.badgeClass}>
-            {hostsObserved.toLocaleString('en-IN')} hosts checked
+            {fmtCount(hostsObserved)} hosts checked
           </span>
           {hostsUnassessable > 0 ? (
             <span className={unreachableTag.badgeClass}>
-              {hostsUnassessable.toLocaleString('en-IN')} {unreachableTag.label}
+              {fmtCount(hostsUnassessable)} {unreachableTag.label}
             </span>
           ) : null}
         </div>
@@ -617,7 +689,7 @@ export function WebsiteAuditVisualizer({
 
       {/* FRAMEWORK & VERIFICATION MODE OVERVIEW STRIP */}
       {matrixSummary ? (
-        <div className="pv-matrix-overview" aria-label="Conformity matrix overview by verification mode">
+        <div className="pv-matrix-overview" role="region" aria-label="Conformity matrix overview by verification mode">
           <button
             type="button"
             className={`pv-overview-tile${modeFilter === 'all' && frameworkFilter === 'all' && selectedSectionId === 'all' ? ' is-active' : ''}`}
@@ -625,11 +697,11 @@ export function WebsiteAuditVisualizer({
           >
             <span className="pv-overview-kicker">Unified checklist</span>
             <strong className="pv-overview-num tabular">
-              {matrixSummary.total_checkpoints.toLocaleString('en-IN')}
+              {fmtCount(derivedMatrixCounts.total)}
             </strong>
             <span className="pv-overview-sub tabular">
-              {matrixSummary.gigw_checkpoints} GIGW 3.0 · {matrixSummary.rti_checkpoints} RTI ·{' '}
-              {matrixSummary.statutory_other_checkpoints} GoI Statutory
+              {fmtCount(derivedMatrixCounts.gigw)} GIGW 3.0 · {fmtCount(derivedMatrixCounts.rti)} RTI ·{' '}
+              {fmtCount(derivedMatrixCounts.statutory)} GoI Statutory
             </span>
           </button>
 
@@ -643,10 +715,10 @@ export function WebsiteAuditVisualizer({
               <i className="pv-dot pv-dot--verified" /> Automated HTTP/HTML/TLS
             </span>
             <strong className="pv-overview-num tabular">
-              {matrixSummary.automated_http_html.toLocaleString('en-IN')}
+              {fmtCount(derivedMatrixCounts.auto)}
             </strong>
             <span className="pv-overview-sub tabular">
-              Across {matrixSummary.w1_automated_checks_count} deterministic checks
+              Across {fmtCount(derivedMatrixCounts.w1AutomatedChecks)} deterministic checks
             </span>
           </button>
 
@@ -660,7 +732,7 @@ export function WebsiteAuditVisualizer({
               <i className="pv-dot pv-dot--claimed" /> Frontier agent inspection
             </span>
             <strong className="pv-overview-num tabular">
-              {matrixSummary.agent_inspection.toLocaleString('en-IN')}
+              {fmtCount(derivedMatrixCounts.agent)}
             </strong>
             <span className="pv-overview-sub">
               Qualitative disclosures, WCAG &amp; RTI Sec 4(1)(b)
@@ -677,7 +749,7 @@ export function WebsiteAuditVisualizer({
               <i className="pv-dot pv-dot--unassess" /> Internal governance
             </span>
             <strong className="pv-overview-num tabular">
-              {matrixSummary.internal_governance.toLocaleString('en-IN')}
+              {fmtCount(derivedMatrixCounts.internal)}
             </strong>
             <span className="pv-overview-sub">
               Agency processes (public indicators noted)
@@ -688,7 +760,7 @@ export function WebsiteAuditVisualizer({
 
       {/* PANEL A: 8-SECTION CATEGORY BREAKDOWN */}
       {sections.length > 0 ? (
-        <div className="pv-sections-block" aria-label="Conformity sections breakdown">
+        <div className="pv-sections-block" role="region" aria-label="Conformity sections breakdown">
           <div className="pv-chart-subhead">
             <h3>
               <Layers size={14} aria-hidden="true" /> Coverage across {sections.length} conformity
@@ -717,12 +789,12 @@ export function WebsiteAuditVisualizer({
                   onClick={() => handleSelectSection(sec.id)}
                   aria-pressed={isSelected}
                 >
-                  <div className="pv-section-top">
+                  <span className="pv-section-top">
                     <span className="pv-section-fw">{sec.framework}</span>
                     <span className="pv-section-count tabular">{sec.total_checkpoints}</span>
-                  </div>
-                  <div className="pv-section-name">{sec.name}</div>
-                  <div
+                  </span>
+                  <span className="pv-section-name">{sec.name}</span>
+                  <span
                     className="pv-section-bar"
                     aria-hidden="true"
                     title={`${sec.automated_count} automated, ${sec.agent_count} frontier agent, ${sec.internal_count} internal`}
@@ -745,8 +817,8 @@ export function WebsiteAuditVisualizer({
                         style={{ width: `${intPct}%` }}
                       />
                     ) : null}
-                  </div>
-                  <div className="pv-section-foot tabular">
+                  </span>
+                  <span className="pv-section-foot tabular">
                     <span>
                       {sec.automated_count} auto · {sec.agent_count} agent
                       {sec.internal_count > 0 ? ` · ${sec.internal_count} gov` : ''}
@@ -754,7 +826,7 @@ export function WebsiteAuditVisualizer({
                     <strong className={sec.avg_observed_pct != null ? 'pv-section-obs' : 'pv-section-pending'}>
                       {sec.avg_observed_pct != null ? `${fmtPct(sec.avg_observed_pct)} obs` : 'Pending'}
                     </strong>
-                  </div>
+                  </span>
                 </button>
               );
             })}
@@ -862,36 +934,48 @@ export function WebsiteAuditVisualizer({
               const barNaPct =
                 rowTotal > 0 ? calcPct(naCount, rowTotal) : safeNum(cp.not_applicable_pct);
               // Headline compliance % excludes exempt/not_applicable hosts (WV-07).
+              // Unrun checks with all-zero counts remain Pending (null) instead of showing 0.0% (VF-H04).
               const hasApplicable = applicableTotal > 0;
+              const hasLegacyPctOnly =
+                hasObservations &&
+                rowTotal === 0 &&
+                cp.observed == null &&
+                cp.not_observed == null &&
+                cp.unassessable == null &&
+                cp.not_applicable == null &&
+                cp.observed_pct != null &&
+                Number.isFinite(Number(cp.observed_pct));
+              const isMeasuredRow = hasObservations && (rowTotal > 0 || hasLegacyPctOnly);
               const applicableObsPct = hasApplicable
                 ? calcPct(obsCount, applicableTotal)
-                : rowTotal === 0
+                : hasLegacyPctOnly
                   ? safeNum(cp.observed_pct)
                   : null;
               const applicableNotObsPct = hasApplicable
                 ? calcPct(notObsCount, applicableTotal)
-                : rowTotal === 0
+                : hasLegacyPctOnly
                   ? safeNum(cp.not_observed_pct)
                   : 0;
               const applicableUnassPct = hasApplicable
                 ? calcPct(unassCount, applicableTotal)
-                : rowTotal === 0
+                : hasLegacyPctOnly
                   ? safeNum(cp.unassessable_pct)
                   : 0;
               const cpHint =
-                cp.description || hintByKey[cp.key] || 'Checked on landing page and linked public pages';
+                cp.description || hintByKey.get(cp.key) || 'Checked on landing page and linked public pages';
               const cpIds = cp.checkpoint_ids && cp.checkpoint_ids.length > 0 ? cp.checkpoint_ids : null;
+              const rowTooltipId = `${tooltipBaseId}-row-${cp.key}`;
 
               return (
                 <div
                   key={cp.key}
                   className={`pv-gigw-row${isRowHovered ? ' is-hovered' : ''}`}
                   onMouseEnter={() => {
-                    if (!hasObservations) setHoveredCell({ key: cp.key, segment: 'row' });
+                    if (!isMeasuredRow) setHoveredCell({ key: cp.key, segment: 'row' });
                   }}
                 >
                   {isRowHovered ? (
-                    <div className="pv-tooltip pv-tooltip--bar" role="tooltip">
+                    <div id={rowTooltipId} className="pv-tooltip pv-tooltip--bar" role="tooltip">
                       <div className="pv-tooltip-title">
                         {cp.label}
                         {cpIds ? ` (${cpIds.slice(0, 4).join(', ')}${cpIds.length > 4 ? '…' : ''})` : ''}
@@ -924,7 +1008,7 @@ export function WebsiteAuditVisualizer({
                         </div>
                       ) : (
                         <div className="pv-tooltip-row">
-                          {cpHint} · 0.0% {foundTag.label.toLowerCase()} so far
+                          {cpHint} · Awaiting first measured batch
                         </div>
                       )}
                     </div>
@@ -945,6 +1029,7 @@ export function WebsiteAuditVisualizer({
                         <button
                           type="button"
                           aria-pressed={pinnedCell?.key === cp.key && pinnedCell.segment === 'observed'}
+                          aria-describedby={isRowHovered ? rowTooltipId : undefined}
                           className={`pv-gigw-seg pv-gigw-seg--obs${activeCell?.key === cp.key && activeCell.segment === 'observed' ? ' is-active' : ''}`}
                           style={{ width: `${barObsPct}%` }}
                           onPointerEnter={(e) => {
@@ -969,6 +1054,7 @@ export function WebsiteAuditVisualizer({
                           aria-pressed={
                             pinnedCell?.key === cp.key && pinnedCell.segment === 'not_observed'
                           }
+                          aria-describedby={isRowHovered ? rowTooltipId : undefined}
                           className={`pv-gigw-seg pv-gigw-seg--notobs${activeCell?.key === cp.key && activeCell.segment === 'not_observed' ? ' is-active' : ''}`}
                           style={{ width: `${barNotObsPct}%` }}
                           onPointerEnter={(e) => {
@@ -993,6 +1079,7 @@ export function WebsiteAuditVisualizer({
                           aria-pressed={
                             pinnedCell?.key === cp.key && pinnedCell.segment === 'unassessable'
                           }
+                          aria-describedby={isRowHovered ? rowTooltipId : undefined}
                           className={`pv-gigw-seg pv-gigw-seg--unass${activeCell?.key === cp.key && activeCell.segment === 'unassessable' ? ' is-active' : ''}`}
                           style={{ width: `${barUnassPct}%` }}
                           onPointerEnter={(e) => {
@@ -1017,6 +1104,7 @@ export function WebsiteAuditVisualizer({
                           aria-pressed={
                             pinnedCell?.key === cp.key && pinnedCell.segment === 'not_applicable'
                           }
+                          aria-describedby={isRowHovered ? rowTooltipId : undefined}
                           className={`pv-gigw-seg pv-gigw-seg--na${activeCell?.key === cp.key && activeCell.segment === 'not_applicable' ? ' is-active' : ''}`}
                           style={{ width: `${barNaPct}%` }}
                           onPointerEnter={(e) => {
@@ -1041,9 +1129,13 @@ export function WebsiteAuditVisualizer({
                       className="pv-gigw-track pv-gigw-track--skeleton"
                       tabIndex={0}
                       role="note"
-                      aria-label={`${cp.label}: 0.0% ${foundTag.label}, waiting for first batch`}
+                      aria-describedby={isRowHovered ? rowTooltipId : undefined}
+                      aria-label={`${cp.label}: pending first measured batch`}
                       onFocus={() => setHoveredCell({ key: cp.key, segment: 'row' })}
                       onBlur={() => setHoveredCell(null)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') clearCellSelection();
+                      }}
                     >
                       <span className="pv-gigw-skeleton-hint">Awaiting first batch</span>
                     </div>
@@ -1057,8 +1149,22 @@ export function WebsiteAuditVisualizer({
                         : undefined
                     }
                   >
-                    <strong>{applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}</strong>
-                    <span>{applicableObsPct != null ? foundTag.label : 'Exempt/N/A'}</span>
+                    {!isMeasuredRow ? (
+                      <>
+                        <strong>Pending</strong>
+                        <span>Unrun</span>
+                      </>
+                    ) : applicableObsPct != null ? (
+                      <>
+                        <strong>{fmtPct(applicableObsPct)}</strong>
+                        <span>{foundTag.label}</span>
+                      </>
+                    ) : (
+                      <>
+                        <strong>N/A</strong>
+                        <span>Exempt/N/A</span>
+                      </>
+                    )}
                   </div>
                 </div>
               );
@@ -1094,32 +1200,18 @@ export function WebsiteAuditVisualizer({
             <div className="pv-reason-pills" onMouseLeave={() => setHoveredReason(null)}>
               {reasonEntries.map(([key, count]) => {
                 const shareOfHosts = calcPct(count, Math.max(1, hostsTotal));
-                const isObservedSubpageReason =
-                  key === 'contact_unavailable' || key === 'rti_unavailable';
-                const showUnassShare = !isObservedSubpageReason && hostsUnassessable > 0;
-                const shareOfUnass = showUnassShare
+                const isUnassessableHostReason =
+                  UNASSESSABLE_HOST_REASONS.has(key) &&
+                  hostsUnassessable > 0 &&
+                  count <= hostsUnassessable;
+                const shareOfUnass = isUnassessableHostReason
                   ? calcPct(count, hostsUnassessable)
                   : null;
+                const reasonTipId = `${tooltipBaseId}-reason-${key}`;
                 return (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-pressed={pinnedReason === key}
-                    className={`pv-reason-pill tabular${activeReason === key ? ' is-active' : ''}`}
-                    onPointerEnter={(e) => {
-                      if (e.pointerType === 'mouse') setHoveredReason(key);
-                    }}
-                    onClick={() => togglePinnedReason(key)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        clearReasonSelection();
-                      }
-                    }}
-                    onFocus={() => setHoveredReason(key)}
-                    onBlur={() => setHoveredReason(null)}
-                  >
+                  <span key={key} className="pv-reason-pill-wrap">
                     {activeReason === key ? (
-                      <span className="pv-tooltip pv-tooltip--pill" role="tooltip">
+                      <span id={reasonTipId} className="pv-tooltip pv-tooltip--pill" role="tooltip">
                         {formatReasonLabel(key)}: {count.toLocaleString('en-IN')} hosts (
                         {fmtPct(shareOfHosts)} of total
                         {shareOfUnass != null
@@ -1128,9 +1220,27 @@ export function WebsiteAuditVisualizer({
                         )
                       </span>
                     ) : null}
-                    <span>{formatReasonLabel(key)}</span>
-                    <strong>{count.toLocaleString('en-IN')}</strong>
-                  </button>
+                    <button
+                      type="button"
+                      aria-pressed={pinnedReason === key}
+                      aria-describedby={activeReason === key ? reasonTipId : undefined}
+                      className={`pv-reason-pill tabular${activeReason === key ? ' is-active' : ''}`}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === 'mouse') setHoveredReason(key);
+                      }}
+                      onClick={() => togglePinnedReason(key)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          clearReasonSelection();
+                        }
+                      }}
+                      onFocus={() => setHoveredReason(key)}
+                      onBlur={() => setHoveredReason(null)}
+                    >
+                      <span>{formatReasonLabel(key)}</span>
+                      <strong>{count.toLocaleString('en-IN')}</strong>
+                    </button>
+                  </span>
                 );
               })}
             </div>
@@ -1147,7 +1257,7 @@ export function WebsiteAuditVisualizer({
       {/* PANEL C: EXHAUSTIVE SEARCHABLE & EXPANDABLE CONFORMITY MATRIX */}
       {matrixItems.length === 0 && matrixEndpoint && matrixLoading ? (
         <div className="state-banner" role="status" aria-live="polite" style={{ marginTop: 14 }}>
-          Loading 159-checkpoint conformity matrix…
+          Loading conformity matrix…
         </div>
       ) : matrixItems.length === 0 && matrixEndpoint && matrixError ? (
         <div className="state-banner" role="alert" style={{ marginTop: 14 }}>
@@ -1164,7 +1274,7 @@ export function WebsiteAuditVisualizer({
         </div>
       ) : null}
       {matrixItems.length > 0 ? (
-        <div className="pv-chart-card pv-matrix-explorer" aria-label="Exhaustive conformity matrix explorer">
+        <div className="pv-chart-card pv-matrix-explorer" role="region" aria-label="Exhaustive conformity matrix explorer">
           <div className="pv-matrix-head">
             <div>
               <h3 className="pv-matrix-title">
@@ -1193,10 +1303,10 @@ export function WebsiteAuditVisualizer({
             <div className="pv-matrix-tabs" role="group" aria-label="Filter by legal framework">
               {(
                 [
-                  ['all', `All (${matrixSummary?.total_checkpoints ?? matrixItems.length})`],
-                  ['gigw', `GIGW 3.0 (${matrixSummary?.gigw_checkpoints ?? 88})`],
-                  ['rti', `RTI Act 2005 (${matrixSummary?.rti_checkpoints ?? 42})`],
-                  ['statutory', `Statutory & Policy (${matrixSummary?.statutory_other_checkpoints ?? 29})`],
+                  ['all', `All (${fmtCount(derivedMatrixCounts.total)})`],
+                  ['gigw', `GIGW 3.0 (${fmtCount(derivedMatrixCounts.gigw)})`],
+                  ['rti', `RTI Act 2005 (${fmtCount(derivedMatrixCounts.rti)})`],
+                  ['statutory', `Statutory & Policy (${fmtCount(derivedMatrixCounts.statutory)})`],
                 ] as const
               ).map(([fwKey, fwLabel]) => (
                 <button
@@ -1235,7 +1345,7 @@ export function WebsiteAuditVisualizer({
                   const nextSec = e.target.value;
                   setSelectedSectionId(nextSec);
                   if (nextSec !== 'all' && frameworkFilter !== 'all') {
-                    const sec = sectionById[nextSec];
+                    const sec = sectionById.get(nextSec);
                     if (sec && classifyFramework(sec.framework) !== frameworkFilter) {
                       setFrameworkFilter('all');
                     }
@@ -1262,13 +1372,13 @@ export function WebsiteAuditVisualizer({
               >
                 <option value="all">All verification modes</option>
                 <option value="automated_http_html">
-                  Automated HTTP/HTML ({matrixSummary?.automated_http_html ?? ''})
+                  Automated HTTP/HTML ({fmtCount(derivedMatrixCounts.auto)})
                 </option>
                 <option value="agent_inspection">
-                  Frontier agent ({matrixSummary?.agent_inspection ?? ''})
+                  Frontier agent ({fmtCount(derivedMatrixCounts.agent)})
                 </option>
                 <option value="internal_governance">
-                  Internal governance ({matrixSummary?.internal_governance ?? ''})
+                  Internal governance ({fmtCount(derivedMatrixCounts.internal)})
                 </option>
               </select>
 
@@ -1288,12 +1398,13 @@ export function WebsiteAuditVisualizer({
           {visibleMatrix.length > 0 ? (
             <div className="pv-matrix-list">
               {visibleMatrix.map((item) => {
-                const modeMeta =
-                  VERIFICATION_MODE_META[item.verification_mode] ??
-                  VERIFICATION_MODE_META.agent_inspection;
+                const modeMeta = Object.hasOwn(VERIFICATION_MODE_META, item.verification_mode)
+                  ? VERIFICATION_MODE_META[item.verification_mode]
+                  : VERIFICATION_MODE_META.agent_inspection;
                 const safeSrc = safeExternalUrl(item.source_url);
-                const covLabel =
-                  AUTOMATION_COVERAGE_LABELS[item.automation_coverage] || item.automation_coverage;
+                const covLabel = Object.hasOwn(AUTOMATION_COVERAGE_LABELS, item.automation_coverage)
+                  ? AUTOMATION_COVERAGE_LABELS[item.automation_coverage]
+                  : item.automation_coverage;
 
                 return (
                   <details key={item.id} className="pv-matrix-item">
