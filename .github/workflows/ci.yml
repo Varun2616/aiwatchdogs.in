@@ -500,10 +500,12 @@ jobs:
           # (prevents Caddy path-first handle sorting from routing /api/releases/scan ahead of @www).
           docker run --rm --user 1000:1000 -v "${PWD}/ops/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" \
             "${CADDY_IMAGE}" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
-          | python3 - <<'PY'
+            > "${TMP_CERTS}/tunnel-adapted.json"
+          python3 - "${TMP_CERTS}/tunnel-adapted.json" <<'PY'
           import json, sys
 
-          cfg = json.load(sys.stdin)
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              cfg = json.load(fh)
           servers = (cfg.get("apps") or {}).get("http", {}).get("servers") or {}
           assert servers, f"no http servers in adapted Caddyfile.tunnel: {cfg}"
 
