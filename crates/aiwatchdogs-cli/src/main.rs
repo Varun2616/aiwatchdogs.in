@@ -24,8 +24,9 @@ use url::Url;
 
 use aiwatchdogs_cli::config::{
     clean_handle, current_process_uid, ensure_private_dir, explicit_config_path,
-    find_best_saved_config_for_hub, find_saved_config_and_path, get_config_path_for_hub,
-    is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    find_best_saved_config_for_hub, find_saved_config_and_path,
+    find_saved_config_and_path_readonly, get_config_path_for_hub, is_eloop_error,
+    list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
     resolve_coding_agent_session_instance_id, resolve_env_api_token,
     resolve_explicit_or_session_instance_id, resolve_reusable_token, validate_hub_url_opts,
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
@@ -1514,10 +1515,11 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         explicit_config_path(None)
     };
 
-    // VB-L58: Validate budget caps BEFORE `--dry-run` early return so invalid budgets fail fast.
+    // VB-L58 / W3-AWD-M11: Validate budget caps directly (passing raw `cfg.daily_max_usd` without
+    // clamping) BEFORE `--dry-run` early return so invalid budgets fail fast.
     if let Err(e) = BudgetTracker::new(
         cfg.max_usd,
-        Some(cfg.effective_daily_max_usd()),
+        cfg.daily_max_usd,
         cfg.allow_paid_provider,
         None,
         None,
@@ -1637,7 +1639,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
 
 fn cmd_whoami(args: WhoamiArgs) -> ExitCode {
     let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some()) {
+    match find_saved_config_and_path_readonly(args.handle.as_deref(), hub_opt, hub_opt.is_some()) {
         Ok(Some((cfg, path_opt))) => {
             println!("Handle:        @{}", cfg.handle);
             println!("Hub:           {}", cfg.normalized_hub_url());
@@ -1673,7 +1675,7 @@ async fn cmd_status(args: StatusArgs) -> ExitCode {
     let saved_handles = list_saved_handles();
     let hub_opt = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let saved_cfg_res =
-        find_saved_config_and_path(args.handle.as_deref(), hub_opt, hub_opt.is_some());
+        find_saved_config_and_path_readonly(args.handle.as_deref(), hub_opt, hub_opt.is_some());
 
     let (eff_hub, active_cfg) = match saved_cfg_res {
         Ok(Some((cfg, path_opt))) => {
@@ -1920,10 +1922,11 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
 
     let eff_max_tasks = args.max_tasks.or(Some(cfg.max_tasks));
 
-    // VB2-AWD-L20: Validate budget caps BEFORE `--dry-run` early return (parity with `cmd_join` VB-L58).
+    // VB2-AWD-L20 / W3-AWD-M11: Validate budget caps directly (passing raw `cfg.daily_max_usd`
+    // without clamping) BEFORE `--dry-run` early return (parity with `cmd_join` VB-L58).
     if let Err(e) = BudgetTracker::new(
         cfg.max_usd,
-        Some(cfg.effective_daily_max_usd()),
+        cfg.daily_max_usd,
         cfg.allow_paid_provider,
         None,
         None,
@@ -2870,6 +2873,13 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
+                // W3-AWD-L01: Scan JSON object keys for forbidden BNS Sec 356 terms
+                // before the verbatim-quote value skip check (matching reconcile.rs).
+                for hit in scan_forbidden_terms(k) {
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
+                    }
+                }
                 // CL-21a: Skip verbatim quoted official-document excerpts (matching reconcile.rs).
                 if matches!(
                     k.as_str(),
@@ -8171,6 +8181,150 @@ mod tests {
             allow_legacy_ruleset: false,
         }));
         assert_eq!(rc_ok, ExitCode::SUCCESS);
+        match prev_cfg_env {
+            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
+            None => std::env::remove_var(ENV_CONFIG_PATH),
+        }
+    }
+
+    #[test]
+    fn wave3_w3_awd_m11_and_l01_daily_max_usd_validation_and_json_key_neutrality() {
+        // W3-AWD-L01: collect_forbidden_term_hits must scan JSON object keys (including nested keys)
+        let mut hits = Vec::new();
+        collect_forbidden_term_hits(
+            &json!({
+                "records_scanned": 5,
+                "corrupt_bribery_fraud": true,
+                "nested": {
+                    "embezzlement_flag": 1,
+                    "verbatim_quote": "Official report mentions fraud in section 3"
+                }
+            }),
+            &mut hits,
+        );
+        assert!(
+            !hits.is_empty(),
+            "W3-AWD-L01 must flag forbidden terms in JSON object keys"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.to_ascii_lowercase().contains("corrupt"))
+                && hits
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().contains("embezzl")),
+            "W3-AWD-L01 expected key hits for corrupt & embezzl, got: {hits:?}"
+        );
+        // Clean keys with verbatim_quote value must still produce zero hits
+        let mut clean_hits = Vec::new();
+        collect_forbidden_term_hits(
+            &json!({
+                "records_scanned": 5,
+                "verbatim_quote": "Official report mentions fraud in section 3"
+            }),
+            &mut clean_hits,
+        );
+        assert!(
+            clean_hits.is_empty(),
+            "verbatim_quote value exemption must remain intact: {clean_hits:?}"
+        );
+
+        // W3-AWD-M11: invalid --daily-max-usd (<0, NaN, ±Inf) must be rejected with exit code 2
+        // in cmd_join, cmd_run, and AgentRunner::new.
+        use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
+        use aiwatchdogs_cli::runner::{AgentRunner, AgentRunnerOptions};
+        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cfg_path = tmp.path().join("agent.json");
+        let mut cfg = AgentConfig::new("daily_tester", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_tok_daily_test_12345".to_string();
+        save_config(&cfg, Some(&cfg_path)).expect("save cfg");
+        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
+        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        for bad_daily in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rc_join = rt.block_on(cmd_join(JoinArgs {
+                hub: DEFAULT_HUB_URL.to_string(),
+                handle: Some("daily_tester".to_string()),
+                provider: RULE_ENGINE_PROVIDER.to_string(),
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: "auto".to_string(),
+                region: "IN".to_string(),
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                max_usd: 10.0,
+                daily_max_usd: Some(bad_daily),
+                allow_paid_provider: false,
+                dry_run: true,
+                yes: true,
+                non_interactive: true,
+                no_run: true,
+                no_save: true,
+                continuous: false,
+                yield_to_ai: false,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc_join,
+                ExitCode::from(2),
+                "W3-AWD-M11: cmd_join --daily-max-usd {bad_daily} must exit with code 2"
+            );
+
+            let rc_run = rt.block_on(cmd_run(RunArgs {
+                hub: None,
+                handle: None,
+                provider: None,
+                model: None,
+                coding_agent: None,
+                coding_agent_model: None,
+                instance_id: None,
+                mode: None,
+                project: None,
+                task_id: None,
+                max_tasks: None,
+                continuous: false,
+                yield_to_ai: false,
+                max_usd: Some(10.0),
+                daily_max_usd: Some(bad_daily),
+                allow_paid_provider: false,
+                dry_run: true,
+                allow_insecure_http: false,
+                allow_local_files: false,
+                allowed_local_dir: None,
+                allow_private_urls: false,
+                allow_insecure_source_http: false,
+                enable_document_reading: false,
+                allow_legacy_ruleset: false,
+            }));
+            assert_eq!(
+                rc_run,
+                ExitCode::from(2),
+                "W3-AWD-M11: cmd_run --daily-max-usd {bad_daily} must exit with code 2"
+            );
+
+            let mut bad_runner_cfg = cfg.clone();
+            bad_runner_cfg.max_usd = 10.0;
+            bad_runner_cfg.daily_max_usd = Some(bad_daily);
+            let runner_res = AgentRunner::new(bad_runner_cfg, AgentRunnerOptions::default());
+            assert!(
+                runner_res.is_err(),
+                "W3-AWD-M11: AgentRunner::new must reject daily_max_usd={bad_daily}"
+            );
+        }
+
         match prev_cfg_env {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
