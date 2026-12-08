@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const DEFAULT_TTL_SECONDS: f64 = crowdsourcecompute::cache::DEFAULT_TTL_SECONDS;
+pub const DEFAULT_TTL_SECONDS: f64 = 20.0;
+const MAX_CACHE_TTL_SECONDS: f64 = 86_400.0;
 const DEFAULT_MAX_ENTRIES: usize = 512;
 const MIN_CORE_ENTRIES: usize = 128;
 
@@ -18,7 +19,11 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
     "/api/swarm/live",
     "/api/graph",
     "/api/contributors",
+    "/api/sponsors",
     "/api/reading/backlog",
+    "/api/projects/sovereign-lies/summary",
+    "/api/projects/auditing-government-exams/summary",
+    "/api/projects/innocent-but-locked-up/summary",
     "/v1/head",
     "/v1/head/units",
     "/v1/projects",
@@ -36,7 +41,17 @@ fn is_protected_route(route: &str) -> bool {
 }
 
 pub fn read_cache_ttl_from_env() -> Duration {
-    crowdsourcecompute::cache::read_cache_ttl_from_env_var("AIWATCHDOGS_READ_CACHE_TTL")
+    let raw = std::env::var("AIWATCHDOGS_READ_CACHE_TTL").unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Duration::from_secs_f64(DEFAULT_TTL_SECONDS);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(secs) if secs.is_finite() && secs >= 0.0 => {
+            Duration::from_secs_f64(secs.min(MAX_CACHE_TTL_SECONDS))
+        }
+        _ => Duration::from_secs_f64(DEFAULT_TTL_SECONDS),
+    }
 }
 
 /// Async single-flight TTL read cache keyed by `(generation, route, params)`.

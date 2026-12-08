@@ -201,7 +201,13 @@ impl DeskService {
     // -----------------------------------------------------------------------
 
     pub(super) fn serialize_finding_row(row: &DbRow, corrections: Option<Vec<Value>>) -> Value {
-        let quarantined = row.get_bool("quarantined") || row.get_str("status") == "quarantined";
+        // VB2-AWD-H12 / HR-03: Treat `editorial_status = 'quarantined'` consistently with
+        // `feed.rs`, `router.rs`, `sse.rs`, and `visuals.rs` even when `quarantined = 0`.
+        let quarantined = row.get_bool("quarantined")
+            || row.get_str("status").eq_ignore_ascii_case("quarantined")
+            || row
+                .get_str("editorial_status")
+                .eq_ignore_ascii_case("quarantined");
         let fid = row.get_str("id");
         let is_demo = row.get_bool("is_demo_sample");
         if quarantined {
@@ -991,39 +997,72 @@ impl DeskService {
             }
         }
 
-        // Check windows (sargable completed_at/updated_at predicate for idx_tasks_completed_at)
+        // Check windows: split `completed_at >= ?` vs `completed_at IS NULL AND updated_at >= ?`
+        // via UNION ALL so SQLite/PG use covering range seeks on `idx_tasks_completed_window_v42`
+        // instead of an OR-defeated full scan (`VB2-AWD-C01`).
         let mut cp = vec![
             DbValue::from(cut_10m),
             DbValue::from(cut_1h),
             DbValue::from(cut_today),
             DbValue::from(cut_24h),
             DbValue::from(min_cut),
-            DbValue::from(min_cut),
         ];
         for h in &uniq {
             cp.push(DbValue::from(h.as_str()));
         }
+        cp.push(DbValue::from(min_cut));
+        for h in &uniq {
+            cp.push(DbValue::from(h.as_str()));
+        }
         let ch_sql = format!(
-            "SELECT LOWER(t.claimed_by_handle) AS h, \
-             COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c10, \
-             COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c1h, \
-             COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS ctoday, \
-             COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c24, \
-             MAX(COALESCE(t.completed_at, t.updated_at)) AS max_t_at \
-             FROM tasks t \
-             WHERE t.status = 'completed' \
-               AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
-               AND LOWER(t.claimed_by_handle) IN ({ph}) \
-               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-             GROUP BY LOWER(t.claimed_by_handle)"
+            "WITH recent_t AS ( \
+                SELECT LOWER(t.claimed_by_handle) AS h, t.completed_at AS ts \
+                FROM tasks t \
+                WHERE t.status = 'completed' AND t.completed_at >= ? \
+                  AND LOWER(t.claimed_by_handle) IN ({ph}) \
+                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                UNION ALL \
+                SELECT LOWER(t.claimed_by_handle) AS h, t.updated_at AS ts \
+                FROM tasks t \
+                WHERE t.status = 'completed' AND t.completed_at IS NULL AND t.updated_at >= ? \
+                  AND LOWER(t.claimed_by_handle) IN ({ph}) \
+                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             ) \
+             SELECT h, \
+              COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS c10, \
+              COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS c1h, \
+              COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS ctoday, \
+              COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS c24, \
+              MAX(ts) AS max_t_at \
+             FROM recent_t \
+             GROUP BY h"
         );
-        for r in read.query_all(&ch_sql, &cp).await? {
-            let e = out.entry(r.get_str("h")).or_default();
+        // NOTE: SQLite/PG bind positional `?` in textual appearance order: CTE params first,
+        // then outer SELECT CASE params! Reorder `cp` to match CTE-first placeholder order.
+        let mut ch_params: Vec<DbValue> = Vec::with_capacity(uniq.len() * 2 + 6);
+        ch_params.push(DbValue::from(min_cut));
+        for h in &uniq {
+            ch_params.push(DbValue::from(h.as_str()));
+        }
+        ch_params.push(DbValue::from(min_cut));
+        for h in &uniq {
+            ch_params.push(DbValue::from(h.as_str()));
+        }
+        ch_params.push(DbValue::from(cut_10m));
+        ch_params.push(DbValue::from(cut_1h));
+        ch_params.push(DbValue::from(cut_today));
+        ch_params.push(DbValue::from(cut_24h));
+        let _ = cp;
+        let mut has_recent_task: HashSet<String> = HashSet::new();
+        for r in read.query_all(&ch_sql, &ch_params).await? {
+            let h = r.get_str("h");
+            let e = out.entry(h.clone()).or_default();
             e.checks_10m = r.get_i64("c10").max(0);
             e.checks_1h = r.get_i64("c1h").max(0);
             e.checks_today = r.get_i64("ctoday").max(0);
             e.checks_24h = r.get_i64("c24").max(0);
             if let Some(ts) = r.get_opt_str("max_t_at").filter(|s| !s.trim().is_empty()) {
+                has_recent_task.insert(h);
                 if e.last_check_at
                     .as_deref()
                     .is_none_or(|cur| ts.as_str() > cur)
@@ -1033,18 +1072,23 @@ impl DeskService {
             }
         }
 
-        // Confirmed peer verifications + all-time last_check_at fallback for contributors inactive > 24h (VF-M05)
+        // Confirmed peer verifications (excluding quarantined findings — VB2-AWD-H13 / HR-04)
+        // + all-time last_check_at fallback for contributors without a recent task completion
+        // (`VB2-AWD-M10` / HR-08: never let an older peer verification shadow a >24h task completion!).
         let mut vp: Vec<DbValue> = Vec::with_capacity(uniq.len());
         for h in &uniq {
             vp.push(DbValue::from(h.as_str()));
         }
         let pv_sql = format!(
-            "SELECT LOWER(verifier_handle) AS h, \
-             COALESCE(SUM(CASE WHEN verdict = 'confirm' AND COALESCE(stale, 0) = 0 THEN 1 ELSE 0 END), 0) AS cnt, \
-             MAX(created_at) AS max_pv_at \
-             FROM peer_verifications \
-             WHERE LOWER(verifier_handle) IN ({ph}) \
-             GROUP BY LOWER(verifier_handle)"
+            "SELECT LOWER(pv.verifier_handle) AS h, \
+             COALESCE(SUM(CASE WHEN pv.verdict = 'confirm' AND COALESCE(pv.stale, 0) = 0 THEN 1 ELSE 0 END), 0) AS cnt, \
+             MAX(pv.created_at) AS max_pv_at \
+             FROM peer_verifications pv \
+             JOIN findings f ON f.id = pv.finding_id \
+             WHERE LOWER(pv.verifier_handle) IN ({ph}) \
+               AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+               AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+             GROUP BY LOWER(pv.verifier_handle)"
         );
         for r in read.query_all(&pv_sql, &vp).await? {
             let e = out.entry(r.get_str("h")).or_default();
@@ -1058,14 +1102,14 @@ impl DeskService {
                 }
             }
         }
-        let missing_last: Vec<String> = uniq
+        let missing_last_task: Vec<String> = uniq
             .iter()
-            .filter(|h| out.get(*h).and_then(|m| m.last_check_at.as_ref()).is_none())
+            .filter(|h| !has_recent_task.contains(*h))
             .cloned()
             .collect();
-        if !missing_last.is_empty() {
-            let mph = vec!["?"; missing_last.len()].join(", ");
-            let mp: Vec<DbValue> = missing_last
+        if !missing_last_task.is_empty() {
+            let mph = vec!["?"; missing_last_task.len()].join(", ");
+            let mp: Vec<DbValue> = missing_last_task
                 .iter()
                 .map(|h| DbValue::from(h.as_str()))
                 .collect();
@@ -1114,8 +1158,16 @@ impl DeskService {
             return Ok(HashMap::new());
         }
 
+        // VB2-AWD-C01 / HR-08: Restrict `dedup_agents` to the requested handles so single-handle
+        // or top-N callers never window-sort the entire `agents` table.
         let ph = vec!["?"; uniq.len()].join(", ");
-        let mut qparams: Vec<DbValue> = uniq.iter().map(|h| DbValue::from(h.as_str())).collect();
+        let mut qparams: Vec<DbValue> = Vec::with_capacity(uniq.len() * 2 + 1);
+        for h in &uniq {
+            qparams.push(DbValue::from(h.as_str()));
+        }
+        for h in &uniq {
+            qparams.push(DbValue::from(h.as_str()));
+        }
         let mission_clause = if let Some(ms) = mission_slug {
             qparams.push(DbValue::from(ms));
             " AND t.mission_slug = ?"
@@ -1127,6 +1179,7 @@ impl DeskService {
                SELECT LOWER(handle) AS h_low, coding_agent, coding_agent_model, provider, model, \
                       ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
                FROM agents \
+               WHERE LOWER(handle) IN ({ph}) \
              ) \
              SELECT LOWER(t.claimed_by_handle) AS h, \
              COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), '') AS ca, \
@@ -1705,6 +1758,9 @@ impl DeskService {
                 &[DbValue::from(mid)],
             )
             .await?;
+        // VB2-AWD-M11 / HR-09 & VB2-AWD-C01: Track distinct per-status and editorial/demo counts
+        // so intra-group status transitions and `is_demo_sample` / `planned_tasks` updates never
+        // serve stale `summary_cache`, and use `tokio::fs::metadata` instead of blocking `std::fs`.
         let finding_row = read
             .query_opt(
                 "SELECT COUNT(*) AS cnt, \
@@ -1713,11 +1769,18 @@ impl DeskService {
                  COALESCE(SUM(CASE WHEN status = 'rti_filed' THEN 1 ELSE 0 END), 0) AS rti_cnt, \
                  COALESCE(SUM(CASE WHEN status = 'corrected' THEN 1 ELSE 0 END), 0) AS cor_st_cnt, \
                  COALESCE(SUM(CASE WHEN status = 'official_response_logged' THEN 1 ELSE 0 END), 0) AS resp_cnt, \
-                 COALESCE(SUM(CASE WHEN status IN ('peer_review', 'raw_lead', 'needs_adjudication') THEN 1 ELSE 0 END), 0) AS rev_cnt, \
+                 COALESCE(SUM(CASE WHEN status = 'peer_review' THEN 1 ELSE 0 END), 0) AS pr_cnt, \
+                 COALESCE(SUM(CASE WHEN status = 'raw_lead' THEN 1 ELSE 0 END), 0) AS raw_cnt, \
+                 COALESCE(SUM(CASE WHEN status = 'needs_adjudication' THEN 1 ELSE 0 END), 0) AS adj_cnt, \
                  COALESCE(SUM(CASE WHEN status IN ('cleared', 'resolved_explained') THEN 1 ELSE 0 END), 0) AS clr_cnt, \
-                 COALESCE(SUM(CASE WHEN status IN ('disputed', 'under_review', 'under_editorial_review', 'editorial_review', 'retracted', 'retracted_false_positive') THEN 1 ELSE 0 END), 0) AS disp_cnt, \
+                 COALESCE(SUM(CASE WHEN status = 'disputed' THEN 1 ELSE 0 END), 0) AS disp_cnt, \
+                 COALESCE(SUM(CASE WHEN status IN ('under_review', 'under_editorial_review', 'editorial_review') THEN 1 ELSE 0 END), 0) AS ur_st_cnt, \
+                 COALESCE(SUM(CASE WHEN status IN ('retracted', 'retracted_false_positive') THEN 1 ELSE 0 END), 0) AS ret_st_cnt, \
                  COALESCE(SUM(CASE WHEN COALESCE(quarantined, 0) = 1 OR status = 'quarantined' OR COALESCE(editorial_status, 'none') = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt, \
-                 COALESCE(SUM(CASE WHEN COALESCE(editorial_status, 'none') IN ('retracted', 'under_review', 'corrected') THEN 1 ELSE 0 END), 0) AS ed_mod_cnt, \
+                 COALESCE(SUM(CASE WHEN COALESCE(editorial_status, 'none') = 'retracted' THEN 1 ELSE 0 END), 0) AS ed_ret_cnt, \
+                 COALESCE(SUM(CASE WHEN COALESCE(editorial_status, 'none') = 'under_review' THEN 1 ELSE 0 END), 0) AS ed_ur_cnt, \
+                 COALESCE(SUM(CASE WHEN COALESCE(editorial_status, 'none') = 'corrected' THEN 1 ELSE 0 END), 0) AS ed_cor_cnt, \
+                 COALESCE(SUM(CASE WHEN COALESCE(is_demo_sample, 0) = 1 THEN 1 ELSE 0 END), 0) AS demo_cnt, \
                  COALESCE(MAX(created_at), '') AS max_cr \
                  FROM findings WHERE mission_id = ?",
                 &[DbValue::from(mid)],
@@ -1780,9 +1843,17 @@ impl DeskService {
             .as_ref()
             .map(|r| r.get_i64("resp_cnt"))
             .unwrap_or(0);
-        let f_rev = finding_row
+        let f_pr = finding_row
             .as_ref()
-            .map(|r| r.get_i64("rev_cnt"))
+            .map(|r| r.get_i64("pr_cnt"))
+            .unwrap_or(0);
+        let f_raw = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("raw_cnt"))
+            .unwrap_or(0);
+        let f_adj = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("adj_cnt"))
             .unwrap_or(0);
         let f_clr = finding_row
             .as_ref()
@@ -1792,13 +1863,33 @@ impl DeskService {
             .as_ref()
             .map(|r| r.get_i64("disp_cnt"))
             .unwrap_or(0);
+        let f_ur_st = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("ur_st_cnt"))
+            .unwrap_or(0);
+        let f_ret_st = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("ret_st_cnt"))
+            .unwrap_or(0);
         let f_quar = finding_row
             .as_ref()
             .map(|r| r.get_i64("quar_cnt"))
             .unwrap_or(0);
-        let f_ed = finding_row
+        let f_ed_ret = finding_row
             .as_ref()
-            .map(|r| r.get_i64("ed_mod_cnt"))
+            .map(|r| r.get_i64("ed_ret_cnt"))
+            .unwrap_or(0);
+        let f_ed_ur = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("ed_ur_cnt"))
+            .unwrap_or(0);
+        let f_ed_cor = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("ed_cor_cnt"))
+            .unwrap_or(0);
+        let f_demo = finding_row
+            .as_ref()
+            .map(|r| r.get_i64("demo_cnt"))
             .unwrap_or(0);
         let f_cr = finding_row
             .as_ref()
@@ -1844,27 +1935,46 @@ impl DeskService {
             .get("peer_checks_done")
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let m_planned = mission
+            .get("planned_tasks")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as i64)
+            .unwrap_or(0);
 
-        let file_sig = |fname: &str| -> String {
-            let p = self.projects_dir.join(canon_slug).join(fname);
-            match std::fs::metadata(p) {
-                Ok(m) => {
-                    let secs = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    format!("{}:{}", m.len(), secs)
+        let safe_slug = !canon_slug.is_empty()
+            && canon_slug.len() <= 128
+            && canon_slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let file_sig_async = |fname: &'static str| {
+            let dir = self.projects_dir.clone();
+            let slug_owned = canon_slug.to_string();
+            async move {
+                if !safe_slug {
+                    return "0".to_string();
                 }
-                Err(_) => "0".to_string(),
+                let p = dir.join(&slug_owned).join(fname);
+                match tokio::fs::metadata(p).await {
+                    Ok(m) => {
+                        let secs = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        format!("{}:{}", m.len(), secs)
+                    }
+                    Err(_) => "0".to_string(),
+                }
             }
         };
-        let cov_sig = file_sig("coverage.json");
-        let scope_sig = file_sig("host-scopes.json");
+        let (cov_sig, scope_sig) = tokio::join!(
+            file_sig_async("coverage.json"),
+            file_sig_async("host-scopes.json"),
+        );
 
         Ok(format!(
-            "v2:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_clr}/{m_unev}/{m_pvo}/{m_pvd}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_rev}/{f_clr}/{f_disp}/{f_quar}/{f_ed}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v3:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_clr}/{m_unev}/{m_pvo}/{m_pvd}/{m_planned}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 
@@ -2015,12 +2125,20 @@ impl DeskService {
 
         match method.as_str() {
             "P1" | "M5" => {
+                // VB2-AWD-H12 / HR-03: Match `visuals.rs` exclusions for editorial hold/retraction,
+                // demo samples, and findings belonging to retired manifest tasks.
                 let f_rows = read
                     .query_all(
                         "SELECT id, entity_name, title, status, severity, fiscal_year, rule_triggered, \
                          monetary_exposure_inr, anomaly_metrics_json \
                          FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-                         AND status != 'quarantined' ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
+                         AND status != 'quarantined' \
+                         AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+                         AND COALESCE(is_demo_sample, 0) = 0 \
+                         AND (task_id IS NULL OR task_id = '' OR NOT EXISTS ( \
+                             SELECT 1 FROM tasks tq WHERE tq.id = findings.task_id AND tq.status = 'retired' \
+                         )) \
+                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2236,11 +2354,19 @@ impl DeskService {
                         &[DbValue::from(mid)],
                     )
                     .await?;
+                // VB2-AWD-H12 / HR-03: Exclude editorial quarantined/retracted/under_review,
+                // demo samples, and findings linked to retired tasks.
                 let f_rows = read
                     .query_all(
                         "SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
                          FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-                         AND status != 'quarantined' ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
+                         AND status != 'quarantined' \
+                         AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+                         AND COALESCE(is_demo_sample, 0) = 0 \
+                         AND (task_id IS NULL OR task_id = '' OR NOT EXISTS ( \
+                             SELECT 1 FROM tasks tq WHERE tq.id = findings.task_id AND tq.status = 'retired' \
+                         )) \
+                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2292,8 +2418,9 @@ impl DeskService {
                             "claimed" => y.claimed += 1,
                             _ => y.open += 1,
                         }
-                        let has_actuals_doc =
-                            ub.get("actuals_document").is_some_and(|v| !v.is_null());
+                        // VB2-AWD-H11 / HR-01: Determine line-level actuals strictly from each
+                        // line's own `actuals`/`actual` value (rejecting null, empty `[]`, and
+                        // empty `{}`), never ORing task-level `actuals_document` across unmatched lines.
                         if let Some(lines) = ub.get("lines").and_then(Value::as_array) {
                             for line in lines {
                                 y.task_lines += 1;
@@ -2304,9 +2431,13 @@ impl DeskService {
                                 if be.is_finite() && be > 0.0 {
                                     y.budget_estimate_cr += be;
                                 }
-                                let line_has_act = has_actuals_doc
-                                    || line.get("actuals").is_some_and(|v| !v.is_null())
-                                    || line.get("actual").is_some_and(|v| v.is_number());
+                                let line_has_act =
+                                    line.get("actuals").is_some_and(|v| match v {
+                                        Value::Array(a) => !a.is_empty(),
+                                        Value::Number(_) => true,
+                                        Value::Object(m) => !m.is_empty(),
+                                        _ => false,
+                                    }) || line.get("actual").is_some_and(Value::is_number);
                                 if line_has_act {
                                     y.task_lines_with_actuals += 1;
                                 }
@@ -2476,11 +2607,12 @@ impl DeskService {
                             } else {
                                 agg.finding_budget_estimate_cr
                             };
+                            // VB2-AWD-H11 / HR-01: Gate `"not_published"` strictly on FY >= 2025-26
+                            // (matching `top_leads[*].actuals_reason`) so FY 2015-16 is `"unmatched"`.
+                            let _ = cov_wa;
                             let actuals_reason: Option<&str> = if with_actuals > 0 {
                                 None
-                            } else if cov_wa == Some(0)
-                                || (cov_wa.is_none() && y.as_str() >= "2025-26")
-                            {
+                            } else if y.as_str() >= "2025-26" {
                                 Some("not_published")
                             } else {
                                 Some("unmatched")
@@ -2964,6 +3096,10 @@ impl DeskService {
                 FROM findings f \
                 JOIN target_missions tm ON tm.id = f.mission_id \
                 WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                  AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                  AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
+                      SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+                  )) \
                 GROUP BY f.mission_id \
              ) \
              SELECT m.*, \
@@ -3081,11 +3217,12 @@ impl DeskService {
             let mission =
                 self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
             let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
-            // D-8: Filter out quarantined findings and tasks bound to quarantined findings.
+            // D-8 / VB2-AWD-H12: Filter out quarantined (including editorial_status='quarantined') findings.
             let f_total = read
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM findings \
-                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                   AND COALESCE(editorial_status, 'none') != 'quarantined'",
                     &[DbValue::from(mid)],
                 )
                 .await?
@@ -3097,6 +3234,7 @@ impl DeskService {
                     "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
                        SELECT f.* FROM findings f \
                        WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                        ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -3197,11 +3335,13 @@ impl DeskService {
                         UNION \
                         SELECT LOWER(TRIM(f.submitted_by)) AS handle FROM findings f \
                         WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                          AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                           AND f.submitted_by IS NOT NULL AND TRIM(f.submitted_by) != '' \
                         UNION \
                         SELECT LOWER(TRIM(pv.verifier_handle)) AS handle FROM peer_verifications pv \
                         JOIN findings f ON f.id = pv.finding_id \
                         WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                          AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                           AND pv.verifier_handle IS NOT NULL AND TRIM(pv.verifier_handle) != '' \
                      ) AS contrib_handles \
                      WHERE NOT EXISTS (\
@@ -3342,79 +3482,88 @@ impl DeskService {
         Ok(Value::Object(out))
     }
 
-    fn public_task_metadata_search_sql(is_postgres: bool) -> String {
-        // VB-H24: Restrict search strictly to public structured metadata fields (never withheld
-        // keys such as `expected_sha256`, `secondary_sha256`, `page_texts_path`, or `internal_*`)
-        // while preserving WV-12 visualizer cross-filtering across all projects (P5-P10, UB1, OR1, M1-M8).
-        const PUBLIC_JSON_PATHS: &[&[&str]] = &[
-            &["jurisdiction"],
-            &["authority"],
-            &["fiscal_year"],
-            &["ministry"],
-            &["state_ut"],
-            &["state_or_ut"],
-            &["state_name"],
-            &["portal"],
-            &["scheme_name"],
-            &["exam_name"],
-            &["demand_name"],
-            &["district"],
-            &["context", "auditing_government_exams", "authority"],
-            &["context", "auditing_government_exams", "exam_name"],
-            &["context", "auditing_government_exams", "jurisdiction"],
-            &["context", "auditing_government_exams", "state_or_ut"],
-            &["context", "auditing_government_exams", "disruption_type"],
-            &["context", "innocent_but_locked_up", "state_ut"],
-            &["context", "innocent_but_locked_up", "jurisdiction"],
-            &["context", "innocent_but_locked_up", "acquittal_court"],
-            &["context", "innocent_but_locked_up", "contempt_court"],
-            &["context", "innocent_but_locked_up", "prison_name"],
-            &["context", "innocent_but_locked_up", "case_title"],
-            &["context", "sovereign_lies", "scheme_name"],
-            &["context", "sovereign_lies", "jurisdiction"],
-            &["context", "sovereign_lies", "state_or_ut"],
-            &["context", "sovereign_lies", "authority"],
-            &["context", "only_one_bid", "authority"],
-            &["context", "only_one_bid", "jurisdiction"],
-            &["context", "only_one_bid", "portal"],
-            &["context", "only_one_bid", "winner_name"],
-            &["context", "only_one_bid", "tender_title"],
-            &["context", "parliaments_to_do_list", "ministry"],
-            &["context", "parliaments_to_do_list", "house"],
-            &["context", "parliaments_to_do_list", "subject"],
-            &["context", "one_teacher_five_grades", "state_name"],
-            &["context", "one_teacher_five_grades", "academic_year"],
-            &["context", "union_budget", "ministry"],
-            &["context", "union_budget", "demand_name"],
-            &["context", "one_road_two_bills", "jurisdiction"],
-            &["context", "one_road_two_bills", "district"],
-            &["context", "one_road_two_bills", "authority"],
-        ];
-        if is_postgres {
-            let parts: Vec<String> = PUBLIC_JSON_PATHS
-                .iter()
-                .map(|segs| {
-                    let pg_path = segs.join(",");
-                    format!(
-                        "COALESCE(CASE WHEN LEFT(LTRIM(COALESCE(t.payload_json, '')), 1) = '{{' \
-                         THEN (t.payload_json::jsonb #>> '{{{pg_path}}}') ELSE '' END, '')"
-                    )
-                })
-                .collect();
-            format!("({})", parts.join(" || ' ' || "))
-        } else {
-            let parts: Vec<String> = PUBLIC_JSON_PATHS
-                .iter()
-                .map(|segs| {
-                    let sq_path = format!("$.{}", segs.join("."));
-                    format!(
-                        "COALESCE(CASE WHEN json_valid(t.payload_json) \
-                         THEN CAST(json_extract(t.payload_json, '{sq_path}') AS TEXT) ELSE '' END, '')"
-                    )
-                })
-                .collect();
-            format!("({})", parts.join(" || ' ' || "))
+    // VB-H24 & VB2-AWD-H05 (HR-02): Restrict search strictly to public structured metadata fields
+    // (never withheld keys such as `expected_sha256`, `secondary_sha256`, `page_texts_path`,
+    // `golden_expected`, or `internal_*`) while parsing `payload_json` at most ONCE in Rust on
+    // pre-filtered rows instead of 80 repeated SQL/JSONB casts per row (eliminating both the
+    // ~800k-parse/req CPU/DB DoS and PostgreSQL HTTP 500s on malformed JSON payloads).
+    const PUBLIC_TASK_JSON_PATHS: &'static [&'static [&'static str]] = &[
+        &["jurisdiction"],
+        &["authority"],
+        &["fiscal_year"],
+        &["ministry"],
+        &["state_ut"],
+        &["state_or_ut"],
+        &["state_name"],
+        &["portal"],
+        &["scheme_name"],
+        &["exam_name"],
+        &["demand_name"],
+        &["district"],
+        &["context", "auditing_government_exams", "authority"],
+        &["context", "auditing_government_exams", "exam_name"],
+        &["context", "auditing_government_exams", "jurisdiction"],
+        &["context", "auditing_government_exams", "state_or_ut"],
+        &["context", "auditing_government_exams", "disruption_type"],
+        &["context", "innocent_but_locked_up", "state_ut"],
+        &["context", "innocent_but_locked_up", "jurisdiction"],
+        &["context", "innocent_but_locked_up", "acquittal_court"],
+        &["context", "innocent_but_locked_up", "contempt_court"],
+        &["context", "innocent_but_locked_up", "prison_name"],
+        &["context", "innocent_but_locked_up", "case_title"],
+        &["context", "sovereign_lies", "scheme_name"],
+        &["context", "sovereign_lies", "jurisdiction"],
+        &["context", "sovereign_lies", "state_or_ut"],
+        &["context", "sovereign_lies", "authority"],
+        &["context", "only_one_bid", "authority"],
+        &["context", "only_one_bid", "jurisdiction"],
+        &["context", "only_one_bid", "portal"],
+        &["context", "only_one_bid", "winner_name"],
+        &["context", "only_one_bid", "tender_title"],
+        &["context", "parliaments_to_do_list", "ministry"],
+        &["context", "parliaments_to_do_list", "house"],
+        &["context", "parliaments_to_do_list", "subject"],
+        &["context", "one_teacher_five_grades", "state_name"],
+        &["context", "one_teacher_five_grades", "academic_year"],
+        &["context", "union_budget", "ministry"],
+        &["context", "union_budget", "demand_name"],
+        &["context", "one_road_two_bills", "jurisdiction"],
+        &["context", "one_road_two_bills", "district"],
+        &["context", "one_road_two_bills", "authority"],
+    ];
+
+    fn public_task_payload_matches(payload_raw: Option<&str>, needle_lower: &str) -> bool {
+        let Some(raw) = payload_raw.map(str::trim).filter(|s| s.starts_with('{')) else {
+            return false;
+        };
+        // Malformed JSON safely yields `false` instead of crashing PostgreSQL with HTTP 500.
+        let Ok(root) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        for segs in Self::PUBLIC_TASK_JSON_PATHS {
+            let mut cur = &root;
+            let mut ok = true;
+            for seg in *segs {
+                if let Some(next) = cur.get(*seg) {
+                    cur = next;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            match cur {
+                Value::String(s) if s.to_lowercase().contains(needle_lower) => return true,
+                Value::Number(n) if n.to_string().to_lowercase().contains(needle_lower) => {
+                    return true;
+                }
+                Value::Bool(b) if b.to_string().contains(needle_lower) => return true,
+                _ => {}
+            }
         }
+        false
     }
 
     pub async fn list_mission_tasks(
@@ -3451,29 +3600,160 @@ impl DeskService {
             TASK_NOT_QUARANTINED_SQL.to_string(),
             HIDDEN_RELEASE_TASK_SQL.to_string(),
         ];
-        let mut params = vec![DbValue::from(mid.as_str())];
+        let params = vec![DbValue::from(mid.as_str())];
         match kind.trim().to_ascii_lowercase().as_str() {
             "audit" => clauses.push("t.task_type != 'peer_verify'".to_string()),
             "verify" | "check" => clauses.push("t.task_type = 'peer_verify'".to_string()),
             _ => {}
         }
+
+        let norm_status_filter = status_filter.trim().to_ascii_lowercase();
+        let wanted_status: Option<&'static str> = match norm_status_filter.as_str() {
+            "open" | "queued" => Some("queued"),
+            "claimed" => Some("claimed"),
+            "completed" | "done" => Some("completed"),
+            _ => None,
+        };
+
         if !search.is_empty() {
-            // WV-12 & VB-H24: Match title, id, dataset_key, and public structured metadata fields
-            // (never raw full payload_json containing withheld private keys).
+            // VB2-AWD-H05 (HR-02): Single-pass pre-filtered search with at most 1 non-crashing
+            // JSON parse per candidate row (0 DB JSONB casts) + PK fetch for only the page slice.
             let bounded: String = search.chars().take(120).collect();
-            let pat = format!("%{}%", escape_like(&bounded));
-            let pub_meta_expr = Self::public_task_metadata_search_sql(read.is_postgres());
-            clauses.push(format!(
-                "(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' \
-                  OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\' \
-                  OR LOWER(COALESCE(t.dataset_key, '')) LIKE LOWER(?) ESCAPE '\\' \
-                  OR LOWER({pub_meta_expr}) LIKE LOWER(?) ESCAPE '\\')"
-            ));
-            params.push(DbValue::from(pat.as_str()));
-            params.push(DbValue::from(pat.as_str()));
-            params.push(DbValue::from(pat.as_str()));
-            params.push(DbValue::from(pat.as_str()));
+            let needle_lower = bounded.to_lowercase();
+            let mut scan_clauses = clauses;
+            let mut scan_params = params;
+            if bounded.is_ascii() {
+                let pat = format!("%{}%", escape_like(&bounded));
+                scan_clauses.push(
+                    "(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(t.dataset_key, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(t.payload_json, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR COALESCE(t.payload_json, '') LIKE '%\\u%')"
+                        .to_string(),
+                );
+                scan_params.push(DbValue::from(pat.as_str()));
+                scan_params.push(DbValue::from(pat.as_str()));
+                scan_params.push(DbValue::from(pat.as_str()));
+                scan_params.push(DbValue::from(pat.as_str()));
+            }
+            let scan_where = scan_clauses.join(" AND ");
+            let cand_rows = read
+                .query_all(
+                    &format!(
+                        "SELECT t.id, t.status, t.title, t.dataset_key, t.payload_json \
+                         FROM tasks t WHERE {scan_where} ORDER BY t.created_at ASC, t.id ASC"
+                    ),
+                    &scan_params,
+                )
+                .await?;
+            type TaskSearchCandidate = (String, String, String, Option<String>, Option<String>);
+            let raw_cands: Vec<TaskSearchCandidate> = cand_rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get_str("id"),
+                        r.get_str("status"),
+                        r.get_str("title"),
+                        r.get_opt_str("dataset_key"),
+                        r.get_opt_str("payload_json"),
+                    )
+                })
+                .collect();
+
+            let off_usize = eff_offset as usize;
+            let lim_usize = eff_limit as usize;
+            let cand_count = raw_cands.len();
+            let filter_fn = move || {
+                let mut all_c = 0i64;
+                let mut open_c = 0i64;
+                let mut claimed_c = 0i64;
+                let mut comp_c = 0i64;
+                let mut matched_status_idx = 0usize;
+                let mut page_ids: Vec<String> = Vec::with_capacity(lim_usize.min(64));
+                for (id, st, title, dkey, payload_raw) in raw_cands {
+                    let direct_hit = title.to_lowercase().contains(&needle_lower)
+                        || id.to_lowercase().contains(&needle_lower)
+                        || dkey
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(&needle_lower));
+                    let matched = direct_hit
+                        || Self::public_task_payload_matches(payload_raw.as_deref(), &needle_lower);
+                    if !matched {
+                        continue;
+                    }
+                    all_c += 1;
+                    match st.as_str() {
+                        "queued" => open_c += 1,
+                        "claimed" => claimed_c += 1,
+                        "completed" => comp_c += 1,
+                        _ => {}
+                    }
+                    if wanted_status.is_none_or(|ws| ws == st.as_str()) {
+                        if matched_status_idx >= off_usize && page_ids.len() < lim_usize {
+                            page_ids.push(id);
+                        }
+                        matched_status_idx += 1;
+                    }
+                }
+                (all_c, open_c, claimed_c, comp_c, page_ids)
+            };
+            let (all_c, open_c, claimed_c, comp_c, page_ids) = if cand_count > 64 {
+                tokio::task::spawn_blocking(filter_fn)
+                    .await
+                    .map_err(|_| HubError::internal("Task search worker failed."))?
+            } else {
+                filter_fn()
+            };
+
+            let total = match wanted_status {
+                Some("queued") => open_c,
+                Some("claimed") => claimed_c,
+                Some("completed") => comp_c,
+                _ => all_c,
+            };
+            let tasks: Vec<Value> = if page_ids.is_empty() {
+                Vec::new()
+            } else {
+                let ph = vec!["?"; page_ids.len()].join(", ");
+                let id_params: Vec<DbValue> = page_ids
+                    .iter()
+                    .map(|id| DbValue::from(id.as_str()))
+                    .collect();
+                let page_rows = read
+                    .query_all(
+                        &format!(
+                            "SELECT t.id, t.mission_slug, t.methodology_code, t.task_type, t.work_type, \
+                             t.title, t.status, t.claimed_by_handle, t.lease_expires_at, t.lease_started_at, \
+                             t.estimated_tokens, t.estimate_basis, t.progress_pct, t.attempt_count, \
+                             t.payload_json, t.output_json, t.usage_json, t.created_at, t.completed_at \
+                             FROM tasks t WHERE t.id IN ({ph}) ORDER BY t.created_at ASC, t.id ASC"
+                        ),
+                        &id_params,
+                    )
+                    .await?;
+                page_rows
+                    .iter()
+                    .map(Self::serialize_mission_task_row)
+                    .collect()
+            };
+            let has_more = (eff_offset + tasks.len() as i64) < total;
+            return Ok(json!({
+                "slug": canon,
+                "total": total,
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "has_more": has_more,
+                "counts": {
+                    "all": all_c,
+                    "open": open_c,
+                    "claimed": claimed_c,
+                    "completed": comp_c,
+                },
+                "tasks": tasks,
+            }));
         }
+
         let base_where = clauses.join(" AND ");
         let count_row = read
             .query_opt(
@@ -3496,19 +3776,17 @@ impl DeskService {
             .unwrap_or(0);
         let comp_c = count_row.as_ref().map(|r| r.get_i64("comp_c")).unwrap_or(0);
 
-        // VB-H24: Derive `total` directly from the single `count_row` scan instead of running a
-        // redundant second full LIKE `COUNT(*)` query.
         let mut filter_clauses = clauses;
-        let total = match status_filter.trim().to_ascii_lowercase().as_str() {
-            "open" | "queued" => {
+        let total = match wanted_status {
+            Some("queued") => {
                 filter_clauses.push("t.status = 'queued'".to_string());
                 open_c
             }
-            "claimed" => {
+            Some("claimed") => {
                 filter_clauses.push("t.status = 'claimed'".to_string());
                 claimed_c
             }
-            "completed" | "done" => {
+            Some("completed") => {
                 filter_clauses.push("t.status = 'completed'".to_string());
                 comp_c
             }
@@ -3591,18 +3869,22 @@ impl DeskService {
         }
         let live_instances_count = live_slots.len() as i64;
         let contributors_online = active_count_by_handle.len() as i64;
+        // VB2-AWD-H12 & VB2-AWD-M12: Exclude archived missions and `editorial_status = 'quarantined'`
+        // consistently across `finding_counts`, `rtis_drafted`, and `recent_findings`.
         let finding_counts = read
             .query_opt(
                 "SELECT \
-                 SUM(CASE WHEN status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS verified, \
-                 SUM(CASE WHEN status = 'corrected' AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS corrected, \
-                 SUM(CASE WHEN status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS peer_review, \
-                 SUM(CASE WHEN status IN ('cleared', 'resolved_explained') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS cleared, \
-                 SUM(CASE WHEN status = 'disputed' AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS disputed, \
-                 SUM(CASE WHEN status IN ('under_review', 'under_editorial_review', 'editorial_review') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS under_review, \
-                 SUM(CASE WHEN status IN ('retracted', 'retracted_false_positive') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS retracted, \
-                 SUM(CASE WHEN COALESCE(quarantined, 0) = 1 OR status = 'quarantined' THEN 1 ELSE 0 END) AS quarantined \
-                 FROM findings",
+                 SUM(CASE WHEN f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS verified, \
+                 SUM(CASE WHEN f.status = 'corrected' AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS corrected, \
+                 SUM(CASE WHEN f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS peer_review, \
+                 SUM(CASE WHEN f.status IN ('cleared', 'resolved_explained') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS cleared, \
+                 SUM(CASE WHEN f.status = 'disputed' AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS disputed, \
+                 SUM(CASE WHEN f.status IN ('under_review', 'under_editorial_review', 'editorial_review') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS under_review, \
+                 SUM(CASE WHEN f.status IN ('retracted', 'retracted_false_positive') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END) AS retracted, \
+                 SUM(CASE WHEN COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined' OR COALESCE(f.editorial_status, 'none') = 'quarantined' THEN 1 ELSE 0 END) AS quarantined \
+                 FROM findings f \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE m.status != 'archived'",
                 &[],
             )
             .await?;
@@ -3610,7 +3892,9 @@ impl DeskService {
             .query_opt(
                 "SELECT COUNT(*) AS c FROM rti_drafts d \
                  JOIN findings f ON f.id = d.finding_id \
-                 WHERE d.status NOT IN ('quarantined', 'editorial_hold') \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE m.status != 'archived' \
+                   AND d.status NOT IN ('quarantined', 'editorial_hold') \
                    AND COALESCE(f.quarantined, 0) = 0 \
                    AND f.status NOT IN ('quarantined', 'retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'editorial_review') \
                    AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined')",
@@ -3625,11 +3909,18 @@ impl DeskService {
             .map(|r| r.get_i64("m"))
             .unwrap_or(0);
 
+        // VB2-AWD-C01 (HR-05): Align `f.id DESC` tie-breaker with Schema v44
+        // `idx_findings_recent_order_v44` to eliminate temp B-tree sort, while excluding
+        // archived missions and editorial quarantine.
         let recent_f_rows = read
             .query_all(
                 &format!(
                     "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                       SELECT f.* FROM findings f \
+                       JOIN missions m ON m.id = f.mission_id \
+                       WHERE m.status != 'archived' \
+                         AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                        ORDER BY COALESCE(f.verified_at, f.created_at) DESC, f.id DESC LIMIT 12\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -3976,8 +4267,10 @@ impl DeskService {
         let eff_limit = params.limit.clamp(1, 100) as i64;
         let eff_offset = params.offset.min(50_000) as i64;
         let mut clauses = vec![
+            "m.status != 'archived'".to_string(),
             "COALESCE(f.quarantined, 0) = 0".to_string(),
             "f.status != 'quarantined'".to_string(),
+            "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
         ];
         let mut qparams: Vec<DbValue> = Vec::new();
 
@@ -4010,7 +4303,7 @@ impl DeskService {
         if let Some(p) = params
             .pillar
             .as_deref()
-            .map(str::trim)
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         {
             clauses.push("f.pillar = ?".into());
@@ -4083,7 +4376,12 @@ impl DeskService {
             }
         }
 
-        let order_sql = match params.sort.as_deref().unwrap_or("latest") {
+        let norm_sort = params
+            .sort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "latest".to_string());
+        let order_sql = match norm_sort.as_str() {
             "oldest" => "f.created_at ASC, f.id ASC",
             "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC, f.id DESC",
             "largest" => "COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at DESC, f.id DESC",
@@ -4097,7 +4395,10 @@ impl DeskService {
         let read = self.db.read().await;
         let total = read
             .query_opt(
-                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
+                &format!(
+                    "SELECT COUNT(*) AS c FROM findings f \
+                     JOIN missions m ON m.id = f.mission_id WHERE {where_sql}"
+                ),
                 &qparams,
             )
             .await?
@@ -4107,7 +4408,11 @@ impl DeskService {
         let mut page_params = qparams;
         page_params.push(DbValue::Int(eff_limit));
         page_params.push(DbValue::Int(eff_offset));
-        let rows = if params.mix.as_deref() == Some("projects") {
+        let mix_projects = params
+            .mix
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("projects"));
+        let rows = if mix_projects {
             let outer_order_sql = order_sql.replace("f.", "ranked.");
             let final_order_sql = order_sql.replace("f.", "paged.");
             read.query_all(
@@ -4116,7 +4421,7 @@ impl DeskService {
                        SELECT * FROM (\
                          SELECT f.*, \
                          ROW_NUMBER() OVER (PARTITION BY f.mission_slug ORDER BY {order_sql}) AS mix_rn \
-                         FROM findings f WHERE {where_sql}\
+                         FROM findings f JOIN missions m ON m.id = f.mission_id WHERE {where_sql}\
                        ) AS ranked ORDER BY ranked.mix_rn ASC, {outer_order_sql} LIMIT ? OFFSET ?\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -4129,7 +4434,8 @@ impl DeskService {
             read.query_all(
                 &format!(
                     "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?\
+                       SELECT f.* FROM findings f JOIN missions m ON m.id = f.mission_id \
+                       WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
                      ORDER BY {order_sql}"
@@ -4161,15 +4467,17 @@ impl DeskService {
     ) -> Result<Value, HubError> {
         let read = self.db.read().await;
         let mut clauses = vec![
-            "COALESCE(quarantined, 0) = 0".to_string(),
-            "status != 'quarantined'".to_string(),
+            "m.status != 'archived'".to_string(),
+            "COALESCE(f.quarantined, 0) = 0".to_string(),
+            "f.status != 'quarantined'".to_string(),
+            "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
         ];
         let mut base_params = Vec::new();
         if let Some(ms) = mission
             .map(|s| self.resolve_slug(s))
             .filter(|s| !s.is_empty())
         {
-            clauses.push("mission_slug = ?".into());
+            clauses.push("f.mission_slug = ?".into());
             base_params.push(DbValue::from(ms.as_str()));
         }
         let where_sql = clauses.join(" AND ");
@@ -4179,8 +4487,8 @@ impl DeskService {
         let bounds = read
             .query_opt(
                 &format!(
-                    "SELECT MIN(created_at) AS min_at, MAX(created_at) AS max_at \
-                     FROM findings WHERE {where_sql}"
+                    "SELECT MIN(f.created_at) AS min_at, MAX(f.created_at) AS max_at \
+                     FROM findings f JOIN missions m ON m.id = f.mission_id WHERE {where_sql}"
                 ),
                 &base_params,
             )
@@ -4232,15 +4540,16 @@ impl DeskService {
             month_params.push(DbValue::from(start_utc.as_str()));
             month_params.push(DbValue::from(end_utc.as_str()));
             let ist_day_expr = if read.is_postgres() {
-                "to_char((created_at)::timestamptz AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')"
+                "to_char((f.created_at)::timestamptz AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')"
             } else {
-                "strftime('%Y-%m-%d', datetime(created_at, '+330 minutes'))"
+                "strftime('%Y-%m-%d', datetime(f.created_at, '+330 minutes'))"
             };
             let rows = read
                 .query_all(
                     &format!(
-                        "SELECT {ist_day_expr} AS ist_day, COUNT(*) AS c FROM findings \
-                         WHERE {where_sql} AND created_at >= ? AND created_at < ? \
+                        "SELECT {ist_day_expr} AS ist_day, COUNT(*) AS c \
+                         FROM findings f JOIN missions m ON m.id = f.mission_id \
+                         WHERE {where_sql} AND f.created_at >= ? AND f.created_at < ? \
                          GROUP BY {ist_day_expr} ORDER BY ist_day ASC"
                     ),
                     &month_params,
@@ -4270,14 +4579,22 @@ impl DeskService {
 
     pub async fn get_finding_detail(&self, finding_id: &str) -> Result<Value, HubError> {
         let read = self.db.read().await;
+        // VB2-AWD-M12 & VB2-AWD-H12: Hide findings from archived missions (404, matching SPA OG
+        // metadata) and redact `editorial_status = 'quarantined'` consistently.
         let row = read
             .query_opt(
-                "SELECT * FROM findings WHERE id = ?",
+                "SELECT f.* FROM findings f \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE f.id = ? AND m.status != 'archived'",
                 &[DbValue::from(finding_id)],
             )
             .await?
             .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
-        let quarantined = row.get_bool("quarantined") || row.get_str("status") == "quarantined";
+        let quarantined = row.get_bool("quarantined")
+            || row.get_str("status").eq_ignore_ascii_case("quarantined")
+            || row
+                .get_str("editorial_status")
+                .eq_ignore_ascii_case("quarantined");
         if quarantined {
             return Ok(Self::serialize_finding_row(&row, None));
         }
@@ -4667,6 +4984,9 @@ impl DeskService {
         } else {
             ""
         };
+        // VB2-AWD-C01 / HR-08: Split OR-defeated task window predicate into indexable UNION ALL
+        // range seeks on `idx_tasks_completed_window_v42`, capture 7d max timestamps directly in
+        // `list_sql`, and drop the redundant 500-handle `load_handle_window_metrics` rescan.
         let list_sql = format!(
             "WITH dedup_agents AS ( \
                 SELECT a.*, \
@@ -4683,23 +5003,35 @@ impl DeskService {
                        COALESCE(SUM(CASE WHEN se.created_at >= ? THEN se.points ELSE 0 END), 0) AS score_1h, \
                        COALESCE(SUM(CASE WHEN se.created_at >= ? THEN se.points ELSE 0 END), 0) AS score_today, \
                        COALESCE(SUM(CASE WHEN se.created_at >= ? THEN se.points ELSE 0 END), 0) AS score_24h, \
-                       COALESCE(SUM(se.points), 0) AS score_week \
+                       COALESCE(SUM(se.points), 0) AS score_week, \
+                       MAX(se.created_at) AS max_se_7d \
                 FROM score_events se \
                 WHERE se.created_at >= ? \
                 GROUP BY LOWER(se.agent_handle) \
              ), \
-             t_agg AS ( \
-                SELECT LOWER(t.claimed_by_handle) AS h, \
-                       COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS checks_10m, \
-                       COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS checks_1h, \
-                       COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS checks_today, \
-                       COALESCE(SUM(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS checks_24h, \
-                       COUNT(*) AS checks_week \
+             recent_tasks AS ( \
+                SELECT LOWER(t.claimed_by_handle) AS h, t.completed_at AS ts \
                 FROM tasks t \
                 WHERE t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
-                  AND (t.completed_at >= ? OR (t.completed_at IS NULL AND t.updated_at >= ?)) \
+                  AND t.completed_at >= ? \
                   AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                GROUP BY LOWER(t.claimed_by_handle) \
+                UNION ALL \
+                SELECT LOWER(t.claimed_by_handle) AS h, t.updated_at AS ts \
+                FROM tasks t \
+                WHERE t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
+                  AND t.completed_at IS NULL AND t.updated_at >= ? \
+                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             ), \
+             t_agg AS ( \
+                SELECT h, \
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS checks_10m, \
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS checks_1h, \
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS checks_today, \
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS checks_24h, \
+                       COUNT(*) AS checks_week, \
+                       MAX(ts) AS max_t_7d \
+                FROM recent_tasks \
+                GROUP BY h \
              ) \
              SELECT a.*, \
                     CASE WHEN a.current_task_id IS NOT NULL AND EXISTS(\
@@ -4711,11 +5043,13 @@ impl DeskService {
                     COALESCE(se.score_today, 0) AS score_today, \
                     COALESCE(se.score_24h, 0) AS score_24h, \
                     COALESCE(se.score_week, 0) AS score_week, \
+                    se.max_se_7d AS max_se_7d, \
                     COALESCE(ta.checks_10m, 0) AS checks_10m, \
                     COALESCE(ta.checks_1h, 0) AS checks_1h, \
                     COALESCE(ta.checks_today, 0) AS checks_today, \
                     COALESCE(ta.checks_24h, 0) AS checks_24h, \
-                    COALESCE(ta.checks_week, 0) AS checks_week \
+                    COALESCE(ta.checks_week, 0) AS checks_week, \
+                    ta.max_t_7d AS max_t_7d \
              FROM dedup_agents a \
              LEFT JOIN se_agg se ON se.h = LOWER(a.handle) \
              LEFT JOIN t_agg ta ON ta.h = LOWER(a.handle) \
@@ -4732,12 +5066,12 @@ impl DeskService {
                     DbValue::from(cut_today.as_str()),
                     DbValue::from(cut_24h.as_str()),
                     DbValue::from(cut_7d.as_str()),
+                    DbValue::from(cut_7d.as_str()),
+                    DbValue::from(cut_7d.as_str()),
                     DbValue::from(cut_10m.as_str()),
                     DbValue::from(cut_1h.as_str()),
                     DbValue::from(cut_today.as_str()),
                     DbValue::from(cut_24h.as_str()),
-                    DbValue::from(cut_7d.as_str()),
-                    DbValue::from(cut_7d.as_str()),
                 ],
             )
             .await?;
@@ -4745,9 +5079,12 @@ impl DeskService {
         let now_iso = iso_utc(now_dt);
         let all_handles: Vec<String> = rows.iter().map(|r| r.get_str("handle")).collect();
         let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        let mut last_check_map: HashMap<String, String> = HashMap::new();
+        let mut missing_recent_task_handles: Vec<String> = Vec::new();
         for r in &rows {
+            let h_low = r.get_str("handle").trim().to_ascii_lowercase();
             fallback_attrs.insert(
-                r.get_str("handle").trim().to_ascii_lowercase(),
+                h_low.clone(),
                 (
                     r.get_str("coding_agent"),
                     r.get_str("coding_agent_model"),
@@ -4755,6 +5092,19 @@ impl DeskService {
                     r.get_str("model"),
                 ),
             );
+            if let Some(ts) = r.get_opt_str("max_se_7d").filter(|s| !s.trim().is_empty()) {
+                last_check_map.insert(h_low.clone(), ts);
+            }
+            if let Some(ts) = r.get_opt_str("max_t_7d").filter(|s| !s.trim().is_empty()) {
+                if last_check_map
+                    .get(&h_low)
+                    .is_none_or(|cur| ts.as_str() > cur.as_str())
+                {
+                    last_check_map.insert(h_low.clone(), ts);
+                }
+            } else if !h_low.is_empty() {
+                missing_recent_task_handles.push(h_low);
+            }
         }
         let live_slots =
             Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, None).await?;
@@ -4773,15 +5123,71 @@ impl DeskService {
             &fallback_attrs,
         )
         .await?;
-        let win_metrics = Self::load_handle_window_metrics(
-            &read,
-            &all_handles,
-            &cut_10m,
-            &cut_1h,
-            &cut_today,
-            &cut_24h,
-        )
-        .await?;
+
+        // Lightweight `last_check_at` enrichment without redoing 500-handle window scans:
+        // (1) max non-quarantined peer_verification timestamp for listed handles,
+        // (2) all-time max completed task timestamp ONLY for handles without a 7-day completion.
+        let uniq_low_handles: Vec<String> = {
+            let mut seen = HashSet::new();
+            all_handles
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty() && seen.insert(h.clone()))
+                .collect()
+        };
+        if !uniq_low_handles.is_empty() {
+            let pv_ph = vec!["?"; uniq_low_handles.len()].join(", ");
+            let pv_params: Vec<DbValue> = uniq_low_handles
+                .iter()
+                .map(|h| DbValue::from(h.as_str()))
+                .collect();
+            let pv_max_sql = format!(
+                "SELECT LOWER(pv.verifier_handle) AS h, MAX(pv.created_at) AS max_pv_at \
+                 FROM peer_verifications pv \
+                 JOIN findings f ON f.id = pv.finding_id \
+                 WHERE LOWER(pv.verifier_handle) IN ({pv_ph}) \
+                   AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                 GROUP BY LOWER(pv.verifier_handle)"
+            );
+            for r in read.query_all(&pv_max_sql, &pv_params).await? {
+                if let Some(ts) = r.get_opt_str("max_pv_at").filter(|s| !s.trim().is_empty()) {
+                    let h = r.get_str("h");
+                    if last_check_map
+                        .get(&h)
+                        .is_none_or(|cur| ts.as_str() > cur.as_str())
+                    {
+                        last_check_map.insert(h, ts);
+                    }
+                }
+            }
+        }
+        if !missing_recent_task_handles.is_empty() {
+            let mph = vec!["?"; missing_recent_task_handles.len()].join(", ");
+            let mp: Vec<DbValue> = missing_recent_task_handles
+                .iter()
+                .map(|h| DbValue::from(h.as_str()))
+                .collect();
+            let last_t_sql = format!(
+                "SELECT LOWER(t.claimed_by_handle) AS h, \
+                 MAX(COALESCE(t.completed_at, t.updated_at)) AS max_t_at \
+                 FROM tasks t \
+                 WHERE t.status = 'completed' AND LOWER(t.claimed_by_handle) IN ({mph}) \
+                   AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                 GROUP BY LOWER(t.claimed_by_handle)"
+            );
+            for r in read.query_all(&last_t_sql, &mp).await? {
+                if let Some(ts) = r.get_opt_str("max_t_at").filter(|s| !s.trim().is_empty()) {
+                    let h = r.get_str("h");
+                    if last_check_map
+                        .get(&h)
+                        .is_none_or(|cur| ts.as_str() > cur.as_str())
+                    {
+                        last_check_map.insert(h, ts);
+                    }
+                }
+            }
+        }
 
         let mut list: Vec<(i64, i64, Value)> = Vec::with_capacity(rows.len());
         for r in rows {
@@ -4817,9 +5223,7 @@ impl DeskService {
                 .cloned()
                 .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
             let models_used = models_map.get(&h_key).cloned().unwrap_or_default();
-            let last_check_at = win_metrics
-                .get(&h_key)
-                .and_then(|m| m.last_check_at.clone());
+            let last_check_at = last_check_map.get(&h_key).cloned();
             if let Some(map) = obj.as_object_mut() {
                 map.insert("active_agents_count".into(), json!(act_cnt));
                 map.insert("models_used".into(), json!(models_used));
@@ -4873,15 +5277,22 @@ impl DeskService {
         let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         let cut_7d = iso_utc(now_dt - ChronoDuration::days(7));
 
+        // VB2-AWD-H13 / HR-04: Exclude quarantined tasks, hidden release tasks, and quarantined
+        // findings (including `editorial_status = 'quarantined'`) from `mission_refs` and `pv_agg`.
         let sql = format!(
             "WITH mission_refs AS ( \
-                SELECT id AS ref_id FROM tasks WHERE mission_slug = ? \
+                SELECT t.id AS ref_id FROM tasks t \
+                WHERE t.mission_slug = ? AND t.status != 'retired' \
+                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                 UNION \
-                SELECT id AS ref_id FROM findings WHERE mission_slug = ? \
+                SELECT f.id AS ref_id FROM findings f \
+                WHERE f.mission_slug = ? AND COALESCE(f.quarantined, 0) = 0 \
+                  AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                 UNION \
                 SELECT pv.id AS ref_id FROM peer_verifications pv \
                 JOIN findings f ON f.id = pv.finding_id \
-                WHERE f.mission_slug = ? \
+                WHERE f.mission_slug = ? AND COALESCE(f.quarantined, 0) = 0 \
+                  AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
              ), \
              t_agg AS ( \
                 SELECT LOWER(t.claimed_by_handle) AS h, \
@@ -4931,7 +5342,10 @@ impl DeskService {
                        MAX(pv.created_at) AS pv_last_all \
                 FROM peer_verifications pv \
                 JOIN findings pf ON pf.id = pv.finding_id \
-                WHERE pf.mission_slug = ? AND pv.verifier_handle IS NOT NULL AND TRIM(pv.verifier_handle) != '' \
+                WHERE pf.mission_slug = ? \
+                  AND COALESCE(pf.quarantined, 0) = 0 AND pf.status != 'quarantined' \
+                  AND COALESCE(pf.editorial_status, 'none') != 'quarantined' \
+                  AND pv.verifier_handle IS NOT NULL AND TRIM(pv.verifier_handle) != '' \
                 GROUP BY LOWER(pv.verifier_handle) \
              ), \
              all_handles AS ( \
@@ -4948,6 +5362,7 @@ impl DeskService {
                 SELECT LOWER(handle) AS h_low, handle, status, display_name, coding_agent, coding_agent_model, provider, model, github_verified, \
                        ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
                 FROM agents \
+                WHERE LOWER(handle) IN (SELECT h FROM all_handles) \
              ) \
              SELECT COALESCE(a.handle, ah.raw_handle) AS handle, \
                     ah.h AS h_low, \
@@ -5095,7 +5510,7 @@ impl DeskService {
             .collect();
 
         fn window_metrics<'a>(r: &'a ProjContribRow, win: &str) -> (i64, i64, i64, &'a str) {
-            match win {
+            match win.trim().to_ascii_lowercase().as_str() {
                 "10m" => (
                     r.pts_10m,
                     r.checks_10m,
@@ -5133,8 +5548,11 @@ impl DeskService {
         let mut per_window_indices: HashMap<String, Vec<usize>> = HashMap::new();
         let mut union_indices: HashSet<usize> = HashSet::new();
         for &win in windows {
-            let is_windowed =
-                matches!(win, "10m" | "hour" | "1h" | "today" | "24h" | "week" | "7d");
+            let norm_w = win.trim().to_ascii_lowercase();
+            let is_windowed = matches!(
+                norm_w.as_str(),
+                "10m" | "hour" | "1h" | "today" | "24h" | "week" | "7d"
+            );
             let mut idxs: Vec<usize> = (0..rows.len())
                 .filter(|&i| {
                     if !is_windowed {
@@ -5421,8 +5839,11 @@ impl DeskService {
                 &format!(
                     "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
                        SELECT f.* FROM findings f \
-                       WHERE LOWER(f.submitted_by) = ? AND COALESCE(f.quarantined, 0) = 0 \
+                       JOIN missions m ON m.id = f.mission_id \
+                       WHERE LOWER(f.submitted_by) = ? AND m.status != 'archived' \
+                         AND COALESCE(f.quarantined, 0) = 0 \
                          AND f.status != 'quarantined' \
+                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                        ORDER BY f.created_at DESC, f.id DESC LIMIT 25\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -5436,13 +5857,17 @@ impl DeskService {
             .map(|r| Self::serialize_finding_row(r, None))
             .collect();
 
-        // D-8: Hide peer_verifications belonging to quarantined findings on contributor profiles.
+        // D-8 & VB2-AWD-M12: Hide peer_verifications belonging to quarantined findings or archived missions.
         let pv_rows = read
             .query_all(
                 "SELECT pv.*, f.title AS finding_title, f.methodology_code AS finding_methodology_code, \
                  f.status AS finding_status \
-                 FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id \
-                 WHERE LOWER(pv.verifier_handle) = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 FROM peer_verifications pv \
+                 JOIN findings f ON f.id = pv.finding_id \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE LOWER(pv.verifier_handle) = ? AND m.status != 'archived' \
+                   AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                  ORDER BY pv.created_at DESC, pv.id DESC LIMIT 25",
                 &[DbValue::from(norm.as_str())],
             )
@@ -5576,17 +6001,22 @@ impl DeskService {
             })
             .collect();
 
+        // VB2-AWD-M12 / HR-10: Exclude archived missions from contributor `by_project` links and
+        // resolve Wave-1 auto-listed project codes (`P30+`) consistently via `resolve_project_code_for_mission_on_read`.
         let proj_rows = read
             .query_all(
                 &format!(
                     "SELECT t.mission_slug AS slug, \
                      COALESCE(NULLIF(m.title, ''), t.mission_slug) AS title, \
                      COALESCE(NULLIF(m.methodology_code, ''), t.methodology_code) AS method, \
+                     COALESCE(m.listing_source, 'manual') AS listing_source, \
+                     m.project_scope_json AS project_scope_json, \
                      COUNT(*) AS checks \
-                     FROM tasks t LEFT JOIN missions m ON m.slug = t.mission_slug \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE LOWER(t.claimed_by_handle) = ? AND t.status = 'completed' \
-                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                     GROUP BY t.mission_slug, m.title, m.methodology_code, t.methodology_code \
+                       AND m.status != 'archived' \
+                       AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     GROUP BY t.mission_slug, m.title, m.methodology_code, t.methodology_code, m.listing_source, m.project_scope_json \
                      ORDER BY checks DESC, t.mission_slug ASC"
                 ),
                 &[DbValue::from(norm.as_str())],
@@ -5597,8 +6027,18 @@ impl DeskService {
             let slug = pr.get_str("slug");
             let title = pr.get_str("title");
             let method = pr.get_str("method");
+            let listing_source = pr.get_str("listing_source");
+            let scope_val = loads_json(pr.get_opt_str("project_scope_json").as_deref(), json!({}));
             let checks = pr.get_i64("checks");
-            let pcode = self.resolve_project_code(&slug, &method);
+            let pcode = self
+                .resolve_project_code_for_mission_on_read(
+                    &read,
+                    &slug,
+                    &listing_source,
+                    &scope_val,
+                    &method,
+                )
+                .await;
             let entry = by_proj_acc.entry(slug).or_insert_with(|| (pcode, title, 0));
             entry.2 += checks;
         }
@@ -5643,9 +6083,12 @@ impl DeskService {
 
         let fbs_rows = read
             .query_all(
-                "SELECT status, COUNT(*) AS c FROM findings \
-                 WHERE LOWER(submitted_by) = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                 GROUP BY status",
+                "SELECT f.status, COUNT(*) AS c FROM findings f \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE LOWER(f.submitted_by) = ? AND m.status != 'archived' \
+                   AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                 GROUP BY f.status",
                 &[DbValue::from(norm.as_str())],
             )
             .await?;
@@ -5867,13 +6310,16 @@ impl DeskService {
             })
             .collect();
 
-        // VW-05 & HD-10: Enforce f.status != 'quarantined' and select finding_title, provider,
-        // model_id, and confidence so /live displays complete verification metadata.
+        // VW-05, HD-10, VB2-AWD-H12, VB2-AWD-M12: Exclude archived missions and quarantined
+        // findings (including `editorial_status = 'quarantined'`) on `/api/live`.
         let pv_rows = read
             .query_all(
                 "SELECT pv.*, f.title AS finding_title FROM peer_verifications pv \
                  JOIN findings f ON f.id = pv.finding_id \
-                 WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 JOIN missions m ON m.id = f.mission_id \
+                 WHERE m.status != 'archived' \
+                   AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                   AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                  ORDER BY pv.created_at DESC LIMIT 20",
                 &[],
             )
@@ -5921,8 +6367,10 @@ impl DeskService {
              LOWER(COALESCE(t.claimed_by_handle, '')) AS h, \
              COUNT(*) AS tasks_c \
              FROM tasks t \
+             JOIN missions m ON m.id = t.mission_id \
              LEFT JOIN dedup_agents a ON a.h_low = LOWER(t.claimed_by_handle) AND a.rn = 1 \
-             WHERE t.status = 'completed' AND COALESCE(a.status, 'active') != 'revoked' \
+             WHERE t.status = 'completed' AND m.status != 'archived' \
+               AND COALESCE(a.status, 'active') != 'revoked' \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
         );
@@ -6141,40 +6589,69 @@ impl DeskService {
         let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         let read = self.db.read().await;
 
-        // D-89: Keep `tasks_total`, `tasks_completed`, `tasks_queued`, and `tasks_in_progress`
-        // strictly scoped to primary audit tasks (excluding peer_verify) and surface `peer_verify_open`
-        // separately so completed peer reviews are never miscounted as queued work!
-        // HD-17: Filter out archived missions, quarantined tasks, and hidden non_english release tasks.
-        let stats = read
+        // D-89, HD-17, VB2-AWD-C01 (HR-05): Split monolithic full-heap `SCAN t` into 3 index-covered
+        // queries: (1) totals via `idx_tasks_mission_summary_cover`, (2) active leases via
+        // `status = 'claimed'`, and (3) `last_hour` via `UNION ALL` range seeks on
+        // `idx_tasks_completed_window_v42`.
+        let summary_stats = read
             .query_opt(
                 &format!(
                     "SELECT \
                      COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_total, \
                      COALESCE(SUM(CASE WHEN t.status = 'completed' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_done, \
                      COALESCE(SUM(CASE WHEN t.status = 'queued' AND t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_queued, \
-                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND t.task_type != 'peer_verify' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
-                     COALESCE(SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
-                     COALESCE(SUM(CASE WHEN t.status IN ('queued', 'claimed') AND t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open, \
-                     COALESCE(SUM(CASE WHEN t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END), 0) AS last_hour \
+                     COALESCE(SUM(CASE WHEN t.status IN ('queued', 'claimed') AND t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.status != 'retired' AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 ),
+                &[],
+            )
+            .await?;
+        let lease_stats = read
+            .query_opt(
+                &format!(
+                    "SELECT \
+                     COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
+                     COUNT(*) AS active_leases \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                     WHERE t.status = 'claimed' AND m.status != 'archived' \
+                     AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(now.as_str())],
+            )
+            .await?;
+        let last_hour_count = read
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*) AS last_hour FROM ( \
+                       SELECT t.id FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                       WHERE t.status = 'completed' AND t.completed_at >= ? AND m.status != 'archived' \
+                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                       UNION ALL \
+                       SELECT t.id FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                       WHERE t.status = 'completed' AND t.completed_at IS NULL AND t.updated_at >= ? AND m.status != 'archived' \
+                         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     ) AS recent_hr"
+                ),
                 &[
-                    DbValue::from(now.as_str()),
-                    DbValue::from(now.as_str()),
+                    DbValue::from(hour_cutoff.as_str()),
                     DbValue::from(hour_cutoff.as_str()),
                 ],
             )
-            .await?;
+            .await?
+            .map(|r| r.get_i64("last_hour"))
+            .unwrap_or(0);
 
         let f_stats = read
             .query_opt(
                 "SELECT \
-                 COALESCE(SUM(CASE WHEN status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS verified, \
-                 COALESCE(SUM(CASE WHEN status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS in_review, \
-                 COALESCE(SUM(CASE WHEN status IN ('cleared', 'resolved_explained') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS cleared \
-                 FROM findings",
+                 COALESCE(SUM(CASE WHEN f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END), 0) AS verified, \
+                 COALESCE(SUM(CASE WHEN f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END), 0) AS in_review, \
+                 COALESCE(SUM(CASE WHEN f.status IN ('cleared', 'resolved_explained') AND COALESCE(f.quarantined, 0) = 0 AND COALESCE(f.editorial_status, 'none') != 'quarantined' THEN 1 ELSE 0 END), 0) AS cleared \
+                 FROM findings f JOIN missions m ON m.id = f.mission_id \
+                 WHERE m.status != 'archived'",
                 &[],
             )
             .await?;
@@ -6382,18 +6859,30 @@ impl DeskService {
             .map(|r| r.get_i64("m"))
             .unwrap_or(0);
 
-        let active_leases = stats
+        let active_leases = lease_stats
             .as_ref()
             .map(|r| r.get_i64("active_leases"))
             .unwrap_or(0);
-        let active_primary = stats
+        let active_primary = lease_stats
             .as_ref()
             .map(|r| r.get_i64("active_primary_leases"))
             .unwrap_or(0);
-        let t_total = stats.as_ref().map(|r| r.get_i64("t_total")).unwrap_or(0);
-        let t_done = stats.as_ref().map(|r| r.get_i64("t_done")).unwrap_or(0);
-        let t_queued = stats.as_ref().map(|r| r.get_i64("t_queued")).unwrap_or(0);
-        let pv_open = stats.as_ref().map(|r| r.get_i64("pv_open")).unwrap_or(0);
+        let t_total = summary_stats
+            .as_ref()
+            .map(|r| r.get_i64("t_total"))
+            .unwrap_or(0);
+        let t_done = summary_stats
+            .as_ref()
+            .map(|r| r.get_i64("t_done"))
+            .unwrap_or(0);
+        let t_queued = summary_stats
+            .as_ref()
+            .map(|r| r.get_i64("t_queued"))
+            .unwrap_or(0);
+        let pv_open = summary_stats
+            .as_ref()
+            .map(|r| r.get_i64("pv_open"))
+            .unwrap_or(0);
         Ok(json!({
             "generated_at": now,
             "latest_event_id": latest_event_id,
@@ -6406,7 +6895,7 @@ impl DeskService {
             "active_leases_count": active_leases,
             "total_agents": total_contributors,
             "tasks_completed_total": t_done,
-            "tasks_last_hour": stats.as_ref().map(|r| r.get_i64("last_hour")).unwrap_or(0),
+            "tasks_last_hour": last_hour_count,
             "active_nodes": active_nodes,
             "recent_joins": recent_joins,
             "live_whispers": live_whispers,
@@ -6452,7 +6941,8 @@ impl DeskService {
             .query_all(
                 "SELECT id, title, mission_slug, entity_name, status FROM findings \
                  WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                 AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
+                   AND COALESCE(editorial_status, 'none') != 'quarantined' \
+                   AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
                  ORDER BY created_at DESC LIMIT 80",
                 &[],
             )
@@ -6572,7 +7062,7 @@ impl DeskService {
         Ok(json!({"count": items.len(), "items": items}))
     }
 
-    fn infer_submission_pages(submission: &Value) -> (Option<usize>, Option<usize>) {
+    fn infer_legacy_primary_page(submission: &Value) -> Option<usize> {
         let parse_pos = |v: Option<&Value>| -> Option<usize> {
             let val = v?;
             if let Some(n) = val.as_u64().filter(|&n| n >= 1) {
@@ -6583,53 +7073,41 @@ impl DeskService {
             }
             None
         };
-        let primary = parse_pos(submission.get("page")).or_else(|| {
+        parse_pos(submission.get("page")).or_else(|| {
             submission
                 .get("pages")
                 .and_then(Value::as_array)
                 .and_then(|a| a.iter().find_map(|x| parse_pos(Some(x))))
-        });
-        let mut max_page = primary;
-        if let Some(pages) = submission.get("pages").and_then(Value::as_array) {
-            for p in pages {
-                if let Some(n) = parse_pos(Some(p)) {
-                    max_page = Some(max_page.map_or(n, |m| m.max(n)));
-                }
-            }
-        }
-        for arr_key in ["rows", "citations"] {
-            if let Some(arr) = submission.get(arr_key).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(n) = parse_pos(item.get("page")) {
-                        max_page = Some(max_page.map_or(n, |m| m.max(n)));
-                    }
-                }
-            }
-        }
-        (primary.or(max_page), max_page)
+        })
     }
 
     /// D-66: Verify an R1 reading extraction while preserving backward compatibility for 3-arg callers.
-    /// Infers the target page from `submission` when a single `page_text` snippet is provided so valid
-    /// evidence from pages `> 1` is not erroneously rejected as exceeding page 1.
+    /// Infers the target page strictly from top-level `submission.page` / `pages[0]` (never untrusted
+    /// `citations[*].page`) when a single `page_text` snippet is provided so valid evidence from
+    /// pages `> 1` is not erroneously rejected as exceeding page 1.
     pub fn verify_reading_endpoint(
         &self,
         submission: &Value,
         expected_sha256: Option<&str>,
         page_text: Option<&str>,
     ) -> Value {
+        let legacy_page = page_text
+            .filter(|s| !s.is_empty())
+            .and_then(|_| Self::infer_legacy_primary_page(submission));
         self.verify_reading_endpoint_with_pages(
             submission,
             expected_sha256,
             page_text,
-            None,
+            legacy_page,
             None,
             None,
         )
     }
 
-    /// D-66: Multi-page reading verification supporting explicit `page_number`, `extra_page_texts`,
-    /// and document `page_count` (`max_page` in `reading_verifier`).
+    /// D-66 / VB-L24 / VB2-AWD-M09 (HR-07): Multi-page reading verification supporting explicit
+    /// `page_number`, `extra_page_texts`, and document `page_count` (`max_page` in `reading_verifier`).
+    /// Never infers `target_page` or `effective_max_page` from untrusted `submission` fields,
+    /// rejects any page exceeding explicit `page_count`, and never silently overwrites `extra_page_texts`.
     pub fn verify_reading_endpoint_with_pages(
         &self,
         submission: &Value,
@@ -6639,22 +7117,30 @@ impl DeskService {
         extra_page_texts: Option<&BTreeMap<usize, String>>,
         page_count: Option<usize>,
     ) -> Value {
-        // VB-L24: Reject 0-indexed page numbers explicitly and never infer `effective_max_page`
-        // from untrusted `submission.citations[*].page`.
-        if page_number == Some(0) || extra_page_texts.is_some_and(|m| m.contains_key(&0)) {
+        if page_number == Some(0)
+            || page_count == Some(0)
+            || extra_page_texts.is_some_and(|m| m.contains_key(&0))
+        {
             return json!({
                 "accepted": false,
                 "errors": ["Invalid page number 0: PDF page numbers are 1-indexed."]
             });
         }
-        let (inferred_primary, _) = Self::infer_submission_pages(submission);
+        let target_page = page_number.unwrap_or(1);
+        if let Some(pc) = page_count {
+            if page_number.is_some_and(|p| p > pc)
+                || (page_text.is_some_and(|s| !s.is_empty()) && target_page > pc)
+                || extra_page_texts.is_some_and(|m| m.keys().any(|&p| p > pc))
+            {
+                return json!({
+                    "accepted": false,
+                    "errors": [format!("Provided page number exceeds document page_count ({pc}).")]
+                });
+            }
+        }
         let mut pt_map: BTreeMap<usize, String> = extra_page_texts.cloned().unwrap_or_default();
-        let target_page = page_number
-            .filter(|&p| p >= 1)
-            .or(inferred_primary)
-            .unwrap_or(1);
         if let Some(pt) = page_text.filter(|s| !s.is_empty()) {
-            pt_map.insert(target_page, pt.to_string());
+            pt_map.entry(target_page).or_insert_with(|| pt.to_string());
         }
         let effective_max_page = page_count
             .filter(|&p| p >= 1)
@@ -6947,8 +7433,12 @@ impl DeskService {
             let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
             let f_total = read
                 .query_opt(
-                    "SELECT COUNT(*) AS c FROM findings \
-                     WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                    "SELECT COUNT(*) AS c FROM findings f \
+                     WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                       AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                       AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
+                           SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
+                       ))",
                     &[DbValue::from(mid)],
                 )
                 .await?

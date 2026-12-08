@@ -1946,16 +1946,27 @@ async fn v1_claim(
     let want_extract = kinds.iter().any(|k| k == "extract");
     let want_execute = kinds.iter().any(|k| k == "execute");
 
-    // VB-L32: Separate methodology-specific capability tokens (`w1`, `r1`, `s1`, `x1`, `swarm`)
-    // from generic role capabilities (`execute`, `verify`) so sending default `["execute", "verify"]`
-    // does not disable W1, sending `["w1"]` disables R1/swarm, and explicit `kinds` still respects
-    // methodology capability restrictions.
+    // VB-L32 / VB2-AWD-M04: Separate methodology-specific capability tokens (`w1`, `r1`, `s1`, `x1`,
+    // `swarm`) from generic role capabilities (`execute`, `verify`) so sending default
+    // `["execute", "verify"]` keeps all methodologies enabled, while explicit methodology tokens
+    // strictly exclude unadvertised gated methodologies (`W1`, `R1`, `S1`, `X1`) in both empty-`kinds`
+    // and explicit-`kinds` claim paths.
     let cap_method_flags: HashSet<&str> = caps_lower
         .iter()
         .map(String::as_str)
         .filter(|c| matches!(*c, "w1" | "r1" | "s1" | "x1" | "swarm"))
         .collect();
     let has_explicit_method_caps = !cap_method_flags.is_empty();
+    let cap_allows_w1 = !has_explicit_method_caps || cap_method_flags.contains("w1");
+    let cap_allows_r1 = !has_explicit_method_caps
+        || cap_method_flags.contains("r1")
+        || cap_method_flags.contains("swarm");
+    let cap_allows_s1 = !has_explicit_method_caps
+        || cap_method_flags.contains("s1")
+        || cap_method_flags.contains("swarm");
+    let cap_allows_x1 = !has_explicit_method_caps
+        || cap_method_flags.contains("x1")
+        || cap_method_flags.contains("swarm");
 
     let (
         eff_mode,
@@ -1973,41 +1984,46 @@ async fn v1_claim(
         } else {
             "investigate_first"
         };
-        let (w1, r1, swarm) = if has_explicit_method_caps {
-            (
-                ev_methods.contains("W1") || cap_method_flags.contains("w1"),
-                ev_methods.contains("R1")
-                    || cap_method_flags.contains("r1")
-                    || cap_method_flags.contains("swarm"),
-                ev_methods.contains("S1")
-                    || ev_methods.contains("R1")
-                    || ev_methods.contains("X1")
-                    || cap_method_flags.contains("swarm")
-                    || cap_method_flags.contains("s1")
-                    || cap_method_flags.contains("r1")
-                    || cap_method_flags.contains("x1"),
-            )
-        } else {
-            (
-                ev_methods.is_empty() || ev_methods.contains("W1"),
-                ev_methods.is_empty() || ev_methods.contains("R1"),
-                ev_methods.is_empty()
-                    || ev_methods.contains("S1")
-                    || ev_methods.contains("R1")
-                    || ev_methods.contains("X1"),
-            )
-        };
+        let w1 = (ev_methods.is_empty() || ev_methods.contains("W1")) && cap_allows_w1;
+        let r1 = (ev_methods.is_empty() || ev_methods.contains("R1")) && cap_allows_r1;
+        let swarm = ((ev_methods.is_empty() || ev_methods.contains("S1")) && cap_allows_s1)
+            || ((ev_methods.is_empty() || ev_methods.contains("X1")) && cap_allows_x1);
         let meths = if ev_methods.is_empty() {
             None
         } else {
             Some(ev_methods.iter().cloned().collect::<Vec<_>>())
+        };
+        let prim_override = if has_explicit_method_caps && !cap_method_flags.contains("swarm") {
+            let mut prim_m: HashSet<String> = if ev_methods.is_empty() {
+                KNOWN_METHODOLOGIES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                ev_methods.clone()
+            };
+            if !cap_allows_w1 {
+                prim_m.remove("W1");
+            }
+            if !cap_allows_r1 {
+                prim_m.remove("R1");
+            }
+            if !cap_allows_s1 {
+                prim_m.remove("S1");
+            }
+            if !cap_allows_x1 {
+                prim_m.remove("X1");
+            }
+            Some(prim_m)
+        } else {
+            None
         };
         (
             mode.to_string(),
             None,
             None,
             meths,
-            None,
+            prim_override,
             None,
             w1,
             r1,
@@ -2068,26 +2084,29 @@ async fn v1_claim(
             prim_m.retain(|m| ev_methods.contains(m));
             rev_m.retain(|m| ev_methods.contains(m));
         }
+        if has_explicit_method_caps {
+            if !cap_allows_w1 {
+                prim_m.remove("W1");
+            }
+            if !cap_allows_r1 {
+                prim_m.remove("R1");
+            }
+            if !cap_allows_s1 {
+                prim_m.remove("S1");
+            }
+            if !cap_allows_x1 {
+                prim_m.remove("X1");
+            }
+        }
 
         let mut union_m: HashSet<String> = prim_m.union(&rev_m).cloned().collect();
         if union_m.is_empty() && ev_methods.is_empty() {
             // Preserve non-empty filter behavior cleanly
             union_m = HashSet::new();
         }
-        let cap_allows_r1 = !has_explicit_method_caps
-            || cap_method_flags.contains("r1")
-            || cap_method_flags.contains("swarm");
-        let cap_allows_swarm = !has_explicit_method_caps
-            || cap_method_flags.contains("swarm")
-            || cap_method_flags.contains("s1")
-            || cap_method_flags.contains("r1")
-            || cap_method_flags.contains("x1");
-        let cap_allows_w1 = !has_explicit_method_caps || cap_method_flags.contains("w1");
         let r1 = want_extract && prim_m.contains("R1") && cap_allows_r1;
-        let swarm = ((want_discover && prim_m.contains("S1"))
-            || (want_extract && prim_m.contains("R1"))
-            || (want_execute && prim_m.contains("X1")))
-            && cap_allows_swarm;
+        let swarm = (want_discover && prim_m.contains("S1") && cap_allows_s1)
+            || (want_execute && prim_m.contains("X1") && cap_allows_x1);
         let w1 = want_execute && prim_m.contains("W1") && cap_allows_w1;
         (
             mode.to_string(),
@@ -2473,7 +2492,9 @@ async fn v1_unit_status(
     let read = state.desk.db.read().await;
     let sql = format!(
         "SELECT t.id, t.mission_slug, t.status, t.lease_expires_at FROM tasks t \
-         WHERE t.id = ? AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+         JOIN missions m ON m.id = t.mission_id \
+         WHERE t.id = ? AND m.status = 'active' AND t.status != 'retired' \
+         AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
     );
     let row = match read
         .query_opt(&sql, &[DbValue::from(unit_id.as_str())])

@@ -110,7 +110,7 @@ pub(crate) const PEER_VERIFY_BLOCKED_STATUSES_SQL: &str = "('quarantined', 'retr
 
 pub const MAX_CONCURRENT_LEDGER_CSV_EXPORTS: usize = 4;
 
-pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND NOT EXISTS (SELECT 1 FROM findings fq WHERE fq.task_id = t.id AND (fq.quarantined = 1 OR fq.status = 'quarantined')) AND (t.target_finding_id IS NULL OR NOT EXISTS (SELECT 1 FROM findings fq2 WHERE fq2.id = t.target_finding_id AND (fq2.quarantined = 1 OR fq2.status = 'quarantined'))))";
+pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND NOT EXISTS (SELECT 1 FROM findings fq WHERE fq.task_id = t.id AND (fq.quarantined = 1 OR fq.status = 'quarantined' OR fq.editorial_status = 'quarantined')) AND (t.target_finding_id IS NULL OR t.target_finding_id NOT IN (SELECT fq2.id FROM findings fq2 WHERE fq2.quarantined = 1 OR fq2.status = 'quarantined' OR fq2.editorial_status = 'quarantined')))";
 
 pub const HIDDEN_RELEASE_TASK_SQL: &str = "(NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ri.task_id = t.id) AND (t.source_release_task_id IS NULL OR NOT EXISTS (SELECT 1 FROM release_items ri2 WHERE ri2.status = 'non_english' AND ri2.task_id IS NOT NULL AND ri2.task_id = t.source_release_task_id)))";
 
@@ -208,7 +208,8 @@ pub struct EditorialCorrectionParams {
     pub updated_monetary_exposure_inr: Option<f64>,
 }
 
-type AutoProjectCodesCache = Arc<RwLock<Option<(u64, HashMap<String, String>)>>>;
+type AutoProjectCodesCache =
+    Arc<RwLock<Option<(u64, std::time::Instant, HashMap<String, String>)>>>;
 
 #[derive(Clone)]
 pub struct DeskService {
@@ -383,8 +384,16 @@ impl DeskService {
         }
         if listing_source.eq_ignore_ascii_case("auto") {
             let cur_gen = self.db.write_generation();
-            if let Some((cached_gen, ref cached_map)) = *self.auto_project_codes_cache.read() {
-                if cached_gen == cur_gen {
+            let ttl =
+                crate::cache::read_cache_ttl_from_env().min(std::time::Duration::from_secs(60));
+            let now_inst = std::time::Instant::now();
+            if let Some((cached_gen, cached_at, ref cached_map)) =
+                *self.auto_project_codes_cache.read()
+            {
+                if cached_gen == cur_gen
+                    && !ttl.is_zero()
+                    && now_inst.duration_since(cached_at) < ttl
+                {
                     if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
                         return code.clone();
                     }
@@ -413,7 +422,7 @@ impl DeskService {
                         .collect();
                     let assigned = self.assign_auto_project_codes(&auto_rows);
                     let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
-                    *self.auto_project_codes_cache.write() = Some((cur_gen, assigned));
+                    *self.auto_project_codes_cache.write() = Some((cur_gen, now_inst, assigned));
                     if let Some(code) = resolved {
                         return code;
                     }

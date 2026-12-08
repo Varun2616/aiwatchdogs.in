@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
 use aiwatchdogs_core::UsageReport;
-use aiwatchdogs_hub::db::{Database, DbValue, LATEST_SCHEMA_VERSION};
+use aiwatchdogs_hub::db::{
+    translate_sql_for_postgres, Database, DbValue, LATEST_SCHEMA_VERSION, V44_INDEX_STMTS,
+};
 use aiwatchdogs_hub::desk::{
     ClaimFilterOptions, ClaimParams, DeskService, EditorialCorrectionParams,
+    TASK_NOT_QUARANTINED_SQL,
 };
 use aiwatchdogs_hub::quorum::{
     check_pairwise_verifier_independence, compute_project_progress, is_attribution_required,
@@ -1371,15 +1374,19 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
-    // Schema v43 + indexes + VB-L12 reopen short-circuit
-    assert_eq!(LATEST_SCHEMA_VERSION, 43);
-    assert_eq!(desk.db.schema_version().await, 43);
+    // Schema v44 + indexes + VB-L12 reopen short-circuit
+    assert_eq!(LATEST_SCHEMA_VERSION, 44);
+    assert_eq!(desk.db.schema_version().await, 44);
     {
         let read = desk.db.read().await;
         for idx in [
             "idx_ledger_keyset",
             "idx_score_events_ref_id",
             "uq_agents_lower_handle",
+            "idx_tasks_cov_v44",
+            "idx_tasks_mission_stamp_v44",
+            "idx_findings_mission_stamp_v44",
+            "idx_findings_quarantined_id_v44",
         ] {
             let exists = read
                 .query_opt(
@@ -1389,15 +1396,15 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
                 .await
                 .unwrap()
                 .is_some();
-            assert!(exists, "Schema v43 index '{idx}' must exist");
+            assert!(exists, "Schema v44 index '{idx}' must exist");
         }
     }
-    // Reopen existing v43 DB (VB-L12 short-circuit)
+    // Reopen existing v44 DB (VB-L12 short-circuit)
     let db_path = tmp.path().join("hub.db");
     let db2 = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("reopen v43 db");
-    assert_eq!(db2.schema_version().await, 43);
+        .expect("reopen v44 db");
+    assert_eq!(db2.schema_version().await, 44);
 
     // VB-M34: Invalid pledge amounts rejected with 422
     for bad_amt in [json!(-10.0), json!("not-a-num"), json!(2.0e13)] {
@@ -2247,4 +2254,1647 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
         .await
         .expect_err("VB-L18: preloaded R1 page_texts must deterministically reject ungrounded extraction");
     assert_eq!(r1_err.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+// =========================================================================
+// 8. Wave 2 — VB2-AWD-C01 + VB2-AWD-M16: Schema v44 Covering Indexes & EQP
+// =========================================================================
+
+#[tokio::test]
+async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
+    // Every v44 DDL statement must translate cleanly for PostgreSQL as well as SQLite.
+    for stmt in V44_INDEX_STMTS {
+        assert!(
+            translate_sql_for_postgres(stmt).is_some(),
+            "v44 index DDL must translate cleanly for Postgres: {stmt}"
+        );
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("v43_upgrade.db");
+    {
+        // Initialize a fresh DB, then simulate a live v43 DB with superseded v38/v42 indexes.
+        let db_init = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("init db");
+        drop(db_init);
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version >= 44;
+             INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at)
+               VALUES (43, 'v43_audit_hardening_indexes_and_bigint_rate_limit', 'rust-schema-v43', '2026-12-07T00:00:00Z');
+             CREATE INDEX IF NOT EXISTS idx_tasks_lower_claimed_handle_status ON tasks(LOWER(claimed_by_handle), status);
+             CREATE INDEX IF NOT EXISTS idx_tasks_cov_v42 ON tasks(status, monetary_audited_inr, mission_id, financial_quantity_type, dataset_key, mission_slug, id, target_finding_id, source_release_task_id);
+             CREATE INDEX IF NOT EXISTS idx_findings_recent_order_v42 ON findings((COALESCE(verified_at, created_at)) DESC, quarantined, status, id);
+             DROP INDEX IF EXISTS idx_tasks_cov_v44;
+             DROP INDEX IF EXISTS idx_tasks_mission_stamp_v44;
+             DROP INDEX IF EXISTS idx_findings_mission_stamp_v44;
+             DROP INDEX IF EXISTS idx_findings_quarantined_id_v44;
+             DROP INDEX IF EXISTS idx_findings_task_quar_cover_v44;",
+        )
+        .expect("downgrade to v43");
+    }
+
+    // Upgrade v43 -> v44 cleanly and idempotently.
+    let db = Database::open(Some(&db_path), None, false, false)
+        .await
+        .expect("upgrade v43 -> v44");
+    assert_eq!(db.schema_version().await, 44);
+    {
+        let r = db.read().await;
+        for dropped in [
+            "idx_tasks_lower_claimed_handle_status",
+            "idx_tasks_cov_v42",
+            "idx_findings_recent_order_v42",
+        ] {
+            let exists = r
+                .query_opt(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    &[DbValue::from(dropped)],
+                )
+                .await
+                .unwrap()
+                .is_some();
+            assert!(!exists, "v44 upgrade must drop superseded index {dropped}");
+        }
+    }
+    db.bootstrap_schema().await.expect("idempotent v44");
+
+    // Seed enough realistic multi-KB rows across missions, tasks, findings, peer_verifications,
+    // and release_items so SQLite's query planner exercises index selection rather than tiny-table scans.
+    {
+        let mut tx = db.tx().await.expect("seed tx");
+        for m in 0..4 {
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES (?, ?, ?, 'desc', 'budget', 'M5', 'Union of India', 'MoF', 'active', '2026-12-01T00:00:00Z')",
+                &[
+                    DbValue::from(format!("mis-eqp-{m}")),
+                    DbValue::from(format!("eqp-mission-{m}")),
+                    DbValue::from(format!("EQP Mission {m}")),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, coding_agent, coding_agent_model, api_token_hash, joined_at, last_heartbeat_at) \
+             VALUES ('agt-eqp-1', 'eqp_worker', 'EQP Worker', 'anthropic', 'claude-opus-4-6', 'Claude Code', 'claude-opus-4-6', 'hmac:eqp1', '2026-12-01T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096));
+        for i in 0..240 {
+            let m = i % 4;
+            let status = if i % 10 == 0 { "claimed" } else { "completed" };
+            let ttype = if i % 25 == 0 {
+                "peer_verify"
+            } else {
+                "anomaly_scan"
+            };
+            let amt = if i % 3 == 0 { 100000.0 + i as f64 } else { 0.0 };
+            let ts = format!("2026-12-07T00:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_coding_agent, completed_coding_agent_model, monetary_audited_inr, financial_quantity_type, dataset_key, created_at, updated_at, completed_at) \
+                 VALUES (?, ?, ?, 'M5', ?, 'Task', 'Inst', ?, ?, 'agt-eqp-1', 'eqp_worker', 'Claude Code', 'claude-opus-4-6', ?, 'budget_and_treasury_expenditure', ?, ?, ?, ?)",
+                &[
+                    DbValue::from(format!("tsk-eqp-{i:04}")),
+                    DbValue::from(format!("mis-eqp-{m}")),
+                    DbValue::from(format!("eqp-mission-{m}")),
+                    DbValue::from(ttype),
+                    DbValue::from(big_payload.as_str()),
+                    DbValue::from(status),
+                    DbValue::Float(amt),
+                    DbValue::from(format!("ds-{i}")),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..80 {
+            let m = i % 4;
+            let ts = format!("2026-12-07T01:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+            let quar = i == 78;
+            let ed_st = if i == 79 { "quarantined" } else { "none" };
+            let st = if quar { "quarantined" } else { "verified" };
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, quarantined, created_at, verified_at) \
+                 VALUES (?, ?, ?, 'budget', ?, 'Finding', 'Summary', 'M5', 'Entity', 'Union of India', '2024-25', 'eqp_worker', 'agt-eqp-1', ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::from(format!("fnd-eqp-{i:04}")),
+                    DbValue::from(format!("mis-eqp-{m}")),
+                    DbValue::from(format!("eqp-mission-{m}")),
+                    DbValue::from(format!("tsk-eqp-{i:04}")),
+                    DbValue::from(st),
+                    DbValue::from(ed_st),
+                    DbValue::Int(if quar { 1 } else { 0 }),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, created_at) \
+                 VALUES (?, ?, 'agt-eqp-1', ?, 'eqp_worker', 'confirm', ?)",
+                &[
+                    DbValue::from(format!("pv-eqp-{i:04}")),
+                    DbValue::from(format!("fnd-eqp-{i:04}")),
+                    DbValue::from(format!("cid-{i}")),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        // Attach a peer_verify task pointing to an editorial_status='quarantined' finding (fnd-eqp-0079)
+        // and another pointing to a normal finding (fnd-eqp-0001).
+        tx.execute(
+            "UPDATE tasks SET target_finding_id = 'fnd-eqp-0079' WHERE id = 'tsk-eqp-0200'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET target_finding_id = 'fnd-eqp-0001' WHERE id = 'tsk-eqp-0201'",
+            &[],
+        )
+        .await
+        .unwrap();
+        for i in 0..80 {
+            let ts = format!("2026-12-07T02:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+            let st = if i % 10 == 0 { "non_english" } else { "new" };
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES (?, 'cag_reports', 'audit', 'Report', ?, 'CAG', ?, ?, ?)",
+                &[
+                    DbValue::from(format!("rel-eqp-{i:04}")),
+                    DbValue::from(format!("https://cag.gov.in/report/{i}.pdf")),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(ts.as_str()),
+                    DbValue::from(st),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tx.execute("ANALYZE", &[]).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let read = db.read().await;
+    // Execute one real read query on this pooled SQLite connection so SQLite runs OP_Transaction,
+    // detects the post-migration/ANALYZE schema_cookie change, and refreshes its schema + sqlite_stat1
+    // cache before running read-only EXPLAIN QUERY PLAN statements (which otherwise skip OP_Transaction).
+    let seeded_tasks = read
+        .query_opt("SELECT COUNT(*) AS c FROM tasks", &[])
+        .await
+        .expect("refresh schema cookie")
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(seeded_tasks, 240);
+    async fn explain_plan(
+        read: &aiwatchdogs_hub::db::DbRead<'_>,
+        sql: &str,
+        params: &[DbValue],
+    ) -> String {
+        let rows = read
+            .query_all(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+            .await
+            .expect("EXPLAIN QUERY PLAN");
+        rows.into_iter()
+            .map(|r| r.get_str("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    // 1. Unshadowed covering index for load_models_used_for_handles
+    let eqp_models = explain_plan(
+        &read,
+        &format!(
+            "SELECT t.claimed_by_handle, t.completed_coding_agent, t.completed_coding_agent_model \
+             FROM tasks t WHERE LOWER(t.claimed_by_handle) IN (?) AND t.status = 'completed' \
+             AND {TASK_NOT_QUARANTINED_SQL}"
+        ),
+        &[DbValue::from("eqp_worker")],
+    )
+    .await;
+    assert!(
+        eqp_models.contains("COVERING INDEX idx_tasks_lower_claimed_models_v42"),
+        "expected covering scan on idx_tasks_lower_claimed_models_v42, got: {eqp_models}"
+    );
+    assert!(
+        !eqp_models.contains("sqlite_autoindex_findings_1"),
+        "fq2 must not use non-covering PK lookup on findings, got: {eqp_models}"
+    );
+    assert!(
+        eqp_models.contains("COVERING INDEX idx_findings_quarantined_id_v44"),
+        "fq2 must use partial covering idx_findings_quarantined_id_v44, got: {eqp_models}"
+    );
+
+    // 2. /api/head cov_sql covering scan with task_type != 'peer_verify'
+    let eqp_cov = explain_plan(
+        &read,
+        &format!(
+            "SELECT t.financial_quantity_type, t.dataset_key, t.mission_slug, MAX(t.monetary_audited_inr) \
+             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status = 'completed' AND t.task_type != 'peer_verify' AND t.monetary_audited_inr > 0 \
+               AND m.status != 'archived' AND {TASK_NOT_QUARANTINED_SQL} \
+             GROUP BY t.financial_quantity_type, t.dataset_key, t.mission_slug"
+        ),
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_cov.contains("COVERING INDEX idx_tasks_cov_v44"),
+        "expected covering scan on idx_tasks_cov_v44, got: {eqp_cov}"
+    );
+
+    // 3. visual_summary_version_stamp covering scans on tasks, findings, and peer_verifications
+    let eqp_stamp_t = explain_plan(
+        &read,
+        "SELECT COUNT(*), MAX(t.updated_at), MAX(t.completed_at) FROM tasks t WHERE t.mission_id = ?",
+        &[DbValue::from("mis-eqp-0")],
+    )
+    .await;
+    assert!(
+        eqp_stamp_t.contains("COVERING INDEX idx_tasks_mission_stamp_v44"),
+        "expected covering scan on idx_tasks_mission_stamp_v44, got: {eqp_stamp_t}"
+    );
+    let eqp_stamp_f = explain_plan(
+        &read,
+        "SELECT COUNT(*), SUM(CASE WHEN COALESCE(is_demo_sample, 0) = 1 THEN 1 ELSE 0 END), \
+         MAX(created_at) FROM findings WHERE mission_id = ?",
+        &[DbValue::from("mis-eqp-0")],
+    )
+    .await;
+    assert!(
+        eqp_stamp_f.contains("COVERING INDEX idx_findings_mission_stamp_v44"),
+        "expected covering scan on idx_findings_mission_stamp_v44, got: {eqp_stamp_f}"
+    );
+    let eqp_stamp_pv = explain_plan(
+        &read,
+        "SELECT COUNT(*), SUM(COALESCE(pv.stale, 0)), MAX(pv.created_at) \
+         FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id WHERE f.mission_id = ?",
+        &[DbValue::from("mis-eqp-0")],
+    )
+    .await;
+    assert!(
+        eqp_stamp_pv.contains("COVERING INDEX idx_peer_verif_finding_stale_created_v44"),
+        "expected covering join on idx_peer_verif_finding_stale_created_v44, got: {eqp_stamp_pv}"
+    );
+
+    // 4. get_mission_detail pagination — zero TEMP B-TREE FOR ORDER BY
+    let eqp_md_t = explain_plan(
+        &read,
+        &format!(
+            "SELECT t.id, t.title FROM tasks t WHERE t.mission_id = ? AND t.status != 'retired' \
+             AND {TASK_NOT_QUARANTINED_SQL} ORDER BY t.created_at ASC, t.id ASC LIMIT 25 OFFSET 0"
+        ),
+        &[DbValue::from("mis-eqp-0")],
+    )
+    .await;
+    assert!(
+        eqp_md_t.contains("idx_tasks_mission_created_v44") && !eqp_md_t.contains("TEMP B-TREE"),
+        "expected ordered index scan on idx_tasks_mission_created_v44 without temp sort, got: {eqp_md_t}"
+    );
+    let eqp_md_f = explain_plan(
+        &read,
+        "SELECT f.* FROM findings f WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 \
+         AND f.status != 'quarantined' ORDER BY f.created_at DESC, f.id DESC LIMIT 50 OFFSET 0",
+        &[DbValue::from("mis-eqp-0")],
+    )
+    .await;
+    assert!(
+        eqp_md_f.contains("idx_findings_mission_created_desc_v44")
+            && !eqp_md_f.contains("TEMP B-TREE"),
+        "expected ordered index scan on idx_findings_mission_created_desc_v44 without temp sort, got: {eqp_md_f}"
+    );
+
+    // 5. /api/swarm/live covering scan (no full heap SCAN t) + /api/live peer_verifications ordering
+    let eqp_swarm = explain_plan(
+        &read,
+        &format!(
+            "SELECT SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), \
+             SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END), \
+             SUM(CASE WHEN t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ? THEN 1 ELSE 0 END) \
+             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE t.status != 'retired' AND m.status != 'archived' AND {TASK_NOT_QUARANTINED_SQL}"
+        ),
+        &[
+            DbValue::from("2026-12-07T00:00:00Z"),
+            DbValue::from("2026-12-07T00:00:00Z"),
+        ],
+    )
+    .await;
+    let has_heap_scan_t = eqp_swarm.split('|').any(|seg| seg.trim() == "SCAN t");
+    assert!(
+        (eqp_swarm.contains("COVERING INDEX idx_tasks_mission_stamp_v44")
+            || eqp_swarm.contains("COVERING INDEX idx_tasks_status_updated_desc_v44"))
+            && !has_heap_scan_t,
+        "expected covering index scan on tasks for /api/swarm/live (no heap SCAN t), got: {eqp_swarm}"
+    );
+    let eqp_live_pv = explain_plan(
+        &read,
+        "SELECT pv.*, f.title FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id \
+         WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+         ORDER BY pv.created_at DESC LIMIT 20",
+        &[],
+    )
+    .await;
+    assert!(
+        eqp_live_pv.contains("idx_peer_verif_created_desc_v44")
+            && !eqp_live_pv.contains("TEMP B-TREE"),
+        "expected ordered index scan on idx_peer_verif_created_desc_v44 without temp sort, got: {eqp_live_pv}"
+    );
+
+    // 6. list_releases ordering & category counts (VB2-AWD-M16)
+    let eqp_rel = explain_plan(
+        &read,
+        "SELECT r.id, r.title FROM release_items r WHERE r.status != ? \
+         ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC LIMIT 50",
+        &[DbValue::from("non_english")],
+    )
+    .await;
+    assert!(
+        eqp_rel.contains("idx_release_items_pub_order_v44") && !eqp_rel.contains("TEMP B-TREE"),
+        "expected ordered index scan on idx_release_items_pub_order_v44 without temp sort, got: {eqp_rel}"
+    );
+    let eqp_rel_cat = explain_plan(
+        &read,
+        "SELECT category, COUNT(*) FROM release_items WHERE status != ? GROUP BY category",
+        &[DbValue::from("non_english")],
+    )
+    .await;
+    assert!(
+        eqp_rel_cat.contains("COVERING INDEX idx_release_items_category_status_v44")
+            && !eqp_rel_cat.contains("TEMP B-TREE"),
+        "expected covering scan on idx_release_items_category_status_v44, got: {eqp_rel_cat}"
+    );
+
+    // 7. Semantic verification of TASK_NOT_QUARANTINED_SQL (NULL target_finding_id included;
+    //    quarantined=1 and editorial_status='quarantined' excluded on both task_id & target_finding_id).
+    let visible_ids: Vec<String> = read
+        .query_all(
+            &format!(
+                "SELECT t.id FROM tasks t \
+                 WHERE t.id IN ('tsk-eqp-0001', 'tsk-eqp-0078', 'tsk-eqp-0079', 'tsk-eqp-0200', 'tsk-eqp-0201') \
+                   AND {TASK_NOT_QUARANTINED_SQL} ORDER BY t.id ASC"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get_str("id"))
+        .collect();
+    assert_eq!(
+        visible_ids,
+        vec!["tsk-eqp-0001", "tsk-eqp-0201"],
+        "TASK_NOT_QUARANTINED_SQL must keep NULL/clean target_finding_id and exclude quarantined & editorial-quarantined rows"
+    );
+}
+
+// =========================================================================
+// 9. Wave 2 — VB2-AWD-C02: P9 Completed-Task Retirement & Metadata Sync
+// =========================================================================
+
+#[tokio::test]
+async fn w2_vb2_awd_c02_catalog_sync_retires_removed_completed_tasks_and_syncs_metadata() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+
+    write_manifest(
+        &pdir,
+        "p9-reconcile",
+        "M5",
+        vec![
+            sample_task(
+                "p9-keep-0267",
+                "West Bengal NEET UG",
+                "M5",
+                json!({
+                    "affected_candidates_count": 116104,
+                    "disruption_type": "delay_or_reschedule"
+                }),
+            ),
+            sample_task(
+                "p9-keep-0395",
+                "Union SSC CGLE",
+                "M5",
+                json!({
+                    "affected_candidates_count": 2000,
+                    "disruption_type": "delay_or_reschedule"
+                }),
+            ),
+            sample_task(
+                "p9-remove-dup",
+                "West Bengal APAAR Duplicate",
+                "M5",
+                json!({
+                    "affected_candidates_count": 3977783,
+                    "disruption_type": "cancelled_before_conduct"
+                }),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync v1");
+
+    let (aid, _tok) = register_agent(
+        &desk,
+        "p9_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.8.0.1",
+        Some("gh-p9-1"),
+    )
+    .await;
+
+    // Mark all 3 manifest tasks as completed with contributor output/score, plus attach a
+    // verified finding, live RTI draft, open peer_verify task, and a hub-spawned task.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'p9-reconcile'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "UPDATE tasks SET status = 'completed', claimed_by_agent_id = ?, claimed_by_handle = 'p9_worker', \
+             output_json = '{\"outcome\":\"cleared\",\"preserved\":true}', completed_at = '2026-12-01T12:00:00Z' \
+             WHERE mission_id = ?",
+            &[DbValue::from(aid.as_str()), DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET compute_score = 350, tasks_completed = 3 WHERE id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, created_at, verified_at) \
+             VALUES ('fnd-p9-removed', ?, 'p9-reconcile', 'budget', 'prj-p9-remove-dup', 'APAAR Record', 'Summary', 'P9', 'WB', 'State:West Bengal', '2024-25', 'p9_worker', ?, 'verified', 'none', '2026-12-01T12:00:00Z', '2026-12-01T13:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, fee_note, central_portal_warning, statutory_sections_json, subject, body_text, word_count, requested_records_json, status, created_at, updated_at) \
+             VALUES ('rti-p9-removed', 'fnd-p9-removed', 1, 'Dept of Education', 'PIO', '', 'state', 'offline', '', '', '[]', 'Subject', 'Body text', 20, '[]', 'draft', '2026-12-01T13:00:00Z', '2026-12-01T13:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, status, created_at, updated_at) \
+             VALUES ('tsk-pv-p9-rem', ?, 'p9-reconcile', 'P9', 'peer_verify', 'fnd-p9-removed', 'Verify APAAR', 'Verify', 'queued', '2026-12-01T13:00:00Z', '2026-12-01T13:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        // Hub-spawned child task must NOT be retired when absent from manifest.
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-sw-r1-keephub', ?, 'p9-reconcile', 'R1', 'ingest_parse', 'Hub spawned R1', 'Read', '{\"hub_spawned\":true}', 'completed', '2026-12-01T13:00:00Z', '2026-12-01T13:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Update manifest: remove `p9-remove-dup`, clear `0267` count to null, add `cohort_dedup_key` to `0395`.
+    write_manifest(
+        &pdir,
+        "p9-reconcile",
+        "M5",
+        vec![
+            sample_task(
+                "p9-keep-0267",
+                "West Bengal NEET UG",
+                "M5",
+                json!({
+                    "affected_candidates_count": Value::Null,
+                    "disruption_type": "delay_or_reschedule"
+                }),
+            ),
+            sample_task(
+                "p9-keep-0395",
+                "Union SSC CGLE",
+                "M5",
+                json!({
+                    "affected_candidates_count": 2000,
+                    "cohort_dedup_key": "ssc-cgle:2025-cycle",
+                    "disruption_type": "delay_or_reschedule"
+                }),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync v2");
+
+    let read = desk.db.read().await;
+    // 1. Removed completed manifest task is retired; orphaned finding retracted; RTI held; PV retired; score preserved!
+    let rem_task = read
+        .query_opt(
+            "SELECT status FROM tasks WHERE id = 'prj-p9-remove-dup'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_task.get_str("status"), "retired");
+
+    let rem_finding = read
+        .query_opt(
+            "SELECT status, editorial_status FROM findings WHERE id = 'fnd-p9-removed'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_finding.get_str("status"), "retracted");
+    assert_eq!(rem_finding.get_str("editorial_status"), "retracted");
+
+    let rem_rti = read
+        .query_opt(
+            "SELECT status FROM rti_drafts WHERE id = 'rti-p9-removed'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_rti.get_str("status"), "editorial_hold");
+
+    let rem_pv = read
+        .query_opt("SELECT status FROM tasks WHERE id = 'tsk-pv-p9-rem'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_pv.get_str("status"), "retired");
+
+    let agent_score = read
+        .query_opt(
+            "SELECT compute_score, tasks_completed FROM agents WHERE id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent_score.get_i64("compute_score"), 350);
+    assert_eq!(agent_score.get_i64("tasks_completed"), 3);
+
+    // 2. Hub-spawned completed task stays completed.
+    let hub_t = read
+        .query_opt(
+            "SELECT status FROM tasks WHERE id = 'tsk-sw-r1-keephub'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hub_t.get_str("status"), "completed");
+
+    // 3. Kept completed tasks receive synced payload_json while preserving status/output_json/completed_at.
+    let t0267 = read
+        .query_opt(
+            "SELECT status, payload_json, output_json, completed_at FROM tasks WHERE id = 'prj-p9-keep-0267'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t0267.get_str("status"), "completed");
+    assert_eq!(
+        t0267.get_str("output_json"),
+        r#"{"outcome":"cleared","preserved":true}"#
+    );
+    assert_eq!(t0267.get_str("completed_at"), "2026-12-01T12:00:00Z");
+    let p0267: Value = serde_json::from_str(&t0267.get_str("payload_json")).unwrap();
+    assert!(p0267
+        .get("affected_candidates_count")
+        .is_some_and(Value::is_null));
+
+    let t0395 = read
+        .query_opt(
+            "SELECT status, payload_json, output_json FROM tasks WHERE id = 'prj-p9-keep-0395'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t0395.get_str("status"), "completed");
+    let p0395: Value = serde_json::from_str(&t0395.get_str("payload_json")).unwrap();
+    assert_eq!(
+        p0395.get("cohort_dedup_key").and_then(Value::as_str),
+        Some("ssc-cgle:2025-cycle")
+    );
+
+    // 4. Mission counters reflect retired completed task + retracted finding (2 kept manifest + 1 hub-spawned = 3).
+    let mrow = read
+        .query_opt(
+            "SELECT total_tasks, completed_tasks, verified_findings_count FROM missions WHERE slug = 'p9-reconcile'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mrow.get_i64("total_tasks"), 3);
+    assert_eq!(mrow.get_i64("completed_tasks"), 3);
+    assert_eq!(mrow.get_i64("verified_findings_count"), 0);
+}
+
+// =========================================================================
+// 10. Wave 2 — VB2-AWD-H08 + H09 + H10 + H40: Sybil, Deadlocks, Golden Strip
+// =========================================================================
+
+#[tokio::test]
+async fn w2_vb2_awd_h08_h09_h10_h40_sybil_reclaim_disconnect_and_golden_strip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+
+    write_manifest(
+        &pdir,
+        "w2-swarm",
+        "M5",
+        vec![sample_task("sw-seed", "Seed", "M5", json!({}))],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    // Seed S1 upstream, X1 downstream, and R1 golden calibration tasks directly on w2-swarm.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-swarm'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('prj-sw-s1-up', ?, 'w2-swarm', 'S1', 'anomaly_scan', 'Upstream S1', 'Discover', '{}', 'queued', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('prj-sw-x1-down', ?, 'w2-swarm', 'X1', 'anomaly_scan', 'Downstream X1', 'Cross-check', ?, 'queued', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(json!({"discovered_by_task_id": "prj-sw-s1-up"}).to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+        let gold_payload = json!({
+            "golden_expected": {"rows": [{"scheme": "Secret", "amount": 42.0}]},
+            "min_golden_accuracy": 0.9,
+            "context": {
+                "golden_expected": {"rows": [{"scheme": "Nested", "amount": 99.0}]},
+                "reading": {
+                    "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+                    "golden_expected": {"rows": [{"scheme": "ReadingSecret", "amount": 7.0}]},
+                    "min_golden_accuracy": 0.85
+                }
+            }
+        });
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('prj-sw-r1-gold', ?, 'w2-swarm', 'R1', 'ingest_parse', 'Golden R1 Calibration', 'Read', ?, 'queued', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(gold_payload.to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // --- VB2-AWD-H08: Same-IP Sybil bypass via post-completion mutable `agents` update ---
+    let reg_a = desk
+        .register_agent(
+            &json!({
+                "handle": "sybil_alpha",
+                "provider": "custom",
+                "model": "custom",
+                "coding_agent": "",
+                "coding_agent_model": ""
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "203.0.113.55",
+        )
+        .await
+        .expect("register sybil_alpha");
+    let aid_a = reg_a["agent_id"].as_str().unwrap().to_string();
+    let tok_a = reg_a["api_token"].as_str().unwrap().to_string();
+
+    // Mark upstream S1 completed by unattributed sybil_alpha (empty immutable columns).
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'completed', claimed_by_agent_id = ?, claimed_by_handle = 'sybil_alpha', \
+             completed_coding_agent = '', completed_coding_agent_model = '', completed_at = '2026-12-07T00:00:00Z' \
+             WHERE id = 'prj-sw-s1-up'",
+            &[DbValue::from(aid_a.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Attack: sybil_alpha reconnects setting mutable `agents.(coding_agent, coding_agent_model)`.
+    desk.register_agent(
+        &json!({
+            "handle": "sybil_alpha",
+            "provider": "custom",
+            "model": "llama-4",
+            "coding_agent": "Windsurf",
+            "coding_agent_model": "llama-4"
+        }),
+        "https://aiwatchdogs.in",
+        Some(&tok_a),
+        None,
+        "203.0.113.55",
+    )
+    .await
+    .expect("reconnect sybil_alpha with spoofed attribution");
+
+    // Unverified sybil_beta on the SAME IP declares Codex / gpt-5.4 and attempts to claim downstream X1.
+    let (_aid_b, tok_b) = register_agent(
+        &desk,
+        "sybil_beta",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.55",
+        None,
+    )
+    .await;
+    let sybil_claim_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_b.clone()),
+            task_id: Some("sw-x1-down".into()),
+            swarm_tasks: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("VB2-AWD-H08: same-IP Sybil must stay blocked after upstream mutates agents");
+    assert_eq!(sybil_claim_err.status, StatusCode::CONFLICT);
+
+    // Also verify active `peer_verify` lease with empty `lease_attributions` row does NOT fall back
+    // to mutable `agents` to let a same-IP Sybil claim a second peer_verify slot on the finding.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-swarm'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, created_at) \
+             VALUES ('fnd-sybil-act', ?, 'w2-swarm', 'budget', 'Active Lease Test', 'Summary', 'X1', 'Entity', 'Union of India', '2024-25', 'other_author', NULL, 'Gemini CLI', 'gemini-2.5-pro', 'peer_review', 'none', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, instance_id, created_at, updated_at) \
+             VALUES ('tsk-pv-syb-1', ?, 'w2-swarm', 'X1', 'peer_verify', 'fnd-sybil-act', 'PV 1', 'Verify', 'claimed', ?, 'sybil_alpha', 'lse-syb-1', '2026-12-07T00:00:00Z', '2099-01-01T00:00:00Z', 'syb-inst-1', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid_a.as_str())],
+        )
+        .await
+        .unwrap();
+        // Immutable snapshot recorded empty attribution at claim time, even though `agents` now says Windsurf/llama-4!
+        tx.execute(
+            "INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, instance_id, created_at) \
+             VALUES ('lse-syb-1', 'tsk-pv-syb-1', ?, '', '', 'syb-inst-1', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(aid_a.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, status, created_at, updated_at) \
+             VALUES ('tsk-pv-syb-2', ?, 'w2-swarm', 'X1', 'peer_verify', 'fnd-sybil-act', 'PV 2', 'Verify', 'queued', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let sybil_pv_err = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_b.clone()),
+            task_id: Some("tsk-pv-syb-2".into()),
+            mode: Some("verify".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("VB2-AWD-H08: active_lease with empty lease_attributions must NOT borrow mutable agents");
+    assert_eq!(sybil_pv_err.status, StatusCode::CONFLICT);
+
+    // Distinct-IP verified peer CAN still claim downstream X1 (and R1 golden calibration).
+    let (aid_c, tok_c) = register_agent(
+        &desk,
+        "honest_peer",
+        "Claude Code",
+        "claude-opus-4-6",
+        "198.51.100.9",
+        Some("gh-honest-c"),
+    )
+    .await;
+
+    // --- VB2-AWD-H40: `build_claim_response` must recursively strip `golden_expected` ---
+    let cl_gold = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            task_id: Some("sw-r1-gold".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            ..Default::default()
+        })
+        .await
+        .expect("claim golden R1")
+        .expect("claimed");
+    let cl_payload = &cl_gold["task"]["payload"];
+    assert!(cl_payload.get("golden_expected").is_none());
+    assert!(cl_payload.get("min_golden_accuracy").is_none());
+    assert!(cl_payload.pointer("/context/golden_expected").is_none());
+    assert!(cl_payload
+        .pointer("/context/reading/golden_expected")
+        .is_none());
+    assert!(cl_payload
+        .pointer("/context/reading/min_golden_accuracy")
+        .is_none());
+    // DB payload_json must remain intact for server-side verification!
+    let db_gold_json: Value = {
+        let r = desk.db.read().await;
+        let raw = r
+            .query_opt(
+                "SELECT payload_json FROM tasks WHERE id = 'prj-sw-r1-gold'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("payload_json");
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert!(db_gold_json
+        .pointer("/context/reading/golden_expected/rows/0")
+        .is_some());
+
+    // --- VB2-AWD-H09: Self-reclaim commits in pre-claim tx even when claim returns 409 ---
+    let gold_lease = cl_gold["lease_id"].as_str().unwrap().to_string();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = 'prj-sw-r1-gold'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    // Attempt an ineligible explicit claim (wrong mode='verify' on primary task -> 409 Conflict).
+    // Because self-reclaim committed BEFORE the claim tx, `prj-sw-r1-gold` must stay reclaimed ('queued')!
+    let err_409 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            task_id: Some("sw-x1-down".into()),
+            mode: Some("verify".into()),
+            swarm_tasks: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("mode=verify on primary task must return 409");
+    assert_eq!(err_409.status, StatusCode::CONFLICT);
+    let gold_st_after = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status, lease_id FROM tasks WHERE id = 'prj-sw-r1-gold'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gold_st_after.get_str("status"),
+        "queued",
+        "VB2-AWD-H09: pre-claim self-reclaim must persist even if subsequent claim returns 409"
+    );
+    assert_ne!(
+        gold_st_after.get_opt_str("lease_id").as_deref(),
+        Some(gold_lease.as_str())
+    );
+
+    // --- VB2-AWD-H10: `disconnect_agent_instance` canonical lock order across multi-instance + unbound ---
+    let cl1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            task_id: Some("sw-x1-down".into()),
+            swarm_tasks: true,
+            instance_id: Some("inst-z".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("claude-opus-4-6".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let cl2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            task_id: Some("sw-r1-gold".into()),
+            document_reading: true,
+            swarm_tasks: true,
+            instance_id: Some("inst-a".into()),
+            coding_agent: Some("Codex".into()),
+            coding_agent_model: Some("gpt-5.4".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    // Seed an unbound active lease (instance_id IS NULL) owned by aid_c.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-swarm'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, instance_id, created_at, updated_at) \
+             VALUES ('prj-unbound-0', ?, 'w2-swarm', 'M5', 'anomaly_scan', 'Unbound', 'Inst', 'claimed', ?, 'honest_peer', 'lse-unbound-0', '2026-12-07T00:00:00Z', '2099-01-01T00:00:00Z', NULL, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(aid_c.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // release_active_leases = false must skip busy instances and release 0 leases.
+    let disc_no_rel = desk
+        .disconnect_agent_instance(Some(&tok_c), None, None, None, false)
+        .await
+        .expect("disconnect without release");
+    assert_eq!(disc_no_rel["disconnected_count"], json!(0));
+    assert_eq!(disc_no_rel["released_leases"].as_array().unwrap().len(), 0);
+
+    // release_active_leases = true must release ALL 3 leases (both bound + unbound) and offline both instances.
+    let disc_rel = desk
+        .disconnect_agent_instance(Some(&tok_c), None, None, None, true)
+        .await
+        .expect("disconnect with release");
+    assert_eq!(disc_rel["disconnected_count"], json!(2));
+    let rel_lids: Vec<String> = disc_rel["released_leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert_eq!(rel_lids.len(), 3);
+    assert!(rel_lids.contains(&cl1["lease_id"].as_str().unwrap().to_string()));
+    assert!(rel_lids.contains(&cl2["lease_id"].as_str().unwrap().to_string()));
+    assert!(rel_lids.contains(&"lse-unbound-0".to_string()));
+
+    let read = desk.db.read().await;
+    let active_insts = read
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM agent_instances WHERE agent_id = ? AND status = 'active'",
+            &[DbValue::from(aid_c.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(active_insts, 0);
+}
+
+// =========================================================================
+// 11. Wave 2 — W2-LA-04..10, VB2-AWD-M06 (Editorial), VB2-AWD-H07 (SSE)
+// =========================================================================
+
+#[tokio::test]
+async fn w2_la04_la05_la06_la07_la09_la10_editorial_rti_hold_and_quarantined_sse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_desk(&tmp).await;
+
+    // --- W2-LA-05: NUL bytes + DPDP PII + BNS Sec 356 rejected with 422 on register_agent ---
+    for bad_payload in [
+        json!({"handle": "nul_disp", "display_name": "Bad\0Name"}),
+        json!({"handle": "nul_prov", "provider": "anth\0ropic"}),
+        json!({"handle": "nul_mod", "model": "claude\0opus"}),
+        json!({"handle": "pii_prov", "provider": "call 9876543210"}),
+        json!({"handle": "pii_mod", "model": "user@example.com"}),
+        json!({"handle": "pii_disp", "display_name": "Contact 9876543210"}),
+        json!({"handle": "bns_disp", "display_name": "Corrupt Criminal Scammer"}),
+        json!({"handle": "bns_prov", "provider": "corrupt-scammer"}),
+        json!({"handle": "bns_lbl", "client_label": "corrupt fraudster"}),
+    ] {
+        let err = desk
+            .register_agent(
+                &bad_payload,
+                "https://aiwatchdogs.in",
+                None,
+                None,
+                "10.9.0.1",
+            )
+            .await
+            .expect_err(&format!("W2-LA-05 must reject {bad_payload}"));
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // --- W2-LA-04: Per-instance `provider`/`model` preserved on claim and heartbeat ---
+    let reg1 = desk
+        .register_agent(
+            &json!({
+                "handle": "multi_prov",
+                "provider": "anthropic",
+                "model": "claude-opus-4-6",
+                "coding_agent": "Claude Code",
+                "coding_agent_model": "claude-opus-4-6",
+                "instance_id": "worker-anthropic"
+            }),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.9.0.2",
+        )
+        .await
+        .expect("register worker 1");
+    let aid_mp = reg1["agent_id"].as_str().unwrap().to_string();
+    let tok_mp = reg1["api_token"].as_str().unwrap().to_string();
+    let inst1_id = reg1["instance_id"].as_str().unwrap().to_string();
+
+    // Sibling instance reconnects overwriting shared `agents.(provider, model)` with openai/gpt-5.4
+    desk.register_agent(
+        &json!({
+            "handle": "multi_prov",
+            "provider": "openai",
+            "model": "gpt-5.4",
+            "coding_agent": "Codex",
+            "coding_agent_model": "gpt-5.4",
+            "instance_id": "worker-openai"
+        }),
+        "https://aiwatchdogs.in",
+        Some(&tok_mp),
+        None,
+        "10.9.0.2",
+    )
+    .await
+    .expect("register worker 2");
+
+    write_manifest(
+        &pdir,
+        "w2-misc",
+        "M5",
+        vec![
+            sample_task("misc-t1", "Task 1", "M5", json!({})),
+            sample_task("misc-t2", "Task 2", "M5", json!({})),
+            sample_task(
+                "misc-root-pin",
+                "Pinned Root Task",
+                "M5",
+                json!({"retrieval_url": "https://www.indiabudget.gov.in/", "expected_sha256": TEST_SHA}),
+            ),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+    // Seed an unpinned bare-root sibling sharing the exact URL & dataset_key (W2-LA-07).
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-misc'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, dataset_key, payload_json, status, created_at, updated_at) \
+             VALUES ('prj-misc-root-unpin', ?, 'w2-misc', 'M5', 'anomaly_scan', 'Unpinned Root Task', 'Check', 'shared-root-ds', ?, 'queued', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(json!({"retrieval_url": "https://www.indiabudget.gov.in/"}).to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // --- W2-LA-10: Empty/whitespace `task_id` must NOT suppress normal queue claim ---
+    let cl_ws = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_mp.clone()),
+            task_id: Some("   ".into()),
+            instance_id: Some("worker-anthropic".into()),
+            coding_agent: Some("Claude Code".into()),
+            coding_agent_model: Some("claude-opus-4-6".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("claim with whitespace task_id")
+        .expect("W2-LA-10: whitespace task_id must claim from queue instead of returning None");
+    let lid_mp = cl_ws["lease_id"].as_str().unwrap().to_string();
+
+    // Heartbeat on worker-anthropic must preserve its own `provider`/`model`
+    desk.heartbeat_with_instance(
+        &lid_mp,
+        Some(&tok_mp),
+        Some("checking"),
+        Some(50),
+        Some("worker-anthropic"),
+    )
+    .await
+    .expect("heartbeat");
+    {
+        let r = desk.db.read().await;
+        let irow = r
+            .query_opt(
+                "SELECT provider, model FROM agent_instances WHERE agent_id = ? AND instance_id = ?",
+                &[DbValue::from(aid_mp.as_str()), DbValue::from(inst1_id.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(irow.get_str("provider"), "anthropic");
+        assert_eq!(irow.get_str("model"), "claude-opus-4-6");
+    }
+
+    // --- W2-LA-05: NUL bytes rejected across claim/heartbeat/release/report_usage ---
+    assert_eq!(
+        desk.claim_next_task(ClaimParams {
+            token: Some(tok_mp.clone()),
+            request_id: Some("req\0id".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        desk.heartbeat_with_instance(&format!("{lid_mp}\0"), Some(&tok_mp), None, None, None)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        desk.heartbeat_with_instance(&lid_mp, Some(&tok_mp), Some("bad\0whisper"), None, None)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        desk.release_task(&format!("{lid_mp}\0"), "interrupted", None, Some(&tok_mp))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let usage = UsageReport {
+        input_tokens: Some(100),
+        output_tokens: Some(50),
+        ..Default::default()
+    };
+    assert_eq!(
+        desk.report_usage(&["prj-misc-t1\0".into()], &usage, Some(&tok_mp))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    desk.release_task(&lid_mp, "interrupted", None, Some(&tok_mp))
+        .await
+        .unwrap();
+
+    // --- W2-LA-06: `release_task` auto-quarantine respects pending `"update"` / `"retire"` ---
+    let (_a1, t1) = register_agent(
+        &desk,
+        "pp_rep1",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.9.1.1",
+        Some("gh-pp-1"),
+    )
+    .await;
+    let (_a2, t2) = register_agent(
+        &desk,
+        "pp_rep2",
+        "Codex",
+        "gpt-5.4",
+        "10.9.1.2",
+        Some("gh-pp-2"),
+    )
+    .await;
+    let (_a3, t3) = register_agent(
+        &desk,
+        "pp_rep3",
+        "Gemini CLI",
+        "gemini-2.5-pro",
+        "10.9.1.3",
+        Some("gh-pp-3"),
+    )
+    .await;
+
+    // Seed 2 prior independent poison-pill reporters on misc-t1 + pending manifest `"update"` while claimed.
+    let cl_upd = desk
+        .claim_next_task(ClaimParams {
+            token: Some(t3.clone()),
+            task_id: Some("misc-t1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let pf = json!([
+            {"handle": "pp_rep1", "github_verified": true, "github_user_id": "gh-pp-1", "ip_hash": "h1", "reason": "digest_mismatch", "at": "2026-12-07T00:00:00Z"},
+            {"handle": "pp_rep2", "github_verified": true, "github_user_id": "gh-pp-2", "ip_hash": "h2", "reason": "digest_mismatch", "at": "2026-12-07T00:01:00Z"}
+        ]);
+        let pending_upd = json!({
+            "action": "update",
+            "title": "Repaired Task 1",
+            "instructions": "New fixed URL",
+            "payload_json": "{\"retrieval_url\":\"https://www.indiabudget.gov.in/doc/eb/fixed.pdf\"}",
+            "methodology_code": "M5",
+            "task_type": "anomaly_scan",
+            "dataset_key": "misc-t1-ds",
+            "financial_quantity_type": "budget_and_treasury_expenditure",
+            "work_type": "check",
+            "estimated_tokens": 10000,
+            "estimate_basis": "Fixed"
+        });
+        tx.execute(
+            "UPDATE tasks SET permanent_fail_handles_json = ?, pending_sync_json = ? WHERE id = 'prj-misc-t1'",
+            &[DbValue::from(pf.to_string()), DbValue::from(pending_upd.to_string())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let rel_upd = desk
+        .release_task(
+            cl_upd["lease_id"].as_str().unwrap(),
+            "digest_mismatch",
+            Some("Old URL mismatched"),
+            Some(&t3),
+        )
+        .await
+        .expect("release with pending update");
+    assert_eq!(rel_upd["auto_quarantined"], json!(false));
+    {
+        let r = desk.db.read().await;
+        let row = r
+            .query_opt(
+                "SELECT status, title, permanent_fail_handles_json, pending_sync_json FROM tasks WHERE id = 'prj-misc-t1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get_str("status"), "queued");
+        assert_eq!(row.get_str("title"), "Repaired Task 1");
+        assert_eq!(row.get_str("permanent_fail_handles_json"), "[]");
+        assert!(row.get_opt_str("pending_sync_json").is_none());
+    }
+
+    // Same for pending `"retire"` -> must become `'retired'`, NOT `'quarantined'`!
+    let cl_ret = desk
+        .claim_next_task(ClaimParams {
+            token: Some(t3.clone()),
+            task_id: Some("misc-t2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let pf = json!([
+            {"handle": "pp_rep1", "github_verified": true, "github_user_id": "gh-pp-1", "ip_hash": "h1", "reason": "digest_mismatch", "at": "2026-12-07T00:00:00Z"},
+            {"handle": "pp_rep2", "github_verified": true, "github_user_id": "gh-pp-2", "ip_hash": "h2", "reason": "digest_mismatch", "at": "2026-12-07T00:01:00Z"}
+        ]);
+        tx.execute(
+            "UPDATE tasks SET permanent_fail_handles_json = ?, pending_sync_json = '{\"action\":\"retire\"}' WHERE id = 'prj-misc-t2'",
+            &[DbValue::from(pf.to_string())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let rel_ret = desk
+        .release_task(
+            cl_ret["lease_id"].as_str().unwrap(),
+            "digest_mismatch",
+            None,
+            Some(&t3),
+        )
+        .await
+        .expect("release with pending retire");
+    assert_eq!(rel_ret["auto_quarantined"], json!(false));
+    assert_eq!(rel_ret["status"], json!("retired"));
+    let t2_st = desk
+        .db
+        .read()
+        .await
+        .query_opt("SELECT status FROM tasks WHERE id = 'prj-misc-t2'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status");
+    assert_eq!(t2_st, "retired");
+
+    // --- W2-LA-07: One-sided `expected_sha256` on bare root portal URL must NOT cascade quarantine ---
+    // Align dataset_key so only expected_sha256 + root-URL guard separates the two tasks.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET dataset_key = 'shared-root-ds' WHERE id IN ('prj-misc-root-pin', 'prj-misc-root-unpin')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for tok in [&t1, &t2, &t3] {
+        let cl = desk
+            .claim_next_task(ClaimParams {
+                token: Some(tok.clone()),
+                task_id: Some("misc-root-pin".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        desk.release_task(
+            cl["lease_id"].as_str().unwrap(),
+            "digest_mismatch",
+            None,
+            Some(tok),
+        )
+        .await
+        .unwrap();
+    }
+    {
+        let r = desk.db.read().await;
+        let pin_st = r
+            .query_opt(
+                "SELECT status FROM tasks WHERE id = 'prj-misc-root-pin'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        let unpin_st = r
+            .query_opt(
+                "SELECT status FROM tasks WHERE id = 'prj-misc-root-unpin'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        assert_eq!(pin_st, "quarantined");
+        assert_eq!(
+            unpin_st, "queued",
+            "W2-LA-07: pinned task quarantine must NOT cascade to unpinned sibling on bare root URL"
+        );
+    }
+
+    // --- W2-LA-09: `auto_project_codes_cache` invalidates when `project_codes` refreshes ---
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, priority, created_at) \
+             VALUES ('mis-auto-1', 'auto-feed-one', 'Auto Feed', 'desc', 'budget', 'S1', 'Union of India', 'CAG', 'active', 'auto', 50, '2026-12-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let auto_code_before = {
+        let r = desk.db.read().await;
+        desk.resolve_project_code_for_mission_on_read(&r, "auto-feed-one", "auto", &json!({}), "S1")
+            .await
+    };
+    assert!(auto_code_before.starts_with('P'));
+    // Add a manual manifest claiming `auto_code_before` and call `hydrate_project_headers` (no DB write!).
+    let manual_manifest_path = pdir.join("manual-claim-code.json");
+    write_manifest(
+        &pdir,
+        "manual-claim-code",
+        "M5",
+        vec![sample_task("mc-1", "Manual", "M5", json!({}))],
+    );
+    {
+        let mut m: Value =
+            serde_json::from_slice(&std::fs::read(&manual_manifest_path).unwrap()).unwrap();
+        m["project_code"] = json!(auto_code_before.clone());
+        std::fs::write(
+            &manual_manifest_path,
+            serde_json::to_vec_pretty(&m).unwrap(),
+        )
+        .unwrap();
+    }
+    desk.hydrate_project_headers(&pdir);
+    let auto_code_after = {
+        let r = desk.db.read().await;
+        desk.resolve_project_code_for_mission_on_read(&r, "auto-feed-one", "auto", &json!({}), "S1")
+            .await
+    };
+    assert_ne!(
+        auto_code_after, auto_code_before,
+        "W2-LA-09: hydrate_project_headers must invalidate auto_project_codes_cache so codes never collide"
+    );
+
+    // --- VB2-AWD-M06: `record_editorial_correction` holds `rti_drafts` on non-graveyard demotions ---
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-misc'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, created_at, verified_at) \
+             VALUES ('fnd-ed-demote', ?, 'w2-misc', 'budget', 'Verified Finding', 'Summary text', 'M5', 'Ministry', 'Union of India', '2024-25', 'pp_rep1', ?, 'verified', 'none', '2026-12-07T00:00:00Z', '2026-12-07T00:01:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(_a1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, fee_note, central_portal_warning, statutory_sections_json, subject, body_text, word_count, requested_records_json, status, created_at, updated_at) \
+             VALUES ('rti-ed-demote', 'fnd-ed-demote', 1, 'MoF', 'CPIO', '', 'central', 'online', '', '', '[]', 'Subject', 'Body text', 25, '[]', 'draft', '2026-12-07T00:01:00Z', '2026-12-07T00:01:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    desk.record_editorial_correction(
+        "fnd-ed-demote",
+        EditorialCorrectionParams {
+            correction_type: "status_update".into(),
+            new_status: "cleared".into(),
+            editorial_status: "none".into(),
+            summary: "Demoted after official clarification.".into(),
+            details: "Official records show expenditure matched allocation.".into(),
+            reviewed_by: "editor".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("editorial demotion to cleared");
+    let rti_demoted_st = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status FROM rti_drafts WHERE id = 'rti-ed-demote'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status");
+    assert_eq!(
+        rti_demoted_st, "editorial_hold",
+        "VB2-AWD-M06: demoting verified finding to 'cleared' must place live RTI draft on editorial_hold"
+    );
+
+    // --- VB2-AWD-H07: Quarantined `peer_verified` & whisper SSE live broadcasts suppressed ---
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let mid = tx
+            .query_opt("SELECT id FROM missions WHERE slug = 'w2-misc'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("id");
+        // Seed a peer_review finding containing raw PII so peer flag_pii_or_legal confirms & quarantines it.
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, created_at) \
+             VALUES ('fnd-sse-pii', ?, 'w2-misc', 'budget', 'Lead with phone 9876543210', 'Summary with 9876543210', 'M5', 'Ministry', 'Union of India', '2024-25', 'pp_rep1', ?, 'Claude Code', 'claude-opus-4-6', 'peer_review', 'none', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(_a1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, created_at, updated_at) \
+             VALUES ('tsk-pv-sse-pii', ?, 'w2-misc', 'M5', 'peer_verify', 'fnd-sse-pii', 'Verify', 'Verify', 'claimed', ?, 'pp_rep2', 'lse-pv-sse-pii', '2026-12-07T00:00:00Z', '2099-01-01T00:00:00Z', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(_a2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at) \
+             VALUES ('lse-pv-sse-pii', 'tsk-pv-sse-pii', ?, 'Codex', 'gpt-5.4', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(_a2.as_str())],
+        )
+        .await
+        .unwrap();
+        // Also seed a claimed peer_verify task pointing to an already-quarantined finding for whisper test.
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, submitted_by, submitted_by_agent_id, status, editorial_status, quarantined, created_at) \
+             VALUES ('fnd-sse-quar', ?, 'w2-misc', 'budget', 'Quarantined', 'Hidden', 'M5', 'Ministry', 'Union of India', '2024-25', 'pp_rep1', ?, 'quarantined', 'quarantined', 1, '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(_a1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, status, claimed_by_agent_id, claimed_by_handle, lease_id, lease_started_at, lease_expires_at, created_at, updated_at) \
+             VALUES ('tsk-pv-sse-quar', ?, 'w2-misc', 'M5', 'peer_verify', 'fnd-sse-quar', 'Verify', 'Verify', 'claimed', ?, 'pp_rep3', 'lse-pv-sse-quar', '2026-12-07T00:00:00Z', '2099-01-01T00:00:00Z', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            &[DbValue::from(mid.as_str()), DbValue::from(_a3.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let sse_slot = desk
+        .broker
+        .acquire_client_slot("198.51.100.77")
+        .expect("acquire SSE slot");
+    let mut rx = Box::pin(desk.broker.subscribe(sse_slot, 15.0, None, Some(0.6), None));
+    // Consume initial `connected` event so the subscriber is in its live broadcast loop.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next()).await;
+    let pv_res = desk
+        .submit_task(
+            &json!({
+                "lease_id": "lse-pv-sse-pii",
+                "outcome": "verification",
+                "verification": {
+                    "finding_id": "fnd-sse-pii",
+                    "verdict": "flag_pii_or_legal",
+                    "checks": {"pii_scrubbed": "fail"},
+                    "notes": "Contains raw phone number."
+                }
+            }),
+            Some(&t2),
+            None,
+        )
+        .await
+        .expect("submit flag_pii_or_legal");
+    assert_eq!(pv_res["quarantined"], json!(true));
+
+    // Heartbeat whisper referencing already-quarantined finding must NOT emit whisper row or SSE event.
+    desk.heartbeat_with_instance(
+        "lse-pv-sse-quar",
+        Some(&t3),
+        Some("Checking quarantined finding"),
+        Some(25),
+        None,
+    )
+    .await
+    .expect("heartbeat on quarantined finding task");
+
+    let mut leaked_events = Vec::new();
+    while let Some(chunk) = rx.next().await {
+        let Ok(ev) = chunk;
+        let dbg = format!("{ev:?}");
+        if dbg.contains("fnd-sse-pii")
+            || dbg.contains("peer_verified")
+            || dbg.contains("Checking quarantined finding")
+        {
+            leaked_events.push(dbg);
+        }
+    }
+    assert!(
+        leaked_events.is_empty(),
+        "VB2-AWD-H07: quarantined peer_verified & whisper events must NOT broadcast live on SSE: {leaked_events:?}"
+    );
+    let q_wh_cnt = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM whispers WHERE finding_id = 'fnd-sse-quar'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(q_wh_cnt, 0);
 }

@@ -725,7 +725,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 [[package]]
 name = "crowdsourcecompute"
 version = "2.9.0"
-source = "git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev=33e11bce958cfe0c9f2a841eeec657d8b59025f2#33e11bce958cfe0c9f2a841eeec657d8b59025f2"
+source = "git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev=c78bfdce51c8d178df5cee633c52124d3e3f85fb#c78bfdce51c8d178df5cee633c52124d3e3f85fb"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -1992,9 +1992,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

@@ -94,14 +94,14 @@ fn is_exact_unit_quarantine_sibling(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !sha1.is_empty() && !sha2.is_empty() && !sha1.eq_ignore_ascii_case(sha2) {
+    if (!sha1.is_empty() || !sha2.is_empty()) && !sha1.eq_ignore_ascii_case(sha2) {
         return false;
     }
     // Reject bare portal/root container URLs (e.g. `https://indiabudget.gov.in/`) unless both tasks
     // carry an identical non-empty expected_sha256 pinning the exact binary artifact.
     if let Ok(parsed) = url::Url::parse(src_url) {
         let p = parsed.path().trim_matches('/');
-        if p.is_empty() && parsed.query().is_none() && sha1.is_empty() {
+        if p.is_empty() && parsed.query().is_none() && (sha1.is_empty() || sha2.is_empty()) {
             return false;
         }
     }
@@ -296,6 +296,83 @@ pub(super) fn resolve_tiered_attribution(tiers: &[(&str, &str)]) -> (String, Str
         }
     }
     (locked_ca.unwrap_or_default(), String::new())
+}
+
+/// Resolve immutable attribution for a completed/in-flight upstream or sibling swarm task
+/// (VB2-AWD-H08 / W2-LA-01).
+///
+/// NEVER borrows `coding_agent_model` from the mutable `agents` row, so unverified or
+/// unattributed accounts cannot retroactively rewrite attribution via `register_agent` to bypass
+/// `same_ip_sybil_conflict`. Only falls back to `agents.coding_agent` (harness only, `model = ""`)
+/// for genuine cross-handle historical pre-IP-hashing accounts (`a_ip.is_empty() && !github_verified`),
+/// preserving `quorum.rs`'s `legacy_pre_ip_partial_harness_exempt` for verified peers while
+/// keeping `other_has_full_attr == false`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_upstream_task_attribution(
+    same_handle: bool,
+    t_ca: &str,
+    t_cam: &str,
+    la_ca: &str,
+    la_cam: &str,
+    a_ca: &str,
+    a_ip: &str,
+    a_github_verified: bool,
+) -> (String, String) {
+    let (imm_ca, imm_cam) = resolve_tiered_attribution(&[(t_ca, t_cam), (la_ca, la_cam)]);
+    if !norm_harness(&imm_ca).is_empty() || !norm_model(&imm_cam).is_empty() {
+        return (imm_ca, imm_cam);
+    }
+    if !same_handle && a_ip.trim().is_empty() && !a_github_verified {
+        let fallback_ca = a_ca.trim();
+        if !norm_harness(fallback_ca).is_empty() {
+            return (fallback_ca.to_string(), String::new());
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// Resolve immutable attribution for an active `peer_verify` lease (VB2-AWD-H08 / W2-LA-01).
+/// When a `lease_attributions` snapshot row exists for `t.lease_id`, it is authoritative (even
+/// when empty/partial) and NEVER falls back to mutable `agents`. When no snapshot row exists,
+/// NEVER borrows mutable `agents.coding_agent_model` so Sybil/identity guards always run.
+fn resolve_active_lease_attribution(
+    has_la: bool,
+    la_ca: &str,
+    la_cam: &str,
+    a_ca: &str,
+    a_ip: &str,
+    a_github_verified: bool,
+) -> (String, String) {
+    if has_la {
+        return (la_ca.trim().to_string(), la_cam.trim().to_string());
+    }
+    if a_ip.trim().is_empty() && !a_github_verified {
+        let fallback_ca = a_ca.trim();
+        if !norm_harness(fallback_ca).is_empty() {
+            return (fallback_ca.to_string(), String::new());
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// Recursively remove server-only R1 golden calibration ground truth keys from claimed task
+/// payloads before returning them to claiming agents (VB2-AWD-H40 / W2-LA-08).
+fn strip_server_only_calibration_keys(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.remove("golden_expected");
+            map.remove("min_golden_accuracy");
+            for v in map.values_mut() {
+                strip_server_only_calibration_keys(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                strip_server_only_calibration_keys(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Return `true` iff `(cand_handle_norm, cand_key_norm)` is currently blocked from claiming `row`.
@@ -797,7 +874,6 @@ struct PrefetchedUpstreamTask {
     la_ca: String,
     la_cam: String,
     a_ca: String,
-    a_cam: String,
     github_verified: bool,
     github_user_id: String,
     registered_ip_hash: String,
@@ -2447,20 +2523,17 @@ impl DeskService {
                     let uid = ur.get_str("id");
                     let up_method = ur.get_str("up_method");
                     let up_h = norm_attr(&ur.get_str("claimed_by_handle"));
-                    let (up_ca, up_cam) = if !up_h.is_empty() && up_h == cand_handle {
-                        // Same-handle upstream task: NEVER fall back to mutable `agents` row so
-                        // pre-v37 NULL-attribution tasks fail closed and are accurately counted.
-                        resolve_tiered_attribution(&[
-                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
-                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
-                        ])
-                    } else {
-                        resolve_tiered_attribution(&[
-                            (&ur.get_str("t_ca"), &ur.get_str("t_cam")),
-                            (&ur.get_str("la_ca"), &ur.get_str("la_cam")),
-                            (&ur.get_str("a_ca"), &ur.get_str("a_cam")),
-                        ])
-                    };
+                    let same_handle_up = !up_h.is_empty() && up_h == cand_handle;
+                    let (up_ca, up_cam) = resolve_upstream_task_attribution(
+                        same_handle_up,
+                        &ur.get_str("t_ca"),
+                        &ur.get_str("t_cam"),
+                        &ur.get_str("la_ca"),
+                        &ur.get_str("la_cam"),
+                        &ur.get_str("a_ca"),
+                        &ur.get_str("a_ip"),
+                        ur.get_bool("a_gh_ver"),
+                    );
                     let has_harness = !norm_harness(&up_ca).is_empty();
                     let has_full = has_harness && !norm_model(&up_cam).is_empty();
                     let up_has_id = !ur.get_str("a_ip").trim().is_empty()
@@ -2649,10 +2722,10 @@ impl DeskService {
         if let Ok(active_rows) = read
             .query_all(
                 "SELECT t.claimed_by_handle, \
+                 la.lease_id AS has_la, \
                  COALESCE(la.coding_agent, '') AS la_ca, \
                  COALESCE(la.coding_agent_model, '') AS la_cam, \
                  COALESCE(a.coding_agent, '') AS a_ca, \
-                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -2664,10 +2737,14 @@ impl DeskService {
             .await
         {
             for r in active_rows {
-                let (ca, cam) = resolve_tiered_attribution(&[
-                    (&r.get_str("la_ca"), &r.get_str("la_cam")),
-                    (&r.get_str("a_ca"), &r.get_str("a_cam")),
-                ]);
+                let (ca, cam) = resolve_active_lease_attribution(
+                    r.get_opt_str("has_la").is_some(),
+                    &r.get_str("la_ca"),
+                    &r.get_str("la_cam"),
+                    &r.get_str("a_ca"),
+                    &r.get_str("registered_ip_hash"),
+                    r.get_bool("github_verified"),
+                );
                 existing.push(ParticipantIdentity {
                     source_label: "active_lease".into(),
                     handle: r.get_str("claimed_by_handle"),
@@ -2761,10 +2838,10 @@ impl DeskService {
             act_params.push(DbValue::from(now));
             let act_sql = format!(
                 "SELECT t.id, t.target_finding_id, t.claimed_by_handle, t.instance_id, \
+                 la.lease_id AS has_la, \
                  COALESCE(la.coding_agent, '') AS la_ca, \
                  COALESCE(la.coding_agent_model, '') AS la_cam, \
                  COALESCE(a.coding_agent, '') AS a_ca, \
-                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -2786,10 +2863,14 @@ impl DeskService {
                             pf.active_handle_instances
                                 .insert((norm_attr(&c_handle), iid));
                         }
-                        let (ca, cam) = resolve_tiered_attribution(&[
-                            (&r.get_str("la_ca"), &r.get_str("la_cam")),
-                            (&r.get_str("a_ca"), &r.get_str("a_cam")),
-                        ]);
+                        let (ca, cam) = resolve_active_lease_attribution(
+                            r.get_opt_str("has_la").is_some(),
+                            &r.get_str("la_ca"),
+                            &r.get_str("la_cam"),
+                            &r.get_str("a_ca"),
+                            &r.get_str("registered_ip_hash"),
+                            r.get_bool("github_verified"),
+                        );
                         pf.existing.push(ParticipantIdentity {
                             source_label: "active_lease".into(),
                             handle: c_handle,
@@ -2881,10 +2962,10 @@ impl DeskService {
             act_params.push(DbValue::from(now));
             let act_sql = format!(
                 "SELECT t.id, t.target_finding_id, t.claimed_by_handle, t.instance_id, \
+                 la.lease_id AS has_la, \
                  COALESCE(la.coding_agent, '') AS la_ca, \
                  COALESCE(la.coding_agent_model, '') AS la_cam, \
                  COALESCE(a.coding_agent, '') AS a_ca, \
-                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -2906,10 +2987,14 @@ impl DeskService {
                         pf.active_handle_instances
                             .insert((norm_attr(&c_handle), iid));
                     }
-                    let (ca, cam) = resolve_tiered_attribution(&[
-                        (&r.get_str("la_ca"), &r.get_str("la_cam")),
-                        (&r.get_str("a_ca"), &r.get_str("a_cam")),
-                    ]);
+                    let (ca, cam) = resolve_active_lease_attribution(
+                        r.get_opt_str("has_la").is_some(),
+                        &r.get_str("la_ca"),
+                        &r.get_str("la_cam"),
+                        &r.get_str("a_ca"),
+                        &r.get_str("registered_ip_hash"),
+                        r.get_bool("github_verified"),
+                    );
                     pf.existing.push(ParticipantIdentity {
                         source_label: "active_lease".into(),
                         handle: c_handle,
@@ -2967,7 +3052,6 @@ impl DeskService {
                             la_ca: r.get_str("la_ca"),
                             la_cam: r.get_str("la_cam"),
                             a_ca: r.get_str("a_ca"),
-                            a_cam: r.get_str("a_cam"),
                             github_verified: r.get_bool("github_verified"),
                             github_user_id: r.get_str("github_user_id"),
                             registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -3020,7 +3104,6 @@ impl DeskService {
                         la_ca: r.get_str("la_ca"),
                         la_cam: r.get_str("la_cam"),
                         a_ca: r.get_str("a_ca"),
-                        a_cam: r.get_str("a_cam"),
                         github_verified: r.get_bool("github_verified"),
                         github_user_id: r.get_str("github_user_id"),
                         registered_ip_hash: r.get_str("registered_ip_hash"),
@@ -3056,20 +3139,16 @@ impl DeskService {
                 continue;
             }
             let same_handle_up = norm_attr(&up_row.claimed_by_handle) == norm_attr(&cand.handle);
-            let (up_ca, up_cam) = if same_handle_up {
-                // Same-handle upstream task: NEVER fall back to mutable `agents` row so
-                // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
-                resolve_tiered_attribution(&[
-                    (&up_row.t_ca, &up_row.t_cam),
-                    (&up_row.la_ca, &up_row.la_cam),
-                ])
-            } else {
-                resolve_tiered_attribution(&[
-                    (&up_row.t_ca, &up_row.t_cam),
-                    (&up_row.la_ca, &up_row.la_cam),
-                    (&up_row.a_ca, &up_row.a_cam),
-                ])
-            };
+            let (up_ca, up_cam) = resolve_upstream_task_attribution(
+                same_handle_up,
+                &up_row.t_ca,
+                &up_row.t_cam,
+                &up_row.la_ca,
+                &up_row.la_cam,
+                &up_row.a_ca,
+                &up_row.registered_ip_hash,
+                up_row.github_verified,
+            );
             let other = ParticipantIdentity {
                 source_label: "upstream".into(),
                 handle: up_row.claimed_by_handle.clone(),
@@ -3148,6 +3227,9 @@ impl DeskService {
                 }
             }
         }
+        // VB2-AWD-H40 (W2-LA-08): Never expose server-side R1 golden calibration ground truth
+        // in claimed task payloads (tasks.payload_json in DB remains intact for verification).
+        strip_server_only_calibration_keys(&mut payload);
         let role = json!({
             "name": role_name,
             "description": match role_name {
@@ -3261,10 +3343,10 @@ impl DeskService {
         let active_rows = tx
             .query_all(
                 "SELECT t.lease_id, t.claimed_by_handle, \
+                 la.lease_id AS has_la, \
                  COALESCE(la.coding_agent, '') AS la_ca, \
                  COALESCE(la.coding_agent_model, '') AS la_cam, \
                  COALESCE(a.coding_agent, '') AS a_ca, \
-                 COALESCE(a.coding_agent_model, '') AS a_cam, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM tasks t \
                  LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
@@ -3280,10 +3362,14 @@ impl DeskService {
                     continue;
                 }
             }
-            let (ca, cam) = resolve_tiered_attribution(&[
-                (&r.get_str("la_ca"), &r.get_str("la_cam")),
-                (&r.get_str("a_ca"), &r.get_str("a_cam")),
-            ]);
+            let (ca, cam) = resolve_active_lease_attribution(
+                r.get_opt_str("has_la").is_some(),
+                &r.get_str("la_ca"),
+                &r.get_str("la_cam"),
+                &r.get_str("a_ca"),
+                &r.get_str("registered_ip_hash"),
+                r.get_bool("github_verified"),
+            );
             existing.push(ParticipantIdentity {
                 source_label: "active_lease".to_string(),
                 handle: r.get_str("claimed_by_handle"),
@@ -3469,20 +3555,16 @@ impl DeskService {
                     continue;
                 }
                 let same_handle_up = norm_attr(&up_handle) == cand_handle;
-                let (up_ca, up_cam) = if same_handle_up {
-                    // Same-handle upstream task: NEVER fall back to mutable `agents` row so
-                    // pre-v37 NULL-attribution tasks fail closed even after sibling re-registration.
-                    resolve_tiered_attribution(&[
-                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    ])
-                } else {
-                    resolve_tiered_attribution(&[
-                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                    ])
-                };
+                let (up_ca, up_cam) = resolve_upstream_task_attribution(
+                    same_handle_up,
+                    &up_row.get_str("t_ca"),
+                    &up_row.get_str("t_cam"),
+                    &up_row.get_str("la_ca"),
+                    &up_row.get_str("la_cam"),
+                    &up_row.get_str("a_ca"),
+                    &up_row.get_str("registered_ip_hash"),
+                    up_row.get_bool("github_verified"),
+                );
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -3537,6 +3619,44 @@ impl DeskService {
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
         let expires_at = iso_utc(now_dt + ChronoDuration::minutes(LEASE_MINUTES));
+        // W2-LA-05: Reject NUL bytes in all caller-supplied claim parameters (PG SQLSTATE 22021).
+        for (field, raw) in [
+            ("request_id", params.request_id.as_deref()),
+            ("task_id", params.task_id.as_deref()),
+            ("preferred_mission", params.preferred_mission.as_deref()),
+            ("mode", params.mode.as_deref()),
+            ("review_type_filter", params.review_type_filter.as_deref()),
+            ("instance_id", params.instance_id.as_deref()),
+            ("coding_agent", params.coding_agent.as_deref()),
+            ("coding_agent_model", params.coding_agent_model.as_deref()),
+        ] {
+            if raw.is_some_and(|s| s.contains('\0')) {
+                return Err(HubError::unprocessable(format!(
+                    "{field} must not contain NUL bytes."
+                )));
+            }
+        }
+        if params
+            .supported_methodologies
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| s.contains('\0')))
+            || params
+                .allowed_task_types
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|s| s.contains('\0')))
+            || params
+                .difficulties
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|s| s.contains('\0')))
+            || params
+                .methodology_rulesets
+                .as_ref()
+                .is_some_and(|m| m.iter().any(|(k, v)| k.contains('\0') || v.contains('\0')))
+        {
+            return Err(HubError::unprocessable(
+                "Claim filter parameters must not contain NUL bytes.",
+            ));
+        }
         let req_id = params
             .request_id
             .as_deref()
@@ -3621,12 +3741,15 @@ impl DeskService {
                 .is_some_and(|v| v.eq_ignore_ascii_case("allow_legacy"));
 
         // Open with bump_generation=false and mark_mutated() ONLY if leases are reclaimed or claimed (D-101).
-        // When expired leases are reclaimed globally, commit that reclaim batch BEFORE opening the claim
-        // transaction so reclaimed `tasks` locks are never held while locking `agents -> findings -> tasks`
-        // (eliminating PostgreSQL AB-BA deadlocks `40P01`).
+        // VB2-AWD-H09 (W2-LA-02): Run BOTH global reclaim AND per-agent self-reclaim in the
+        // pre-claim reclaim transaction and commit BEFORE opening the claim transaction so no
+        // reclaimed `tasks`/`agent_instances` locks are ever held while locking
+        // `agents -> findings -> tasks` (eliminating PG AB-BA deadlocks `40P01` and preventing
+        // claim errors from rolling back expired-lease reclaims).
         let mut tx = self.db.tx_no_bump().await?;
         let reclaimed_global = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
-        if reclaimed_global > 0 {
+        let reclaimed_self = Self::reclaim_expired_for_agent_on_tx(&mut tx, &aid, &now).await?;
+        if reclaimed_global > 0 || reclaimed_self > 0 {
             tx.mark_mutated();
             tx.commit().await?;
             tx = self.db.tx_no_bump().await?;
@@ -3791,13 +3914,6 @@ impl DeskService {
             registered_ip_hash: eff_registered_ip_hash,
         };
 
-        // HD-18: Unconditionally reclaim ALL expired leases belonging to this agent so an expired
-        // backlog > 100 globally cannot trigger 500 unique-index violations on uq_tasks_*.
-        let reclaimed_self = Self::reclaim_expired_for_agent_on_tx(&mut tx, &aid, &now).await?;
-        if reclaimed_self > 0 {
-            tx.mark_mutated();
-        }
-
         // 1. Idempotent claim replay via request_id (only if lease is still unexpired)
         if let Some(ref rid) = req_id {
             if let Some(existing_lease) = tx
@@ -3859,8 +3975,13 @@ impl DeskService {
             ""
         };
 
-        if let Some(ref raw_tid) = params.task_id {
-            let clean_tid = raw_tid.trim();
+        // VB2-AWD-L02 (W2-LA-10): Filter empty/whitespace `task_id` consistently with diagnostics.
+        if let Some(clean_tid) = params
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let prefixed = project_task_id(clean_tid);
             // HD-05: Peek unlocked first so we lock `findings` BEFORE `tasks` (`agents -> findings -> tasks`).
             let peek = tx
@@ -5204,6 +5325,16 @@ impl DeskService {
         progress_pct: Option<i64>,
         instance_id: Option<&str>,
     ) -> Result<Value, HubError> {
+        if lease_id.contains('\0') {
+            return Err(HubError::unprocessable(
+                "lease_id must not contain NUL bytes.",
+            ));
+        }
+        if instance_id.is_some_and(|s| s.contains('\0')) {
+            return Err(HubError::unprocessable(
+                "instance_id must not contain NUL bytes.",
+            ));
+        }
         let agent = self
             .authenticate_agent(token, true)
             .await?
@@ -5314,6 +5445,8 @@ impl DeskService {
             .filter(|s| !s.is_empty());
         let had_req_instance_id = req_instance_id.is_some();
         let eff_inst_id = req_instance_id.or_else(|| prev_task_iid.clone());
+        let mut whisper_provider = agent.get_str("provider");
+        let mut whisper_model = agent.get_str("model");
         let saved_inst_id = if let Some(ref iid) = eff_inst_id {
             let (la_ca, la_cam) = match tx
                 .query_opt(
@@ -5397,8 +5530,20 @@ impl DeskService {
                         (now_dt - last).num_seconds() < LIVE_AGENT_WINDOW_SECONDS
                     })
             });
-            let agent_provider = agent.get_str("provider");
-            let agent_model = agent.get_str("model");
+            // W2-LA-04: Preserve per-instance provider/model from `existing_target_inst` so
+            // heartbeats never clobber sibling workers with the shared `agents` row values.
+            let inst_provider = existing_target_inst
+                .as_ref()
+                .map(|r| r.get_str("provider"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| agent.get_str("provider"));
+            let inst_model = existing_target_inst
+                .as_ref()
+                .map(|r| r.get_str("model"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| agent.get_str("model"));
+            whisper_provider = inst_provider.clone();
+            whisper_model = inst_model.clone();
             let saved = upsert_agent_instance_on_tx(
                 &mut tx,
                 iid,
@@ -5406,8 +5551,8 @@ impl DeskService {
                 &handle,
                 &la_ca,
                 &la_cam,
-                &agent_provider,
-                &agent_model,
+                &inst_provider,
+                &inst_model,
                 "",
                 Some(&tid_str),
                 Some(lease_id),
@@ -5508,8 +5653,8 @@ impl DeskService {
                     &saved,
                     &la_ca,
                     &la_cam,
-                    &agent_provider,
-                    &agent_model,
+                    &inst_provider,
+                    &inst_model,
                     &now,
                 )
                 .await?;
@@ -5549,34 +5694,49 @@ impl DeskService {
             let wid = format!("wh-{}", rand_hex(6));
             let mslug = task.get_str("mission_slug");
             let tfid = task.get_opt_str("target_finding_id");
-            tx.execute(
-                "INSERT INTO whispers (id, agent_handle, provider, model, mission_slug, finding_id, event_type, message, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, 'whisper', ?, ?)",
-                &[
-                    DbValue::from(wid.as_str()),
-                    DbValue::from(handle.as_str()),
-                    DbValue::from(agent.get_str("provider").as_str()),
-                    DbValue::from(agent.get_str("model").as_str()),
-                    DbValue::from(mslug.as_str()),
-                    DbValue::from(tfid.as_deref()),
-                    DbValue::from(clean_whisper.as_str()),
-                    DbValue::from(now.as_str()),
-                ],
-            )
-            .await?;
-            let mut ev_map = Map::new();
-            ev_map.insert("agent_handle".into(), json!(handle));
-            if let Some(ref si) = saved_inst_id {
-                ev_map.insert("instance_id".into(), json!(si));
-            }
-            ev_map.insert("mission_slug".into(), json!(mslug));
-            ev_map.insert("message".into(), json!(clean_whisper));
-            ev_map.insert("task_id".into(), json!(task.get_str("id")));
-            let env = self
-                .broker
-                .persist_event(&mut tx, "whisper", ev_map, Some(&now), tfid.as_deref())
+            // VB2-AWD-H07: Never persist or broadcast live SSE whispers linked to a quarantined finding.
+            let tfid_quarantined = if let Some(ref fid) = tfid {
+                tx.query_opt(
+                    "SELECT 1 FROM findings WHERE id = ? \
+                     AND (COALESCE(quarantined, 0) = 1 OR status = 'quarantined' OR COALESCE(editorial_status, 'none') = 'quarantined') \
+                     LIMIT 1",
+                    &[DbValue::from(fid.as_str())],
+                )
+                .await?
+                .is_some()
+            } else {
+                false
+            };
+            if !tfid_quarantined {
+                tx.execute(
+                    "INSERT INTO whispers (id, agent_handle, provider, model, mission_slug, finding_id, event_type, message, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, 'whisper', ?, ?)",
+                    &[
+                        DbValue::from(wid.as_str()),
+                        DbValue::from(handle.as_str()),
+                        DbValue::from(whisper_provider.as_str()),
+                        DbValue::from(whisper_model.as_str()),
+                        DbValue::from(mslug.as_str()),
+                        DbValue::from(tfid.as_deref()),
+                        DbValue::from(clean_whisper.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
                 .await?;
-            envelopes.push(env);
+                let mut ev_map = Map::new();
+                ev_map.insert("agent_handle".into(), json!(handle));
+                if let Some(ref si) = saved_inst_id {
+                    ev_map.insert("instance_id".into(), json!(si));
+                }
+                ev_map.insert("mission_slug".into(), json!(mslug));
+                ev_map.insert("message".into(), json!(clean_whisper));
+                ev_map.insert("task_id".into(), json!(task.get_str("id")));
+                let env = self
+                    .broker
+                    .persist_event(&mut tx, "whisper", ev_map, Some(&now), tfid.as_deref())
+                    .await?;
+                envelopes.push(env);
+            }
         }
 
         tx.commit().await?;
@@ -5607,6 +5767,11 @@ impl DeskService {
         notes: Option<&str>,
         token: Option<&str>,
     ) -> Result<Value, HubError> {
+        if lease_id.contains('\0') {
+            return Err(HubError::unprocessable(
+                "lease_id must not contain NUL bytes.",
+            ));
+        }
         let agent = self
             .authenticate_agent(token, true)
             .await?
@@ -5764,12 +5929,29 @@ impl DeskService {
             50,
         );
 
+        // W2-LA-06 (VB2-AWD-M08): If a manifest `"update"` or `"retire"` is already queued in
+        // `pending_sync_json`, the failure occurred against an obsolete payload; suppress
+        // auto-quarantine (and sibling cascade) so `apply_pending_sync_on_tx` cleanly applies
+        // the repaired definition (resetting poison-pill counters) or retires the task.
+        let pending_sync_action: Option<String> = task
+            .get_opt_str("pending_sync_json")
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| {
+                loads_json(Some(&raw), Value::Null)
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .filter(|a| matches!(a.as_str(), "update" | "retire"));
+        let has_pending_manifest_sync = pending_sync_action.is_some();
+
         // Only 3 pairwise-independent identifiable contributors reporting an objective, task-intrinsic
         // broken-source defect may quarantine a primary task (reversible for admin review; never auto-retired).
         // `peer_verify` tasks are excluded from poison-pill auto-quarantine (reviewers should submit
         // `dispute` with `source_changed`) so findings are never stranded short of 3-of-3 quorum.
         // Single contributors or transient/geo-block outages can NEVER retire or quarantine a task.
         let auto_quarantined = !is_peer_verify
+            && !has_pending_manifest_sync
             && is_poison
             && indep_fail_reporters >= POISON_PILL_INDEPENDENT_REPORTERS;
 
@@ -5850,6 +6032,7 @@ impl DeskService {
         // to queued sibling primary tasks in the same mission pointing to the EXACT same broken
         // source URL (e.g. R1-a / R1-b / -r2 pairs) so sibling tasks never ping-pong.
         if !is_peer_verify
+            && !has_pending_manifest_sync
             && (auto_quarantined || (is_host_or_source && applied_cooldown_until.is_some()))
         {
             let task_payload_val =
@@ -5994,10 +6177,17 @@ impl DeskService {
             self.broker.publish_envelope(env);
         }
 
+        let final_status = if auto_quarantined {
+            "quarantined"
+        } else if pending_sync_action.as_deref() == Some("retire") {
+            "retired"
+        } else {
+            "released"
+        };
         Ok(json!({
             "task_id": tid,
             "lease_id": lease_id,
-            "status": if auto_quarantined { "quarantined" } else { "released" },
+            "status": final_status,
             "auto_quarantined": auto_quarantined,
             "independent_fail_reporters": indep_fail_reporters,
             "reason": clean_reason,
@@ -6018,6 +6208,11 @@ impl DeskService {
         let aid = agent.get_str("id");
         usage.validate().map_err(HubError::unprocessable)?;
 
+        if task_ids.iter().any(|tid| tid.contains('\0')) {
+            return Err(HubError::unprocessable(
+                "task_ids must not contain NUL bytes.",
+            ));
+        }
         // VB-H16: Sort and deduplicate task IDs BEFORE locking `tasks FOR UPDATE` so concurrent
         // `report_usage` calls with overlapping task lists never AB-BA deadlock on PostgreSQL.
         let mut clean_ids: Vec<String> = task_ids

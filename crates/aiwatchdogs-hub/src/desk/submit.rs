@@ -3313,23 +3313,27 @@ impl DeskService {
                     .await?;
                 }
 
-                let mut ev_map = Map::new();
-                ev_map.insert("finding_id".into(), json!(finding_id));
-                ev_map.insert("verification_id".into(), json!(pv_id));
-                ev_map.insert("agent_handle".into(), json!(handle));
-                ev_map.insert("verdict".into(), json!(verdict));
-                ev_map.insert("finding_status".into(), json!(new_status));
-                let env = self
-                    .broker
-                    .persist_event(
-                        &mut tx,
-                        "peer_verified",
-                        ev_map,
-                        Some(&now),
-                        Some(&finding_id),
-                    )
-                    .await?;
-                envelopes.push(env);
+                // VB2-AWD-H07: Never persist or live-broadcast a `peer_verified` SSE event for a
+                // finding that was just quarantined (matches `fetch_events_page_on_read` redaction).
+                if !quarantined_now {
+                    let mut ev_map = Map::new();
+                    ev_map.insert("finding_id".into(), json!(finding_id));
+                    ev_map.insert("verification_id".into(), json!(pv_id));
+                    ev_map.insert("agent_handle".into(), json!(handle));
+                    ev_map.insert("verdict".into(), json!(verdict));
+                    ev_map.insert("finding_status".into(), json!(new_status));
+                    let env = self
+                        .broker
+                        .persist_event(
+                            &mut tx,
+                            "peer_verified",
+                            ev_map,
+                            Some(&now),
+                            Some(&finding_id),
+                        )
+                        .await?;
+                    envelopes.push(env);
+                }
 
                 stored_output = json!({
                     "outcome": "verification",
@@ -4006,21 +4010,20 @@ impl DeskService {
                 if up_handle.trim().is_empty() {
                     continue;
                 }
-                // VB-M21: Omit mutable `agents` row attribution when same-handle upstream task
-                // lacks immutable completion/lease attribution (fails closed like leases.rs).
+                // VB-M21 + VB2-AWD-H08: Never borrow mutable `agents.coding_agent_model` for
+                // completed upstream tasks (same-handle or cross-handle) so unattributed accounts
+                // cannot retroactively spoof attribution to bypass same-IP Sybil checks.
                 let same_handle_up = norm_attr(&up_handle) == norm_attr(handle);
-                let (up_ca, up_cam) = if same_handle_up {
-                    super::leases::resolve_tiered_attribution(&[
-                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                    ])
-                } else {
-                    super::leases::resolve_tiered_attribution(&[
-                        (&up_row.get_str("t_ca"), &up_row.get_str("t_cam")),
-                        (&up_row.get_str("la_ca"), &up_row.get_str("la_cam")),
-                        (&up_row.get_str("a_ca"), &up_row.get_str("a_cam")),
-                    ])
-                };
+                let (up_ca, up_cam) = super::leases::resolve_upstream_task_attribution(
+                    same_handle_up,
+                    &up_row.get_str("t_ca"),
+                    &up_row.get_str("t_cam"),
+                    &up_row.get_str("la_ca"),
+                    &up_row.get_str("la_cam"),
+                    &up_row.get_str("a_ca"),
+                    &up_row.get_str("registered_ip_hash"),
+                    up_row.get_bool("github_verified"),
+                );
                 let other = ParticipantIdentity {
                     source_label: "upstream".into(),
                     handle: up_handle,
@@ -4389,20 +4392,16 @@ impl DeskService {
         };
         let sib_handle = sib_row.get_str("claimed_by_handle");
         let same_handle_sib = norm_attr(&sib_handle) == norm_attr(current_handle);
-        let (sib_ca, sib_cam) = if same_handle_sib {
-            // Same-handle sibling reading: NEVER fall back to mutable `agents` row so pre-v37
-            // NULL-attribution readings fail closed identically to claim-time eligibility.
-            super::leases::resolve_tiered_attribution(&[
-                (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
-                (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
-            ])
-        } else {
-            super::leases::resolve_tiered_attribution(&[
-                (&sib_row.get_str("t_ca"), &sib_row.get_str("t_cam")),
-                (&sib_row.get_str("la_ca"), &sib_row.get_str("la_cam")),
-                (&sib_row.get_str("a_ca"), &sib_row.get_str("a_cam")),
-            ])
-        };
+        let (sib_ca, sib_cam) = super::leases::resolve_upstream_task_attribution(
+            same_handle_sib,
+            &sib_row.get_str("t_ca"),
+            &sib_row.get_str("t_cam"),
+            &sib_row.get_str("la_ca"),
+            &sib_row.get_str("la_cam"),
+            &sib_row.get_str("a_ca"),
+            &sib_row.get_str("registered_ip_hash"),
+            sib_row.get_bool("github_verified"),
+        );
         let sib_ident = ParticipantIdentity {
             source_label: "reader1".into(),
             handle: sib_handle,
