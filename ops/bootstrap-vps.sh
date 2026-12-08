@@ -5,7 +5,7 @@
 # Idempotently provisions a single 2 GB NVMe VPS (Vultr Mumbai/Bengaluru or
 # DigitalOcean Bangalore blr1) for AI Watchdogs India:
 #   1. Installs Docker Engine (GPG fingerprint verified) + Compose v2 + sqlite3 + fail2ban + unattended-upgrades
-#   2. Hardens sshd (/etc/ssh/sshd_config.d/99-aiwatchdogs.conf: key-only, no root login)
+#   2. Hardens sshd (/etc/ssh/sshd_config.d/00-aiwatchdogs.conf: key-only, no root login)
 #   3. Configures 2 GB swapfile (vm.swappiness=10) & merges /etc/docker/daemon.json (`userland-proxy: false`)
 #   4. Locks UFW + atomic DOCKER-USER iptables/ip6tables chains:
 #        - Mode B2 (`ALLOW_MODE=tunnel`, RECOMMENDED DEFAULT): zero open HTTP/HTTPS host ports
@@ -114,14 +114,16 @@ if ! id -u "${DEPLOY_USER}" >/dev/null 2>&1; then
 fi
 usermod -aG docker "${DEPLOY_USER}"
 
-echo "==> [4/7] Hardening SSH daemon (/etc/ssh/sshd_config.d/99-aiwatchdogs.conf)"
+echo "==> [4/7] Hardening SSH daemon (/etc/ssh/sshd_config.d/00-aiwatchdogs.conf)"
 DEPLOY_HOME="$(getent passwd "${DEPLOY_USER}" | cut -d: -f6)"
 if [ -n "${DEPLOY_HOME}" ] && [ ! -s "${DEPLOY_HOME}/.ssh/authorized_keys" ] && [ -s /root/.ssh/authorized_keys ]; then
   install -d -m 0700 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "${DEPLOY_HOME}/.ssh"
   install -m 0600 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" /root/.ssh/authorized_keys "${DEPLOY_HOME}/.ssh/authorized_keys"
 fi
 mkdir -p /etc/ssh/sshd_config.d
-cat >/etc/ssh/sshd_config.d/99-aiwatchdogs.conf <<'SSHD'
+# OpenSSH sshd_config(5) uses first-match-wins across lexical Include /etc/ssh/sshd_config.d/*.conf,
+# so 00-aiwatchdogs.conf must sort before cloud-init drop-ins (e.g. 50-cloud-init.conf).
+cat >/etc/ssh/sshd_config.d/00-aiwatchdogs.conf <<'SSHD'
 # Managed by aiwatchdogs.in ops/bootstrap-vps.sh
 PermitRootLogin no
 PasswordAuthentication no
@@ -132,9 +134,23 @@ X11Forwarding no
 AllowAgentForwarding no
 MaxAuthTries 4
 SSHD
-chmod 0644 /etc/ssh/sshd_config.d/99-aiwatchdogs.conf
+chmod 0644 /etc/ssh/sshd_config.d/00-aiwatchdogs.conf
+rm -f /etc/ssh/sshd_config.d/99-aiwatchdogs.conf
 if command -v sshd >/dev/null 2>&1; then
   sshd -t
+  EFFECTIVE_SSHD_CFG="$(sshd -T 2>/dev/null || sshd -T -C "user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=${SSH_PORT}")"
+  if ! grep -Eiq '^passwordauthentication[[:space:]]+no$' <<< "${EFFECTIVE_SSHD_CFG}"; then
+    echo "ERROR: effective sshd config did not enforce 'passwordauthentication no' (check earlier directives in /etc/ssh/sshd_config or /etc/ssh/sshd_config.d/)" >&2
+    exit 1
+  fi
+  if ! grep -Eiq '^permitrootlogin[[:space:]]+no$' <<< "${EFFECTIVE_SSHD_CFG}"; then
+    echo "ERROR: effective sshd config did not enforce 'permitrootlogin no' (check earlier directives in /etc/ssh/sshd_config or /etc/ssh/sshd_config.d/)" >&2
+    exit 1
+  fi
+  if ! grep -Eiq '^kbdinteractiveauthentication[[:space:]]+no$' <<< "${EFFECTIVE_SSHD_CFG}"; then
+    echo "ERROR: effective sshd config did not enforce 'kbdinteractiveauthentication no' (check earlier directives in /etc/ssh/sshd_config or /etc/ssh/sshd_config.d/)" >&2
+    exit 1
+  fi
   systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
 fi
 
