@@ -2,8 +2,8 @@
 //!
 //! Reads Major Head 2055 ("Police") and 4055 ("Capital Outlay on Police") lines from
 //! checksummed official budget PDFs at task-specified pages and regex patterns, with
-//! ReDoS protection (`aiwatchdogs_projects::redos::is_unsafe_regex`), `"..."` nil-token
-//! parity (CRIT-06), and strict `>` threshold comparisons.
+//! ReDoS protection (`aiwatchdogs_projects::redos::is_unsafe_regex`) and strict `>` threshold
+//! comparisons. A standalone `...` is not a figure position (see `NIL_TOKENS`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -73,7 +73,14 @@ static NUM_TOKEN_RE: LazyLock<Regex> =
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\s+bureau\b").expect("valid ACB_RE"));
 
-const NIL_TOKENS: &[&str] = &["..", "...", "–", "-", "—", "…"];
+/// Standalone tokens that stand for a nil figure and occupy a value position.
+///
+/// `...` is deliberately absent: Union "Notes on Demands" print it in empty revenue/capital
+/// cells, and every P1 task's `values` positions were authored with those cells skipped, as
+/// METHODOLOGY.md documents. Counting it shifts every later figure one position to the right
+/// (e.g. "Total- Modernisation of Police Forces 2658.59 ... 2658.59 3720.13 ..." would read
+/// the actual as 0). UB1 has its own token rules and is unaffected.
+const NIL_TOKENS: &[&str] = &["..", "–", "-", "—", "…"];
 
 const BENIGN_RE_BE: &[&str] = &[
     "Mid-year revisions commonly reflect pay commission arrears, dearness allowance revisions or new posts sanctioned during the year.",
@@ -1025,9 +1032,41 @@ mod tests {
     }
 
     #[test]
-    fn parses_triple_dot_nil_token_crit06() {
+    fn triple_dot_is_not_a_figure_position_but_double_dot_is_nil() {
         let nums = numbers_on_line("5. Delhi Police 100.00 ... 100.00 110.00 .. 110.00");
-        assert_eq!(nums, vec![100.0, 0.0, 100.0, 110.0, 0.0, 110.0]);
+        assert_eq!(nums, vec![100.0, 100.0, 110.0, 0.0, 110.0]);
+    }
+
+    /// Printed lines from the SHA-pinned Union "Notes on Demands" 2025-26, Demand 51
+    /// (sha256 8ea09244…), read with the `values` positions of the live P1 tasks
+    /// `police-union-state-police-modernisation-2025-26`, `police-union-police-infrastructure-2025-26`
+    /// and `police-union-jk-police-2025-26` in projects/police-finances.json.
+    #[test]
+    fn live_task_positions_read_the_printed_columns() {
+        let at = |line: &str, pos: usize| numbers_on_line(line)[pos];
+
+        let modernisation = "Total- Modernisation of Police Forces 2658.59 ... 2658.59 3720.13 ... 3720.13 2623.74 ... 2623.74 4069.24 ... 4069.24";
+        // values {actual:1, be:3, re:5, be_next:7}
+        assert_eq!(
+            [1, 3, 5, 7].map(|p| at(modernisation, p)),
+            [2658.59, 3720.13, 2623.74, 4069.24]
+        );
+
+        let infrastructure = "Total- Police Infrastructure ... 2447.76 2447.76 ... 3152.36 3152.36 ... 1986.28 1986.28 ... 4379.20 4379.20";
+        // total {actual:1, be:3, re:5, be_next:7}; capital {actual:0, be:2, re:4, be_next:6}
+        assert_eq!(
+            [1, 3, 5, 7].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
+        assert_eq!(
+            [0, 2, 4, 6].map(|p| at(infrastructure, p)),
+            [2447.76, 3152.36, 1986.28, 4379.20]
+        );
+
+        let jk = "6. Jammu & Kashmir Police  ... ... ... 9046.17 743.25 9789.42 8420.71 245.23 8665.94 8897.72 428.01 9325.73";
+        // total {be:2, re:5, be_next:8}; capital {be:1, re:4, be_next:7}
+        assert_eq!([2, 5, 8].map(|p| at(jk, p)), [9789.42, 8665.94, 9325.73]);
+        assert_eq!([1, 4, 7].map(|p| at(jk, p)), [743.25, 245.23, 428.01]);
     }
 
     #[test]

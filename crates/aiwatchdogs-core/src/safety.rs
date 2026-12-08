@@ -3132,7 +3132,7 @@ fn neutral_statutory_exemptions_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:prevention\s+of\s+corruption(?:\s+\(amendment\))?\s+act(?:,?\s*\d{4})?|serious\s+fraud\s+investigation\s+office|anti[\s\-\u2010-\u2015]+corruption\s+(?:bureau|branch|wing|unit|cell|commission|department|directorate|vigilance|ombudsman)|central\s+vigilance\s+commission|economic\s+offences?\s+wing|vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption(?:\s+(?:bureau|directorate))?|directorate\s+of\s+vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption|special\s+court\s+for\s+(?:prevention\s+of\s+)?corruption|state\s+anti[\s\-\u2010-\u2015]+corruption\s+bureau|fraud\s+risk\s+management|anti[\s\-\u2010-\u2015]+fraud\s+(?:cell|unit|wing|policy|guidelines|framework|mechanism)|anti[\s\-\u2010-\u2015]+theft)\b",
+            r"(?i)\b(?:prevention\s+of\s+corruption(?:\s+\(amendment\))?\s+act(?:,?\s*\d{4})?|serious\s+fraud\s+investigation\s+office|anti[\s\-\u2010-\u2015]+corruption\s+(?:bureau|branch|wing|unit|cell|commission|department|directorate|vigilance|ombudsman)|central\s+vigilance\s+commission|economic\s+offences?\s+wing|vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption(?:\s+(?:bureau|directorate))?|directorate\s+of\s+vigilance\s+and\s+anti[\s\-\u2010-\u2015]+corruption|special\s+court\s+for\s+(?:prevention\s+of\s+)?corruption|state\s+anti[\s\-\u2010-\u2015]+corruption\s+bureau|fraud\s+risk\s+management|anti[\s\-\u2010-\u2015]+fraud\s+(?:cell|unit|wing|policy|guidelines|framework|mechanism)|anti[\s\-\u2010-\u2015]+theft|corrupt(?:ed)?\s+(?:(?:ascii|utf-?8|unicode|embedded|pdf|scanned|hindi|devanagari)\s+)*(?:pdf|pdfs|ocr|file|files|zip|csv|xlsx|xls|json|xml|html|image|images|scan|scans|stream|streams|bytes?|header|headers|archive|archives|download|downloads|text(?:\s+layer)?|font|fonts|glyph|glyphs|encoding|digits?|characters?|chars?))\b",
         )
         .expect("valid neutral_statutory_exemptions_re")
     })
@@ -5327,5 +5327,45 @@ mod tests {
         assert_eq!(clean_aadhaar["aadhaar"], "[REDACTED_AADHAAR]");
         assert!(tags_aadhaar.iter().any(|t| t == "aadhaar"));
         assert!(tags_aadhaar.iter().any(|t| t == "nul_key_collision"));
+    }
+
+    #[test]
+    fn bns_filter_exempts_technical_file_and_ocr_corruption_without_weakening_defamation_guard() {
+        for technical in [
+            "Scanned Hindi PDF has corrupted ASCII OCR layer and corrupted digits.",
+            "Skipped corrupt PDF download with corrupted header bytes.",
+            "Corrupted embedded text layer prevented text-layer grounding.",
+            "ZIP archive contained corrupt CSV files and corrupted UTF-8 encoding.",
+        ] {
+            assert!(
+                scan_forbidden_terms(technical).is_empty(),
+                "technical file/OCR phrase must be exempt: {technical}"
+            );
+            assert_eq!(
+                sanitize_external_neutrality_text(technical),
+                technical,
+                "sanitize_external_neutrality_text must preserve technical phrase: {technical}"
+            );
+        }
+
+        for accusatory in [
+            "corrupt official approved the tender",
+            "corrupted tender award process",
+            "corrupt contractor won the bid",
+            "the department is corrupt",
+            "corrupted public procurement",
+            "corrupt PDF by a corrupt officer",
+        ] {
+            let hits = scan_forbidden_terms(accusatory);
+            assert!(
+                hits.iter().any(|h| h == "corrupt"),
+                "accusatory phrasing must still trigger BNS Sec 356 filter: {accusatory} -> {hits:?}"
+            );
+            let sanitized = sanitize_external_neutrality_text(accusatory);
+            assert!(
+                scan_forbidden_terms(&sanitized).is_empty(),
+                "sanitized accusatory text must pass scan_forbidden_terms: {sanitized}"
+            );
+        }
     }
 }

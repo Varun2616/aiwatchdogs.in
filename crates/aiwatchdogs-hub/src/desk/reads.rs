@@ -572,7 +572,8 @@ impl DeskService {
         // 2. Freshly heartbeating active claimed leases not already bound to a live `agent_instances` row
         //    (e.g. legacy clients holding multiple concurrent leases without sending `instance_id`, or
         //    one active instance holding a second concurrent lease). Never resurrect stale/disconnected
-        //    leases or borrow `agents.last_heartbeat_at` from an unrelated sibling worker!
+        //    leases, borrow `agents.last_heartbeat_at` from an unrelated sibling worker, or borrow
+        //    `agent_instances.last_heartbeat_at` from a different active lease on the same instance_id!
         let mut lease_params = vec![DbValue::from(now_iso)];
         let lease_handle_filter = if let Some(ref fh) = norm_filter {
             lease_params.push(DbValue::from(fh.as_str()));
@@ -586,7 +587,7 @@ impl DeskService {
              t.task_type AS task_type, t.methodology_code AS task_method, t.payload_json AS task_payload, \
              t.lease_started_at, t.updated_at AS task_updated_at, \
              la.coding_agent AS la_ca, la.coding_agent_model AS la_cam, \
-             ai.status AS ai_status, ai.last_heartbeat_at AS ai_hb, \
+             ai.status AS ai_status, \
              a.id AS agent_id, a.handle, a.display_name, a.coding_agent AS ag_ca, a.coding_agent_model AS ag_cam, \
              a.provider, a.model, a.mode, a.region, \
              a.tasks_completed, a.findings_submitted, a.findings_verified, \
@@ -619,22 +620,17 @@ impl DeskService {
                 started.clone()
             };
             let ai_status = r.get_opt_str("ai_status");
-            let ai_hb = r.get_opt_str("ai_hb").unwrap_or_default();
-            let eff_hb = if let Some(ref st) = ai_status {
-                if st != "active" {
-                    continue;
-                }
-                let best = if lease_hb >= ai_hb { lease_hb } else { ai_hb };
-                if best.as_str() < active_cutoff {
-                    continue;
-                }
-                best
-            } else {
-                if lease_hb.as_str() < active_cutoff {
-                    continue;
-                }
-                lease_hb
-            };
+            if ai_status.as_deref().is_some_and(|st| st != "active") {
+                continue;
+            }
+            // Step 1 already covered `ai.current_lease_id`, and genuine heartbeats on a lease
+            // always refresh `tasks.updated_at` (`lease_hb`). Never borrow `ai.last_heartbeat_at`
+            // from an instance's newer task, which would resurrect an older orphaned/unreleased
+            // lease on that same `instance_id` as a ghost duplicate worker slot.
+            if lease_hb.as_str() < active_cutoff {
+                continue;
+            }
+            let eff_hb = lease_hb;
             let tid = r.get_str("task_id");
             let candidate_iid = r
                 .get_opt_str("task_inst_id")

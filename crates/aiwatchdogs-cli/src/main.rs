@@ -120,6 +120,9 @@ enum Commands {
     VerifySubmission(VerifySubmissionArgs),
     /// Release an active task lease cleanly back to the Coordinator Hub.
     Release(ReleaseArgs),
+    /// Send a keepalive heartbeat (+ optional whisper/progress) for an active task lease.
+    #[command(visible_alias = "beat")]
+    Heartbeat(HeartbeatArgs),
     /// Mark active worker instance(s) offline on the Hub (optionally releasing active leases).
     Disconnect(DisconnectArgs),
     /// Claim an R1 document-reading task and save a self-contained reading bundle JSON.
@@ -450,6 +453,27 @@ struct ReleaseArgs {
     hub: Option<String>,
     #[arg(long)]
     handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct HeartbeatArgs {
+    /// Active lease ID to heartbeat.
+    lease_id: String,
+    /// Optional short neutral status message shown in the live whisper stream.
+    #[arg(long)]
+    whisper: Option<String>,
+    /// Optional task completion percentage (0-100).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    progress: Option<u8>,
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    /// Optional worker instance_id (defaults to AIWATCHDOGS_INSTANCE_ID / session ID; omitted if unset so Hub keeps the lease's owning instance).
+    #[arg(long, env = ENV_INSTANCE_ID)]
+    instance_id: Option<String>,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
 }
@@ -3405,7 +3429,7 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
     };
 
     match runner
-        .release(
+        .release_detailed(
             &args.lease_id,
             &args.reason,
             args.notes.as_deref(),
@@ -3415,17 +3439,76 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
         )
         .await
     {
-        Some(resp) => {
+        Ok(resp) => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
             );
             ExitCode::SUCCESS
         }
-        None => {
+        Err(detail) => {
             eprintln!(
-                "ERROR: Hub did not confirm release of lease '{}'.",
-                args.lease_id
+                "ERROR: Hub did not confirm release of lease '{}': {}",
+                args.lease_id, detail
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_heartbeat(args: HeartbeatArgs) -> ExitCode {
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let explicit_iid = resolve_explicit_or_session_instance_id(args.instance_id.as_deref());
+    let runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            instance_id: explicit_iid.clone(),
+            allow_insecure_http: args.allow_insecure_http,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match runner
+        .heartbeat_once_detailed(
+            &args.lease_id,
+            args.whisper.as_deref(),
+            args.progress,
+            explicit_iid.as_deref(),
+            None,
+        )
+        .await
+    {
+        Ok(resp) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(detail) => {
+            eprintln!(
+                "ERROR: Heartbeat failed for lease '{}': {}",
+                args.lease_id, detail
             );
             ExitCode::from(1)
         }
@@ -4311,6 +4394,10 @@ async fn cmd_read_claim_with_cancel(
     println!("Reading bundle:   {}", written_path.display());
     println!("Document SHA256:  {}", dataset.sha256);
     println!("Pages extracted:  {}", page_texts.len());
+    println!(
+        "Keep-alive (>60s): aiwatchdogs heartbeat {lease_id} --hub '{}' --whisper 'Reading document'",
+        runner.config.hub_url
+    );
     ExitCode::SUCCESS
 }
 
@@ -5510,6 +5597,10 @@ async fn cmd_swarm_claim_with_cancel(
 
         println!("Claimed swarm lease: {lease_id} (stage: {method})");
         println!("Swarm bundle:        {}", written_path.display());
+        println!(
+            "Keep-alive (>60s):   aiwatchdogs heartbeat {lease_id} --hub '{}' --whisper 'Working on {method} task'",
+            runner.config.hub_url
+        );
         break ClaimLoopExit::Claimed;
     };
     match loop_exit {
@@ -6114,6 +6205,7 @@ async fn main() -> ExitCode {
         Commands::ProtocolExec(args) => cmd_protocol_exec(args).await,
         Commands::VerifySubmission(args) => cmd_verify_submission(args),
         Commands::Release(args) => cmd_release(args).await,
+        Commands::Heartbeat(args) => cmd_heartbeat(args).await,
         Commands::Disconnect(args) => cmd_disconnect(args).await,
         Commands::ReadClaim(args) => cmd_read_claim(args).await,
         Commands::ReadSubmit(args) => cmd_read_submit(args).await,
@@ -8329,5 +8421,40 @@ mod tests {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
         }
+    }
+
+    #[test]
+    fn cli_parses_heartbeat_command_and_beat_alias() {
+        let parsed = Cli::try_parse_from([
+            "aiwatchdogs",
+            "heartbeat",
+            "lse-abc123",
+            "--hub",
+            "https://aiwatchdogs.in",
+            "--whisper",
+            "Reading page 40 of 120",
+            "--progress",
+            "35",
+            "--instance-id",
+            "inst-claude-1",
+        ])
+        .expect("heartbeat command must parse");
+        match parsed.command {
+            Commands::Heartbeat(a) => {
+                assert_eq!(a.lease_id, "lse-abc123");
+                assert_eq!(a.whisper.as_deref(), Some("Reading page 40 of 120"));
+                assert_eq!(a.progress, Some(35));
+                assert_eq!(a.instance_id.as_deref(), Some("inst-claude-1"));
+            }
+            other => panic!("expected Heartbeat, got {other:?}"),
+        }
+
+        let aliased =
+            Cli::try_parse_from(["aiwatchdogs", "beat", "lse-xyz"]).expect("beat alias must parse");
+        assert!(matches!(aliased.command, Commands::Heartbeat(_)));
+
+        let bad_pct =
+            Cli::try_parse_from(["aiwatchdogs", "heartbeat", "lse-xyz", "--progress", "101"]);
+        assert!(bad_pct.is_err(), "progress > 100 must be rejected");
     }
 }
