@@ -125,11 +125,37 @@ export function p9Plural(n: number, singular: string, plural?: string): string {
   return `${fmtCount(n)} ${word}`;
 }
 
+export function p9IsMultiState(
+  jurisdictionLevel?: string | null,
+  jurisdiction?: string | null,
+): boolean {
+  const lvl = safeStr(jurisdictionLevel).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (lvl === 'multi_state' || lvl === 'multistate') return true;
+  const jur = safeStr(jurisdiction).trim().toLowerCase();
+  return jur.startsWith('multi-state') || jur.startsWith('multi_state');
+}
+
+export function p9MatchesTierFilter(
+  jurisdictionLevel: string | null | undefined,
+  jurisdiction: string | null | undefined,
+  tierFilter: 'all' | P9TierKey,
+): boolean {
+  if (tierFilter === 'all') return true;
+  if (p9IsMultiState(jurisdictionLevel, jurisdiction)) {
+    if (tierFilter === 'union') return false;
+    if (tierFilter === 'state') return true;
+    const jur = safeStr(jurisdiction).trim();
+    return !/\bstates\b/i.test(jur) || /\buts?\b|union territor/i.test(jur);
+  }
+  return inferP9Tier(jurisdictionLevel, jurisdiction) === tierFilter;
+}
+
 export function p9TierLabel(tier: string): string {
-  const k = (tier || '').trim().toLowerCase();
+  const k = (tier || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (k === 'union' || k === 'central') return 'Union of India';
   if (k === 'state' || k === 'states') return 'States';
   if (k === 'ut' || k === 'uts' || k === 'union_territory') return 'Union Territories';
+  if (k === 'multi_state' || k === 'multistate') return 'Multi-State';
   return tier || 'Jurisdiction';
 }
 
@@ -152,14 +178,31 @@ export function p9ReasonLabel(reason: string): string {
   return formatExamDisruptionReason(reason).label;
 }
 
+/** Clean search token to jump to an authority's tasks in the project task queue. */
+export function p9AuthorityFilterQuery(
+  authority?: string | null,
+  jurisdictionLevel?: string | null,
+): string {
+  const clean = (authority || '').trim();
+  if (!clean) return '';
+  if (p9IsMultiState(jurisdictionLevel, null) || /\s*&\s*state\/ut\b/i.test(clean)) {
+    const base = clean.split(/\s+&\s+/)[0].trim();
+    const abbr = base.match(/\([A-Z][A-Za-z0-9./-]{1,12}\)/);
+    if (abbr) return abbr[0];
+    return base || clean;
+  }
+  return clean;
+}
+
 /** Exact jurisdiction prefix token matching P9 task titles without substring collisions (e.g. Goa vs Goal). */
 export function p9JurisdictionFilterQuery(
   jurisdiction?: string | null,
   stateOrUt?: string | null,
 ): string {
+  const cleanJur = (jurisdiction || '').trim();
+  if (p9IsMultiState(null, cleanJur)) return '';
   const cleanState = (stateOrUt || '').trim();
   if (cleanState) return `${cleanState} ·`;
-  const cleanJur = (jurisdiction || '').trim();
   if (!cleanJur) return '';
   if (/^state:/i.test(cleanJur)) {
     const name = cleanJur.slice(6).trim();
@@ -525,8 +568,8 @@ export function p9FilterAndSortJurisdictions(
   const q = safeStr(query).trim().toLowerCase();
   const filtered = safeArr<VisualExamJurisdiction>(jurisdictions).filter((j) => {
     if (!j || typeof j !== 'object') return false;
+    if (!p9MatchesTierFilter(j.jurisdiction_level, j.jurisdiction, tierFilter)) return false;
     const lvl = inferP9Tier(j.jurisdiction_level, j.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (!q) return true;
     const display = formatJurisdictionLabel(j.jurisdiction, j.state_or_ut, j.jurisdiction_level);
     return (
@@ -618,8 +661,7 @@ export function p9FilterAuthorities(
 
   return safeArr<VisualExamAuthority>(authorities).filter((a) => {
     if (!a || typeof a !== 'object') return false;
-    const lvl = inferP9Tier(a.jurisdiction_level, a.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p9MatchesTierFilter(a.jurisdiction_level, a.jurisdiction, tierFilter)) return false;
     if (at && at !== 'all' && safeStr(a.authority_type).trim().toLowerCase() !== at) return false;
     if (jur && jur !== 'all' && safeStr(a.jurisdiction).trim().toLowerCase() !== jur) return false;
     if (!q) return true;
@@ -658,8 +700,7 @@ export function p9FilterLeads(
       return false;
     }
 
-    const lvl = inferP9Tier(l.jurisdiction_level, l.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p9MatchesTierFilter(l.jurisdiction_level, l.jurisdiction, tierFilter)) return false;
 
     if (jur && jur !== 'all' && safeStr(l.jurisdiction).trim().toLowerCase() !== jur) return false;
 

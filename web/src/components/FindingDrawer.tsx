@@ -1336,11 +1336,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p8Jurisdiction && (
                               <span
                                 className={`p8-tier-chip p8-tier-chip--${
-                                  (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
-                                    ? 'state'
-                                    : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
-                                      ? 'ut'
-                                      : 'union'
+                                  (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'multi_state'
+                                    ? 'multi-state'
+                                    : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
+                                      ? 'state'
+                                      : (p8Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
+                                        ? 'ut'
+                                        : 'union'
                                 }`}
                               >
                                 {p8Jurisdiction}
@@ -1620,11 +1622,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p9Jurisdiction && (
                               <span
                                 className={`p8-tier-chip p8-tier-chip--${
-                                  (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
-                                    ? 'state'
-                                    : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
-                                      ? 'ut'
-                                      : 'union'
+                                  (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'multi_state'
+                                    ? 'multi-state'
+                                    : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'state'
+                                      ? 'state'
+                                      : (p9Record.jurisdictionLevel || 'union').toLowerCase() === 'ut'
+                                        ? 'ut'
+                                        : 'union'
                                 }`}
                               >
                                 {p9Jurisdiction}

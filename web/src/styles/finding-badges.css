@@ -466,6 +466,12 @@
   border-color: var(--ep-verified-bd);
 }
 
+.p8-tier-chip--multi-state {
+  color: var(--ep-review-fg);
+  background: var(--ep-review-bg);
+  border-color: var(--ep-review-bd);
+}
+
 /* P8 FindingCard Promise-vs-Walk-Back documentary strip */
 .fc-p8-strip {
   display: flex;

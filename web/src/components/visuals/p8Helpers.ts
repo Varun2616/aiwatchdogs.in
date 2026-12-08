@@ -80,11 +80,37 @@ export interface P8NormalizedImpact {
   sharePct: number;
 }
 
+export function p8IsMultiState(
+  jurisdictionLevel?: string | null,
+  jurisdiction?: string | null,
+): boolean {
+  const lvl = safeStr(jurisdictionLevel).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (lvl === 'multi_state' || lvl === 'multistate') return true;
+  const jur = safeStr(jurisdiction).trim().toLowerCase();
+  return jur.startsWith('multi-state') || jur.startsWith('multi_state');
+}
+
+export function p8MatchesTierFilter(
+  jurisdictionLevel: string | null | undefined,
+  jurisdiction: string | null | undefined,
+  tierFilter: 'all' | P8TierKey,
+): boolean {
+  if (tierFilter === 'all') return true;
+  if (p8IsMultiState(jurisdictionLevel, jurisdiction)) {
+    if (tierFilter === 'union') return false;
+    if (tierFilter === 'state') return true;
+    const jur = safeStr(jurisdiction).trim();
+    return !/\bstates\b/i.test(jur) || /\buts?\b|union territor/i.test(jur);
+  }
+  return inferP8Tier(jurisdictionLevel, jurisdiction) === tierFilter;
+}
+
 export function p8TierLabel(tier: string): string {
-  const k = (tier || '').trim().toLowerCase();
+  const k = (tier || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (k === 'union' || k === 'central') return 'Union of India';
   if (k === 'state' || k === 'states') return 'States';
   if (k === 'ut' || k === 'uts' || k === 'union_territory') return 'Union Territories';
+  if (k === 'multi_state' || k === 'multistate') return 'Multi-State';
   return tier || 'Jurisdiction';
 }
 
@@ -101,8 +127,17 @@ export function p8ImpactLabel(impact: string): string {
 }
 
 /** Clean search token to jump to a scheme's tasks in the project task queue. */
-export function p8SchemeFilterQuery(schemeName?: string | null): string {
-  return (schemeName || '').trim();
+export function p8SchemeFilterQuery(
+  schemeName?: string | null,
+  jurisdictionLevel?: string | null,
+): string {
+  const clean = (schemeName || '').trim();
+  if (!clean) return '';
+  if (p8IsMultiState(jurisdictionLevel, null)) {
+    const stripped = clean.replace(/^[^—–]{2,48}\s+[—–]\s+/, '').trim();
+    return stripped || clean;
+  }
+  return clean;
 }
 
 /** Exact jurisdiction prefix token matching every P8 task title (`"${jur_short} · ..."`). */
@@ -110,9 +145,10 @@ export function p8JurisdictionFilterQuery(
   jurisdiction?: string | null,
   stateOrUt?: string | null,
 ): string {
+  const cleanJur = (jurisdiction || '').trim();
+  if (p8IsMultiState(null, cleanJur)) return '';
   const cleanState = (stateOrUt || '').trim();
   if (cleanState) return `${cleanState} ·`;
-  const cleanJur = (jurisdiction || '').trim();
   if (!cleanJur) return '';
   if (/^state:/i.test(cleanJur)) {
     const name = cleanJur.slice(6).trim();
@@ -384,8 +420,8 @@ export function p8FilterJurisdictions(
   const q = safeStr(query).trim().toLowerCase();
   return safeArr<VisualSovereignLiesJurisdiction>(jurisdictions).filter((j) => {
     if (!j || typeof j !== 'object') return false;
+    if (!p8MatchesTierFilter(j.jurisdiction_level, j.jurisdiction, tierFilter)) return false;
     const lvl = inferP8Tier(j.jurisdiction_level, j.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (!q) return true;
     const display = formatJurisdictionLabel(j.jurisdiction, j.state_or_ut, j.jurisdiction_level);
     return (
@@ -437,8 +473,7 @@ export function p8FilterSchemes(
 
   return safeArr<VisualSovereignLiesScheme>(schemes).filter((s) => {
     if (!s || typeof s !== 'object') return false;
-    const lvl = inferP8Tier(s.jurisdiction_level, s.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p8MatchesTierFilter(s.jurisdiction_level, s.jurisdiction, tierFilter)) return false;
     if (cat && cat !== 'all' && formatSchemeCategory(s.scheme_category).key !== cat) {
       return false;
     }
@@ -475,8 +510,7 @@ export function p8FilterLeads(
 
   return safeArr<VisualSovereignLiesLead>(leads).filter((l) => {
     if (!l || typeof l !== 'object') return false;
-    const lvl = inferP8Tier(l.jurisdiction_level, l.jurisdiction);
-    if (tierFilter !== 'all' && lvl !== tierFilter) return false;
+    if (!p8MatchesTierFilter(l.jurisdiction_level, l.jurisdiction, tierFilter)) return false;
     if (cat && cat !== 'all' && formatSchemeCategory(l.scheme_category).key !== cat) {
       return false;
     }
