@@ -34,6 +34,116 @@ fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Opt
         .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
 }
 
+/// Returns `true` when a deferred catalog `"update"` (`pending_sync_json`) modifies material
+/// execution inputs — methodology, task type, pinned SHA-256 digests, source/dataset URLs,
+/// reading pages, discovery seeds/domains, or UB1 budget line keys — invalidating work computed
+/// against the old leased payload (`W3-AWD-H05`).
+fn pending_sync_update_changes_execution_inputs(old_task: &DbRow, pending: &Value) -> bool {
+    if let Some(new_method) = pending
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !new_method.eq_ignore_ascii_case(old_task.get_str("methodology_code").trim()) {
+            return true;
+        }
+    }
+    if let Some(new_type) = pending
+        .get("task_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !new_type.eq_ignore_ascii_case(old_task.get_str("task_type").trim()) {
+            return true;
+        }
+    }
+    let Some(new_pj_raw) = pending.get("payload_json").and_then(Value::as_str) else {
+        return false;
+    };
+    let old_pj = loads_json(old_task.get_opt_str("payload_json").as_deref(), json!({}));
+    let new_pj = loads_json(Some(new_pj_raw), json!({}));
+
+    fn norm_ptr_val(v: &Value, ptr: &str, lowercase: bool) -> Option<Value> {
+        let raw = v.pointer(ptr)?;
+        match raw {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else if lowercase {
+                    Some(Value::String(t.to_ascii_lowercase()))
+                } else {
+                    Some(Value::String(t.to_string()))
+                }
+            }
+            Value::Array(arr) => {
+                let norm: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|item| match item {
+                        Value::Null => None,
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                None
+                            } else if lowercase {
+                                Some(Value::String(t.to_ascii_lowercase()))
+                            } else {
+                                Some(Value::String(t.to_string()))
+                            }
+                        }
+                        other => Some(other.clone()),
+                    })
+                    .collect();
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(norm))
+                }
+            }
+            other => Some(other.clone()),
+        }
+    }
+
+    for (ptr, lowercase) in [
+        ("/expected_sha256", true),
+        ("/sha256", true),
+        ("/secondary_expected_sha256", true),
+        ("/secondary_sha256", true),
+        ("/context/reading/expected_sha256", true),
+        ("/retrieval_url", false),
+        ("/source_url", false),
+        ("/dataset_url", false),
+        ("/secondary_url", false),
+        ("/secondary_retrieval_url", false),
+        ("/release_url", false),
+        ("/portal_url", false),
+        ("/record_url", false),
+        ("/seed_urls", false),
+        ("/url", false),
+        ("/urls", false),
+        ("/context/reading/source_url", false),
+        ("/context/reading/retrieval_url", false),
+        ("/context/reading/page", false),
+        ("/context/reading/pages", false),
+        ("/context/source_discovery/seed_urls", false),
+        ("/context/discovery/seed_urls", false),
+        ("/context/source_discovery/allowed_domains", true),
+    ] {
+        if norm_ptr_val(&old_pj, ptr, lowercase) != norm_ptr_val(&new_pj, ptr, lowercase) {
+            return true;
+        }
+    }
+
+    old_task
+        .get_str("methodology_code")
+        .trim()
+        .eq_ignore_ascii_case("UB1")
+        && ub_line_keys(&old_pj) != ub_line_keys(&new_pj)
+}
+
 /// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
 /// `protocol_outcome`) inside the whitelisted `tasks.output_json` payload without persisting any
 /// arbitrary untrusted top-level keys (VB-M24 + VB-L28).
@@ -1188,6 +1298,185 @@ impl DeskService {
             }
         }
 
+        // W3-AWD-H05: Honor deferred catalog reconciliation (`pending_sync_json`) before settling.
+        // Never silently wipe `pending_sync_json = NULL` on completion while dropping queued
+        // retirements or manifest updates.
+        let mut task = task;
+        if let Some(raw_pending) = task
+            .get_opt_str("pending_sync_json")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let pending = loads_json(Some(&raw_pending), Value::Null);
+            let p_action = pending.get("action").and_then(Value::as_str).unwrap_or("");
+            let p_tid = task.get_str("id");
+            let p_mid = task.get_str("mission_id");
+            let p_task_type_low = task.get_str("task_type").to_ascii_lowercase();
+            let p_task_iid = task.get_opt_str("instance_id");
+
+            if p_action == "retire" {
+                tx.mark_mutated();
+                let retired_rows = tx
+                    .execute(
+                        "UPDATE tasks SET status = 'retired', claimed_by_agent_id = NULL, \
+                         claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                         lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
+                         pending_sync_json = NULL, updated_at = ? \
+                         WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                        &[
+                            DbValue::from(now.as_str()),
+                            DbValue::from(p_tid.as_str()),
+                            DbValue::from(lease_id),
+                        ],
+                    )
+                    .await?;
+                if retired_rows == 1 {
+                    tx.execute(
+                        "DELETE FROM lease_attributions WHERE lease_id = ?",
+                        &[DbValue::from(lease_id)],
+                    )
+                    .await?;
+                    repoint_agent_instance_on_tx(
+                        &mut tx,
+                        Some(aid.as_str()),
+                        Some(lease_id),
+                        &p_tid,
+                        p_task_iid.as_deref(),
+                        &now,
+                        false,
+                        true,
+                    )
+                    .await?;
+                    Self::repoint_agent_current_task(&mut tx, &aid, &p_tid).await?;
+                    if p_task_type_low != "peer_verify" && !p_mid.is_empty() {
+                        tx.execute(
+                            "UPDATE missions SET total_tasks = CASE WHEN total_tasks > 0 THEN total_tasks - 1 ELSE 0 END WHERE id = ?",
+                            &[DbValue::from(p_mid.as_str())],
+                        )
+                        .await?;
+                    }
+                    tx.commit().await?;
+                }
+                return Err(HubError::gone(format!(
+                    "Task '{p_tid}' was retired by a catalog sync while leased; submission rejected."
+                )));
+            } else if p_action == "update" {
+                if pending_sync_update_changes_execution_inputs(&task, &pending) {
+                    tx.mark_mutated();
+                    let requeued_rows = tx
+                        .execute(
+                            "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
+                             claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                             lease_expires_at = NULL, claim_request_id = NULL, instance_id = NULL, \
+                             updated_at = ? \
+                             WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                            &[
+                                DbValue::from(now.as_str()),
+                                DbValue::from(p_tid.as_str()),
+                                DbValue::from(lease_id),
+                            ],
+                        )
+                        .await?;
+                    if requeued_rows == 1 {
+                        Self::apply_pending_sync_on_tx(&mut tx, &p_tid, &now).await?;
+                        tx.execute(
+                            "DELETE FROM lease_attributions WHERE lease_id = ?",
+                            &[DbValue::from(lease_id)],
+                        )
+                        .await?;
+                        repoint_agent_instance_on_tx(
+                            &mut tx,
+                            Some(aid.as_str()),
+                            Some(lease_id),
+                            &p_tid,
+                            p_task_iid.as_deref(),
+                            &now,
+                            false,
+                            true,
+                        )
+                        .await?;
+                        Self::repoint_agent_current_task(&mut tx, &aid, &p_tid).await?;
+                        tx.commit().await?;
+                    }
+                    return Err(HubError::conflict(format!(
+                        "Task '{p_tid}' inputs or expected digest changed in catalog sync while leased; task was re-queued with updated inputs."
+                    )));
+                } else {
+                    // Metadata-only deferred update (e.g. title, curated visual metadata, dataset_key):
+                    // apply cleanly onto the task row before completing so the update is never lost.
+                    tx.mark_mutated();
+                    let upd_title = pending
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("title"));
+                    let upd_instructions = pending
+                        .get("instructions")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("instructions"));
+                    let upd_payload_json = pending
+                        .get("payload_json")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("payload_json"));
+                    let upd_dataset_key = pending
+                        .get("dataset_key")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("dataset_key"));
+                    let upd_fq_type = pending
+                        .get("financial_quantity_type")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("financial_quantity_type"));
+                    let upd_work_type = pending
+                        .get("work_type")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("work_type"));
+                    let upd_est_tokens = pending
+                        .get("estimated_tokens")
+                        .and_then(Value::as_i64)
+                        .or_else(|| task.get_opt_i64("estimated_tokens"));
+                    let upd_est_basis = pending
+                        .get("estimate_basis")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| task.get_str("estimate_basis"));
+                    tx.execute(
+                        "UPDATE tasks SET title = ?, instructions = ?, payload_json = ?, \
+                         dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
+                         estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, \
+                         updated_at = ? \
+                         WHERE id = ? AND status = 'claimed' AND lease_id = ?",
+                        &[
+                            DbValue::from(upd_title.as_str()),
+                            DbValue::from(upd_instructions.as_str()),
+                            DbValue::from(upd_payload_json.as_str()),
+                            DbValue::from(upd_dataset_key.as_str()),
+                            DbValue::from(upd_fq_type.as_str()),
+                            DbValue::from(upd_work_type.as_str()),
+                            DbValue::from(upd_est_tokens),
+                            DbValue::from(upd_est_basis.as_str()),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(p_tid.as_str()),
+                            DbValue::from(lease_id),
+                        ],
+                    )
+                    .await?;
+                    if let Some(refreshed) = tx
+                        .query_opt(
+                            "SELECT * FROM tasks WHERE id = ? LIMIT 1",
+                            &[DbValue::from(p_tid.as_str())],
+                        )
+                        .await?
+                    {
+                        task = refreshed;
+                    }
+                }
+            }
+        }
+
         // Load lease attribution snapshot (falls back to current agent row)
         let (snap_ca, snap_cam) = match tx
             .query_opt(
@@ -1879,6 +2168,11 @@ impl DeskService {
                         c
                     }
                 };
+                if let Some(m_obj) = metrics.as_object_mut() {
+                    if !m_obj.contains_key("cleared_count") && cleared_cnt != 1 {
+                        m_obj.insert("cleared_count".into(), json!(cleared_cnt));
+                    }
+                }
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
@@ -2719,96 +3013,9 @@ impl DeskService {
                 )
                 .await?;
 
-                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale votes (FP-3 + DOCD-NEW-N10 + VB-M11).
-                let all_votes_rows = tx
-                    .query_all(
-                        "SELECT pv.*, a.github_verified, a.github_user_id, a.registered_ip_hash \
-                         FROM peer_verifications pv \
-                         LEFT JOIN agents a ON ( \
-                             (a.id = pv.verifier_node_id AND COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL) \
-                             OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle) AND COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL) \
-                         ) \
-                         WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
-                         ORDER BY pv.created_at ASC, pv.id ASC",
-                        &[DbValue::from(finding_id.as_str())],
-                    )
-                    .await?;
-                let mut seen_vote_ids: HashSet<String> = HashSet::new();
-                let votes: Vec<PeerVoteInput> = all_votes_rows
-                    .iter()
-                    .filter(|r| {
-                        let pvid = r.get_str("id");
-                        pvid.is_empty() || seen_vote_ids.insert(pvid)
-                    })
-                    .map(|r| PeerVoteInput {
-                        contributor_id: r.get_str("contributor_id"),
-                        verifier_handle: r.get_str("verifier_handle"),
-                        coding_agent: r.get_str("coding_agent"),
-                        coding_agent_model: r.get_str("coding_agent_model"),
-                        github_verified: r.get_bool("github_verified"),
-                        github_user_id: r.get_str("github_user_id"),
-                        registered_ip_hash: r.get_str("registered_ip_hash"),
-                        verdict: r.get_str("verdict"),
-                        checks: loads_json(r.get_opt_str("checks_json").as_deref(), json!({})),
-                        reproduced_metrics: loads_json(
-                            r.get_opt_str("reproduced_metrics_json").as_deref(),
-                            json!({}),
-                        ),
-                        notes: r.get_str("notes"),
-                    })
-                    .collect();
-
-                let author_aid_str = finding_row.get_str("submitted_by_agent_id");
-                let author_handle_str = finding_row.get_str("submitted_by");
-                let author_row = if !author_aid_str.trim().is_empty() {
-                    tx.query_opt(
-                        "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
-                         WHERE id = ? LIMIT 1",
-                        &[DbValue::from(author_aid_str.as_str())],
-                    )
-                    .await?
-                } else {
-                    None
-                };
-                let author_row = match author_row {
-                    Some(r) => Some(r),
-                    None if !author_handle_str.trim().is_empty() => {
-                        tx.query_opt(
-                            "SELECT github_verified, github_user_id, registered_ip_hash FROM agents \
-                             WHERE LOWER(handle) = LOWER(?) \
-                             ORDER BY CASE WHEN COALESCE(status, '') != 'revoked' AND revoked_at IS NULL THEN 0 ELSE 1 END ASC, \
-                                      github_verified DESC, id ASC LIMIT 1",
-                            &[DbValue::from(author_handle_str.as_str())],
-                        )
-                        .await?
-                    }
-                    None => None,
-                };
-                let author_ident = ParticipantIdentity {
-                    source_label: "author".into(),
-                    handle: finding_row.get_str("submitted_by"),
-                    coding_agent: finding_row.get_str("submitted_coding_agent"),
-                    coding_agent_model: finding_row.get_str("submitted_coding_agent_model"),
-                    github_verified: author_row
-                        .as_ref()
-                        .is_some_and(|r| r.get_bool("github_verified")),
-                    github_user_id: author_row
-                        .as_ref()
-                        .map(|r| r.get_str("github_user_id"))
-                        .unwrap_or_default(),
-                    registered_ip_hash: author_row
-                        .as_ref()
-                        .map(|r| r.get_str("registered_ip_hash"))
-                        .unwrap_or_default(),
-                };
-
-                let eval = evaluate_pairwise_quorum(
-                    &author_ident,
-                    &votes,
-                    require_github_verified_quorum(),
-                    None,
-                    None,
-                );
+                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale, non-revoked votes
+                // via the shared helper (`FP-3` + `DOCD-NEW-N10` + `VB-M11` + `W3-AWD-H04`).
+                let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &finding_row).await?;
                 let req_quorum = finding_row
                     .get_i64("required_quorum")
                     .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;

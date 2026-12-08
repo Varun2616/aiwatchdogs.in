@@ -464,12 +464,13 @@ jobs:
           bash -n ops/*.sh
           shellcheck -s bash ops/*.sh
 
-      - name: Compile-check and unit-test ops migration/rollback scripts
+      - name: Compile-check and unit-test ops migration/rollback scripts & ops hardening tests
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile ops/migrate-neon-to-sqlite.py ops/rollback-sqlite-to-neon.py ops/test_migrations.py
+          python3 -m py_compile ops/migrate-neon-to-sqlite.py ops/rollback-sqlite-to-neon.py ops/test_migrations.py ops/tests/test_*.py
           python3 -m unittest ops/test_migrations.py
+          python3 -m unittest discover -s ops/tests -p 'test_*.py' -v
 
       - name: Validate Caddyfiles (root, Option B Cloudflare & Option B Tunnel) with pinned Caddy image
         shell: bash

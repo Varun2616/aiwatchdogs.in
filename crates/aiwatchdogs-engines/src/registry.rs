@@ -416,6 +416,32 @@ pub(crate) fn validate_safe_citation_url(raw: &str) -> Option<String> {
     validate_safe_http_url_opts(trimmed, true, false, 2048).ok()
 }
 
+/// Locate byte spans `(start, end)` of complete `[REDACTED_[A-Z0-9_]+]` tokens so truncation
+/// never leaves an incomplete redaction placeholder.
+fn redaction_token_byte_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let prefix = b"[REDACTED_";
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + prefix.len() < bytes.len() {
+        if bytes[i..].starts_with(prefix) {
+            let mut j = i + prefix.len();
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j > i + prefix.len() && j < bytes.len() && bytes[j] == b']' {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
 /// Scrub DPDP PII on full un-sliced text, truncate without bisecting `[REDACTED_*]` tokens or
 /// alphanumeric words, and run BNS Sec 356 neutrality sanitization *after* final truncation so
 /// split statutory phrases ("Prevention of Corruption…") or words ("stealth" -> "steal") never
@@ -425,29 +451,47 @@ pub(crate) fn truncate_scrubbed_then_neutralize(
     max_chars: usize,
     append_ellipsis: bool,
 ) -> String {
-    let scrubbed = scrub_pii(raw);
+    let scrubbed_owned = scrub_pii(raw);
+    let scrubbed = scrubbed_owned.trim();
     if max_chars == 0 {
         return String::new();
     }
     if scrubbed.chars().count() <= max_chars {
-        return sanitize_external_neutrality_text(&scrubbed);
+        return sanitize_external_neutrality_text(scrubbed);
     }
     let budget = if append_ellipsis && max_chars > 1 {
         max_chars - 1
     } else {
         max_chars
     };
-    let mut cut = aiwatchdogs_core::safety::truncate_preserving_redaction_tokens(&scrubbed, budget);
+    let mut cut = aiwatchdogs_core::safety::truncate_preserving_redaction_tokens(scrubbed, budget);
+    let redaction_spans = redaction_token_byte_spans(scrubbed);
+    if let Some(&(rs, _)) = redaction_spans
+        .iter()
+        .find(|&&(rs, re)| rs < cut.len() && cut.len() < re)
+    {
+        if let Some(prefix) = scrubbed.get(..rs) {
+            cut = prefix.trim_end().to_string();
+        }
+    }
     if cut.len() < scrubbed.len() {
         let ends_alnum = cut.chars().last().is_some_and(char::is_alphanumeric);
-        let next_alnum = scrubbed[cut.len()..]
-            .chars()
-            .next()
+        let next_alnum = scrubbed
+            .get(cut.len()..)
+            .and_then(|s| s.chars().next())
             .is_some_and(char::is_alphanumeric);
         if ends_alnum && next_alnum {
             if let Some(ws_idx) = cut.rfind(|c: char| !c.is_alphanumeric()) {
-                let candidate = cut[..ws_idx].trim_end();
-                if !candidate.is_empty() && !candidate.ends_with('[') {
+                let end_idx = if cut[ws_idx..].starts_with(']') {
+                    ws_idx + 1
+                } else {
+                    ws_idx
+                };
+                let candidate = cut[..end_idx].trim_end();
+                let splits_redaction = redaction_spans
+                    .iter()
+                    .any(|&(rs, re)| rs < candidate.len() && candidate.len() < re);
+                if !candidate.is_empty() && !candidate.ends_with('[') && !splits_redaction {
                     cut = candidate.to_string();
                 }
             }
@@ -1317,6 +1361,9 @@ pub fn run_engine(
     };
 
     let digest_failure = digest_gate_failure_reason_for_code(&norm_code, records, ctx);
+    let secondary_path_unloaded = matches!(norm_code.as_str(), "P8" | "P9" | "P10")
+        && first_non_blank_value(ctx, &["secondary_path"]).is_some()
+        && !records.iter().any(record_is_secondary);
 
     let keep_secondary_url = CITATION_SECONDARY_URL_METHODS.contains(&norm_code.as_str());
     let mut effective_ctx = Context::new();
@@ -1371,6 +1418,55 @@ pub fn run_engine(
             fingerprint_manifest: fingerprint,
             engine_meta,
             amount_type: String::new(),
+        };
+        res.sanitize();
+        return Ok(res);
+    }
+
+    if secondary_path_unloaded {
+        let fingerprint =
+            get_engine_fingerprint(&norm_code, &effective_ctx, normalized_as_of.as_deref())?;
+        let script_hash = fingerprint
+            .get("combined_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let amount_type = match norm_code.as_str() {
+            "P8" => "public_commitment_reversal",
+            "P9" => "public_examination_conduct",
+            "P10" => "custody_overrun_and_contempt",
+            _ => "",
+        };
+        let summary = format!(
+            "{norm_code} unevaluable: configured secondary document failed to load (0 secondary records)."
+        );
+        let mut engine_meta = Map::new();
+        engine_meta.insert("verdict".into(), Value::String("unevaluable".to_string()));
+        engine_meta.insert(
+            "reason".into(),
+            Value::String("secondary_document_unloaded".to_string()),
+        );
+        engine_meta.insert("unevaluable_count".into(), Value::from(1_usize));
+        engine_meta.insert("summary".into(), Value::String(summary.clone()));
+        if let Some(ref aod) = normalized_as_of {
+            engine_meta.insert("as_of_date".into(), Value::String(aod.clone()));
+        }
+        let mut res = EngineRunResult {
+            methodology_code: norm_code,
+            engine_version: ENGINE_VERSION.to_string(),
+            ruleset_version: entry.ruleset_version.to_string(),
+            script_hash,
+            summary,
+            records_scanned: records.len(),
+            monetary_audited_inr: 0.0,
+            leads: Vec::new(),
+            omitted_leads: 0,
+            cleared_count: 0,
+            unevaluable_count: 1,
+            as_of_date: normalized_as_of,
+            fingerprint_manifest: fingerprint,
+            engine_meta,
+            amount_type: amount_type.to_string(),
         };
         res.sanitize();
         return Ok(res);
@@ -2098,5 +2194,231 @@ mod tests {
             Some(gov_pages_only_sha.as_str()),
             "W1 engine_module_sha256 must include gigw_matrix.rs alongside gov_pages.rs"
         );
+    }
+
+    #[test]
+    fn w3_h17_m07_truncate_scrubbed_leading_ws_utf8_and_redaction_boundary() {
+        // W3-AWD-H17: leading whitespace + multi-byte UTF-8 must never panic on char boundary.
+        let rupee_case = format!(" {}₹₹", "a".repeat(239));
+        let rupee_out = truncate_scrubbed_then_neutralize(&rupee_case, 240, false);
+        assert_eq!(rupee_out.chars().count(), 240);
+        assert!(rupee_out.ends_with('₹'));
+
+        let devanagari_case = format!("\t\n  {}अआइ", "a".repeat(239));
+        let dev_out = truncate_scrubbed_then_neutralize(&devanagari_case, 240, false);
+        assert_eq!(dev_out.chars().count(), 240);
+        assert!(dev_out.ends_with('अ'));
+
+        let nbsp_case = format!("\u{00A0} {}——", "b".repeat(19));
+        let nbsp_out = truncate_scrubbed_then_neutralize(&nbsp_case, 20, true);
+        assert!(nbsp_out.ends_with('…'));
+
+        // W3-AWD-M07: [REDACTED_*] followed by truncated alphanumeric text must keep closing ']'.
+        let email_dev = truncate_scrubbed_then_neutralize("Contact user@gmail.comभवनसदन", 28, true);
+        assert_eq!(email_dev, "Contact [REDACTED_EMAIL]…");
+
+        let email_ascii =
+            truncate_scrubbed_then_neutralize("Contact [REDACTED_EMAIL]abcdef", 27, true);
+        assert_eq!(email_ascii, "Contact [REDACTED_EMAIL]…");
+
+        let leading_tok = truncate_scrubbed_then_neutralize("[REDACTED_EMAIL]abcdef", 20, true);
+        assert_eq!(leading_tok, "[REDACTED_EMAIL]…");
+
+        // Sweep every budget across mixed leading whitespace, PII, digit-redaction tokens, and UTF-8.
+        let tricky = " \t Contact user@gmail.comभवनसदन [REDACTED_123] tail₹₹ —";
+        for append_ellipsis in [false, true] {
+            for max_chars in 0..=tricky.chars().count() + 2 {
+                let out = truncate_scrubbed_then_neutralize(tricky, max_chars, append_ellipsis);
+                let mut search_from = 0;
+                while let Some(rel) = out[search_from..].find("[REDACTED") {
+                    let abs = search_from + rel;
+                    let after = &out[abs..];
+                    let close = after.find(']');
+                    assert!(
+                        close.is_some(),
+                        "bisected redaction token at max_chars={max_chars}, ellipsis={append_ellipsis}: {out:?}"
+                    );
+                    search_from = abs + close.unwrap() + 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w3_m09_run_engine_enforces_secondary_path_before_stripping_for_p8_p9_p10() {
+        // P8 with secondary_path and 0 secondary records must fail closed via run_engine.
+        let p8_pri: Vec<Record> = serde_json::from_value(json!([{
+            "document": "primary",
+            "page": 1,
+            "raw_text": "Original notification promised 100% tax exemption on Sovereign Gold Bond tranches and later restricted Sovereign Gold Bond exemption to original subscribers."
+        }]))
+        .expect("p8_pri");
+        let p8_both: Vec<Record> = serde_json::from_value(json!([
+            {
+                "document": "primary",
+                "page": 1,
+                "raw_text": "Original notification promised 100% tax exemption on Sovereign Gold Bond tranches."
+            },
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Finance Bill amendment restricted Sovereign Gold Bond exemption to original subscribers."
+            }
+        ]))
+        .expect("p8_both");
+        let p8_ctx: Context = serde_json::from_value(json!({
+            "secondary_path": "/tmp/secret-secondary-p8.pdf",
+            "retrieval_url": "https://indiabudget.gov.in/memo.pdf",
+            "sovereign_lies": {
+                "case_key": "p8-sec-path-test",
+                "scheme_name": "Sovereign Gold Bond",
+                "walkback_mechanism": "retroactive_tax_reversal",
+                "retroactive_impact": "retroactive_existing_holders",
+                "promise_date": "2016-05-01",
+                "walkback_date": "2026-02-01",
+                "promise_evidence_tokens": ["Sovereign Gold Bond", "tax exemption"],
+                "walkback_evidence_tokens": ["Sovereign Gold Bond", "original subscribers"]
+            }
+        }))
+        .expect("p8_ctx");
+        let p8_unloaded = run_engine("P8", &p8_pri, &p8_ctx).expect("p8 unloaded");
+        assert!(p8_unloaded.leads.is_empty());
+        assert_eq!(p8_unloaded.cleared_count, 0);
+        assert_eq!(p8_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            p8_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+        assert!(!p8_unloaded.summary.contains("secret-secondary-p8"));
+        assert_eq!(
+            p8_unloaded.script_hash,
+            get_engine_script_hash("P8", &p8_ctx).expect("p8 hash")
+        );
+        let p8_loaded = run_engine("P8", &p8_both, &p8_ctx).expect("p8 loaded");
+        assert_eq!(p8_loaded.leads.len(), 1);
+        assert_eq!(p8_loaded.unevaluable_count, 0);
+
+        // Blank secondary_path must NOT falsely fail closed.
+        let mut p8_blank = p8_ctx.clone();
+        p8_blank.insert("secondary_path".into(), json!("   "));
+        let p8_blank_res = run_engine("P8", &p8_pri, &p8_blank).expect("p8 blank path");
+        assert_ne!(
+            p8_blank_res.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // P9 with secondary_path and 0 secondary records must fail closed via run_engine.
+        let p9_pri: Vec<Record> = serde_json::from_value(json!([{
+            "document": "primary",
+            "page": 1,
+            "raw_text": "National Testing Agency Public Notice: UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024 after integrity alert."
+        }]))
+        .expect("p9_pri");
+        let p9_both: Vec<Record> = serde_json::from_value(json!([
+            {
+                "document": "primary",
+                "page": 1,
+                "raw_text": "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across India."
+            },
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Press Release dated 19.06.2024: UGC-NET examination is cancelled following integrity alert."
+            }
+        ]))
+        .expect("p9_both");
+        let p9_ctx: Context = serde_json::from_value(json!({
+            "secondary_path": "/tmp/secret-secondary-p9.pdf",
+            "retrieval_url": "https://nta.ac.in/notice.pdf",
+            "auditing_government_exams": {
+                "case_key": "p9-sec-path-test",
+                "exam_name": "UGC-NET June 2024",
+                "authority": "National Testing Agency",
+                "jurisdiction": "Union of India",
+                "disruption_type": "cancelled_after_conduct",
+                "disruption_reason_category": "paper_integrity_compromise",
+                "students_took_exam_before_cancellation": true,
+                "scheduled_date": "2024-06-18",
+                "actual_or_event_date": "2024-06-19",
+                "schedule_evidence_tokens": ["UGC-NET", "18.06.2024"],
+                "outcome_evidence_tokens": ["cancelled", "19.06.2024"]
+            }
+        }))
+        .expect("p9_ctx");
+        let p9_unloaded = run_engine("P9", &p9_pri, &p9_ctx).expect("p9 unloaded");
+        assert!(p9_unloaded.leads.is_empty());
+        assert_eq!(p9_unloaded.cleared_count, 0);
+        assert_eq!(p9_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            p9_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+        assert!(!p9_unloaded.summary.contains("secret-secondary-p9"));
+        assert_eq!(
+            p9_unloaded.script_hash,
+            get_engine_script_hash("P9", &p9_ctx).expect("p9 hash")
+        );
+        let p9_loaded = run_engine("P9", &p9_both, &p9_ctx).expect("p9 loaded");
+        assert_eq!(p9_loaded.leads.len(), 1);
+        assert_eq!(p9_loaded.unevaluable_count, 0);
+
+        // P10 with secondary_path and 0 secondary records must fail closed via run_engine.
+        let p10_pri: Vec<Record> = serde_json::from_value(json!([{
+            "document": "primary",
+            "page": 1,
+            "raw_text": "Supreme Court order Crl.A. 1234/2025 released forthwith at Ghaziabad; District Jail Ghaziabad record confirms continued detention of prisoner."
+        }]))
+        .expect("p10_pri");
+        let p10_both: Vec<Record> = serde_json::from_value(json!([
+            {
+                "document": "primary",
+                "page": 1,
+                "raw_text": "Supreme Court order Crl.A. 1234/2025 directed petitioner at Ghaziabad Jail to be released forthwith from detention."
+            },
+            {
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Contempt order noted continued detention of prisoner at District Jail Ghaziabad."
+            }
+        ]))
+        .expect("p10_both");
+        let p10_ctx: Context = serde_json::from_value(json!({
+            "secondary_path": "/tmp/secret-secondary-p10.pdf",
+            "retrieval_url": "https://sci.gov.in/order.pdf",
+            "innocent_but_locked_up": {
+                "case_key": "p10-sec-path-test",
+                "case_title": "Petitioner v. State of Uttar Pradesh",
+                "portal_category": "court_portal",
+                "court_tier": "supreme_court",
+                "jurisdiction": "State:Uttar Pradesh",
+                "state_ut": "Uttar Pradesh",
+                "year": 2025,
+                "document_date": "2025-06-25",
+                "document_ref": "Contempt Petition (Crl) 44/2025",
+                "prison_name": "District Jail Ghaziabad",
+                "custody_authority": "Superintendent, District Jail Ghaziabad",
+                "overrun_mechanism": "bail_or_release_order_contempt",
+                "stage_2_continued_detention_verified": true,
+                "custody_order_evidence_tokens": ["Ghaziabad", "detention"],
+                "contempt_or_outcome_evidence_tokens": ["continued detention", "Jail"]
+            }
+        }))
+        .expect("p10_ctx");
+        let p10_unloaded = run_engine("P10", &p10_pri, &p10_ctx).expect("p10 unloaded");
+        assert!(p10_unloaded.leads.is_empty());
+        assert_eq!(p10_unloaded.cleared_count, 0);
+        assert_eq!(p10_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            p10_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+        assert!(!p10_unloaded.summary.contains("secret-secondary-p10"));
+        assert_eq!(
+            p10_unloaded.script_hash,
+            get_engine_script_hash("P10", &p10_ctx).expect("p10 hash")
+        );
+        let p10_loaded = run_engine("P10", &p10_both, &p10_ctx).expect("p10 loaded");
+        assert_eq!(p10_loaded.leads.len(), 1);
+        assert_eq!(p10_loaded.unevaluable_count, 0);
     }
 }

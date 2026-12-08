@@ -8,9 +8,10 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
 
 use crowdsourcecompute::sse::GapTracker;
@@ -29,6 +30,7 @@ const MAX_SEEN_IDS: usize = 2000;
 const DEFAULT_GAP_TTL_SECONDS: f64 = 20.0;
 const MAX_GAP_TTL_SECONDS: u64 = 30;
 const MAX_CONNECT_TRACKER_KEYS: usize = 4096;
+const MAX_QUARANTINE_CACHE_ENTRIES: usize = 1024;
 const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(12);
 const INTERNAL_SUPPRESSED_KEY: &str = "_sse_suppressed";
 
@@ -92,6 +94,64 @@ pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
     crowdsourcecompute::net::collapse_client_ip_for_sse(raw_ip)
 }
 
+#[derive(Clone, Copy)]
+enum QuarantineFlightState {
+    Pending,
+    Resolved(bool),
+    Aborted,
+}
+
+#[derive(Default)]
+struct QuarantineCacheState {
+    generation: u64,
+    entries: HashMap<String, bool>,
+    in_flight: HashMap<(String, u64), Arc<watch::Sender<QuarantineFlightState>>>,
+}
+
+struct QuarantineFlightGuard {
+    state: Arc<Mutex<BrokerState>>,
+    key: (String, u64),
+    tx: Arc<watch::Sender<QuarantineFlightState>>,
+    completed: bool,
+}
+
+impl QuarantineFlightGuard {
+    fn complete(mut self, quarantined: bool) {
+        self.completed = true;
+        {
+            let mut st = self.state.lock();
+            if st
+                .quarantine_cache
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            {
+                st.quarantine_cache.in_flight.remove(&self.key);
+            }
+        }
+        let _ = self.tx.send(QuarantineFlightState::Resolved(quarantined));
+    }
+}
+
+impl Drop for QuarantineFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut st = self.state.lock();
+                if st
+                    .quarantine_cache
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+                {
+                    st.quarantine_cache.in_flight.remove(&self.key);
+                }
+            }
+            let _ = self.tx.send(QuarantineFlightState::Aborted);
+        }
+    }
+}
+
 struct BrokerState {
     client_counts: HashMap<String, usize>,
     reserved_slots: usize,
@@ -105,6 +165,8 @@ struct BrokerState {
     last_db_tail_id: i64,
     /// Per-collapsed-IP connection open window `(window_start_sec, open_count, rejection_strikes)`.
     connect_windows: HashMap<String, (i64, usize, u32)>,
+    /// Bounded generation-scoped quarantine cache + single-flight coalescer (`W3-AWD-H02`).
+    quarantine_cache: QuarantineCacheState,
 }
 
 #[derive(Clone)]
@@ -114,6 +176,7 @@ pub struct SSEBroker {
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     state: Arc<Mutex<BrokerState>>,
     db_tail_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    quarantine_db_queries: Arc<AtomicU64>,
     max_subscribers: usize,
     reserved_auth_slots: usize,
     max_per_client: usize,
@@ -223,8 +286,10 @@ impl SSEBroker {
                 last_db_tail_check: None,
                 last_db_tail_id: 0,
                 connect_windows: HashMap::new(),
+                quarantine_cache: QuarantineCacheState::default(),
             })),
             db_tail_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            quarantine_db_queries: Arc::new(AtomicU64::new(0)),
             max_subscribers: eff_max,
             reserved_auth_slots,
             max_per_client: eff_per,
@@ -243,6 +308,11 @@ impl SSEBroker {
 
     pub fn is_db_poll_enabled(&self) -> bool {
         self.db_poll_enabled
+    }
+
+    /// Total DB quarantine lookups executed by the live-path coalescer (diagnostic / test hook).
+    pub fn quarantine_db_query_count(&self) -> u64 {
+        self.quarantine_db_queries.load(Ordering::Relaxed)
     }
 
     /// Signal all active SSE streams to emit a final `reconnect` frame and exit promptly so
@@ -526,6 +596,7 @@ impl SSEBroker {
             .or_else(|| {
                 clean_map
                     .get("finding_id")
+                    .or_else(|| clean_map.get("target_finding_id"))
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -593,18 +664,112 @@ impl SSEBroker {
         let _ = self.tx.send(clean);
     }
 
-    async fn is_finding_quarantined(&self, finding_id: &str) -> bool {
+    async fn query_finding_quarantined_db(&self, finding_id: &str) -> Result<bool, DbError> {
+        self.quarantine_db_queries.fetch_add(1, Ordering::Relaxed);
         let read = self.db.read().await;
-        read.query_opt(
-            "SELECT 1 AS q FROM findings WHERE id = ? \
-             AND (COALESCE(quarantined, 0) = 1 OR status = 'quarantined' \
-                  OR COALESCE(editorial_status, 'none') = 'quarantined')",
-            &[DbValue::from(finding_id)],
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        let row = read
+            .query_opt(
+                "SELECT 1 AS q FROM findings WHERE id = ? \
+                 AND (COALESCE(quarantined, 0) = 1 OR status = 'quarantined' \
+                      OR COALESCE(editorial_status, 'none') = 'quarantined')",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// W3-AWD-H02: Broker-level bounded `(finding_id, write_generation)` quarantine lookup with
+    /// single-flight coalescing (`O(1)` DB query across `N` concurrent SSE subscribers) and
+    /// fail-closed semantics (`true`) on any `DbError`.
+    pub async fn is_finding_quarantined(&self, finding_id: &str) -> bool {
+        enum LookupAction {
+            Cached(bool),
+            Wait(watch::Receiver<QuarantineFlightState>),
+            Lead {
+                guard: QuarantineFlightGuard,
+                start_gen: u64,
+            },
+        }
+
+        loop {
+            let action = {
+                let mut st = self.state.lock();
+                let cur_gen = self.db.write_generation();
+                if st.quarantine_cache.generation != cur_gen {
+                    st.quarantine_cache.generation = cur_gen;
+                    st.quarantine_cache.entries.clear();
+                }
+                if let Some(&cached) = st.quarantine_cache.entries.get(finding_id) {
+                    LookupAction::Cached(cached)
+                } else {
+                    let key = (finding_id.to_string(), cur_gen);
+                    if let Some(tx) = st.quarantine_cache.in_flight.get(&key) {
+                        LookupAction::Wait(tx.subscribe())
+                    } else {
+                        let (tx, _rx) = watch::channel(QuarantineFlightState::Pending);
+                        let tx = Arc::new(tx);
+                        st.quarantine_cache
+                            .in_flight
+                            .insert(key.clone(), Arc::clone(&tx));
+                        LookupAction::Lead {
+                            guard: QuarantineFlightGuard {
+                                state: Arc::clone(&self.state),
+                                key,
+                                tx,
+                                completed: false,
+                            },
+                            start_gen: cur_gen,
+                        }
+                    }
+                }
+            };
+
+            match action {
+                LookupAction::Cached(q) => return q,
+                LookupAction::Wait(mut rx) => {
+                    if let Ok(state_ref) = rx
+                        .wait_for(|s| !matches!(s, QuarantineFlightState::Pending))
+                        .await
+                    {
+                        if let QuarantineFlightState::Resolved(q) = *state_ref {
+                            return q;
+                        }
+                    }
+                    // Leader was cancelled/aborted (e.g., disconnected subscriber); retry.
+                }
+                LookupAction::Lead { guard, start_gen } => {
+                    match self.query_finding_quarantined_db(finding_id).await {
+                        Ok(is_quar) => {
+                            {
+                                let mut st = self.state.lock();
+                                if st.quarantine_cache.generation == start_gen {
+                                    if st.quarantine_cache.entries.len()
+                                        >= MAX_QUARANTINE_CACHE_ENTRIES
+                                    {
+                                        st.quarantine_cache.entries.clear();
+                                    }
+                                    st.quarantine_cache
+                                        .entries
+                                        .insert(finding_id.to_string(), is_quar);
+                                }
+                            }
+                            guard.complete(is_quar);
+                            return is_quar;
+                        }
+                        Err(err) => {
+                            // Fail closed on any DB error without poisoning the positive cache.
+                            tracing::warn!(
+                                finding_id,
+                                error = %err,
+                                "SSE quarantine recheck failed; suppressing event fail-closed"
+                            );
+                            guard.complete(true);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub async fn latest_event_id(&self) -> i64 {
@@ -1291,15 +1456,9 @@ impl SSEBroker {
                 match wait_res {
                     Ok(Ok(event)) => {
                         let ev_id_opt = event.get("id").and_then(Value::as_i64);
-                        // VB2-AWD-H07: Suppress redacted / quarantined envelopes on the live
-                        // broadcast path (matching `fetch_events_page_on_read`) while advancing
-                        // the contiguous cursor past suppressed IDs cleanly.
-                        let suppressed_live = is_suppressed_live_envelope(&event)
-                            || match extract_envelope_finding_id(&event) {
-                                Some(ref fid) => broker.is_finding_quarantined(fid).await,
-                                None => false,
-                            };
-                        if suppressed_live {
+                        // Fast zero-DB suppression for tombstones and envelopes already marked
+                        // redacted/quarantined at persist/publish time (`VB2-AWD-H07`).
+                        if is_suppressed_live_envelope(&event) {
                             if let Some(ev_id) = ev_id_opt {
                                 if ev_id > sub.initial_floor && sub.tracker.expects(ev_id) {
                                     sub.record_suppressed(ev_id);
@@ -1313,7 +1472,8 @@ impl SSEBroker {
                             }
                             continue;
                         }
-                        let mut frame = Event::default();
+                        // W3-AWD-H02: Run `ev_id` floor/dedup check BEFORE any DB quarantine
+                        // lookup so duplicate/stale broadcast frames never hit the DB.
                         if let Some(ev_id) = ev_id_opt {
                             if ev_id <= sub.initial_floor
                                 || !sub.tracker.expects(ev_id)
@@ -1321,6 +1481,63 @@ impl SSEBroker {
                             {
                                 continue;
                             }
+                        }
+                        // W3-AWD-H02: Race coalesced/cached live-path quarantine recheck inside
+                        // `select!` against client disconnect, graceful shutdown, and stream deadline.
+                        if let Some(ref fid) = extract_envelope_finding_id(&event) {
+                            let deadline_fut = async {
+                                match deadline {
+                                    Some(dl) => {
+                                        let rem = dl.saturating_duration_since(Instant::now());
+                                        tokio::time::sleep(rem).await;
+                                    }
+                                    None => std::future::pending::<()>().await,
+                                }
+                            };
+                            let quarantined = tokio::select! {
+                                biased;
+                                _ = out_tx.closed() => return,
+                                _ = shutdown_rx.changed() => {
+                                    let rec = json!({
+                                        "type": "reconnect",
+                                        "reason": "server_shutdown",
+                                        "last_event_id": sub.tracker.contiguous_id,
+                                        "timestamp": utc_now_iso(),
+                                    });
+                                    let _ = out_tx.try_send(Ok(Event::default()
+                                        .event("reconnect")
+                                        .data(rec.to_string())));
+                                    return;
+                                }
+                                _ = deadline_fut => {
+                                    let rec = json!({
+                                        "type": "reconnect",
+                                        "reason": "max_duration",
+                                        "last_event_id": sub.tracker.contiguous_id,
+                                        "timestamp": utc_now_iso(),
+                                    });
+                                    let _ = out_tx.try_send(Ok(Event::default()
+                                        .event("reconnect")
+                                        .data(rec.to_string())));
+                                    return;
+                                }
+                                q = broker.is_finding_quarantined(fid) => q,
+                            };
+                            if quarantined {
+                                if let Some(ev_id) = ev_id_opt {
+                                    sub.record_suppressed(ev_id);
+                                    sub.tracker.observe(
+                                        ev_id,
+                                        Instant::now(),
+                                        &sub.replay_suppressed,
+                                    );
+                                    sub.prune_suppressed_below_contiguous();
+                                }
+                                continue;
+                            }
+                        }
+                        let mut frame = Event::default();
+                        if let Some(ev_id) = ev_id_opt {
                             sub.delivered_set.insert(ev_id);
                             sub.delivered_order.push_back(ev_id);
                             while sub.delivered_order.len() > MAX_SEEN_IDS {

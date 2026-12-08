@@ -45,19 +45,24 @@ Inspired by OpenCollective's open-finances standard, the Hub tracks all project 
 * **JSON Export:** `GET /api/ledger?format=json`
 * **CSV Export:** `GET /api/ledger?format=csv`
 
-Every ledger entry records:
-* `entry_date`: ISO-8601 date of transaction or credit grant
-* `direction`: `inflow` | `outflow`
+Every ledger entry exported by `GET /api/ledger?format=json` and `GET /api/ledger?format=csv` contains 15 fields:
+* `id`: Unique ledger entry identifier
+* `entry_date`: ISO-8601 date of transaction or credit grant (`YYYY-MM-DD`)
 * `entry_type`: `pledge_inr` (public cash pledge) | `compute_grant` (in-kind compute credit pledge/grant) | administrative inflow/outflow types (e.g., `grant`, `infrastructure`, `domain`, `ocr_compute`) recorded during treasury reconciliation
+* `direction`: `inflow` | `outflow`
+* `settlement_status`: Settlement/reconciliation status (e.g., `pledged`, `settled`, `reconciled`)
 * `category`: Budget line category (e.g., *Compute Grant*, *Citizen Backer*, *Hosting & Storage*, *Domain & TLS*)
 * `counterparty`: Public name of backer, grant provider, or infrastructure vendor
 * `description`: Plain-English description (e.g., *Monthly VPS & SQLite backup hosting*, *PDF archival storage*, *Domain renewal for aiwatchdogs.in*)
-* `amount_inr`: Amount in Indian Rupees (with original currency/credit note where applicable)
+* `amount_inr`: Non-negative amount in Indian Rupees (with original currency/credit note where applicable)
+* `signed_amount_inr`: Signed INR amount (`+amount_inr` for `inflow`, `-amount_inr` for `outflow`)
 * `compute_credit_units`: Optional GPU-hour or API-credit unit disclosure for non-cash grants
 * `receipt_ref`: Public invoice, grant agreement, or transaction reference ID
-* `recorded_at` / `created_at`: UTC timestamp
+* `reconciled_receipt_ref`: Optional admin-verified receipt reference recorded upon reconciliation (`null` / empty until reconciled)
+* `reconciled_at`: Optional UTC timestamp when the entry was reconciled (`null` / empty until reconciled)
+* `is_demo_entry`: Boolean flag (`false` for all live pledges and reconciled entries; `true` only if an explicit demo entry is recorded)
 
-*(Note: In a fresh local installation booted with seed data, sample founding grants and sample infrastructure line items are clearly labeled as seed/demo ledger entries so contributors can inspect the transparency workflow immediately.)*
+*(Note: A fresh local Hub instance boots with an empty `treasury_ledger` table — no demo rows are seeded on startup. Submit a pledge via `/sponsors` or `POST /api/sponsors/pledge` below to populate and inspect the transparency workflow.)*
 
 ---
 

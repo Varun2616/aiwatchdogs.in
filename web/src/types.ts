@@ -776,7 +776,7 @@ export interface VisualOnlyOneBid {
   coverage_url?: string;
 }
 
-export type SovereignLiesJurisdictionLevel = 'union' | 'state' | 'ut';
+export type SovereignLiesJurisdictionLevel = 'union' | 'state' | 'ut' | 'multi_state';
 
 export type SovereignLiesSchemeCategory =
   | 'sovereign_bonds_small_savings'
@@ -947,7 +947,7 @@ export interface VisualSovereignLies {
   coverage_url?: string;
 }
 
-export type ExamJurisdictionLevel = 'union' | 'state' | 'ut';
+export type ExamJurisdictionLevel = 'union' | 'state' | 'ut' | 'multi_state';
 
 export type ExamDisruptionType =
   | 'cancelled_after_conduct'
@@ -1222,6 +1222,8 @@ export interface VisualAuditingGovernmentExams {
   unique_documents_count?: number;
   states_and_uts_covered?: number;
   leads_source?: 'live' | 'corpus_fallback' | string;
+  sample_leads_total?: number;
+  preview_capped?: boolean;
   documents_url?: string;
   coverage_url?: string;
   headline_counts?: VisualExamHeadlineCounts;

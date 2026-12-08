@@ -72,6 +72,24 @@
   box-shadow: none;
 }
 
+/* Shared multi-instance slot pill (#1, #2) used on /a/:handle, /, and /live */
+.lsv-instance-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0 5px;
+  min-height: 17px;
+  border-radius: var(--r-999, 999px);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink-2);
+}
+
 @keyframes lsvBreathe {
   0%, 100% {
     box-shadow: 0 0 0 2px var(--x-22a559-a22);

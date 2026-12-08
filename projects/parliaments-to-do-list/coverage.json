@@ -7,7 +7,10 @@
   "as_of_date": "2026-11-27",
   "total_tasks": 1000,
   "ministries_covered": 56,
-  "documents_count": 1000,
+  "documents_count": 1690,
+  "unique_documents_count": 1690,
+  "primary_documents_count": 1000,
+  "secondary_pdfs_count": 690,
   "by_house": {
     "Lok Sabha": {
       "tasks": 546,

@@ -1742,7 +1742,8 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         let raw_name = item
             .get("name")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| est_rows[0].full_name());
         let name = neutral_text(&truncate_scrubbed_then_neutralize(
@@ -3286,5 +3287,71 @@ mod tests {
         assert!(out.leads.is_empty());
         assert_eq!(out.unevaluable_count, 1);
         assert_eq!(out.engine_meta["verdict"], json!("unevaluable"));
+    }
+
+    #[test]
+    fn w3_h17_ub1_leading_whitespace_multibyte_item_name_does_not_panic() {
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Road Development Scheme 10.00 ... 10.00 100.00 ... 100.00 50.00 ... 50.00 80.00 ... 80.00",
+            "Grand Total 10.00 ... 10.00 100.00 ... 100.00 50.00 ... 50.00 80.00 ... 80.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Road Development Scheme 20.00 ... 20.00 80.00 ... 80.00 60.00 ... 60.00 90.00 ... 90.00",
+            "Grand Total 20.00 ... 20.00 80.00 ... 80.00 60.00 ... 60.00 90.00 ... 90.00",
+        ]
+        .join("\n");
+        let est_sha = "1".repeat(64);
+        let sec_sha = "2".repeat(64);
+        let r1: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": est,
+            "document": "primary",
+            "observed_sha256": est_sha
+        }))
+        .expect("r1");
+        let r2: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": act,
+            "document": "secondary",
+            "secondary_sha256": sec_sha
+        }))
+        .expect("r2");
+        let long_leading_ws_name = format!(" {}₹₹", "a".repeat(MAX_NAME_LENGTH - 1));
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://indiabudget.gov.in/sbe42.pdf",
+            "secondary_url": "https://indiabudget.gov.in/sbe44.pdf",
+            "expected_sha256": est_sha,
+            "secondary_expected_sha256": sec_sha,
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [{
+                    "key": "1",
+                    "name": long_leading_ws_name,
+                    "estimates": [{"number": "1"}],
+                    "actuals": [{"number": "1"}]
+                }]
+            }
+        }))
+        .expect("ub1 ctx");
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1 must not panic on leading ws + UTF-8");
+        assert_eq!(out.leads.len(), 1);
+        assert!(!out.leads[0].entity_name.starts_with(' '));
     }
 }

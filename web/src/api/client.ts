@@ -1522,7 +1522,7 @@ export const api = {
     const sp = new URLSearchParams();
     sp.set('status', params.status ?? 'all');
     const q = (params.q ?? '').trim();
-    if (q) sp.set('q', q);
+    if (Array.from(q).length >= 2) sp.set('q', q);
     sp.set('kind', params.kind ?? 'all');
     sp.set('offset', String(Math.max(0, params.offset ?? 0)));
     sp.set('limit', String(Math.min(100, Math.max(1, params.limit ?? 25))));
@@ -1595,7 +1595,8 @@ export const api = {
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
     if (params.mission) sp.set('mission', params.mission);
-    if (params.search) sp.set('search', params.search);
+    const trimmedSearch = (params.search ?? '').trim();
+    if (Array.from(trimmedSearch).length >= 2) sp.set('search', trimmedSearch);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
@@ -1913,6 +1914,7 @@ export const api = {
       publisher: String(f.publisher ?? ''),
       category: String(f.category ?? ''),
       source_url: String(f.source_url ?? ''),
+      auto_project_slug: optStr(f.auto_project_slug),
       enabled: Boolean(f.enabled ?? f.configured),
       last_checked_at: optStr(f.last_checked_at),
       last_ok_at: optStr(f.last_ok_at),
@@ -2428,9 +2430,9 @@ export interface ReleaseItem {
   published_at: string | null;
   first_seen_at: string;
   status: string;
-  /** Set once the release has been turned into an audit task in the Just Released project. */
+  /** Set once the release has been turned into an audit task in its target project. */
   task_id: string | null;
-  /** Current status of the audit task (queued, claimed, completed, retired, failed, or null). */
+  /** Current status of the audit task (queued, claimed, completed, retired, failed, quarantined, etc., or null). */
   task_status: string | null;
 }
 
@@ -2440,6 +2442,8 @@ export interface ReleaseFeedStatus {
   publisher: string;
   category: string;
   source_url: string;
+  /** Dedicated auto-enlisted project slug for this feed, or null when routed to `just-released`. */
+  auto_project_slug?: string | null;
   enabled: boolean;
   last_checked_at: string | null;
   last_ok_at: string | null;

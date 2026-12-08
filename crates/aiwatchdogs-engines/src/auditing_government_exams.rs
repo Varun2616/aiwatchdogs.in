@@ -25,8 +25,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason, record_is_secondary, slice_scrubbed_char_window,
-    truncate_scrubbed_then_neutralize,
+    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
+    slice_scrubbed_char_window, truncate_scrubbed_then_neutralize,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -2723,6 +2723,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let primary_segments = build_segments(&primary_records, "primary");
     let secondary_segments = build_segments(&secondary_records, "secondary");
 
+    let raw_retrieval_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["retrieval_url", "dataset_url"],
+    ))
+    .unwrap_or_default();
+    let raw_secondary_url = value_as_nonempty_str(first_non_blank_value(
+        ctx,
+        &["secondary_url", "secondary_dataset_url"],
+    ))
+    .unwrap_or_default();
     let retrieval_url = {
         let u = safe_https_url(ctx.get("retrieval_url"));
         if u.is_empty() {
@@ -2739,8 +2749,34 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             u
         }
     };
-    let has_secondary = !secondary_records.is_empty()
-        || (!secondary_url.is_empty() && secondary_url != retrieval_url);
+    let spec_secondary_role_configured =
+        value_as_nonempty_str(spec.get("secondary_role")).is_some();
+    let has_secondary_digest_or_path = first_non_blank_value(
+        ctx,
+        &[
+            "secondary_expected_sha256",
+            "secondary_sha256",
+            "secondary_observed_sha256",
+            "observed_secondary_sha256",
+            "secondary_path",
+        ],
+    )
+    .is_some();
+    let has_secondary_config = (!raw_secondary_url.is_empty()
+        && raw_secondary_url != raw_retrieval_url)
+        || spec_secondary_role_configured
+        || has_secondary_digest_or_path;
+    let has_secondary = !secondary_records.is_empty() || has_secondary_config;
+    if has_secondary_config && secondary_records.is_empty() {
+        return Ok(make_unevaluable(
+            meta,
+            "secondary_document_unloaded",
+            format!(
+                "P9 unevaluable ({case_key}): configured secondary document failed to load (0 secondary records)."
+            ),
+            &case_key,
+        ));
+    }
 
     let schedule_page_hint = positive_u32_strict(selector.get("schedule_page"));
     let outcome_page_hint = positive_u32_strict(selector.get("outcome_page"));
@@ -4712,11 +4748,18 @@ mod tests {
         );
         ctx.insert("secondary_url".into(), json!("javascript:alert(1)"));
         ctx.insert("expected_sha256".into(), json!(sha));
-        let recs = vec![page_rec(
-            "primary",
-            "UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024.",
-            None,
-        )];
+        let recs = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "NTA Press Release: UGC-NET examination cancelled on 19.06.2024 following integrity review.",
+                None,
+            ),
+        ];
         let out = run_p9(&recs, &ctx).expect("p9 ei15");
         assert_eq!(out.leads.len(), 1);
         assert_eq!(
@@ -4725,6 +4768,8 @@ mod tests {
         );
         assert_eq!(out.leads[0].artifact_sha256.as_deref(), Some(sha.as_str()));
         for cit in &out.leads[0].citations {
+            let u = cit.source_url.as_deref().unwrap_or("");
+            assert!(!u.contains("javascript:"));
             if cit.source_sha256.is_some() {
                 assert_eq!(
                     cit.source_url.as_deref(),
@@ -4733,6 +4778,14 @@ mod tests {
                 );
             }
         }
+        // Configured secondary_url (even rejected javascript:) with 0 secondary records fails closed.
+        let out_unloaded = run_p9(&recs[..1], &ctx).expect("p9 ei15 unloaded secondary");
+        assert!(out_unloaded.leads.is_empty());
+        assert_eq!(out_unloaded.unevaluable_count, 1);
+        assert_eq!(
+            out_unloaded.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
     }
 
     #[test]
@@ -5310,5 +5363,120 @@ mod tests {
             out_shy.engine_meta.get("reason"),
             Some(&json!("disruption_label_evidence_conflict"))
         );
+    }
+
+    #[test]
+    fn w3_m09_p9_fails_closed_when_configured_secondary_unloaded() {
+        let primary_only_flagged = vec![page_rec(
+            "primary",
+            "National Testing Agency Public Notice: UGC-NET scheduled 18.06.2024 cancelled on 19.06.2024.",
+            None,
+        )];
+        let primary_only_flawless = vec![page_rec(
+            "primary",
+            "National Testing Agency Public Notice: UGC-NET scheduled 18.06.2024 conducted smoothly on 19.06.2024.",
+            None,
+        )];
+
+        // 1. secondary_expected_sha256 without secondary records fails closed (neither flags nor clears).
+        let mut ctx_sha = Map::new();
+        ctx_sha.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec("flawless_conduct", "none_flawless", false)),
+        );
+        ctx_sha.insert("secondary_expected_sha256".into(), json!("b".repeat(64)));
+        let out_sha = run_p9(&primary_only_flawless, &ctx_sha).expect("p9 sec sha unloaded");
+        assert!(out_sha.leads.is_empty());
+        assert_eq!(out_sha.cleared_count, 0);
+        assert_eq!(out_sha.unevaluable_count, 1);
+        assert_eq!(
+            out_sha.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 2. spec["secondary_role"] configured without secondary records fails closed.
+        let mut spec_role = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_role.insert("secondary_role".into(), json!("outcome_document"));
+        let mut ctx_role = Map::new();
+        ctx_role.insert("auditing_government_exams".into(), Value::Object(spec_role));
+        let out_role = run_p9(&primary_only_flagged, &ctx_role).expect("p9 sec role unloaded");
+        assert!(out_role.leads.is_empty());
+        assert_eq!(out_role.cleared_count, 0);
+        assert_eq!(out_role.unevaluable_count, 1);
+        assert_eq!(
+            out_role.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 3. Rejected non-HTTPS secondary_url without secondary records fails closed.
+        let mut ctx_http = Map::new();
+        ctx_http.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_http.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/schedule.pdf"),
+        );
+        ctx_http.insert(
+            "secondary_url".into(),
+            json!("http://nta.ac.in/insecure-outcome.pdf"),
+        );
+        let out_http = run_p9(&primary_only_flagged, &ctx_http).expect("p9 sec http unloaded");
+        assert!(out_http.leads.is_empty());
+        assert_eq!(out_http.unevaluable_count, 1);
+        assert_eq!(
+            out_http.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 4. secondary_path configured without secondary records fails closed in direct run_p9.
+        let mut ctx_path = Map::new();
+        ctx_path.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_path.insert("secondary_path".into(), json!("/tmp/missing-sec-p9.pdf"));
+        let out_path = run_p9(&primary_only_flagged, &ctx_path).expect("p9 sec path unloaded");
+        assert!(out_path.leads.is_empty());
+        assert_eq!(out_path.unevaluable_count, 1);
+        assert_eq!(
+            out_path.engine_meta.get("reason"),
+            Some(&json!("secondary_document_unloaded"))
+        );
+
+        // 5. Same URL for secondary_url and retrieval_url with no other secondary config still works.
+        let mut ctx_same = Map::new();
+        ctx_same.insert(
+            "auditing_government_exams".into(),
+            Value::Object(base_spec(
+                "cancelled_after_conduct",
+                "paper_integrity_compromise",
+                true,
+            )),
+        );
+        ctx_same.insert(
+            "retrieval_url".into(),
+            json!("https://nta.ac.in/single-notice.pdf"),
+        );
+        ctx_same.insert(
+            "secondary_url".into(),
+            json!("https://nta.ac.in/single-notice.pdf"),
+        );
+        let out_same = run_p9(&primary_only_flagged, &ctx_same).expect("p9 same url");
+        assert_eq!(out_same.leads.len(), 1);
+        assert_eq!(out_same.unevaluable_count, 0);
     }
 }
