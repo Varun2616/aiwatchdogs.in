@@ -5538,6 +5538,40 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         InRowObj,
     }
 
+    fn validate_url_like_ctx_value<'a>(
+        val: &'a Value,
+        label: &str,
+        caches: &mut ValidationCaches<'a>,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        match val {
+            Value::Null => true,
+            Value::String(s) if s.trim().is_empty() => true,
+            Value::String(_) if caches.is_https_val(Some(val)) => true,
+            Value::String(_) => {
+                errors.push(format!("{label} must be a public https:// link."));
+                false
+            }
+            Value::Array(arr) => {
+                let mut all_valid = true;
+                for (idx, it) in arr.iter().enumerate() {
+                    if it.is_null() || it.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        continue;
+                    }
+                    if !caches.is_https_val(Some(it)) {
+                        all_valid = false;
+                        errors.push(format!("{label}[{idx}] must be a public https:// link."));
+                    }
+                }
+                all_valid
+            }
+            _ => {
+                errors.push(format!("{label} must be a public https:// link."));
+                false
+            }
+        }
+    }
+
     fn scan_context_blobs<'a>(
         obj: &'a Value,
         prefix: &str,
@@ -5575,41 +5609,10 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             ));
                         }
                     }
-                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
-                        match cv {
-                            Value::Null => continue,
-                            Value::String(s) if s.trim().is_empty() => continue,
-                            Value::String(_) if caches.is_https_val(Some(cv)) => continue,
-                            Value::String(_) => {
-                                errors.push(format!(
-                                    "{child_prefix} must be a public https:// link."
-                                ));
-                            }
-                            Value::Array(arr) => {
-                                let mut all_valid = true;
-                                for (idx, it) in arr.iter().enumerate() {
-                                    if it.is_null()
-                                        || it.as_str().is_some_and(|s| s.trim().is_empty())
-                                    {
-                                        continue;
-                                    }
-                                    if !caches.is_https_val(Some(it)) {
-                                        all_valid = false;
-                                        errors.push(format!(
-                                            "{child_prefix}[{idx}] must be a public https:// link."
-                                        ));
-                                    }
-                                }
-                                if all_valid {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                errors.push(format!(
-                                    "{child_prefix} must be a public https:// link."
-                                ));
-                            }
-                        }
+                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str())
+                        && validate_url_like_ctx_value(cv, &child_prefix, caches, errors)
+                    {
+                        continue;
                     }
                     // Verbatim official printed Union Budget head names under
                     // payload.context.union_budget.lines[*].{estimates,actuals}[*].name
@@ -5837,23 +5840,17 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             "tasks[{i}].payload.{pk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
                         ));
                     }
-                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str()) {
-                        let is_validated_https = match pv {
-                            Value::String(_) => caches.is_https_val(Some(pv)),
-                            Value::Array(arr) => arr.iter().all(|it| caches.is_https_val(Some(it))),
-                            Value::Null => true,
-                            _ => false,
-                        };
-                        if is_validated_https {
-                            continue;
-                        }
+                    let label = format!("tasks[{i}].payload.{pk}");
+                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str())
+                        && validate_url_like_ctx_value(pv, &label, &mut caches, &mut errors)
+                    {
+                        continue;
                     }
                     if matches!(pk.as_str(), "expected_sha256" | "secondary_expected_sha256")
                         && pv.as_str().is_some_and(|s| SHA256_RE.is_match(s))
                     {
                         continue;
                     }
-                    let label = format!("tasks[{i}].payload.{pk}");
                     scan_context_blobs(
                         pv,
                         &label,

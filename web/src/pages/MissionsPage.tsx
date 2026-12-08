@@ -75,6 +75,19 @@ const TASK_INITIAL_SIZE = 6;
 const TASK_TABLE_PAGE_SIZE = 25;
 const FINDINGS_PAGE_SIZE = 6;
 const MAX_TASK_SEARCH_LENGTH = 120;
+export const MIN_SERVER_TASK_SEARCH_CHARS = 2;
+
+/**
+ * Normalize a server-paged task search query against the Hub's 2-character minimum
+ * (`GET /api/missions/:slug/tasks?q=` rejects 1-char queries with HTTP 422).
+ * Returns `null` when the user has typed only 1 character so callers hold off firing a request.
+ */
+export function normalizeServerTaskSearchQuery(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  if (Array.from(trimmed).length < MIN_SERVER_TASK_SEARCH_CHARS) return null;
+  return trimmed;
+}
 
 function isPopulatedSummaryObject(val: unknown): boolean {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
@@ -1586,6 +1599,11 @@ function TaskPicker({
   const sliceStart = serverBacked ? page * pageSize + 1 : 1;
   const sliceEnd = serverBacked ? page * pageSize + filteredTasks.length : filteredTasks.length;
   const showFilterInput = serverBacked || (!capped && claimableTasks.length > PICKER_MAX_OPTIONS);
+  const isPickerQueryTooShort =
+    serverBacked && normalizeServerTaskSearchQuery(pickerQuery) === null;
+  const activeServerPickerQuery = serverBacked
+    ? normalizeServerTaskSearchQuery(pickerQuery) ?? ''
+    : pickerQuery.trim();
   const showHint = capped || (serverBacked && matchingCount > pageSize);
 
   return (
@@ -1610,6 +1628,7 @@ function TaskPicker({
           className="input-field project-task-picker-filter"
           placeholder={pickerFilterPlaceholder(detail.methodology_code)}
           aria-label="Filter open tasks in picker"
+          aria-describedby={isPickerQueryTooShort ? 'project-task-picker-min-hint' : undefined}
           maxLength={MAX_TASK_SEARCH_LENGTH}
           value={pickerQuery}
           onChange={(e) => setPickerQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
@@ -1665,6 +1684,16 @@ function TaskPicker({
           </div>
         </div>
       )}
+      {isPickerQueryTooShort && (
+        <div
+          id="project-task-picker-min-hint"
+          className="project-task-picker-hint"
+          role="status"
+          aria-live="polite"
+        >
+          Type at least {MIN_SERVER_TASK_SEARCH_CHARS} characters to search open tasks.
+        </div>
+      )}
       {showHint && !error && (
         <div
           id="project-task-picker-hint"
@@ -1673,7 +1702,7 @@ function TaskPicker({
         >
           <span>
             {serverBacked && filteredTasks.length > 0
-              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${pickerQuery.trim() ? ' matching' : ''}.`
+              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${activeServerPickerQuery ? ' matching' : ''}.`
               : `This menu lists ${filteredTasks.length.toLocaleString('en-IN')} of ${openTotal.toLocaleString('en-IN')} open tasks. Search above or use the task table below to pick any task.`}
           </span>
           {serverBacked && onPageChange && totalPickerPages > 1 && (
@@ -2213,10 +2242,10 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   }, [detail.slug]);
 
   useEffect(() => {
-    const trimmed = pickerQuery.trim();
-    if (trimmed === debouncedPickerQuery) return;
+    const next = normalizeServerTaskSearchQuery(pickerQuery);
+    if (next === null || next === debouncedPickerQuery) return;
     const id = window.setTimeout(() => {
-      setDebouncedPickerQuery(trimmed);
+      setDebouncedPickerQuery(next);
       setPickerPage(0);
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(id);
@@ -2225,16 +2254,17 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   useEffect(() => {
     if (!filterRequest) return;
     setQuery(filterRequest.text);
-    setDebouncedQuery(filterRequest.text.trim());
+    const next = normalizeServerTaskSearchQuery(filterRequest.text);
+    setDebouncedQuery(next ?? '');
     setStatus('all');
     setPage(0);
   }, [filterRequest]);
 
   useEffect(() => {
-    const trimmed = query.trim();
-    if (trimmed === debouncedQuery) return;
+    const next = normalizeServerTaskSearchQuery(query);
+    if (next === null || next === debouncedQuery) return;
     const id = window.setTimeout(() => {
-      setDebouncedQuery(trimmed);
+      setDebouncedQuery(next);
       setPage(0);
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(id);
@@ -2242,6 +2272,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
 
   // `detail` changes on every live refresh of the page, which re-reads the current page.
   useEffect(() => {
+    const safeQ = normalizeServerTaskSearchQuery(debouncedQuery) ?? '';
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -2250,7 +2281,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         detail.slug,
         {
           status,
-          q: debouncedQuery,
+          q: safeQ,
           kind: 'all',
           offset: page * TASK_TABLE_PAGE_SIZE,
           limit: TASK_TABLE_PAGE_SIZE,
@@ -2260,7 +2291,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
       .then((res) => {
         if (!controller.signal.aborted) {
           setResult(res);
-          if (!debouncedQuery) {
+          if (!safeQ) {
             setUnfilteredOpenTotal(res.counts.open);
           }
         }
@@ -2279,7 +2310,8 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const pickerOpenTotal = unfilteredOpenTotal ?? sc?.queued ?? detail.queued_tasks ?? 0;
 
   useEffect(() => {
-    if (pickerOpenTotal <= 0 && !debouncedPickerQuery) {
+    const safePickerQ = normalizeServerTaskSearchQuery(debouncedPickerQuery) ?? '';
+    if (pickerOpenTotal <= 0 && !safePickerQ) {
       setPickerResult(null);
       setPickerError(null);
       setPickerLoading(false);
@@ -2293,7 +2325,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         detail.slug,
         {
           status: 'open',
-          q: debouncedPickerQuery,
+          q: safePickerQ,
           kind: 'all',
           offset: pickerPage * PICKER_MAX_OPTIONS,
           limit: PICKER_MAX_OPTIONS,
@@ -2339,6 +2371,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const pageStart = result?.offset ?? page * TASK_TABLE_PAGE_SIZE;
   const pageEnd = pageStart + rows.length;
   const search = taskSearchCopy(detail.methodology_code);
+  const isQueryTooShort = normalizeServerTaskSearchQuery(query) === null;
 
   return (
     <section id={PROJECT_TASKS_SECTION_ID} aria-label="Project tasks">
@@ -2363,10 +2396,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         error={pickerError}
         onRetry={() => setPickerRetryTick((n) => n + 1)}
         searchValue={pickerQuery}
-        onSearchChange={(q) => {
-          setPickerQuery(q);
-          setPickerPage(0);
-        }}
+        onSearchChange={(q) => setPickerQuery(q)}
         page={pickerPage}
         pageSize={PICKER_MAX_OPTIONS}
         totalMatching={pickerMatchingTotal}
@@ -2382,8 +2412,11 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         )}
         onSubmit={(e) => {
           e.preventDefault();
-          setDebouncedQuery(query.trim());
-          setPage(0);
+          const next = normalizeServerTaskSearchQuery(query);
+          if (next !== null) {
+            setDebouncedQuery(next);
+            setPage(0);
+          }
         }}
       >
         {SERVER_STATUS_TABS.map(([key, label]) => (
@@ -2406,11 +2439,23 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
           className="input-field task-search"
           placeholder={search.placeholder}
           aria-label={search.label}
+          aria-describedby={isQueryTooShort ? 'project-task-search-hint' : undefined}
           maxLength={MAX_TASK_SEARCH_LENGTH}
           value={query}
           onChange={(e) => setQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
           {...webMcpFieldAttrs('Search term matching task title or task ID')}
         />
+        {isQueryTooShort && (
+          <span
+            id="project-task-search-hint"
+            className="task-search-min-hint"
+            role="status"
+            aria-live="polite"
+            style={{ fontSize: 12.5, color: 'var(--ink-3)' }}
+          >
+            Type at least {MIN_SERVER_TASK_SEARCH_CHARS} characters
+          </span>
+        )}
         {query.length >= MAX_TASK_SEARCH_LENGTH - 25 && (
           <span
             className="font-mono tabular"

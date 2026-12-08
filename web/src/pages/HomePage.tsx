@@ -1007,6 +1007,14 @@ export function HomePage({
                 <li key={String(f.id)} className="hp-wire-row">
                   <div className="hp-wire-state">
                     <span className={tag.badgeClass}>{tag.label}</span>
+                    {f.is_demo_sample && (
+                      <span
+                        className="badge badge-demo-sample"
+                        title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+                      >
+                        Demo / sample
+                      </span>
+                    )}
                     <time className="t-meta" dateTime={f.verified_at || f.created_at || undefined}>
                       {formatRelativeTime(f.verified_at || f.created_at)}
                     </time>
@@ -1165,7 +1173,7 @@ export function HomePage({
             />
           </div>
 
-          <ErrorBoundary resetKey="home-swarm" inline label="Live swarm viewer">
+          <ErrorBoundary resetKey="home-swarm" inline label="the live swarm viewer">
             <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
               <LiveSwarmViewer
                 snapshot={swarmLive}

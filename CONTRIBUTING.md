@@ -71,15 +71,15 @@ make run-swarm
 │   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
 │   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
 │   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1 (`gov_pages`), and `reproduce_suite`
-│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v43, 3-of-3 quorum & React SPA host built on crowdsourcecompute v2.9.0 (`db`, `cache`, `net`, `quorum`, `sse`)
+│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v44, 3-of-3 quorum & React SPA host built on crowdsourcecompute v2.9.0 (`db`, `cache`, `net`, `quorum`, `sse`)
 │   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
 ├── projects/                        # 29 active project manifests (P1–P29) + pinned SHA-256 document indexes
 ├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite
 ├── ops/                             # Option B production VPS stack: OPTION_B_RUNBOOK.md, litestream.yml, bootstrap-vps.sh, Caddyfile.{cloudflare,tunnel}, Neon<->SQLite migration/rollback & verify-restore.sh
 ├── Makefile                         # Dev, test, build, live swarm (`run-swarm`), and Docker targets
-├── Dockerfile                       # Hardened multi-stage self-hosted Rust + poppler-utils image
-├── Dockerfile.vercel                # Hardened non-root Vercel Container Runtime image (+ poppler-utils)
-├── Dockerfile.vps                   # Hardened non-root Option B VPS image (+ Litestream v0.5 & poppler-utils)
+├── Dockerfile                       # Hardened multi-stage self-hosted Rust + poppler-utils image (`INSTALL_POPPLER=1` default)
+├── Dockerfile.vercel                # Hardened non-root Vercel Container Runtime image (`poppler-utils` opt-in via `INSTALL_POPPLER=1`; default `0`)
+├── Dockerfile.vps                   # Slim non-root SQLite-only Option B VPS image (`--no-default-features`, Hub-only without CLI/`poppler-utils`; paired with `litestream/litestream:0.5.19` sidecar in `docker-compose.prod.yml`)
 ├── docker-compose.yml               # Hub + persistent volume + DB-aware healthcheck + optional Caddy TLS
 ├── docker-compose.prod.yml          # Option B VPS production compose (Hub + SQLite WAL + Litestream R2 + Caddy)
 └── Caddyfile                        # Automatic HTTPS reverse proxy for aiwatchdogs.in

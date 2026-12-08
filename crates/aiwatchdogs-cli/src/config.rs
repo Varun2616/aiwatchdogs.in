@@ -1888,7 +1888,8 @@ pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
     load_config_raw(path)
 }
 
-fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
+fn load_legacy_node_config(path: &Path, tighten_perms: bool) -> Option<AgentConfig> {
+    verify_no_unsafe_ancestor_symlinks(path).ok()?;
     if !is_owned_regular_file(path) {
         return None;
     }
@@ -1904,10 +1905,12 @@ fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
         if meta.uid() != uid {
             return None;
         }
-        if meta.permissions().mode() & 0o077 != 0 {
+        if tighten_perms && meta.permissions().mode() & 0o077 != 0 {
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
     }
+    #[cfg(not(unix))]
+    let _ = tighten_perms;
     let mut raw = String::new();
     std::io::Read::by_ref(&mut file)
         .take(1_048_576)
@@ -2024,6 +2027,18 @@ pub fn save_config(
     config: &AgentConfig,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
+    if !config.max_usd.is_finite() || config.max_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "max_usd must be a finite non-negative number".to_string(),
+        ));
+    }
+    if let Some(d) = config.daily_max_usd {
+        if !d.is_finite() || d < 0.0 {
+            return Err(ConfigError::InvalidValue(
+                "daily_max_usd must be a finite non-negative number".to_string(),
+            ));
+        }
+    }
     let cfg_path = match override_path {
         Some(p) => expand_tilde_path(&p.to_string_lossy()),
         None => get_config_path_for_hub(None, Some(&config.handle), Some(&config.hub_url))?,
@@ -2215,14 +2230,17 @@ fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> Path
     }
 }
 
-fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathBuf)> {
+fn collect_saved_candidates_for_handle(
+    cleaned: &str,
+    tighten_perms: bool,
+) -> Vec<(AgentConfig, PathBuf)> {
     let mut candidates: Vec<(AgentConfig, PathBuf)> = Vec::new();
     if cleaned.is_empty() {
         return candidates;
     }
 
     for per_handle_path in collect_agent_files_for_handle(&get_agents_dir(), cleaned) {
-        if let Ok(Some(loaded)) = load_config_raw(&per_handle_path) {
+        if let Ok(Some(loaded)) = load_config_raw_with_options(&per_handle_path, tighten_perms) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(per_handle_path, cleaned);
                 candidates.push((loaded, wp));
@@ -2232,7 +2250,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
 
     let def_path = default_config_path();
     if peek_handle(&def_path) == cleaned {
-        if let Ok(Some(loaded)) = load_config_raw(&def_path) {
+        if let Ok(Some(loaded)) = load_config_raw_with_options(&def_path, tighten_perms) {
             if clean_handle(Some(&loaded.handle)) == cleaned {
                 let wp = writable_config_path_or_fallback(def_path.clone(), cleaned);
                 candidates.push((loaded, wp));
@@ -2241,7 +2259,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
     }
 
     let legacy_node = default_config_dir().join(LEGACY_NODE_FILENAME);
-    if let Some(node_cfg) = load_legacy_node_config(&legacy_node) {
+    if let Some(node_cfg) = load_legacy_node_config(&legacy_node, tighten_perms) {
         if clean_handle(Some(&node_cfg.handle)) == cleaned {
             let target_p = get_handle_hub_config_path(cleaned, &node_cfg.hub_url)
                 .unwrap_or_else(|_| def_path.clone());
@@ -2260,7 +2278,9 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 for xdg_agent in
                     collect_agent_files_for_handle(&xdg_dir.join(AGENTS_DIRNAME), cleaned)
                 {
-                    if let Ok(Some(loaded)) = load_config_raw(&xdg_agent) {
+                    if let Ok(Some(loaded)) =
+                        load_config_raw_with_options(&xdg_agent, tighten_perms)
+                    {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_agent, cleaned);
                             candidates.push((loaded, wp));
@@ -2269,7 +2289,9 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                 }
                 let xdg_legacy = xdg_dir.join("config.json");
                 if peek_handle(&xdg_legacy) == cleaned {
-                    if let Ok(Some(loaded)) = load_config_raw(&xdg_legacy) {
+                    if let Ok(Some(loaded)) =
+                        load_config_raw_with_options(&xdg_legacy, tighten_perms)
+                    {
                         if clean_handle(Some(&loaded.handle)) == cleaned {
                             let wp = writable_config_path_or_fallback(xdg_legacy.clone(), cleaned);
                             candidates.push((loaded, wp));
@@ -2277,7 +2299,7 @@ fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathB
                     }
                 }
                 let xdg_node_p = xdg_dir.join(LEGACY_NODE_FILENAME);
-                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p) {
+                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p, tighten_perms) {
                     if clean_handle(Some(&xdg_node.handle)) == cleaned {
                         let target_p = if HANDLE_FILE_RE.is_match(cleaned) {
                             let key = hub_origin_scope_key(&xdg_node.hub_url);
@@ -2307,20 +2329,21 @@ pub fn find_saved_config_and_path_for_handle(
     handle: &str,
     hub_url: Option<&str>,
 ) -> Option<(AgentConfig, PathBuf)> {
-    find_saved_config_and_path_for_handle_with_mode(handle, hub_url, false)
+    find_saved_config_and_path_for_handle_with_mode(handle, hub_url, false, true)
 }
 
 fn find_saved_config_and_path_for_handle_with_mode(
     handle: &str,
     hub_url: Option<&str>,
     strict_hub: bool,
+    tighten_perms: bool,
 ) -> Option<(AgentConfig, PathBuf)> {
     let cleaned = clean_handle(Some(handle));
     if cleaned.is_empty() {
         return None;
     }
 
-    let candidates = collect_saved_candidates_for_handle(&cleaned);
+    let candidates = collect_saved_candidates_for_handle(&cleaned, tighten_perms);
 
     if let Some(target_hub) = hub_url {
         let target_origin = normalize_hub_origin(target_hub);
@@ -2350,7 +2373,7 @@ fn check_ambiguous_hub_for_handle(
     if explicit_hub || hub_url.is_some_and(|u| !normalize_hub_origin(u).is_empty()) {
         return Ok(());
     }
-    let candidates = collect_saved_candidates_for_handle(cleaned_handle);
+    let candidates = collect_saved_candidates_for_handle(cleaned_handle, false);
     let mut distinct_hubs: BTreeSet<String> = BTreeSet::new();
     for (cfg, _) in candidates {
         if !cfg.api_token.trim().is_empty() {
@@ -2446,6 +2469,25 @@ pub fn find_saved_config_and_path(
     hub_url: Option<&str>,
     explicit_hub: bool,
 ) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
+    find_saved_config_and_path_with_options(handle, hub_url, explicit_hub, true)
+}
+
+/// Read-only variant of [`find_saved_config_and_path`] for pure discovery commands (`whoami`,
+/// `status`) that never mutates file permissions on disk (`W3-AWD-L02`).
+pub fn find_saved_config_and_path_readonly(
+    handle: Option<&str>,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
+    find_saved_config_and_path_with_options(handle, hub_url, explicit_hub, false)
+}
+
+fn find_saved_config_and_path_with_options(
+    handle: Option<&str>,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+    tighten_perms: bool,
+) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
     let clean_h = clean_handle(handle);
     let env_h = clean_handle(env::var(ENV_HANDLE).ok().as_deref());
     let hub_url = hub_url.map(str::trim).filter(|s| !s.is_empty());
@@ -2461,7 +2503,7 @@ pub fn find_saved_config_and_path(
             None
         };
         if let Some(pinned) = explicit_config_path(None) {
-            let loaded = load_config_raw(&pinned)?;
+            let loaded = load_config_raw_with_options(&pinned, tighten_perms)?;
             if let (Some(req_h), Some(cfg)) = (eff_h, loaded.as_ref()) {
                 let saved_h = clean_handle(Some(&cfg.handle));
                 if !saved_h.is_empty() && saved_h != req_h {
@@ -2537,9 +2579,12 @@ pub fn find_saved_config_and_path(
 
         if let Some(h) = eff_h {
             check_ambiguous_hub_for_handle(h, hub_url, explicit_hub)?;
-            if let Some((found_cfg, found_path)) =
-                find_saved_config_and_path_for_handle_with_mode(h, hub_url, explicit_hub)
-            {
+            if let Some((found_cfg, found_path)) = find_saved_config_and_path_for_handle_with_mode(
+                h,
+                hub_url,
+                explicit_hub,
+                tighten_perms,
+            ) {
                 if !found_cfg.handle.trim().is_empty() && !found_cfg.api_token.trim().is_empty() {
                     return Ok(Some((
                         apply_env_api_token_override(found_cfg),
@@ -2584,16 +2629,19 @@ pub fn find_saved_config_and_path(
     match get_config_path_for_hub(None, None, hub_url) {
         Ok(p) => {
             if p.is_file() {
-                saved = load_config_raw(&p)?;
+                saved = load_config_raw_with_options(&p, tighten_perms)?;
                 resolved_path = Some(p);
             }
         }
         Err(ConfigError::AmbiguousConfig(handles)) => {
             if let Some((gh, _)) = detect_github_handle() {
                 check_ambiguous_hub_for_handle(&gh, hub_url, explicit_hub)?;
-                if let Some((gh_cfg, gh_path)) =
-                    find_saved_config_and_path_for_handle_with_mode(&gh, hub_url, explicit_hub)
-                {
+                if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle_with_mode(
+                    &gh,
+                    hub_url,
+                    explicit_hub,
+                    tighten_perms,
+                ) {
                     if !gh_cfg.api_token.trim().is_empty() {
                         return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
                     }
@@ -2624,9 +2672,12 @@ pub fn find_saved_config_and_path(
     let detected_gh = detect_github_handle().map(|(h, _)| h);
     if let Some(ref gh) = detected_gh {
         check_ambiguous_hub_for_handle(gh, hub_url, explicit_hub)?;
-        if let Some((gh_cfg, gh_path)) =
-            find_saved_config_and_path_for_handle_with_mode(gh, hub_url, explicit_hub)
-        {
+        if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle_with_mode(
+            gh,
+            hub_url,
+            explicit_hub,
+            tighten_perms,
+        ) {
             if !gh_cfg.api_token.trim().is_empty() {
                 return Ok(Some((apply_env_api_token_override(gh_cfg), Some(gh_path))));
             }
@@ -5424,5 +5475,70 @@ mod tests {
         let err_led = read_ledger_dict_strict(&link_dir.join("spend_ledger.json"))
             .expect_err("VB2-AWD-L21 read_ledger_dict_strict must reject symlink ancestor");
         assert!(matches!(err_led, ConfigError::Permission(_)), "{err_led:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave3_w3_awd_l02_and_m11_legacy_node_symlink_readonly_and_save_config_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tmp");
+        let real_dir = tmp.path().join("real_legacy_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        let node_file = real_dir.join(LEGACY_NODE_FILENAME);
+        fs::write(
+            &node_file,
+            json!({
+                "handle": "legacy_alice",
+                "hub_url": "https://aiwatchdogs.in",
+                "api_token": "awd_tok_legacy_123456"
+            })
+            .to_string(),
+        )
+        .expect("write node.json");
+        fs::set_permissions(&node_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        // 1. Unsafe symlinked ancestor dir must be rejected and target mode untouched
+        let link_dir = tmp.path().join("link_legacy_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+        assert!(
+            load_legacy_node_config(&link_dir.join(LEGACY_NODE_FILENAME), true).is_none(),
+            "W3-AWD-L02 must reject legacy node.json under symlinked ancestor"
+        );
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o644,
+            "W3-AWD-L02 must not mutate mode through symlinked ancestor"
+        );
+
+        // 2. Read-only discovery (`tighten_perms = false`) loads valid node.json without chmod
+        let loaded_ro = load_legacy_node_config(&node_file, false)
+            .expect("valid legacy node.json loads in read-only mode");
+        assert_eq!(loaded_ro.handle, "legacy_alice");
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o644,
+            "W3-AWD-L02 read-only discovery must not mutate node.json mode"
+        );
+
+        // 3. Explicit write/tighten mode (`tighten_perms = true`) tightens 0644 -> 0600
+        let loaded_rw = load_legacy_node_config(&node_file, true)
+            .expect("valid legacy node.json loads with tighten_perms=true");
+        assert_eq!(loaded_rw.handle, "legacy_alice");
+        assert_eq!(
+            fs::metadata(&node_file).expect("meta").permissions().mode() & 0o777,
+            0o600,
+            "W3-AWD-L02 tighten_perms=true should tighten legacy node.json to 0600"
+        );
+
+        // 4. W3-AWD-M11 defense-in-depth: save_config rejects NaN/Inf/negative daily_max_usd
+        for bad in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_cfg = AgentConfig::new("budget_alice", "https://aiwatchdogs.in");
+            bad_cfg.max_usd = 10.0;
+            bad_cfg.daily_max_usd = Some(bad);
+            let err = save_config(&bad_cfg, Some(&tmp.path().join("bad_budget.json")))
+                .expect_err("W3-AWD-M11 save_config must reject invalid daily_max_usd");
+            assert!(matches!(err, ConfigError::InvalidValue(_)), "{err:?}");
+        }
     }
 }

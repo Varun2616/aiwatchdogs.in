@@ -112,6 +112,14 @@ services:
     depends_on:
       litestream-restore:
         condition: service_completed_successfully
+    # Allow up to 360s total startup window (300s start_period + 6*10s retries) for large SQLite
+    # schema migrations & projects/** manifest syncs while keeping fast 10s healthy detection.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health?live=1 | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
+      interval: 10s
+      timeout: 5s
+      start_period: 300s
+      retries: 6
 
   # Mode B1 secondary option: Cloudflare 15-yr Origin CA certs stored outside git tree (/etc/aiwatchdogs/certs).
   caddy:

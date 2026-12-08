@@ -3042,7 +3042,7 @@ impl AgentRunner {
             None => Arc::new(
                 BudgetTracker::new(
                     config.max_usd,
-                    Some(config.effective_daily_max_usd()),
+                    config.daily_max_usd,
                     config.allow_paid_provider,
                     ledger_path,
                     None,

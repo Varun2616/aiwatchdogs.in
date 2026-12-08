@@ -1,7 +1,9 @@
 //! Agent-ready Markdown page renderers, content negotiation, RFC 8288 Link discovery,
 //! and strictly read-only Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`/mcp`, `/.well-known/mcp.json`).
 
-use crate::cache::ReadCache;
+use crate::cache::{
+    ReadCache, LIVE_SWR_FRESH_TTL, LIVE_SWR_STALE_TTL, PUBLIC_SWR_FRESH_TTL, PUBLIC_SWR_STALE_TTL,
+};
 use crate::db::utc_now_iso;
 use crate::desk::{DeskService, FindingListParams, LIVE_AGENT_WINDOW_SECONDS};
 use crate::quorum::DEFAULT_REQUIRED_QUORUM;
@@ -1051,8 +1053,75 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     Ok(out)
 }
 
-/// Render a Markdown page for `path`, routing static and validated project Markdown pages
-/// through `ReadCache` so repeated crawls and MCP reads do not hammer the database (VB-M16).
+fn is_cacheable_md_token(tok: &str, max_len: usize) -> bool {
+    let t = tok.trim();
+    !t.is_empty()
+        && t.len() <= max_len
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// W3-AWD-M02: Render `/findings/{fid}.md` through `ReadCache` when `finding_id` is a valid
+/// cacheable token so direct `.md` requests and `Accept: text/markdown` share the same entry.
+pub async fn render_finding_detail_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    finding_id: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let fid = finding_id.trim();
+    if is_cacheable_md_token(fid, 96) {
+        let key = format!("{origin}|{fid}");
+        let origin_c = origin.clone();
+        let fid_c = fid.to_string();
+        let val = read_cache
+            .get_or_compute("/md/finding", &key, || async move {
+                let text = render_finding_detail_md(desk, &origin_c, &fid_c).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        return Ok(val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string());
+    }
+    render_finding_detail_md(desk, &origin, fid).await
+}
+
+/// W3-AWD-M02: Render `/a/{handle}.md` through `ReadCache` with canonicalized lowercase handle
+/// when `handle` is a valid cacheable token so direct `.md` and content-negotiated routes share one entry.
+pub async fn render_contributor_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    handle: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let clean = handle.trim();
+    let canon = clean.to_ascii_lowercase();
+    if is_cacheable_md_token(&canon, 64) {
+        let key = format!("{origin}|{canon}");
+        let origin_c = origin.clone();
+        let handle_c = canon.clone();
+        let val = read_cache
+            .get_or_compute("/md/contributor", &key, || async move {
+                let text = render_contributor_md(desk, &origin_c, &handle_c).await?;
+                Ok::<Value, HubError>(json!({ "md": text }))
+            })
+            .await?;
+        return Ok(val
+            .get("md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string());
+    }
+    render_contributor_md(desk, &origin, clean).await
+}
+
+/// Render a Markdown page for `path`, routing static and validated project/finding/contributor
+/// Markdown pages through `ReadCache` so repeated crawls and MCP reads do not hammer the DB (VB-M16, W3-AWD-M02).
 pub async fn render_markdown_for_path_cached(
     desk: &DeskService,
     read_cache: &ReadCache,
@@ -1122,6 +1191,20 @@ pub async fn render_markdown_for_path_cached(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(fid) = md_alt
+        .strip_prefix("/findings/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let text = render_finding_detail_md_cached(desk, read_cache, &origin, fid).await?;
+        return Ok(Some((text, md_alt)));
+    }
+    if let Some(handle) = md_alt
+        .strip_prefix("/a/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        let text = render_contributor_md_cached(desk, read_cache, &origin, handle).await?;
         return Ok(Some((text, md_alt)));
     }
     render_markdown_for_path(desk, &origin, path).await
@@ -1376,8 +1459,15 @@ async fn call_mcp_tool(
 
     match name {
         "list_projects" => {
+            let desk_c = desk.clone();
             let data = read_cache
-                .get_or_compute("/api/missions", "", || desk.list_missions())
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
                 .await
                 .map_err(|e| e.message)?;
             let projects: Vec<Value> = data
@@ -1598,10 +1688,19 @@ async fn call_mcp_tool(
                 // VB2-AWD-M02: Compute limit=200 matching `/v1/leaderboard?project=...` so MCP
                 // calls never poison the shared ReadCache entry with a 50-row truncated slice,
                 // then slice `contributors` to 50 in-memory for the MCP response.
+                let desk_c = desk.clone();
+                let canon_c = canon.clone();
+                let win_c = win.to_string();
                 match read_cache
-                    .get_or_compute("/v1/leaderboard/project", &cache_key, || {
-                        desk.get_project_leaderboard(&canon, win, 200)
-                    })
+                    .get_or_compute_swr(
+                        "/v1/leaderboard/project",
+                        &cache_key,
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move {
+                            desk_c.get_project_leaderboard(&canon_c, &win_c, 200).await
+                        },
+                    )
                     .await
                 {
                     Ok(mut res) => {
@@ -1614,8 +1713,16 @@ async fn call_mcp_tool(
                     Err(e) => Ok(Some(tool_err(e.message))),
                 }
             } else {
+                let desk_c = desk.clone();
+                let win_c = win.to_string();
                 match read_cache
-                    .get_or_compute("/api/contributors", win, || desk.list_contributors(win))
+                    .get_or_compute_swr(
+                        "/api/contributors",
+                        win,
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move { desk_c.list_contributors(&win_c).await },
+                    )
                     .await
                 {
                     Ok(res) => Ok(Some(ok(res, None))),
@@ -1623,13 +1730,22 @@ async fn call_mcp_tool(
                 }
             }
         }
-        "get_live_telemetry" => match read_cache
-            .get_or_compute("/api/live", "", || desk.get_live())
-            .await
-        {
-            Ok(live) => Ok(Some(ok(live, None))),
-            Err(e) => Ok(Some(tool_err(e.message))),
-        },
+        "get_live_telemetry" => {
+            let desk_c = desk.clone();
+            match read_cache
+                .get_or_compute_swr(
+                    "/api/live",
+                    "",
+                    LIVE_SWR_FRESH_TTL,
+                    LIVE_SWR_STALE_TTL,
+                    move || async move { desk_c.get_live().await },
+                )
+                .await
+            {
+                Ok(live) => Ok(Some(ok(live, None))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
         "get_page_markdown" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
             match render_markdown_for_path_cached(desk, read_cache, &origin, path).await {
@@ -1765,8 +1881,15 @@ async fn handle_single_mcp_message(
                 json!({"uri": "aiwatchdogs://llms.txt", "name": "llms.txt", "mimeType": "text/plain"}),
                 json!({"uri": "aiwatchdogs://projects", "name": "projects", "mimeType": "text/markdown"}),
             ];
+            let desk_c = desk.clone();
             if let Ok(mdata) = read_cache
-                .get_or_compute("/api/missions", "", || desk.list_missions())
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
                 .await
             {
                 if let Some(arr) = mdata.get("missions").and_then(Value::as_array) {
@@ -1807,8 +1930,15 @@ async fn handle_single_mcp_message(
                 .unwrap_or("")
                 .trim();
             if uri == "aiwatchdogs://llms.txt" {
+                let desk_c = desk.clone();
                 let missions = read_cache
-                    .get_or_compute("/api/missions", "", || desk.list_missions())
+                    .get_or_compute_swr(
+                        "/api/missions",
+                        "",
+                        PUBLIC_SWR_FRESH_TTL,
+                        PUBLIC_SWR_STALE_TTL,
+                        move || async move { desk_c.list_missions().await },
+                    )
                     .await
                     .ok()
                     .and_then(|v| v.get("missions").and_then(Value::as_array).cloned())

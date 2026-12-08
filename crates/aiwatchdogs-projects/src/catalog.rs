@@ -1536,31 +1536,49 @@ fn sanitize_csc_object(
         let is_single = SINGLE_URL_KEYS.contains(&k.as_str()) || k.ends_with("_url");
         let is_list = LIST_URL_KEYS.contains(&k.as_str()) || k.ends_with("_urls");
         if is_single {
-            if let Some(raw_str) = payload.get(&k).and_then(Value::as_str).map(str::to_string) {
-                match resolve_safe_url(&raw_str) {
-                    Some(resolved) => {
-                        if !resolved.is_empty() && resolved != raw_str {
-                            payload.insert(k.clone(), Value::String(resolved));
+            match payload.get(&k) {
+                Some(Value::Null) => continue,
+                Some(Value::String(s)) => {
+                    let raw_str = s.clone();
+                    match resolve_safe_url(&raw_str) {
+                        Some(resolved) => {
+                            if !resolved.is_empty() && resolved != raw_str {
+                                payload.insert(k.clone(), Value::String(resolved));
+                            }
+                            continue;
+                        }
+                        None => {
+                            payload.remove(&k);
+                            continue;
                         }
                     }
-                    None => {
-                        payload.remove(&k);
-                        continue;
-                    }
+                }
+                _ => {
+                    // W3-AWD-H09: strip type-mismatched single URL keys (e.g. array/object/number).
+                    payload.remove(&k);
+                    continue;
                 }
             }
         } else if is_list {
-            if let Some(Value::Array(arr)) = payload.get_mut(&k) {
-                let mut cleaned = Vec::with_capacity(arr.len());
-                for item in arr.iter() {
-                    if let Some(raw_str) = item.as_str() {
-                        if let Some(resolved) = resolve_safe_url(raw_str) {
-                            cleaned.push(Value::String(resolved));
+            match payload.get_mut(&k) {
+                Some(Value::Null) => continue,
+                Some(Value::Array(arr)) => {
+                    let mut cleaned = Vec::with_capacity(arr.len());
+                    for item in arr.iter() {
+                        if let Some(raw_str) = item.as_str() {
+                            if let Some(resolved) = resolve_safe_url(raw_str) {
+                                cleaned.push(Value::String(resolved));
+                            }
                         }
                     }
+                    *arr = cleaned;
+                    continue;
                 }
-                *arr = cleaned;
-                continue;
+                _ => {
+                    // W3-AWD-H09: strip type-mismatched list URL keys (e.g. bare string/object/number).
+                    payload.remove(&k);
+                    continue;
+                }
             }
         }
         if let Some(child) = payload.get_mut(&k) {

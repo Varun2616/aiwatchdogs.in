@@ -4,10 +4,14 @@ interface ErrorBoundaryProps {
   children: React.ReactNode;
   /** Resets error state automatically when this key changes (e.g. route pathname or mission slug). */
   resetKey?: string | number | null;
-  /** Compact inline fallback for route/drawer/visualiser isolation without taking over the full viewport. */
+  /** Compact inline fallback for route/visualiser isolation without taking over the full viewport. */
   inline?: boolean;
-  /** Contextual label shown in inline fallback headings (e.g. "visualiser", "dossier"). */
+  /** Centered modal overlay fallback for crashed drawers/modals so they stay visible and dismissible. */
+  overlay?: boolean;
+  /** Contextual noun phrase shown in fallback copy (e.g. "this view", "the finding dossier"). */
   label?: string;
+  /** Optional dismiss handler (e.g. close a crashed drawer/modal) that also resets error state. */
+  onDismiss?: () => void;
 }
 
 interface ErrorBoundaryState {
@@ -40,6 +44,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     this.setState({ hasError: false });
   };
 
+  handleDismiss = (): void => {
+    this.setState({ hasError: false });
+    this.props.onDismiss?.();
+  };
+
   handleReload = (): void => {
     window.location.reload();
   };
@@ -53,8 +62,63 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       return this.props.children;
     }
 
+    if (this.props.overlay) {
+      const target = this.props.label?.trim() || 'this dialog';
+      return (
+        <div
+          className="overlay-backdrop centered"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && this.props.onDismiss) {
+              this.handleDismiss();
+            }
+          }}
+        >
+          <div
+            className="card card-pad"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="error-boundary-overlay-title"
+            style={{
+              maxWidth: 480,
+              width: '100%',
+              borderLeft: '3px solid var(--red)',
+              boxShadow: 'var(--shadow-pop)',
+            }}
+          >
+            <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
+              AI Watchdogs India
+            </div>
+            <h2
+              id="error-boundary-overlay-title"
+              className="font-serif"
+              style={{ margin: '0 0 8px', fontSize: 20, lineHeight: 1.3 }}
+            >
+              Something went wrong while rendering {target}
+            </h2>
+            <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+              The rest of the page is unaffected. Try rendering {target} again
+              {this.props.onDismiss ? ', close this dialog,' : ''} or reload the page.
+            </p>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={this.handleRetry}>
+                Try again
+              </button>
+              {this.props.onDismiss && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleDismiss}>
+                  Close
+                </button>
+              )}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={this.handleReload}>
+                Reload page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     if (this.props.inline) {
-      const target = this.props.label ? `this ${this.props.label}` : 'this section';
+      const target = this.props.label?.trim() || 'this section';
       return (
         <div
           className="card card-pad"
@@ -71,12 +135,18 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             Something went wrong while rendering {target}
           </h2>
           <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-            The rest of the page is unaffected. Try rendering {target} again or reload the page.
+            The rest of the page is unaffected. Try rendering {target} again
+            {this.props.onDismiss ? ', dismiss this panel,' : ''} or reload the page.
           </p>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-primary btn-sm" onClick={this.handleRetry}>
               Try again
             </button>
+            {this.props.onDismiss && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleDismiss}>
+                Close
+              </button>
+            )}
             <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleReload}>
               Reload page
             </button>

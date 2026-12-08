@@ -2510,4 +2510,88 @@ mod tests {
             "VB2-AWD-H17 scan_context_blobs must reject non-HTTPS portal_url: {url_errs:?}"
         );
     }
+
+    #[test]
+    fn wave3_w3_awd_h09_top_level_payload_urls_and_csc_type_mismatch_strip() {
+        // W3-AWD-H09: top-level tasks[i].payload.{seed_urls, portal_url, record_url} must
+        // enforce public https:// validation instead of falling through to term-only scanning.
+        let mut p_top = make_valid_project("top-url-test", "M5", "active");
+        p_top["tasks"][0]["payload"]["seed_urls"] = json!(["http://127.0.0.1:8080/internal"]);
+        p_top["tasks"][0]["payload"]["portal_url"] =
+            json!("http://169.254.169.254/latest/meta-data/");
+        p_top["tasks"][0]["payload"]["record_url"] = json!("http://127.0.0.1/admin");
+        let errs = validate_project(&p_top, Some("top-url-test"));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.seed_urls[0] must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.seed_urls loopback URL: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.portal_url must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.portal_url metadata URL: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tasks[0].payload.record_url must be a public https:// link")),
+            "W3-AWD-H09 must reject top-level payload.record_url loopback URL: {errs:?}"
+        );
+
+        // Invalid non-string/non-array type on top-level URL_LIKE_CTX_KEYS must also be rejected.
+        let mut p_bad_type = make_valid_project("top-url-type-test", "M5", "active");
+        p_bad_type["tasks"][0]["payload"]["portal_url"] = json!({"nested": "http://127.0.0.1"});
+        let type_errs = validate_project(&p_bad_type, Some("top-url-type-test"));
+        assert!(
+            type_errs
+                .iter()
+                .any(|e| e.contains("tasks[0].payload.portal_url must be a public https:// link")),
+            "W3-AWD-H09 must reject non-string portal_url: {type_errs:?}"
+        );
+
+        // Valid public https:// values on top-level URL_LIKE_CTX_KEYS must pass cleanly.
+        let mut p_ok = make_valid_project("top-url-ok-test", "M5", "active");
+        p_ok["tasks"][0]["payload"]["seed_urls"] = json!(["https://cag.gov.in/en/audit-report"]);
+        p_ok["tasks"][0]["payload"]["portal_url"] = json!("https://cag.gov.in/");
+        p_ok["tasks"][0]["payload"]["record_url"] = json!("https://cag.gov.in/record/1");
+        let ok_errs = validate_project(&p_ok, Some("top-url-ok-test"));
+        assert!(
+            ok_errs.is_empty(),
+            "Valid public https:// top-level URLs must pass: {ok_errs:?}"
+        );
+
+        // W3-AWD-H09 catalog sanitization: type-mismatched URL keys must be stripped fail-closed.
+        let mut proj_csc = make_valid_project("csc-url-mismatch", "M5", "active");
+        proj_csc["tasks"][0]["payload"]["seed_urls"] = json!("http://127.0.0.1:8080/internal");
+        proj_csc["tasks"][0]["payload"]["portal_url"] = json!(["http://127.0.0.1/portal"]);
+        proj_csc["tasks"][0]["payload"]["record_url"] = json!({"inner": "http://127.0.0.1/rec"});
+        proj_csc["tasks"][0]["payload"]["secondary_url"] = Value::Null;
+        let pf = ProjectFile {
+            path: PathBuf::from("csc-url-mismatch.json"),
+            data: proj_csc,
+            errors: Vec::new(),
+        };
+        let bundle = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
+            .expect("CSC bundle should build");
+        let u0 = &bundle.units[0];
+        assert!(
+            u0.payload.get("seed_urls").is_none(),
+            "type-mismatched string seed_urls must be stripped: {:?}",
+            u0.payload
+        );
+        assert!(
+            u0.payload.get("portal_url").is_none(),
+            "type-mismatched array portal_url must be stripped: {:?}",
+            u0.payload
+        );
+        assert!(
+            u0.payload.get("record_url").is_none(),
+            "type-mismatched object record_url must be stripped: {:?}",
+            u0.payload
+        );
+        assert_eq!(
+            u0.payload.get("secondary_url"),
+            Some(&Value::Null),
+            "null optional URL field should remain untouched"
+        );
+    }
 }

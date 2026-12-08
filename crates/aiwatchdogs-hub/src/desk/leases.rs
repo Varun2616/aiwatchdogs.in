@@ -941,9 +941,17 @@ fn push_pv_row_into_participants(
         }
         return;
     }
-    if require_gh && !r.get_bool("github_verified") {
-        // Votes excluded from quorum must not block replacement reviewers' diversity (D-61),
-        // except the exact prior participant key cannot re-insert due to UNIQUE(finding_id, contributor_id) (HD-12).
+    let is_revoked_verifier = r
+        .get_opt_str("a_status")
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("revoked"))
+        || r.get_opt_str("a_revoked_at")
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if is_revoked_verifier || (require_gh && !r.get_bool("github_verified")) {
+        // Votes excluded from quorum (revoked verifiers or unverified GitHub accounts) must not
+        // block replacement reviewers' diversity (D-61 / W3-AWD-H04), except the exact prior
+        // participant key cannot re-insert due to UNIQUE(finding_id, contributor_id) (HD-12).
         if !marker_key.is_empty() {
             existing.push(ParticipantIdentity {
                 source_label: "excluded_peer_verification".to_string(),
@@ -1350,7 +1358,9 @@ impl DeskService {
             )
             .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
-            Self::repoint_agent_current_task(tx, agent_id, &tid).await?;
+            // W3-AWD-H03: Non-blocking repoint avoids PG 40P01 AB-BA deadlock when holding
+            // tasks(tid) before agents(agent_id) is locked in claim_next_task_with_options.
+            Self::repoint_agent_current_task_nonblocking(tx, agent_id, &tid).await?;
         }
         Ok(count)
     }
@@ -1377,7 +1387,8 @@ impl DeskService {
     }
 
     /// Cross-agent non-blocking variant of `repoint_agent_current_task` for callers holding `tasks`
-    /// or `findings` locks (`reclaim_expired_on_tx`, `cancel_remaining_peer_verify_tasks`).
+    /// or `findings` locks (`reclaim_expired_on_tx`, `reclaim_expired_for_agent_on_tx`,
+    /// `cancel_remaining_peer_verify_tasks`).
     /// On PostgreSQL, probes `SELECT id FROM agents WHERE id = ? FOR UPDATE SKIP LOCKED` first so a
     /// concurrent transaction holding `agents(agent_id)` in canonical `agents -> findings -> tasks`
     /// order never triggers an AB-BA deadlock (`SQLSTATE 40P01`); `current_task_id` is a non-authoritative
@@ -2702,10 +2713,13 @@ impl DeskService {
         if let Ok(pv_rows) = read
             .query_all(
                 "SELECT pv.id, pv.verifier_handle, pv.contributor_id, pv.coding_agent, pv.coding_agent_model, \
-                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, \
+                 a.status AS a_status, a.revoked_at AS a_revoked_at, \
+                 a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle))) \
-                 WHERE pv.finding_id = ?",
+                 WHERE pv.finding_id = ? \
+                 ORDER BY pv.id ASC, CASE WHEN COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL THEN 0 ELSE 1 END ASC, a.id ASC",
                 &[DbValue::from(finding_id)],
             )
             .await
@@ -2815,10 +2829,12 @@ impl DeskService {
             let pv_sql = format!(
                 "SELECT pv.id, pv.finding_id, pv.verifier_handle, pv.contributor_id, \
                  pv.coding_agent, pv.coding_agent_model, pv.notes, COALESCE(pv.stale, 0) AS is_stale, \
+                 a.status AS a_status, a.revoked_at AS a_revoked_at, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle))) \
-                 WHERE pv.finding_id IN ({ph})"
+                 WHERE pv.finding_id IN ({ph}) \
+                 ORDER BY pv.id ASC, CASE WHEN COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL THEN 0 ELSE 1 END ASC, a.id ASC"
             );
             if let Ok(pv_rows) = read.query_all(&pv_sql, &qparams).await {
                 let mut seen_pvs: HashSet<String> = HashSet::new();
@@ -2940,10 +2956,12 @@ impl DeskService {
             let pv_sql = format!(
                 "SELECT pv.id, pv.finding_id, pv.verifier_handle, pv.contributor_id, \
                  pv.coding_agent, pv.coding_agent_model, pv.notes, COALESCE(pv.stale, 0) AS is_stale, \
+                 a.status AS a_status, a.revoked_at AS a_revoked_at, \
                  a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle))) \
-                 WHERE pv.finding_id IN ({ph})"
+                 WHERE pv.finding_id IN ({ph}) \
+                 ORDER BY pv.id ASC, CASE WHEN COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL THEN 0 ELSE 1 END ASC, a.id ASC"
             );
             let pv_rows = tx.query_all(&pv_sql, &qparams).await?;
             let mut seen_pvs: HashSet<String> = HashSet::new();
@@ -3322,10 +3340,13 @@ impl DeskService {
         let pv_rows = tx
             .query_all(
                 "SELECT pv.id, pv.verifier_handle, pv.contributor_id, pv.coding_agent, pv.coding_agent_model, \
-                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, \
+                 a.status AS a_status, a.revoked_at AS a_revoked_at, \
+                 a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR (COALESCE(TRIM(pv.verifier_node_id), '') = '' AND LOWER(a.handle) = LOWER(pv.verifier_handle))) \
-                 WHERE pv.finding_id = ?",
+                 WHERE pv.finding_id = ? \
+                 ORDER BY pv.id ASC, CASE WHEN COALESCE(a.status, '') != 'revoked' AND a.revoked_at IS NULL THEN 0 ELSE 1 END ASC, a.id ASC",
                 &[DbValue::from(finding_id)],
             )
             .await?;
@@ -3786,7 +3807,22 @@ impl DeskService {
             .filter(|s| !s.is_empty())
         {
             Some(raw) => {
+                if raw.contains('\0') {
+                    return Err(HubError::unprocessable(
+                        "coding_agent must not contain NUL bytes.",
+                    ));
+                }
                 let norm = normalize_coding_agent(raw);
+                let mut bad_terms = scan_forbidden_terms(raw);
+                if bad_terms.is_empty() && !norm.is_empty() {
+                    bad_terms = scan_forbidden_terms(&norm);
+                }
+                if !bad_terms.is_empty() {
+                    return Err(HubError::unprocessable(format!(
+                        "coding_agent rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                        bad_terms.join(", ")
+                    )));
+                }
                 if norm.is_empty() {
                     return Err(HubError::unprocessable(
                         "coding_agent must be a real coding-agent harness, not a placeholder.",
@@ -3803,7 +3839,22 @@ impl DeskService {
             .filter(|s| !s.is_empty())
         {
             Some(raw) => {
+                if raw.contains('\0') {
+                    return Err(HubError::unprocessable(
+                        "coding_agent_model must not contain NUL bytes.",
+                    ));
+                }
                 let norm = normalize_coding_agent_model(raw);
+                let mut bad_terms = scan_forbidden_terms(raw);
+                if bad_terms.is_empty() && !norm.is_empty() {
+                    bad_terms = scan_forbidden_terms(&norm);
+                }
+                if !bad_terms.is_empty() {
+                    return Err(HubError::unprocessable(format!(
+                        "coding_agent_model rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                        bad_terms.join(", ")
+                    )));
+                }
                 if norm.is_empty() {
                     return Err(HubError::unprocessable(
                         "coding_agent_model must be a real model identifier, not a placeholder.",
