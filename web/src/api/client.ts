@@ -1522,7 +1522,7 @@ export const api = {
     const sp = new URLSearchParams();
     sp.set('status', params.status ?? 'all');
     const q = (params.q ?? '').trim();
-    if (q) sp.set('q', q);
+    if (Array.from(q).length >= 2) sp.set('q', q);
     sp.set('kind', params.kind ?? 'all');
     sp.set('offset', String(Math.max(0, params.offset ?? 0)));
     sp.set('limit', String(Math.min(100, Math.max(1, params.limit ?? 25))));
@@ -1595,7 +1595,8 @@ export const api = {
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
     if (params.mission) sp.set('mission', params.mission);
-    if (params.search) sp.set('search', params.search);
+    const trimmedSearch = (params.search ?? '').trim();
+    if (Array.from(trimmedSearch).length >= 2) sp.set('search', trimmedSearch);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);

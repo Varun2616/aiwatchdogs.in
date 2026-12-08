@@ -776,7 +776,7 @@ export interface VisualOnlyOneBid {
   coverage_url?: string;
 }
 
-export type SovereignLiesJurisdictionLevel = 'union' | 'state' | 'ut';
+export type SovereignLiesJurisdictionLevel = 'union' | 'state' | 'ut' | 'multi_state';
 
 export type SovereignLiesSchemeCategory =
   | 'sovereign_bonds_small_savings'
@@ -947,7 +947,7 @@ export interface VisualSovereignLies {
   coverage_url?: string;
 }
 
-export type ExamJurisdictionLevel = 'union' | 'state' | 'ut';
+export type ExamJurisdictionLevel = 'union' | 'state' | 'ut' | 'multi_state';
 
 export type ExamDisruptionType =
   | 'cancelled_after_conduct'

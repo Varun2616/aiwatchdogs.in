@@ -43,10 +43,12 @@ import {
   P9_INITIAL_LEADS,
   p9FormatDefaultHook,
   inferP9Tier,
+  p9IsMultiState,
   p9Plural,
   p9TierLabel,
   p9DisruptionLabel,
   p9AuthorityTypeLabel,
+  p9AuthorityFilterQuery,
   p9JurisdictionFilterQuery,
   p9ReconcileJurisdictionForTier,
   p9NormalizeDisruptions,
@@ -144,7 +146,10 @@ export function AuditingGovernmentExamsVisualiser({
   const jurisdictions = safeArr<VisualExamJurisdiction>(p9?.jurisdictions);
   const statesAndUtsCovered =
     p9?.states_and_uts_covered ??
-    jurisdictions.filter((j) => safeStr(j.jurisdiction_level).toLowerCase() !== 'union').length;
+    jurisdictions.filter((j) => {
+      const lvl = safeStr(j.jurisdiction_level).toLowerCase();
+      return lvl !== 'union' && !p9IsMultiState(lvl, j.jurisdiction);
+    }).length;
 
   const publishedLeads = p9?.published_leads ?? 0;
   const verified = p9?.verified ?? mission.verified_findings_count ?? 0;
@@ -606,9 +611,11 @@ export function AuditingGovernmentExamsVisualiser({
               const candCompact = formatCandidateCountCompact(ac.affected_candidates_count);
               const primaryUrl = safeExternalUrl(ac.source_url);
               const secondaryUrl = safeExternalUrl(ac.secondary_url);
+              const isAcMultiState = p9IsMultiState(ac.jurisdiction_level, ac.jurisdiction);
               const acTier = inferP9Tier(ac.jurisdiction_level, ac.jurisdiction) || 'union';
-              const tierCls =
-                acTier === 'state'
+              const tierCls = isAcMultiState
+                ? 'p8-tier-chip--multi-state'
+                : acTier === 'state'
                   ? 'p8-tier-chip--state'
                   : acTier === 'ut'
                     ? 'p8-tier-chip--ut'
@@ -1071,6 +1078,7 @@ export function AuditingGovernmentExamsVisualiser({
                           j.state_or_ut,
                           j.jurisdiction_level,
                         );
+                        const isMultiState = p9IsMultiState(j.jurisdiction_level, j.jurisdiction);
                         const lvl = inferP9Tier(j.jurisdiction_level, j.jurisdiction) || 'union';
                         const total = Math.max(0, safeNum(j.tasks, 0));
                         const notFlawlessPct =
@@ -1083,14 +1091,20 @@ export function AuditingGovernmentExamsVisualiser({
                           j.jurisdiction,
                           j.state_or_ut,
                         );
-                        const tierClass =
-                          lvl === 'state'
+                        const tierClass = isMultiState
+                          ? 'p8-tier-chip--multi-state'
+                          : lvl === 'state'
                             ? 'p8-tier-chip--state'
                             : lvl === 'ut'
                               ? 'p8-tier-chip--ut'
                               : 'p8-tier-chip--union';
-                        const tierBadgeLabel =
-                          lvl === 'state' ? 'State' : lvl === 'ut' ? 'UT' : 'Union';
+                        const tierBadgeLabel = isMultiState
+                          ? 'Multi-State'
+                          : lvl === 'state'
+                            ? 'State'
+                            : lvl === 'ut'
+                              ? 'UT'
+                              : 'Union';
 
                         return (
                           <tr
@@ -1184,7 +1198,7 @@ export function AuditingGovernmentExamsVisualiser({
                               </span>
                             </td>
                             <td className="num pv-ub-years-below" data-label="Queue">
-                              {onFilterTasks ? (
+                              {onFilterTasks && queueToken ? (
                                 <button
                                   type="button"
                                   className="pv-ub-link"
@@ -1397,11 +1411,13 @@ export function AuditingGovernmentExamsVisualiser({
                   </thead>
                   <tbody>
                     {visibleAuthorities.map((a) => {
+                      const isMultiState = p9IsMultiState(a.jurisdiction_level, a.jurisdiction);
                       const jur = formatJurisdictionLabel(
                         a.jurisdiction,
                         null,
                         a.jurisdiction_level,
                       );
+                      const filterQ = p9AuthorityFilterQuery(a.authority, a.jurisdiction_level);
                       const atMeta = formatExamAuthorityType(a.authority_type);
                       const rate =
                         a.not_flawless_rate_pct != null && Number.isFinite(a.not_flawless_rate_pct)
@@ -1410,11 +1426,11 @@ export function AuditingGovernmentExamsVisualiser({
                       return (
                         <tr key={`${a.authority_key}-${a.jurisdiction}`}>
                           <td className="pv-ub-line pv-p8-scheme-col">
-                            {onFilterTasks ? (
+                            {onFilterTasks && filterQ ? (
                               <button
                                 type="button"
                                 className="pv-ub-link"
-                                onClick={() => onFilterTasks(a.authority)}
+                                onClick={() => onFilterTasks(filterQ)}
                               >
                                 {a.authority}
                               </button>
@@ -1430,7 +1446,16 @@ export function AuditingGovernmentExamsVisualiser({
                             ) : null}
                           </td>
                           <td data-label="Jurisdiction & type">
-                            <span>{jur}</span>
+                            {isMultiState ? (
+                              <span
+                                className="p8-tier-chip p8-tier-chip--multi-state"
+                                style={{ fontSize: 10.5, padding: '0 6px' }}
+                              >
+                                {jur}
+                              </span>
+                            ) : (
+                              <span>{jur}</span>
+                            )}
                             <span className="pv-ub-sub">{atMeta.shortLabel}</span>
                           </td>
                           <td className="num tabular" data-label="Disrupted / Total">

@@ -1599,9 +1599,13 @@ export function formatJurisdictionLabel(
   stateOrUt?: string | null,
   level?: string | null,
 ): string {
-  const lvl = (level || '').trim().toLowerCase();
+  const lvl = (level || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   const s = (stateOrUt || '').trim();
   const j = (jurisdiction || '').trim();
+  if (lvl === 'multi_state' || lvl === 'multistate' || /^multi[-_\s]?state\b/i.test(j)) {
+    if (j && !/^(?:state|ut):/i.test(j)) return j;
+    return 'Multi-State';
+  }
   if (s) {
     if (lvl === 'ut' && !/\(ut\)$/i.test(s)) return `${s} (UT)`;
     return s;

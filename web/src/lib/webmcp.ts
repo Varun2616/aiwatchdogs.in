@@ -280,7 +280,8 @@ export const WEBMCP_TOOL_MANIFEST: readonly WebMcpToolManifestItem[] = [
       properties: {
         status: {
           type: 'string',
-          description: 'Optional status filter: verified, peer_review, cleared, disputed.',
+          description: 'Optional status filter: verified, in_review, cleared, disputed, retracted.',
+          enum: ['verified', 'in_review', 'cleared', 'disputed', 'retracted'],
         },
         project: {
           type: 'string',
@@ -510,7 +511,8 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
 
   map.set('list_findings', async (args) => {
     const qs = new URLSearchParams();
-    const status = asString(args.status);
+    const rawStatus = asString(args.status);
+    const status = rawStatus.toLowerCase() === 'peer_review' ? 'in_review' : rawStatus;
     const project = asString(args.project || args.mission_slug);
     const limitRaw = typeof args.limit === 'number' ? args.limit : Number(args.limit);
     const limit =
