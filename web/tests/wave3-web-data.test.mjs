@@ -241,6 +241,7 @@ test('W3-AWD-M13: P10 manifest has zero OCR-bleed prison_name strings and matche
     path.join(repoRoot, 'projects/innocent-but-locked-up/METHODOLOGY.md'),
     'utf8',
   );
+  const rootMethodology = fs.readFileSync(path.join(repoRoot, 'METHODOLOGY.md'), 'utf8');
   const projReadme = fs.readFileSync(path.join(repoRoot, 'projects/README.md'), 'utf8');
   const rootReadme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
 
@@ -269,6 +270,8 @@ test('W3-AWD-M13: P10 manifest has zero OCR-bleed prison_name strings and matche
     );
   }
   assert.match(methodology, /`119` explicitly named prisons/);
+  assert.match(rootMethodology, /`119` explicitly named prisons/);
+  assert.doesNotMatch(rootMethodology, /`267` explicitly named prisons/);
   assert.match(projReadme, /`119` explicitly named prisons/);
   assert.match(rootReadme, /`119` explicitly named prisons/);
 });
