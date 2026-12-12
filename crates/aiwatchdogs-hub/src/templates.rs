@@ -63,12 +63,12 @@ fn encode_sitemap_segment(seg: &str) -> String {
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
 pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f86476c72feb3c221166ca114ba6e1663bd4de6f";
-pub const CSC_INSTALL_COMMIT: &str = "fb4486b53564904c25400ebc54301f625fb6b3f6";
+pub const CSC_INSTALL_COMMIT: &str = "e373f907a4bb48a838bb8351fb140379fb5f755a";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/fb4486b53564904c25400ebc54301f625fb6b3f6/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/e373f907a4bb48a838bb8351fb140379fb5f755a/scripts/install.sh";
 /// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
 pub const CSC_INSTALL_SH_SHA256: &str =
-    "aa36864eca272c804ac93d5968dd5fd3012d87e12d0b41e454b8199ccd6e16fd";
+    "bde9162233d8a65c3d561e064ac98b0ba5fd41fc56f318bf56e12a740859594b";
 
 /// Validate a 40-character lowercase hexadecimal Git commit SHA.
 pub fn is_valid_git_commit_sha(raw: &str) -> bool {
