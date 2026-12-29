@@ -6,10 +6,12 @@ import { Georai } from '../reports/Georai';
 import { Banda, Sujanpur, Zaffargadh } from '../reports/MapRecords';
 import { Ernakulam, Ganjam } from '../reports/Mplads';
 import { Panchayat } from '../reports/Panchayat';
+import { PublicWorksPhotos } from '../reports/PublicWorksPhotos';
 import { Bilaspur, GovernmentData, Outbreaks } from '../reports/PublicRecords';
 import { Link } from '../router';
 
 const articles: Record<string, ComponentType<{ report: Report }>> = {
+  'public-works-photos-29-dec-2026': PublicWorksPhotos,
   'georai-mgnrega-photos': Georai,
   'ernakulam-mplads-lights': Ernakulam,
   'ganjam-mplads-photo-date': Ganjam,
@@ -62,14 +64,16 @@ export default function ReportsPage({ report }: { report?: Report }) {
           {' '}<time dateTime={report.date}>{reportDate(report.date)}</time>
           <span>·</span> Checked <time dateTime={report.checked}>{reportDate(report.checked)}</time>
         </p>
-        <p className="report-byline">
-          On X{' '}
-          {report.posts.map((url, index) => (
-            <a key={url} href={url}>
-              {index > 0 && 'Follow-up by '}@{new URL(url).pathname.split('/')[1]}
-            </a>
-          ))}
-        </p>
+        {report.posts.length > 0 && (
+          <p className="report-byline">
+            On X{' '}
+            {report.posts.map((url, index) => (
+              <a key={url} href={url}>
+                {index > 0 && 'Follow-up by '}@{new URL(url).pathname.split('/')[1]}
+              </a>
+            ))}
+          </p>
+        )}
       </header>
       <div className="report-body"><Body report={report} /></div>
       <footer className="report-bar">

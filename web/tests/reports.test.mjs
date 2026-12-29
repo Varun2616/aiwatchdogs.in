@@ -28,9 +28,23 @@ test('Manual articles have shareable routes without displacing record IDs and fi
     const article = renderHtml(React.createElement(ReportsPage, { report }));
     assertRenderedA11y(article, report.slug);
     for (const [, file] of article.matchAll(/(?:src|href)="(\/reports\/[^"]+)"/g)) {
-      assert.ok(fs.existsSync(path.join(webDir, 'public', file)), file);
+      const { pathname } = new URL(file, 'https://aiwatchdogs.in');
+      assert.ok(fs.existsSync(path.join(webDir, 'public', pathname)), file);
     }
     assert.ok(article.includes('/reports/' + report.slug + '/' + report.pdf));
+  }
+});
+
+test('The 29 December photo review links all six shelters and the PDF without an empty social byline', () => {
+  const report = reportForPath('/findings/public-works-photos-29-dec-2026');
+  const html = renderHtml(React.createElement(ReportsPage, { report }));
+  assert.doesNotMatch(html, /On X/);
+  assert.equal(new Set([...html.matchAll(/sno=(\d+)/g)].map(m => m[1])).size, 6);
+  assert.ok(html.includes('₹8,77,342') && html.includes('₹2,80,56,166'));
+  const index = renderHtml(React.createElement(ReportsPage));
+  assert.ok(index.includes(`href="/reports/${report.slug}/report.pdf"`));
+  for (const page of [2, 5, 11]) {
+    assert.ok(html.includes(`href="/reports/${report.slug}/report.pdf#page=${page}"`));
   }
 });
 

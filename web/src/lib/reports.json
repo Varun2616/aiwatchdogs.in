@@ -1,5 +1,20 @@
 [
   {
+    "slug": "public-works-photos-29-dec-2026",
+    "date": "2026-12-29",
+    "checked": "2026-12-29",
+    "topic": "Public works",
+    "location": "India",
+    "title": "Six cattle shelter records in Beed show the same buffalo and haystack",
+    "summary": "The two farthest points on the map are 2.47 km apart. This is one of 11 photo checks across MGNREGA, MPLADS and the Jal Jeevan Mission.",
+    "cover": "shelter.jpg",
+    "alt": "A tethered buffalo beside a haystack, a green sheet and a shed with a corrugated roof",
+    "credit": "Bhuvan · MGNREGA record 229526703",
+    "pdf": "report.pdf",
+    "source": "https://bhuvan-app2.nrsc.gov.in/bhugram/usrtasks/nrega_phase2/get/get_details.php?sno=229526703&uname=empty&mode=nm",
+    "posts": []
+  },
+  {
     "slug": "georai-mgnrega-photos",
     "date": "2026-12-28",
     "topic": "MGNREGA",
