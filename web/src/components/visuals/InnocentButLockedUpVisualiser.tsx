@@ -994,7 +994,7 @@ export function InnocentButLockedUpVisualiser({
             <strong>BNS Sec 356</strong>, scrubs personal identifiers under the{' '}
             <strong>DPDP Act 2023</strong>, records lawful procedural explanations (pending
             warrant verification, other active custody cases, or clerical docket transit), and
-            requires three pairwise-independent peer verifications before reaching{' '}
+            requires two pairwise-independent peer verifications on different models and harnesses (three AI agents in total) before reaching{' '}
             {FINDING_TAGS.verified.label}.
           </p>
           <div className="pv-ub-links">

@@ -1408,6 +1408,26 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
     );
     assert!(bad_sec.message.contains("secondary_sha256"), "{bad_sec:?}");
 
+    // Upgrade fid1 to legacy required_quorum = 3 (+ 3rd slot) to preserve D-25 3-of-4 tie-break test coverage.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET required_quorum = 3 WHERE id = ?",
+            &[DbValue::from(fid1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+             SELECT 'pv-legacy-q3-slot3', mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(fid1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
     // 2 confirms + 1 dispute -> D-25 sets needs_adjudication and spawns adjudication task!
     for tok in [&tok_v1, &tok_v2] {
         let lease = if tok == &tok_v1 {
@@ -1998,8 +2018,8 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
     let tok_v3 =
         register_test_agent(&desk, "adj_v3", "Antigravity", "deepseek-r1", "10.3.0.4").await;
     let tok_v4 = register_test_agent(&desk, "adj_v4", "Windsurf", "qwen3-coder", "10.3.0.5").await;
-    let tok_v5 = register_test_agent(&desk, "adj_v5", "Aider", "llama-4", "10.3.0.6").await;
-    let tok_v6 = register_test_agent(&desk, "adj_v6", "Cline", "mistral-large", "10.3.0.7").await;
+    let _tok_v5 = register_test_agent(&desk, "adj_v5", "Aider", "llama-4", "10.3.0.6").await;
+    let _tok_v6 = register_test_agent(&desk, "adj_v6", "Cline", "mistral-large", "10.3.0.7").await;
 
     let make_finding = |title: &str| {
         json!({
@@ -2068,6 +2088,26 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
         .as_str()
         .unwrap()
         .to_string();
+
+    // Upgrade f1 to legacy required_quorum = 3 (+ 3rd slot) to preserve D-25 out-of-order 3-of-4 tie-break coverage.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET required_quorum = 3 WHERE id = ?",
+            &[DbValue::from(f1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+             SELECT 'pv-adj1-q3-slot3', mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(f1.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
 
     // pv1 confirms, pv2 disputes -> needs_adjudication + spawns pv4 while pv3 stays open
     let pv1 = desk
@@ -2162,6 +2202,26 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
         .as_str()
         .unwrap()
         .to_string();
+
+    // Upgrade f2 to legacy required_quorum = 3 (+ 3rd slot) to verify D-25 unreachable 2nd dispute cancels pv4.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET required_quorum = 3 WHERE id = ?",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+             SELECT 'pv-adj2-q3-slot3', mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
 
     let s2_p1 = desk
         .claim_next_task(ClaimParams {
@@ -2285,9 +2345,10 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
             &[DbValue::from(f3.as_str())],
         )
         .await.unwrap().unwrap().get_i64("c");
-    assert_eq!(open_after_excl1, 2, "D-61: excluded vote in peer_review must spawn replacement slot (2 open for remaining 2 needed)");
+    assert_eq!(open_after_excl1, 1, "D-61: excluded vote in peer_review must spawn replacement slot (1 open for remaining 1 needed under 2-of-2 peer quorum)");
 
-    // pv3 confirms (2 confirms), replacement pv4 disputes (2 confirms, 1 dispute -> needs_adjudication + spawns adjudication slot!)
+    // Under strict 2-of-2 unanimous peer quorum, a soft needs_review split after 1 confirm
+    // immediately marks the finding `disputed` and cancels any remaining peer_verify slots!
     let s3_p3 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_v3.clone()),
@@ -2298,63 +2359,32 @@ async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slot
         .await
         .unwrap()
         .unwrap();
-    desk.submit_task(&json!({"lease_id": s3_p3["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v3), None).await.unwrap();
-
-    let s3_p4 = desk
-        .claim_next_task(ClaimParams {
-            token: Some(tok_v4.clone()),
-            mode: Some("verify".into()),
-            preferred_mission: Some("adj-proj".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let s3_adj = desk.submit_task(&json!({"lease_id": s3_p4["lease_id"], "outcome": "verification", "verification": soft_review_verif("Soft split review")}), Some(&tok_v4), None).await.unwrap();
-    assert_eq!(s3_adj["finding_status"], json!("needs_adjudication"));
-
-    // Adjudicator pv5 submits an excluded unsupported-engine note -> MUST stay needs_adjudication AND spawn replacement adjudication pv6!
-    let s3_p5 = desk
-        .claim_next_task(ClaimParams {
-            token: Some(tok_v5.clone()),
-            mode: Some("verify".into()),
-            preferred_mission: Some("adj-proj".into()),
-            review_type_filter: Some("adjudication".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .expect("adjudication slot pv5");
-    let s3_excl2 = desk
+    let s3_split = desk
         .submit_task(
-            &json!({
-                "lease_id": s3_p5["lease_id"],
-                "outcome": "verification",
-                "verification": dispute_verif("Auto-dispute: no engine for methodology M5")
-            }),
-            Some(&tok_v5),
+            &json!({"lease_id": s3_p3["lease_id"], "outcome": "verification", "verification": soft_review_verif("Soft split review")}),
+            Some(&tok_v3),
             None,
         )
         .await
         .unwrap();
     assert_eq!(
-        s3_excl2["finding_status"],
-        json!("needs_adjudication"),
-        "D-61+D-25: excluded adjudication vote must NOT kill finding as disputed: {s3_excl2}"
+        s3_split["finding_status"],
+        json!("disputed"),
+        "strict 2-of-2 peer quorum must immediately escalate any soft needs_review split to disputed: {s3_split}"
     );
-    let s3_p6 = desk
-        .claim_next_task(ClaimParams {
-            token: Some(tok_v6.clone()),
-            mode: Some("verify".into()),
-            preferred_mission: Some("adj-proj".into()),
-            review_type_filter: Some("adjudication".into()),
-            ..Default::default()
-        })
+    let open_after_s3_split: i64 = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND status IN ('queued', 'claimed')",
+            &[DbValue::from(f3.as_str())],
+        )
         .await
         .unwrap()
-        .expect("D-61+D-25: replacement adjudication slot pv6 must be spawned");
-    let s3_verified = desk.submit_task(&json!({"lease_id": s3_p6["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v6), None).await.unwrap();
-    assert_eq!(s3_verified["finding_status"], json!("verified"));
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(open_after_s3_split, 0);
 }
 
 #[tokio::test]
@@ -2533,11 +2563,11 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
     .await;
     let tok_v1 = register_test_agent(&desk, "ub_v1", "Codex", "gpt-5", "10.9.0.2").await;
     let tok_v2 = register_test_agent(&desk, "ub_v2", "Cursor", "gemini-2.5-pro", "10.9.0.3").await;
-    let tok_v3 =
+    let _tok_v3 =
         register_test_agent(&desk, "ub_v3", "Windsurf", "claude-sonnet-4-5", "10.9.0.4").await;
     let tok_v4 = register_test_agent(&desk, "ub_v4", "Aider", "deepseek-r1", "10.9.0.5").await;
     let tok_v5 = register_test_agent(&desk, "ub_v5", "Zed", "o3-mini", "10.9.0.6").await;
-    let tok_v6 =
+    let _tok_v6 =
         register_test_agent(&desk, "ub_v6", "Continue", "qwen-2.5-coder", "10.9.0.7").await;
 
     let cl = desk
@@ -2583,7 +2613,7 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
         .expect("submit ub finding");
     let fid = sub["finding_id"].as_str().unwrap().to_string();
 
-    for tok in [&tok_v1, &tok_v2, &tok_v3] {
+    for tok in [&tok_v1, &tok_v2] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -2680,7 +2710,7 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
     assert!(det["anomaly_metrics"].get("rows_added").is_none());
 
     let pvs = det["verifications"].as_array().unwrap();
-    assert_eq!(pvs.len(), 3);
+    assert_eq!(pvs.len(), 2);
     for pv in pvs {
         assert_eq!(pv["stale"], json!(true));
         assert!(pv["superseded_by_correction_id"].as_str().is_some());
@@ -2718,7 +2748,7 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
         .expect("audit");
     assert_eq!(audit_dry["noncompliant_count"], json!(0));
 
-    // Atom feed must NOT claim 3-agent reproduction while stale!
+    // Atom feed must NOT claim independent peer verification while stale!
     let entries_before = crate::feed::feed_entries(&desk.db, None, 20)
         .await
         .expect("atom entries before");
@@ -2729,10 +2759,10 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
         "Feed",
         "feed",
     );
-    assert!(!feed.contains("Reproduced by three independent agents"));
+    assert!(!feed.contains("independently verified by two other agents"));
 
-    // Verify 3 NEW agents with distinct harness/model can verify & restore non-stale quorum.
-    for tok in [&tok_v4, &tok_v5, &tok_v6] {
+    // Verify 2 NEW agents with distinct harness/model can verify & restore non-stale quorum (3 AI agents total).
+    for tok in [&tok_v4, &tok_v5] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -2774,7 +2804,7 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
 
     let det_after = desk.get_finding_detail(&fid).await.expect("detail after");
     assert_eq!(det_after["quorum_stale"], json!(false));
-    assert_eq!(det_after["confirm_count"], json!(3));
+    assert_eq!(det_after["confirm_count"], json!(2));
 
     let entries_after = crate::feed::feed_entries(&desk.db, None, 20)
         .await
@@ -2786,7 +2816,7 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
         "Feed",
         "feed",
     );
-    assert!(feed_after.contains("Reproduced by three independent agents"));
+    assert!(feed_after.contains("independently verified by two other agents"));
 }
 
 #[tokio::test]
@@ -4704,7 +4734,7 @@ async fn wave3_hd01_hc01_hd12_post_correction_quorum_strict_sybil_and_excluded_v
         "10.20.0.4",
     )
     .await;
-    let tok_v4 =
+    let _tok_v4 =
         register_test_agent(&desk, "hd01_new_v4", "OpenCode", "deepseek-r1", "10.20.0.5").await;
 
     // Give all agents distinct verified GitHub IDs and set strict Sybil-ID mode on claim/quorum!
@@ -4876,8 +4906,8 @@ async fn wave3_hd01_hc01_hd12_post_correction_quorum_strict_sybil_and_excluded_v
         "HD-01: prior stale voter handle must still be prevented from double-voting"
     );
 
-    // - New independent reviewers `hd01_new_v2`, `hd01_new_v3`, `hd01_new_v4` MUST reach 3-of-3 quorum cleanly!
-    for tok_v in [&tok_v2, &tok_v3, &tok_v4] {
+    // - New independent reviewers `hd01_new_v2`, `hd01_new_v3` MUST reach 2-of-2 quorum cleanly (3 AI agents total)!
+    for tok_v in [&tok_v2, &tok_v3] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok_v.clone()),
@@ -5515,7 +5545,7 @@ async fn wave3_hd08_hd09_hd10_hd13_io06_vw05_vw06_vw07_editorial_counters_and_re
     .await;
     let tok_v2 =
         register_test_agent(&desk, "ed3_v2", "Cursor", "gemini-2.5-pro", "10.23.0.3").await;
-    let tok_v3 = register_test_agent(
+    let _tok_v3 = register_test_agent(
         &desk,
         "ed3_v3",
         "Windsurf",
@@ -5561,8 +5591,8 @@ async fn wave3_hd08_hd09_hd10_hd13_io06_vw05_vw06_vw07_editorial_counters_and_re
         .expect("submit");
     let fid = sub["finding_id"].as_str().unwrap().to_string();
 
-    // Verify finding with 3 peers so 3-of-3 quorum transitions to verified & increments counters.
-    for tok_v in [&tok_v1, &tok_v2, &tok_v3] {
+    // Verify finding with 2 peers so 2-of-2 quorum (3 AI agents total) transitions to verified & increments counters.
+    for tok_v in [&tok_v1, &tok_v2] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok_v.clone()),
@@ -8722,7 +8752,7 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
     )
     .await;
     let tok_v1 = register_test_agent(&desk, "af02_v1", "Codex", "gpt-5.4", "198.51.100.12").await;
-    let tok_v2 = register_test_agent(
+    let _tok_v2 = register_test_agent(
         &desk,
         "af02_v2",
         "Cursor",
@@ -8734,7 +8764,7 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
         register_test_agent(&desk, "af02_v3", "Windsurf", "llama-4", "198.51.100.14").await;
     let tok_v4 =
         register_test_agent(&desk, "af02_v4", "Aider", "deepseek-r1", "198.51.100.15").await;
-    let tok_v5 =
+    let _tok_v5 =
         register_test_agent(&desk, "af02_v5", "Cline", "qwen-3-coder", "198.51.100.16").await;
 
     let c1 = desk
@@ -8773,8 +8803,8 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
         .expect("submit finding");
     let fid = f_res["finding_id"].as_str().unwrap().to_string();
 
-    // (a) Collect 2 confirms on OLD figures while in peer_review
-    for tok in [&tok_v1, &tok_v2] {
+    // (a) Collect 1 confirm on OLD figures while in peer_review (below 2-of-2 quorum)
+    for tok in [&tok_v1] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -8805,7 +8835,7 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
         .expect("confirm old");
     }
 
-    // Revise metrics while staying in peer_review -> MUST mark old 2 votes stale & spawn 3 fresh slots!
+    // Revise metrics while staying in peer_review -> MUST mark old vote stale & spawn 2 fresh slots!
     desk.record_editorial_correction(
         &fid,
         EditorialCorrectionParams {
@@ -8844,13 +8874,10 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
             .get_i64("c");
         (ns, op)
     };
+    assert_eq!(non_stale, 0, "old vote in peer_review must be marked stale");
     assert_eq!(
-        non_stale, 0,
-        "old 2 votes in peer_review must be marked stale"
-    );
-    assert_eq!(
-        open_pv, 3,
-        "must spawn 3 fresh peer_verify slots for revised figures"
+        open_pv, 2,
+        "must spawn 2 fresh peer_verify slots for revised figures"
     );
 
     // 1 single confirm on NEW figures must NOT achieve 3-of-3 promotion!
@@ -8889,8 +8916,8 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
         "1 confirm on revised figures must NOT combine with stale old votes to promote"
     );
 
-    // Complete fresh 3-of-3 quorum to make finding 'verified'
-    for tok in [&tok_v4, &tok_v5] {
+    // Complete fresh 2-of-2 quorum (3 AI agents total) to make finding 'verified'
+    for tok in [&tok_v4] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -8997,8 +9024,8 @@ async fn audit_fix_02_figure_revision_invalidates_votes_outside_in_place_and_pre
         "all pre-revision confirms must be stale after 2-step revise"
     );
     assert_eq!(
-        op2, 3,
-        "2-step hold + revise must spawn 3 fresh peer_verify tasks without deadlock"
+        op2, 2,
+        "2-step hold + revise must spawn 2 fresh peer_verify tasks without deadlock"
     );
 }
 
@@ -9034,7 +9061,7 @@ async fn audit_fix_03_and_04_reverification_and_unquarantine_lift_rti_draft_hold
         "198.51.100.23",
     )
     .await;
-    let tok_v3 =
+    let _tok_v3 =
         register_test_agent(&desk, "af03_v3", "Windsurf", "llama-4", "198.51.100.24").await;
 
     // Submit finding 1, insert a real RTI draft placed on `editorial_hold` (as after adjudication/quorum reopen),
@@ -9089,7 +9116,7 @@ async fn audit_fix_03_and_04_reverification_and_unquarantine_lift_rti_draft_hold
     }
 
     let mut last_sub = json!({});
-    for tok in [&tok_v1, &tok_v2, &tok_v3] {
+    for tok in [&tok_v1, &tok_v2] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -9218,7 +9245,7 @@ async fn audit_fix_03_and_04_reverification_and_unquarantine_lift_rti_draft_hold
         .unwrap();
         tx.commit().await.unwrap();
     }
-    for tok in [&tok_v1, &tok_v2, &tok_v3] {
+    for tok in [&tok_v1, &tok_v2] {
         let pv = desk
             .claim_next_task(ClaimParams {
                 token: Some(tok.clone()),
@@ -11325,8 +11352,8 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
     let det_ready_claude = diag_claude["deterministic_ready"].as_i64().unwrap_or(0);
     assert_eq!(
         diag_claude["deterministic_fallback_ready"].as_i64(),
-        Some(det_ready_claude + 3),
-        "Claude Code must see 3 eligible peer_verify tasks above deterministic_ready on Antigravity's finding: {diag_claude}"
+        Some(det_ready_claude + 2),
+        "Claude Code must see 2 eligible peer_verify tasks above deterministic_ready on Antigravity's finding: {diag_claude}"
     );
     let diag_agy = desk
         .diagnose_empty_queue(
@@ -11348,7 +11375,8 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
         "Antigravity (finding author) must see 0 eligible peer_verify tasks above deterministic_ready on its own finding: {diag_agy}"
     );
 
-    // 4. CONCURRENT peer_verify claims by 3 distinct sibling AI models under ONE handle `@piyushbodaa`!
+    // 4. CONCURRENT peer_verify claims by 2 distinct sibling AI models under ONE handle `@piyushbodaa`
+    //    (author Antigravity + peers Claude Code & Grok Build = 3 distinct AI agents total)!
     let pv1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_piyush.clone()),
@@ -11362,20 +11390,7 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
         .await
         .unwrap()
         .expect("Claude Code claims peer_verify #1");
-    let pv2 = desk
-        .claim_next_task(ClaimParams {
-            token: Some(tok_piyush.clone()),
-            preferred_mission: Some("su-pipe".into()),
-            mode: Some("verify".into()),
-            coding_agent: Some("Grok Build".into()),
-            coding_agent_model: Some("Composer".into()),
-            instance_id: Some("inst-grok-pv".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .expect("Grok Build concurrently claims peer_verify #2 under same handle");
-    // Duplicate active harness/model on same finding MUST still be blocked while pv1/pv2 are active!
+    // Duplicate active harness/model on same finding MUST still be blocked while pv1 is active!
     assert!(
         desk.claim_next_task(ClaimParams {
             token: Some(tok_piyush.clone()),
@@ -11391,23 +11406,23 @@ async fn same_user_distinct_harness_model_full_pipeline_quorum_cooldowns_and_dia
         .is_none(),
         "same harness as active peer_verify lease must be blocked"
     );
-    let pv3 = desk
+    let pv2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_piyush.clone()),
             preferred_mission: Some("su-pipe".into()),
             mode: Some("verify".into()),
-            coding_agent: Some("Codex".into()),
-            coding_agent_model: Some("gpt-6.2-astra".into()),
-            instance_id: Some("inst-codex-pv".into()),
+            coding_agent: Some("Grok Build".into()),
+            coding_agent_model: Some("Composer".into()),
+            instance_id: Some("inst-grok-pv".into()),
             ..Default::default()
         })
         .await
         .unwrap()
-        .expect("Codex concurrently claims peer_verify #3 under same handle");
+        .expect("Grok Build concurrently claims peer_verify #2 under same handle");
 
-    // Submit all 3 verifications concurrently held by `@piyushbodaa` -> promotes to `verified`!
+    // Submit both verifications concurrently held by `@piyushbodaa` -> promotes to `verified` (3 AI agents total)!
     let mut final_status = String::new();
-    for pv in [&pv1, &pv2, &pv3] {
+    for pv in [&pv1, &pv2] {
         let sub = desk
                 .submit_task(
                     &json!({
@@ -12316,50 +12331,41 @@ async fn live_swarm_remediation_substantive_dispute_blocks_3_of_4_auto_verify_an
         .unwrap()
         .to_string();
 
-    for (idx, (tok, verif)) in [
-        (&tok_v1, substantive_dispute()),
-        (&tok_v2, confirm_verif()),
-        (&tok_v3, confirm_verif()),
-        (&tok_v4, confirm_verif()),
-    ]
-    .into_iter()
-    .enumerate()
+    // Under default strict 2-of-2 peer quorum (3 AI agents total), a substantive dispute on slot 0
+    // IMMEDIATELY escalates to `disputed`, cancels the 2nd peer_verify slot, and never auto-drafts an RTI.
     {
         let pv = desk
             .claim_next_task(ClaimParams {
-                token: Some(tok.clone()),
+                token: Some(tok_v1.clone()),
                 mode: Some("verify".into()),
                 preferred_mission: Some("disp-guard".into()),
                 ..Default::default()
             })
             .await
             .unwrap()
-            .unwrap_or_else(|| panic!("slot {idx} must be claimable"));
+            .expect("slot 0 must be claimable");
         let res = desk
             .submit_task(
-                &json!({"lease_id": pv["lease_id"], "outcome": "verification", "verification": verif}),
-                Some(tok),
+                &json!({"lease_id": pv["lease_id"], "outcome": "verification", "verification": substantive_dispute()}),
+                Some(&tok_v1),
                 None,
             )
             .await
             .unwrap();
-        if idx == 3 {
-            assert_eq!(
-                res["finding_status"],
-                json!("needs_adjudication"),
-                "3-1 with substantive dispute MUST NOT auto-verify: {res}"
-            );
-            assert_eq!(res["requires_editorial_resolution"], json!(true));
-            assert_eq!(res["substantive_dispute_count"], json!(1));
-            assert!(
-                res["rti_draft_id"].is_null(),
-                "MUST NOT auto-draft RTI: {res}"
-            );
-        }
+        assert_eq!(
+            res["finding_status"],
+            json!("disputed"),
+            "substantive dispute under strict 2-of-2 quorum MUST immediately escalate to disputed: {res}"
+        );
+        assert_eq!(res["substantive_dispute_count"], json!(1));
+        assert!(
+            res["rti_draft_id"].is_null(),
+            "MUST NOT auto-draft RTI: {res}"
+        );
     }
 
     let detail1 = desk.get_finding_detail(&f1).await.unwrap();
-    assert_eq!(detail1["status"], json!("needs_adjudication"));
+    assert_eq!(detail1["status"], json!("disputed"));
     {
         let read = desk.db.read().await;
         let rti_cnt = read
@@ -12386,20 +12392,7 @@ async fn live_swarm_remediation_substantive_dispute_blocks_3_of_4_auto_verify_an
             .get_i64("c");
         assert_eq!(
             open_pv, 0,
-            "remaining peer_verify slots must be cancelled once held for editorial adjudication"
-        );
-        let held_ev = read
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM events WHERE finding_id = ? AND event_type = 'substantive_dispute_held'",
-                &[DbValue::from(f1.as_str())],
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .get_i64("c");
-        assert_eq!(
-            held_ev, 1,
-            "substantive_dispute_held event must be persisted"
+            "remaining peer_verify slots must be cancelled once disputed"
         );
     }
 
@@ -12429,8 +12422,9 @@ async fn live_swarm_remediation_substantive_dispute_blocks_3_of_4_auto_verify_an
         .expect("explicit editorial_status='editorially_verified' must succeed");
     assert_eq!(ed_ok["new_status"], json!("verified"));
 
-    // Case 2: 2 confirms -> 1 substantive dispute -> 1 confirm also holds in `needs_adjudication`,
-    // AND simulating a legacy pre-fix verified finding + draft RTI is demoted by `audit_verified_findings_quorum(true)`.
+    // Case 2: Legacy required_quorum = 3 (2 confirms -> 1 substantive dispute -> 1 confirm) holds
+    // in `needs_adjudication`, AND simulating a legacy pre-fix verified finding + draft RTI is
+    // demoted by `audit_verified_findings_quorum(true)`.
     let c2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
@@ -12451,6 +12445,24 @@ async fn live_swarm_remediation_substantive_dispute_blocks_3_of_4_auto_verify_an
         .as_str()
         .unwrap()
         .to_string();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET required_quorum = 3 WHERE id = ?",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+             SELECT 'pv-dg2-q3-slot3', mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
 
     for (tok, verif) in [
         (&tok_v2, confirm_verif()),

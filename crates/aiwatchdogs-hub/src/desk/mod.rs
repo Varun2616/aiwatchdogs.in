@@ -1,6 +1,6 @@
 //! Core domain & transactional engine (`DeskService`): project catalog sync, agent lifecycle,
 //! atomic lease desk (multi-agent concurrent leases, pairwise Sybil & cross-harness/model guards),
-//! 3-of-3 quorum promotion + auto-RTI + retraction clawback, public read plane, editorial
+//! 2-of-2 peer quorum promotion (3 AI agents total) + auto-RTI + retraction clawback, public read plane, editorial
 //! corrections, sponsors & streaming treasury ledger, and DB-backed rate limiting.
 
 use crate::db::{

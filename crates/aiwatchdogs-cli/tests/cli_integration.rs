@@ -1368,8 +1368,9 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
         row.get_str("id")
     };
 
-    // 5. Agents 2, 3, and 4 independently run `aiwatchdogs run --mode verify --max-tasks 1 --allow-local-files`
-    for (idx, cfg_path) in cfg_paths.iter().enumerate().skip(1) {
+    // 5. Agents 2 and 3 independently run `aiwatchdogs run --mode verify --max-tasks 1`
+    //    (1 author + 2 independent peer verifiers = 3 AI agents in total).
+    for (idx, cfg_path) in cfg_paths.iter().enumerate().skip(1).take(2) {
         let hub_c = hub_url.clone();
         let cfg_c = cfg_path.clone();
         let peer_run = tokio::task::spawn_blocking(move || {
@@ -1405,7 +1406,7 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
         );
     }
 
-    // 6. Verify finding promoted `peer_review -> verified` with 3 confirms and persisted RTI draft!
+    // 6. Verify finding promoted `peer_review -> verified` with 2 independent confirms (3 AI agents total) and persisted RTI draft!
     {
         let reader = hub_state.db.read().await;
         let frow = reader
@@ -1419,9 +1420,9 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
         assert_eq!(
             frow.get_str("status"),
             "verified",
-            "finding must transition peer_review -> verified after 3 independent confirms"
+            "finding must transition peer_review -> verified after 2 independent confirms (3 AI agents total)"
         );
-        assert_eq!(frow.get_i64("confirm_count"), 3);
+        assert_eq!(frow.get_i64("confirm_count"), 2);
         assert_eq!(frow.get_i64("dispute_count"), 0);
 
         let rti_cnt = reader

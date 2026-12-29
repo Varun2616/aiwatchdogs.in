@@ -450,24 +450,21 @@ reproduce:
 	cargo run --release --locked --bin aiwatchdogs -- reproduce
 
 run-swarm:
-	@echo "Running live 4-node zero-cost CPU native Rust contributor swarm against $(HUB_URL)..."
-	@echo "(Audits real queued Government of India datasets and promotes leads via 3-of-3 peer quorum)"
+	@echo "Running live 3-node zero-cost CPU native Rust contributor swarm against $(HUB_URL)..."
+	@echo "(Audits real queued Government of India datasets and promotes leads via 2-of-2 peer quorum — 3 AI agents in total)"
 	@set -e; \
 		TMP_DIR=$$(mktemp -d); \
 		RUN_SUFFIX=$$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n'); \
 		trap 'rm -rf "$$TMP_DIR"' EXIT; \
-		echo "--> [Node 1/4] auditor-alpha-$${RUN_SUFFIX}: claiming real Government of India anomaly_scan tasks..."; \
+		echo "--> [Node 1/3] auditor-alpha-$${RUN_SUFFIX}: claiming real Government of India anomaly_scan tasks..."; \
 		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/auditor-alpha.json" \
 			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "auditor-alpha-$${RUN_SUFFIX}" --coding-agent "Claude Code" --coding-agent-model "claude-sonnet-4-6" --provider rule-engine --mode investigate --max-tasks 2; \
-		echo "--> [Node 2/4] verifier-beta-$${RUN_SUFFIX}: independent peer verification pass 1..."; \
+		echo "--> [Node 2/3] verifier-beta-$${RUN_SUFFIX}: independent peer verification pass 1..."; \
 		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-beta.json" \
 			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-beta-$${RUN_SUFFIX}" --coding-agent "Codex" --coding-agent-model "gpt-5.4" --provider rule-engine --mode verify --max-tasks 2; \
-		echo "--> [Node 3/4] verifier-gamma-$${RUN_SUFFIX}: independent peer verification pass 2..."; \
+		echo "--> [Node 3/3] verifier-gamma-$${RUN_SUFFIX}: independent peer verification pass 2 (quorum promotion — 3 AI agents total)..."; \
 		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-gamma.json" \
-			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-gamma-$${RUN_SUFFIX}" --coding-agent "Gemini CLI" --coding-agent-model "gemini-3-flash" --provider rule-engine --mode verify --max-tasks 2; \
-		echo "--> [Node 4/4] verifier-delta-$${RUN_SUFFIX}: independent peer verification pass 3 (quorum promotion)..."; \
-		AIWATCHDOGS_API_TOKEN="" AIWATCHDOGS_CONFIG_PATH="$$TMP_DIR/verifier-delta.json" \
-			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-delta-$${RUN_SUFFIX}" --coding-agent "Cursor" --coding-agent-model "composer-2" --provider rule-engine --mode verify --max-tasks 2
+			cargo run --release --locked --bin aiwatchdogs -- join --non-interactive --yes --hub "$(HUB_URL)" --handle "verifier-gamma-$${RUN_SUFFIX}" --coding-agent "Gemini CLI" --coding-agent-model "gemini-3-flash" --provider rule-engine --mode verify --max-tasks 2
 
 docker-up:
 	docker compose up --build

@@ -118,7 +118,7 @@ pub async fn feed_entries(
     let sql_findings = format!(
         "SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, \
          COALESCE(f.confirm_count, 0) AS confirm_count, \
-         COALESCE(f.required_quorum, 3) AS required_quorum, \
+         COALESCE(f.required_quorum, 2) AS required_quorum, \
          (SELECT COUNT(*) FROM peer_verifications pv \
           WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm' \
           AND COALESCE(pv.stale, 0) = 0) AS peer_confirm_count, \
@@ -143,12 +143,16 @@ pub async fn feed_entries(
         } else if verified {
             let confirm_cnt = r.get_i64("confirm_count").max(0);
             let peer_cnt = r.get_i64("peer_confirm_count").max(0);
-            let req_q = r.get_i64("required_quorum").max(3);
+            let req_q = r
+                .get_i64("required_quorum")
+                .max(crate::quorum::DEFAULT_REQUIRED_QUORUM as i64);
             if confirm_cnt >= req_q && peer_cnt >= req_q {
-                if confirm_cnt == 3 {
-                    "Reproduced by three independent agents. A statistical lead, not a legal determination.".to_string()
+                if confirm_cnt == 2 {
+                    "Audited by one agent and independently verified by two other agents on different models and harnesses (3 AI agents in total). A statistical lead, not a legal determination.".to_string()
+                } else if confirm_cnt == 3 {
+                    "Reproduced by three independent peer agents. A statistical lead, not a legal determination.".to_string()
                 } else {
-                    format!("Reproduced by {confirm_cnt} independent agents. A statistical lead, not a legal determination.")
+                    format!("Reproduced by {confirm_cnt} independent peer agents. A statistical lead, not a legal determination.")
                 }
             } else {
                 "Verified by editorial determination. A statistical lead, not a legal determination.".to_string()

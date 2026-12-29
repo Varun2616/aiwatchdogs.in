@@ -1,5 +1,5 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v46
+//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v47
 //! idempotent bootstrap and migrations.
 
 #[cfg(all(test, feature = "postgres"))]
@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 46;
+pub const LATEST_SCHEMA_VERSION: i64 = 47;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -312,7 +312,7 @@ CREATE TABLE IF NOT EXISTS findings (
     verification_score REAL NOT NULL DEFAULT 0.0,
     confirm_count INTEGER NOT NULL DEFAULT 0,
     dispute_count INTEGER NOT NULL DEFAULT 0,
-    required_quorum INTEGER NOT NULL DEFAULT 3,
+    required_quorum INTEGER NOT NULL DEFAULT 2,
     ever_published INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     verified_at TEXT,
@@ -1346,14 +1346,32 @@ impl Database {
                 tx.execute("ANALYZE", &[]).await?;
             }
         }
+        // v47 two-peer-quorum migration (1 author + 2 independent peer auditors = 3 AI agents total):
+        // - Lower PostgreSQL column default `findings.required_quorum` to 2 (fresh SQLite DBs get
+        //   `DEFAULT 2` from `CORE_SCHEMA_SQL`).
+        // - Migrate open in-review findings (`peer_review` / `raw_lead`) from `required_quorum = 3`
+        //   to `2`, promoting any that already hold 2 unanimous pairwise-independent confirms,
+        //   settling unanimous false-positive rejections or unreachable disputes, and retiring
+        //   excess queued `peer_verify` slots while leaving already-settled historical rows untouched.
+        let already_v47 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 47 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v47 {
+            let now_v47 = utc_now_iso();
+            apply_v47_two_peer_quorum_migration(&mut tx, &now_v47).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v46_mission_summary_and_visibility_covering_indexes"),
-                DbValue::from("rust-schema-v46"),
+                DbValue::from("v47_two_peer_quorum_three_agents_total"),
+                DbValue::from("rust-schema-v47"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1361,6 +1379,192 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Schema v47 migration: transition peer verification from 3 peer checks (4 AI agents total) to
+/// 2 independent peer checks on pairwise-distinct models and harnesses (3 AI agents in total).
+///
+/// Updates open `peer_review` / `raw_lead` findings from `required_quorum > 2` to `2`, promoting
+/// any that already have 2 unanimous pairwise-independent confirms, settling unanimous 2-of-2
+/// false-positive rejections or unreachable disputes, and retiring excess `queued` `peer_verify`
+/// slots (never disturbing active `claimed` leases). Already-settled / historical rows (e.g.
+/// `verified`, `corrected`, `rti_filed`, `cleared`, `disputed`, `retracted`) stay untouched.
+async fn apply_v47_two_peer_quorum_migration(tx: &mut DbTx<'_>, now: &str) -> Result<(), DbError> {
+    if tx.is_postgres() {
+        tx.execute(
+            "ALTER TABLE findings ALTER COLUMN required_quorum SET DEFAULT 2",
+            &[],
+        )
+        .await?;
+    }
+
+    let open_rows = tx
+        .query_all(
+            "SELECT * FROM findings \
+             WHERE status IN ('peer_review', 'raw_lead') \
+               AND COALESCE(quarantined, 0) = 0 \
+               AND COALESCE(editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined', 'editorially_verified') \
+               AND COALESCE(required_quorum, 3) > 2 \
+             ORDER BY id ASC",
+            &[],
+        )
+        .await?;
+
+    let mut migrated = 0usize;
+    let mut promoted = 0usize;
+    let mut retracted = 0usize;
+    let mut disputed = 0usize;
+    let mut retired_slots = 0usize;
+
+    for row in open_rows {
+        let fid = row.get_str("id");
+        let mid = row.get_str("mission_id");
+        tx.execute(
+            "UPDATE findings SET required_quorum = 2 WHERE id = ?",
+            &[DbValue::from(fid.as_str())],
+        )
+        .await?;
+        migrated += 1;
+
+        let eval = crate::desk::DeskService::evaluate_finding_quorum_on_tx(tx, &row).await?;
+        if eval.qualifies_for_auto_verification(crate::quorum::DEFAULT_REQUIRED_QUORUM) {
+            tx.execute(
+                "UPDATE findings SET status = 'verified', verified_at = COALESCE(verified_at, ?), \
+                 ever_published = 1, confirm_count = ?, dispute_count = ?, verification_score = ? \
+                 WHERE id = ?",
+                &[
+                    DbValue::from(now),
+                    DbValue::Int(eval.qualified_confirms as i64),
+                    DbValue::Int(eval.dispute_count as i64),
+                    DbValue::Float(eval.consensus),
+                    DbValue::from(fid.as_str()),
+                ],
+            )
+            .await?;
+            let author_aid = row
+                .get_opt_str("submitted_by_agent_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let author_h = row.get_str("submitted_by");
+            let _ = crate::desk::DeskService::award_author_verified_bonus(
+                tx,
+                author_aid.as_deref(),
+                &author_h,
+                &fid,
+                now,
+            )
+            .await?;
+            if let Some(ref aaid) = author_aid {
+                tx.execute(
+                    "UPDATE agents SET findings_verified = findings_verified + 1 WHERE id = ?",
+                    &[DbValue::from(aaid.as_str())],
+                )
+                .await?;
+            }
+            if !mid.trim().is_empty() {
+                tx.execute(
+                    "UPDATE missions SET verified_findings_count = verified_findings_count + 1 WHERE id = ?",
+                    &[DbValue::from(mid.as_str())],
+                )
+                .await?;
+            }
+            crate::desk::DeskService::cancel_remaining_peer_verify_tasks(tx, &fid, "", now).await?;
+            let _ = crate::desk::DeskService::auto_generate_rti_on_tx(tx, &row, now).await?;
+            promoted += 1;
+        } else if eval.all_fp && eval.dispute_count >= crate::quorum::DEFAULT_REQUIRED_QUORUM {
+            tx.execute(
+                "UPDATE findings SET status = 'retracted_false_positive', \
+                 confirm_count = ?, dispute_count = ?, verification_score = ? WHERE id = ?",
+                &[
+                    DbValue::Int(eval.qualified_confirms as i64),
+                    DbValue::Int(eval.dispute_count as i64),
+                    DbValue::Float(eval.consensus),
+                    DbValue::from(fid.as_str()),
+                ],
+            )
+            .await?;
+            crate::desk::DeskService::cancel_remaining_peer_verify_tasks(tx, &fid, "", now).await?;
+            let _ =
+                crate::desk::DeskService::clawback_retracted_finding_points(tx, &fid, &row, now)
+                    .await?;
+            tx.execute(
+                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                 editorial_notice = 'Retracted as false positive by peer review.', \
+                 version = version + 1, updated_at = ? WHERE finding_id = ?",
+                &[DbValue::from(now), DbValue::from(fid.as_str())],
+            )
+            .await?;
+            retracted += 1;
+        } else if eval.dispute_count > 0
+            && !(eval.all_fp && eval.effective_votes < crate::quorum::DEFAULT_REQUIRED_QUORUM)
+        {
+            tx.execute(
+                "UPDATE findings SET status = 'disputed', confirm_count = ?, \
+                 dispute_count = ?, verification_score = ? WHERE id = ?",
+                &[
+                    DbValue::Int(eval.qualified_confirms as i64),
+                    DbValue::Int(eval.dispute_count as i64),
+                    DbValue::Float(eval.consensus),
+                    DbValue::from(fid.as_str()),
+                ],
+            )
+            .await?;
+            crate::desk::DeskService::cancel_remaining_peer_verify_tasks(tx, &fid, "", now).await?;
+            tx.execute(
+                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                 editorial_notice = 'Disputed during independent peer review.', \
+                 version = version + 1, updated_at = ? WHERE finding_id = ?",
+                &[DbValue::from(now), DbValue::from(fid.as_str())],
+            )
+            .await?;
+            disputed += 1;
+        } else {
+            let needed =
+                crate::quorum::DEFAULT_REQUIRED_QUORUM.saturating_sub(eval.effective_votes);
+            let open_pv = tx
+                .query_all(
+                    "SELECT id, status FROM tasks \
+                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                       AND status IN ('queued', 'claimed') \
+                     ORDER BY created_at DESC, id DESC",
+                    &[DbValue::from(fid.as_str())],
+                )
+                .await?;
+            let excess = open_pv.len().saturating_sub(needed);
+            if excess > 0 {
+                let mut to_retire = excess;
+                for pv in open_pv {
+                    if to_retire == 0 {
+                        break;
+                    }
+                    if pv.get_str("status") != "queued" {
+                        continue;
+                    }
+                    let pv_id = pv.get_str("id");
+                    tx.execute(
+                        "UPDATE tasks SET status = 'retired', updated_at = ? \
+                         WHERE id = ? AND status = 'queued'",
+                        &[DbValue::from(now), DbValue::from(pv_id.as_str())],
+                    )
+                    .await?;
+                    retired_slots += 1;
+                    to_retire -= 1;
+                }
+            }
+        }
+    }
+
+    if migrated > 0 {
+        tracing::info!(
+            migrated,
+            promoted,
+            retracted,
+            disputed,
+            retired_slots,
+            "v47 migration transitioned open peer_review findings from required_quorum 3 to 2 (3 AI agents total)"
+        );
+    }
+    Ok(())
 }
 
 /// Ensure pre-existing rows never violate `uq_agents_registration_key_hash` on upgrade.
@@ -3273,7 +3477,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 46);
+        assert_eq!(LATEST_SCHEMA_VERSION, 47);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -4219,5 +4423,164 @@ mod tests {
                 "v46 upgrade must drop superseded index {dropped}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v46_to_v47_upgrade_migrates_open_peer_review_findings_and_preserves_verified() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v46.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 47;
+                 INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (46, 'v46_mission_summary_and_visibility_covering_indexes', 'rust-schema-v46', '2026-12-20T00:00:00Z');
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at)
+                   VALUES ('m-v47', 'm-v47', 'V47 Quorum Test', 'desc', 'budget', 'P1', 'Union of India', 'Ministry of Home Affairs', 'active', '2026-12-20T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, status, joined_at, last_heartbeat_at)
+                   VALUES
+                     ('ag-auth', 'author-v47', 'Author V47', 'rule-engine', 'v1', 'h-auth', 'Claude Code', 'claude-opus-4-6', 1, '101', 'ip-1', 'active', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+                     ('ag-rev1', 'rev1-v47', 'Rev1 V47', 'rule-engine', 'v1', 'h-rev1', 'Codex', 'gpt-5.4', 1, '102', 'ip-2', 'active', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+                     ('ag-rev2', 'rev2-v47', 'Rev2 V47', 'rule-engine', 'v1', 'h-rev2', 'Antigravity', 'gemini-3.1-pro', 1, '103', 'ip-3', 'active', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+                 -- 1. Open finding with 0 votes and 3 queued peer_verify slots -> trims 1 queued slot (leaves 2)
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, required_quorum, benign_explanations_json, created_at)
+                   VALUES ('fnd-v47-open0', 'm-v47', 'm-v47', 'budget', 'P1', 'Open 0-vote finding', 'Summary 0', 'Police Dept', 'Union of India', '2025-26', 10000000.0, 'medium', 'P1', 'https://indiabudget.gov.in', 'author-v47', 'ag-auth', 'Claude Code', 'claude-opus-4-6', 'peer_review', 'none', 3, '[\"Routine budget adjustment\"]', '2026-12-20T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at)
+                   VALUES
+                     ('pv-open0-1', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV 1', 'inst', 'fnd-v47-open0', 'queued', '2026-12-20T00:00:01Z', '2026-12-20T00:00:01Z'),
+                     ('pv-open0-2', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV 2', 'inst', 'fnd-v47-open0', 'queued', '2026-12-20T00:00:02Z', '2026-12-20T00:00:02Z'),
+                     ('pv-open0-3', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV 3', 'inst', 'fnd-v47-open0', 'queued', '2026-12-20T00:00:03Z', '2026-12-20T00:00:03Z');
+                 -- 2. Open finding with 1 confirm, 1 claimed slot, 1 queued slot -> retires the queued slot, preserves claimed lease
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, confirm_count, required_quorum, benign_explanations_json, created_at)
+                   VALUES ('fnd-v47-open1', 'm-v47', 'm-v47', 'budget', 'P1', 'Open 1-vote finding', 'Summary 1', 'Police Dept', 'Union of India', '2025-26', 10000000.0, 'medium', 'P1', 'https://indiabudget.gov.in', 'author-v47', 'ag-auth', 'Claude Code', 'claude-opus-4-6', 'peer_review', 'none', 1, 3, '[\"Routine budget adjustment\"]', '2026-12-20T00:00:00Z');
+                 INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, created_at)
+                   VALUES ('pv-vote-open1-1', 'fnd-v47-open1', 'ag-rev1', 'rev1-v47|codex|gpt-5-4', 'rev1-v47', 'Codex', 'gpt-5.4', 'confirm', '{\"bytes_digest\":\"pass\",\"deterministic_reproduction\":\"pass\",\"metric_tolerance\":\"pass\",\"neutrality_privacy\":\"pass\"}', '{\"variance_pct\":25.0}', '2026-12-20T00:01:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, claimed_by_agent_id, claimed_by_handle, created_at, updated_at)
+                   VALUES
+                     ('pv-open1-claimed', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV Claimed', 'inst', 'fnd-v47-open1', 'claimed', 'ag-rev2', 'rev2-v47', '2026-12-20T00:00:01Z', '2026-12-20T00:00:01Z'),
+                     ('pv-open1-queued', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV Queued', 'inst', 'fnd-v47-open1', 'queued', NULL, NULL, '2026-12-20T00:00:02Z', '2026-12-20T00:00:02Z');
+                 -- 3. Open finding already holding 2 pairwise-independent confirms -> promotes to verified, retires 3rd slot, generates RTI draft
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, confirm_count, required_quorum, benign_explanations_json, created_at)
+                   VALUES ('fnd-v47-promote', 'm-v47', 'm-v47', 'budget', 'P1', 'Ready 2-vote finding', 'Summary 2', 'Delhi Police', 'Union of India', '2025-26', 25000000.0, 'high', 'P1', 'https://indiabudget.gov.in', 'author-v47', 'ag-auth', 'Claude Code', 'claude-opus-4-6', 'peer_review', 'none', 2, 3, '[\"Routine budget adjustment\"]', '2026-12-20T00:00:00Z');
+                 INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, created_at)
+                   VALUES
+                     ('pv-vote-prom-1', 'fnd-v47-promote', 'ag-rev1', 'rev1-v47|codex|gpt-5-4', 'rev1-v47', 'Codex', 'gpt-5.4', 'confirm', '{\"bytes_digest\":\"pass\",\"deterministic_reproduction\":\"pass\",\"metric_tolerance\":\"pass\",\"neutrality_privacy\":\"pass\"}', '{\"variance_pct\":42.0}', '2026-12-20T00:01:00Z'),
+                     ('pv-vote-prom-2', 'fnd-v47-promote', 'ag-rev2', 'rev2-v47|antigravity|gemini-3-1-pro', 'rev2-v47', 'Antigravity', 'gemini-3.1-pro', 'confirm', '{\"bytes_digest\":\"pass\",\"deterministic_reproduction\":\"pass\",\"metric_tolerance\":\"pass\",\"neutrality_privacy\":\"pass\"}', '{\"variance_pct\":42.0}', '2026-12-20T00:02:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at)
+                   VALUES ('pv-prom-3', 'm-v47', 'm-v47', 'P1', 'peer_verify', 'PV 3', 'inst', 'fnd-v47-promote', 'queued', '2026-12-20T00:00:03Z', '2026-12-20T00:00:03Z');
+                 -- 4. Historical already-verified finding with required_quorum = 3 -> MUST stay untouched at 3
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, status, editorial_status, confirm_count, required_quorum, verified_at, benign_explanations_json, created_at)
+                   VALUES ('fnd-v47-hist', 'm-v47', 'm-v47', 'budget', 'P1', 'Historical verified finding', 'Summary hist', 'Police Dept', 'Union of India', '2024-25', 15000000.0, 'medium', 'P1', 'https://indiabudget.gov.in', 'author-v47', 'ag-auth', 'Claude Code', 'claude-opus-4-6', 'verified', 'none', 3, 3, '2026-12-20T01:00:00Z', '[\"Routine budget adjustment\"]', '2026-12-20T00:00:00Z');",
+            )
+            .expect("simulate v46 db");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v46 -> v47");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+        db.bootstrap_schema().await.expect("idempotent v47");
+
+        let read = db.read().await;
+        let open0 = read
+            .query_opt(
+                "SELECT status, required_quorum FROM findings WHERE id = 'fnd-v47-open0'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open0.get_str("status"), "peer_review");
+        assert_eq!(open0.get_i64("required_quorum"), 2);
+        let open0_queued = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = 'fnd-v47-open0' AND status = 'queued'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("c");
+        assert_eq!(
+            open0_queued, 2,
+            "open 0-vote finding must trim 3 queued slots down to 2"
+        );
+
+        let open1_claimed = read
+            .query_opt(
+                "SELECT status FROM tasks WHERE id = 'pv-open1-claimed'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        let open1_queued = read
+            .query_opt("SELECT status FROM tasks WHERE id = 'pv-open1-queued'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        assert_eq!(
+            open1_claimed, "claimed",
+            "claimed peer_verify lease must never be retired"
+        );
+        assert_eq!(
+            open1_queued, "retired",
+            "excess queued peer_verify slot must be retired"
+        );
+
+        let promoted = read
+            .query_opt(
+                "SELECT status, required_quorum, confirm_count, verified_at FROM findings WHERE id = 'fnd-v47-promote'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.get_str("status"), "verified");
+        assert_eq!(promoted.get_i64("required_quorum"), 2);
+        assert_eq!(promoted.get_i64("confirm_count"), 2);
+        assert!(promoted.get_opt_str("verified_at").is_some());
+        let prom_pv3 = read
+            .query_opt("SELECT status FROM tasks WHERE id = 'pv-prom-3'", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status");
+        assert_eq!(
+            prom_pv3, "retired",
+            "remaining peer_verify slot must be retired on promotion"
+        );
+        let prom_rti = read
+            .query_opt(
+                "SELECT id FROM rti_drafts WHERE finding_id = 'fnd-v47-promote'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            prom_rti.is_some(),
+            "promoted finding must generate an RTI draft"
+        );
+
+        let hist = read
+            .query_opt(
+                "SELECT status, required_quorum FROM findings WHERE id = 'fnd-v47-hist'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hist.get_str("status"), "verified");
+        assert_eq!(
+            hist.get_i64("required_quorum"),
+            3,
+            "historical verified finding must stay untouched at required_quorum=3"
+        );
     }
 }

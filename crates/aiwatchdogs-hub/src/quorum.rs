@@ -1,4 +1,5 @@
-//! Shared 3-of-3 pairwise cross-harness and cross-model peer-verification quorum rules.
+//! Shared 2-of-2 pairwise cross-harness and cross-model peer-verification quorum rules
+//! (1 author + 2 independent peer auditors = 3 AI agents in total).
 //!
 //! Independent peers are distinct AI agents (pairwise-distinct normalized `coding_agent` harness
 //! AND `coding_agent_model`), allowing one human contributor handle to run multiple distinct AI
@@ -12,7 +13,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub const DEFAULT_REQUIRED_QUORUM: usize = 3;
+pub const DEFAULT_REQUIRED_QUORUM: usize = 2;
 pub const TASK_PROGRESS_WEIGHT: f64 = 70.0;
 pub const REVIEW_PROGRESS_WEIGHT: f64 = 30.0;
 
@@ -115,10 +116,12 @@ pub fn is_known_verdict(verdict: &str) -> bool {
 }
 
 /// Return `true` when a counted independent dispute vote raises a substantive factual,
-/// cryptographic, metric, or neutrality objection that MUST block silent 3-1
+/// cryptographic, metric, or neutrality objection that MUST block silent
 /// auto-verification (and auto-RTI drafting) until explicit editorial adjudication.
 ///
-/// Only a soft `needs_review` vote with zero failed canonical checks remains eligible
+/// Under the standard 2-of-2 unanimous peer quorum (3 AI agents in total), ANY dispute or
+/// `needs_review` vote escalates out of automatic verification; for legacy `required_quorum >= 3`
+/// findings, only a soft `needs_review` vote with zero failed canonical checks remains eligible
 /// for 3-of-4 peer tie-breaking.
 pub fn is_substantive_dispute(verdict: &str, checks: &HashMap<String, String>) -> bool {
     let v = verdict.trim().to_lowercase();
@@ -615,13 +618,23 @@ pub struct QuorumEvaluation {
 
 impl QuorumEvaluation {
     /// Return `true` iff this finding satisfies automatic peer-quorum verification:
-    /// at least `required_quorum` pairwise-independent confirms, >= 75% consensus,
-    /// and NO unresolved substantive dispute (`dispute`, `reject_false_positive`,
-    /// `flag_pii_or_legal`, or any failed canonical check).
+    /// - For the standard 2-of-2 peer quorum (`required_quorum <= 2`, 3 AI agents in total:
+    ///   1 author + 2 independent peer auditors on pairwise-distinct harnesses and models),
+    ///   requires strict unanimous peer confirmation (`qualified_confirms >= required_quorum`
+    ///   and `dispute_count == 0`, so any dispute or soft `needs_review` escalates for editorial
+    ///   adjudication).
+    /// - For legacy findings pinned to `required_quorum >= 3`, requires at least `required_quorum`
+    ///   pairwise-independent confirms, >= 75% consensus, and NO unresolved substantive dispute.
     pub fn qualifies_for_auto_verification(&self, required_quorum: usize) -> bool {
-        self.qualified_confirms >= required_quorum
-            && self.meets_consensus
-            && !self.has_substantive_dispute
+        if required_quorum <= 2 {
+            self.qualified_confirms >= required_quorum
+                && self.dispute_count == 0
+                && !self.has_substantive_dispute
+        } else {
+            self.qualified_confirms >= required_quorum
+                && self.meets_consensus
+                && !self.has_substantive_dispute
+        }
     }
 }
 
@@ -1413,7 +1426,67 @@ mod tests {
         assert!(eval_disp.meets_consensus);
         assert!(!eval_disp.qualifies_for_auto_verification(3));
 
-        // 1 soft `needs_review` (all checks pass) + 3 independent confirms CAN still auto-verify 3-of-4.
+        // Standard 2-of-2 quorum (1 author + 2 independent peer auditors = 3 AI agents total):
+        // 2 unanimous confirms auto-verify, whereas ANY dispute or soft `needs_review` blocks
+        // auto-verification even with additional confirms.
+        let unanimous_2 = vec![
+            mk_vote(
+                1,
+                "rev1",
+                "Codex",
+                "gpt-5.4",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                2,
+                "rev2",
+                "Claude Code",
+                "claude-opus-4-6",
+                "confirm",
+                pass_checks.clone(),
+            ),
+        ];
+        let eval_2_of_2 =
+            evaluate_pairwise_quorum(&author, &unanimous_2, true, Some(true), Some(true));
+        assert_eq!(eval_2_of_2.qualified_confirms, 2);
+        assert_eq!(eval_2_of_2.dispute_count, 0);
+        assert!(eval_2_of_2.qualifies_for_auto_verification(DEFAULT_REQUIRED_QUORUM));
+
+        let soft_2_1 = vec![
+            mk_vote(
+                1,
+                "rev1",
+                "Codex",
+                "gpt-5.4",
+                "needs_review",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                2,
+                "rev2",
+                "Claude Code",
+                "claude-opus-4-6",
+                "confirm",
+                pass_checks.clone(),
+            ),
+            mk_vote(
+                3,
+                "rev3",
+                "Muse Code",
+                "muse-1",
+                "confirm",
+                pass_checks.clone(),
+            ),
+        ];
+        let eval_soft_2_1 =
+            evaluate_pairwise_quorum(&author, &soft_2_1, true, Some(true), Some(true));
+        assert_eq!(eval_soft_2_1.qualified_confirms, 2);
+        assert_eq!(eval_soft_2_1.dispute_count, 1);
+        assert!(!eval_soft_2_1.qualifies_for_auto_verification(DEFAULT_REQUIRED_QUORUM));
+
+        // 1 soft `needs_review` (all checks pass) + 3 independent confirms:
+        // STILL blocked for strict 2-of-2 quorum, while legacy required_quorum=3 stays compatible.
         let soft_3_1 = vec![
             mk_vote(
                 1,
@@ -1453,6 +1526,7 @@ mod tests {
         assert_eq!(eval_soft.dispute_count, 1);
         assert_eq!(eval_soft.substantive_dispute_count, 0);
         assert!(!eval_soft.has_substantive_dispute);
+        assert!(!eval_soft.qualifies_for_auto_verification(DEFAULT_REQUIRED_QUORUM));
         assert!(eval_soft.qualifies_for_auto_verification(3));
 
         // Soft `needs_review` with a FAILED check IS substantive and blocks auto-verify!

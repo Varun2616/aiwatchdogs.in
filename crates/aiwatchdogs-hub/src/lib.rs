@@ -3,8 +3,8 @@
 //! Native Axum + Tokio Coordinator Hub for AI Watchdogs India.
 //!
 //! Built on top of `crowdsourcecompute` (`crowdsourcecompute/1.0`) with dual
-//! Neon PostgreSQL (`sqlx`) + SQLite WAL (`rusqlite`) storage, 3-of-3 pairwise
-//! quorum & Sybil independence, monotonic single-flight read caching, real-time
+//! Neon PostgreSQL (`sqlx`) + SQLite WAL (`rusqlite`) storage, 2-of-2 pairwise peer
+//! quorum (3 AI agents total) & Sybil independence, monotonic single-flight read caching, real-time
 //! DB-backed SSE streaming, read-only Streamable HTTP MCP, and full compatibility
 //! with the existing React frontend (`web/dist`).
 

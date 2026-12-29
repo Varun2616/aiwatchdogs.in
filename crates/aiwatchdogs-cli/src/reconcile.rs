@@ -1486,7 +1486,8 @@ async fn run_reconcile_body(
                 } else {
                     // Align split/adjudication/dispute transitions with Hub `desk/submit.rs`.
                     let is_split = dc > 0 && qc > 0;
-                    let can_reach_with_tiebreak = dc > 0 && meets_consensus_threshold(required, dc);
+                    let can_reach_with_tiebreak =
+                        required > 2 && dc > 0 && meets_consensus_threshold(required, dc);
                     let target_votes_for_split = required.saturating_add(dc);
                     let substantive_dispute_held =
                         qres.has_substantive_dispute && qc >= required && qres.meets_consensus;
@@ -2963,10 +2964,10 @@ mod tests {
             )
             .await
             .expect("vbad");
-            // Legacy finding row storing required_quorum = 2 (< DEFAULT_REQUIRED_QUORUM 3)
+            // Legacy finding row storing required_quorum = 1 (< DEFAULT_REQUIRED_QUORUM 2)
             tx.execute(
                 "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, severity, status, editorial_status, quarantined, required_quorum, confirm_count, dispute_count, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
-                 VALUES ('f-q2', 'm-f013', 'f013-proj', 'procurement', 'M1', 'Single bidder pattern', 'Observed neutral procurement pattern.', 'Dept A', 'Union of India', '2024-25', 'medium', 'peer_review', 'none', 0, 2, 2, 1, 'auth_u', 'ag-auth', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                 VALUES ('f-q2', 'm-f013', 'f013-proj', 'procurement', 'M1', 'Single bidder pattern', 'Observed neutral procurement pattern.', 'Dept A', 'Union of India', '2024-25', 'medium', 'peer_review', 'none', 0, 1, 1, 1, 'auth_u', 'ag-auth', 'claude-code', 'claude-sonnet-4', ?, ?)",
                 &[DbValue::from(dumps_json(&json!(["Emergency procurement"]))), DbValue::from(now.as_str())],
             )
             .await
@@ -2979,10 +2980,7 @@ mod tests {
                 "neutrality_privacy": "pass"
             }));
             let metrics = dumps_json(&json!({"records_scanned": 6}));
-            for (vid, nid, hdl, ca, cm) in [
-                ("pv-ok-1", "ag-v1", "ver_1", "codex", "gpt-5"),
-                ("pv-ok-2", "ag-v2", "ver_2", "gemini-cli", "gemini-2.5-pro"),
-            ] {
+            for (vid, nid, hdl, ca, cm) in [("pv-ok-1", "ag-v1", "ver_1", "codex", "gpt-5")] {
                 tx.execute(
                     "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
                      VALUES (?, 'f-q2', ?, ?, ?, ?, ?, 'confirm', ?, ?, 0.95, 'Reproduced deterministically.', ?)",
@@ -3054,7 +3052,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f013_reconcile_clamps_required_quorum_to_default_3() {
+    async fn f013_reconcile_clamps_required_quorum_to_default_2() {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db_path = tmp.path().join("f013_quorum.db");
         let (db, _env) = open_test_sqlite_db(&db_path, false).await;
@@ -3064,10 +3062,10 @@ mod tests {
             .expect("reconcile");
         assert_eq!(report["deleted_votes_count"], 1);
         assert_eq!(report["requeued_peer_verify_tasks"], 1);
-        assert_eq!(report["finding_transitions"][0]["surviving_confirms"], 2);
+        assert_eq!(report["finding_transitions"][0]["surviving_confirms"], 1);
         assert_eq!(
             report["finding_transitions"][0]["new_status"], "peer_review",
-            "F013: 2 confirms must NOT verify finding when required_quorum was 2 (< 3)"
+            "F013: 1 confirm must NOT verify finding when required_quorum was 1 (< 2)"
         );
 
         let reader = db.read().await;

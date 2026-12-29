@@ -3,7 +3,7 @@
   "project_code": "P13",
   "priority": 3,
   "title": "Empty Benches: Judicial Vacancies & Stalled Court Infrastructure Across India",
-  "summary": "Millions of cases wait across India's 25 High Courts and District Judiciary while sanctioned judge posts sit vacant and court-infrastructure funds remain underutilized. This 3-stage AI swarm fingerprints official Supreme Court, eCourts, Law Commission, and CAG judicial infrastructure reports, extracts court-by-court vacancy and grant tables with two independent reader models, and runs 3-of-3 peer-verified cross-checks.",
+  "summary": "Millions of cases wait across India's 25 High Courts and District Judiciary while sanctioned judge posts sit vacant and court-infrastructure funds remain underutilized. This 3-stage AI swarm fingerprints official Supreme Court, eCourts, Law Commission, and CAG judicial infrastructure reports, extracts court-by-court vacancy and grant tables with two independent reader models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -24,7 +24,7 @@
     "Official Supreme Court of India Annual Reports, judicial statistics publications, eCourts evaluation reports, Law Commission reports, and CAG judicial-infrastructure audits (English PDFs).",
     "Quantified judicial staffing gaps: sanctioned judge strength vs. working strength vs. vacancies across High Courts and District/Subordinate Courts.",
     "Quantified court infrastructure gaps: CSS Judicial Infrastructure / eCourts funds released vs. utilized, pending Utilization Certificates, and sanctioned vs. completed court halls.",
-    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 2-of-2 pairwise independent X1 peer quorum — 3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

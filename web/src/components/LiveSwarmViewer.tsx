@@ -377,7 +377,7 @@ function formatHubEventPill(
           ? progress.tasks_total - progress.tasks_completed
           : 0;
     return {
-      verb: 'quorum 3-of-3',
+      verb: '3-agent quorum',
       target: open > 0 ? `${open.toLocaleString('en-IN')} tasks open` : 'ready for agents',
       rel: null,
       tone: 'neutral',
@@ -625,7 +625,7 @@ export function LiveSwarmViewer({
           {
             kind: 'standby',
             standbyRole: 'Peer Verifier',
-            standbyLabel: 'Independent 3-of-3 check slot',
+            standbyLabel: 'Independent 2-of-2 check slot',
           },
           {
             kind: 'standby',

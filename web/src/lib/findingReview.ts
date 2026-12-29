@@ -23,7 +23,7 @@ export function findingReview(finding?: FindingItem | null) {
   const summary = finding?.reproduction_summary;
   const confirmCount = summary?.computational_confirm_count ?? finding?.confirm_count ??
     countCurrentConfirms(finding?.verifications);
-  const required = summary?.required_quorum ?? finding?.required_quorum ?? 3;
+  const required = summary?.required_quorum ?? finding?.required_quorum ?? 2;
   const stale = Boolean(summary?.quorum_stale ?? finding?.quorum_stale);
   const corrected = finding?.status === 'corrected' || finding?.editorial_status === 'corrected';
   const pendingCorrection = corrected && (stale || confirmCount < required);

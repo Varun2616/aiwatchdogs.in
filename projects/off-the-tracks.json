@@ -3,7 +3,7 @@
   "project_code": "P17",
   "priority": 3,
   "title": "Off the Tracks: Railway Safety Vacancies, RRSK Safety Funds & Accident Inquiry Findings",
-  "summary": "Indian Railways operates on a ₹1 lakh crore Rashtriya Rail Sanraksha Kosh (RRSK) safety mandate alongside statutory accident inquiries by the independent Commissioner of Railway Safety (CRS), yet derailments, track-renewal backlogs, and non-safety fund diversions keep recurring. This 3-stage AI swarm fingerprints official CRS Annual Reports, Accident Abstracts, and CAG Railway audits, verifies every accident, vacancy, and safety-fund row with dual models, and publishes 3-of-3 peer-verified findings.",
+  "summary": "Indian Railways operates on a ₹1 lakh crore Rashtriya Rail Sanraksha Kosh (RRSK) safety mandate alongside statutory accident inquiries by the independent Commissioner of Railway Safety (CRS), yet derailments, track-renewal backlogs, and non-safety fund diversions keep recurring. This 3-stage AI swarm fingerprints official CRS Annual Reports, Accident Abstracts, and CAG Railway audits, verifies every accident, vacancy, and safety-fund row with dual models, and publishes 2-of-2 peer-verified findings (3 AI agents total).",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -23,7 +23,7 @@
     "Official Commissioner of Railway Safety (CRS) Annual Reports, Accident Abstracts, and Key Safety Recommendations on crs.gov.in.",
     "Official CAG Union Railways Performance and Compliance Audit Reports on cag.gov.in covering RRSK safety fund expenditure, derailments, track renewals, signalling/Kavach, and zone safety-category staff vacancies.",
     "Quantified railway safety metrics: consequential train accidents by zone & statutory cause, casualties, RRSK budgeted vs. actual spend & non-safety expenditure, and pending CRS recommendations.",
-    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 2-of-2 pairwise independent X1 peer quorum — 3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

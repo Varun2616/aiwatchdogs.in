@@ -1381,9 +1381,9 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
-    // Schema v46 + indexes + VB-L12 reopen short-circuit
-    assert_eq!(LATEST_SCHEMA_VERSION, 46);
-    assert_eq!(desk.db.schema_version().await, 46);
+    // Schema v47 + indexes + VB-L12 reopen short-circuit
+    assert_eq!(LATEST_SCHEMA_VERSION, 47);
+    assert_eq!(desk.db.schema_version().await, 47);
     {
         let read = desk.db.read().await;
         for idx in [
@@ -1418,12 +1418,12 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
             assert!(exists, "Schema v46 index '{idx}' must exist");
         }
     }
-    // Reopen existing v46 DB (VB-L12 short-circuit)
+    // Reopen existing v47 DB (VB-L12 short-circuit)
     let db_path = tmp.path().join("hub.db");
     let db2 = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("reopen v46 db");
-    assert_eq!(db2.schema_version().await, 46);
+        .expect("reopen v47 db");
+    assert_eq!(db2.schema_version().await, LATEST_SCHEMA_VERSION);
 
     // VB-M34: Invalid pledge amounts rejected with 422
     for bad_amt in [json!(-10.0), json!("not-a-num"), json!(2.0e13)] {
@@ -2353,11 +2353,11 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
         .expect("downgrade to v43");
     }
 
-    // Upgrade v43 -> v46 cleanly and idempotently.
+    // Upgrade v43 -> v47 cleanly and idempotently.
     let db = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("upgrade v43 -> v46");
-    assert_eq!(db.schema_version().await, 46);
+        .expect("upgrade v43 -> v47");
+    assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
     {
         let r = db.read().await;
         for dropped in [
@@ -4031,9 +4031,9 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
 
     let db = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("upgrade v44 -> v46");
-    assert_eq!(db.schema_version().await, 46);
-    db.bootstrap_schema().await.expect("idempotent v46");
+        .expect("upgrade v44 -> v47");
+    assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+    db.bootstrap_schema().await.expect("idempotent v47");
 
     // Verify all v45/v46 indexes created and all shadowed indexes dropped.
     {
@@ -4608,7 +4608,7 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
         Some("gh-h04-v2"),
     )
     .await;
-    let (_a_v3, t_v3) = register_agent(
+    let (_a_v3, _t_v3) = register_agent(
         &desk,
         "h04_v3",
         "Aider",
@@ -4712,10 +4712,11 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
         tx.commit().await.unwrap();
     }
 
-    // Now v2 and v3 confirm: with v1 revoked, ONLY 2 valid confirms exist (NOT 3!).
+    // Now v2 confirms: with v1 revoked, ONLY 1 valid confirm exists (NOT 2!).
     // Even with AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM=0, submit_task MUST NOT count v1's
     // revoked vote or auto-verify the finding, AND must spawn a replacement peer_verify slot!
-    for tok in [&t_v2, &t_v3] {
+    {
+        let tok = &t_v2;
         let c = desk
             .claim_next_task_with_options(
                 ClaimParams {
@@ -4726,8 +4727,8 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
                 ClaimFilterOptions::default(),
             )
             .await
-            .expect("v2/v3 claim pv")
-            .expect("v2/v3 claimed pv task");
+            .expect("v2 claim pv")
+            .expect("v2 claimed pv task");
         let lid = c["lease_id"].as_str().unwrap().to_string();
         let res = desk
             .submit_task(
@@ -4747,11 +4748,11 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
                 None,
             )
             .await
-            .expect("v2/v3 confirm");
+            .expect("v2 confirm");
         assert_ne!(
             res["finding_status"],
             json!("verified"),
-            "W3-AWD-H04: revoked v1 vote must NOT allow 2 valid confirms to auto-verify: {res}"
+            "W3-AWD-H04: revoked v1 vote must NOT allow 1 valid confirm to auto-verify: {res}"
         );
     }
 
@@ -4769,7 +4770,7 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
     assert_eq!(f_mid.get_str("status"), "peer_review");
     assert_eq!(
         f_mid.get_i64("confirm_count"),
-        2,
+        1,
         "W3-AWD-H04: revoked v1 vote must not inflate confirm_count"
     );
 
@@ -4812,9 +4813,9 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
     assert_eq!(
         res4["finding_status"],
         json!("verified"),
-        "3 non-revoked diverse verifiers (v2, v3, v4) should now reach 3-of-3 quorum: {res4}"
+        "2 non-revoked diverse verifiers (v2, v4) should now reach 2-of-2 quorum (3 AI agents total): {res4}"
     );
-    assert_eq!(res4["confirm_count"], json!(3));
+    assert_eq!(res4["confirm_count"], json!(2));
 }
 
 // =========================================================================
@@ -6845,7 +6846,7 @@ async fn fill_review_history(desk: &DeskService, id: &Value, total: usize, retir
     let mut tx = desk.db.tx().await.unwrap();
     let fid = id.as_str().unwrap();
     let current=tx.query_opt("SELECT COUNT(*) AS n FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",&[DbValue::from(fid)]).await.unwrap().unwrap().get_i64("n");
-    assert_eq!(current, 3);
+    assert_eq!(current, 2);
     if retire_queued {
         tx.execute(
             "UPDATE tasks SET status = 'retired' WHERE target_finding_id = ? AND status = 'queued'",
@@ -6870,7 +6871,7 @@ async fn review_limit_holds_only_exhausted_unresolved_findings() {
     let _env = EnvGuard::read().await;
     for (total, retire, remaining, expected) in [
         (15, true, 0, "needs_adjudication"),
-        (15, false, 2, "peer_review"),
+        (15, false, 1, "peer_review"),
         (14, true, 1, "peer_review"),
     ] {
         let tmp = TempDir::new().unwrap();

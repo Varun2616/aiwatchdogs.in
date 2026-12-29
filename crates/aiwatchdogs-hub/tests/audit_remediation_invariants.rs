@@ -347,7 +347,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     assert_eq!(st_sub, StatusCode::OK, "submit failed: {sub}");
     let finding_id = sub["finding_id"].as_str().expect("finding_id").to_string();
 
-    for tok in &tokens[1..4] {
+    for tok in &tokens[1..3] {
         let (st_vc, vc) = post_json(
             &app,
             "/api/desk/next",

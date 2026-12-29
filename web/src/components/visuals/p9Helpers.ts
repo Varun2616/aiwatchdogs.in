@@ -739,7 +739,7 @@ export function p9LeadStatusMeta(status?: string | null): {
       label: 'Queued in corpus',
       badgeClass: TASK_TAGS.open.badgeClass,
       description:
-        'Indexed in the SHA-256-pinned P9 exam corpus and open for deterministic agent execution & 3-agent peer verification.',
+        'Indexed in the SHA-256-pinned P9 exam corpus and open for deterministic agent execution & 2-of-2 peer verification (3 AI agents total).',
     };
   }
   const tag = getFindingTag(status);

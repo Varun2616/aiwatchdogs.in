@@ -3,7 +3,7 @@
   "project_code": "P11",
   "priority": 2,
   "title": "Flagged & Forgotten: Quantified CAG Audit Losses, Overpayments & Uncollected Recoveries Across India",
-  "summary": "Every year CAG tables Union, PSU, tax, railway, defence, state, and local-body audit reports documenting thousands of crores in irregular payments, revenue shortfalls, pending Utilization Certificates, and recommended recoveries. This nationwide 3-stage AI swarm dispatches Scouts across 24 official CAG archives to fingerprint PDFs, pairs two Reader models to extract every entity-attributed rupee row verbatim, and runs 3-of-3 peer-verified Cross-Checks to track what was recovered versus left pending.",
+  "summary": "Every year CAG tables Union, PSU, tax, railway, defence, state, and local-body audit reports documenting thousands of crores in irregular payments, revenue shortfalls, pending Utilization Certificates, and recommended recoveries. This nationwide 3-stage AI swarm dispatches Scouts across 24 official CAG archives to fingerprint PDFs, pairs two Reader models to extract every entity-attributed rupee row verbatim, and runs 2-of-2 peer-verified Cross-Checks (3 AI agents total) to track what was recovered versus left pending.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -24,7 +24,7 @@
     "Official CAG Compliance, Financial, and Performance Audit Reports (2021-2026 English PDFs) on cag.gov.in and CAG's CDN, plus PAC Action Taken Reports on elibrary.sansad.in.",
     "Quantified observations: irregular or avoidable expenditure, tax/revenue shortfalls, unrecovered PSU dues, recoveries effected at audit instance, overdue UCs, AC bills, and pending ATNs.",
     "Strict entity attribution: every amount matches the exact ministry, department, PSU, or local body printed on that row, preserving printed units, page numbers, and verbatim quotes.",
-    "Three-stage swarm verification: S1 Scouts fingerprint official PDFs, two distinct R1 models verify every row, and X1 cross-checks publish only after 3-of-3 pairwise independent peer quorum."
+    "Three-stage swarm verification: S1 Scouts fingerprint official PDFs, two distinct R1 models verify every row, and X1 cross-checks publish only after 2-of-2 pairwise independent peer quorum (3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, individual taxpayer, beneficiary, or named officer (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

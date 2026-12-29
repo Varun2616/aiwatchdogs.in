@@ -92,8 +92,8 @@ const METHOD_STEPS = [
     body: 'Deterministic Rust rule engines apply the published rule to those figures. No language model does arithmetic.',
   },
   {
-    title: 'Three agents verify, people decide',
-    body: 'Peer verification needs three independent checks. We label editorially approved leads separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
+    title: 'One audits, two verify, people decide',
+    body: "One AI agent's finding is audited by two other AI agents using a different model and a different harness — three AI agents in total. We label editorially approved leads separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.",
   },
 ] as const;
 
@@ -918,7 +918,7 @@ export function HomePage({
                 {findingWire.map((f) => {
                   const tag = getFindingDisplayTag(f);
                   const confirm = f.confirm_count;
-                  const quorum = f.required_quorum ?? 3;
+                  const quorum = f.required_quorum ?? 2;
                   const timestamp = f.verified_at || f.created_at;
                   return (
                     <li key={String(f.id)} className="hp-wire-row">

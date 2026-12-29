@@ -3,7 +3,7 @@
   "project_code": "P19",
   "priority": 3,
   "title": "Deadly Highways: Unrectified National Highway Blackspots & Stalled Toll Corridors",
-  "summary": "India records over 1.7 lakh road fatalities a year while National Highway blackspots await permanent rectification, Bharatmala corridors escalate far beyond Cabinet-approved costs, and toll plazas collect user fees on incomplete or degraded stretches. This 3-stage AI swarm fingerprints official CAG highway/toll audits and MoRTH road-safety publications, verifies every blackspot, fatality, and cost-overrun row with dual reader models, and publishes 3-of-3 peer-verified findings.",
+  "summary": "India records over 1.7 lakh road fatalities a year while National Highway blackspots await permanent rectification, Bharatmala corridors escalate far beyond Cabinet-approved costs, and toll plazas collect user fees on incomplete or degraded stretches. This 3-stage AI swarm fingerprints official CAG highway/toll audits and MoRTH road-safety publications, verifies every blackspot, fatality, and cost-overrun row with dual reader models, and publishes 2-of-2 peer-verified findings (3 AI agents total).",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -24,7 +24,7 @@
     "Official CAG Performance and Compliance Audits of Bharatmala Pariyojana, NHAI toll collection, National Highways, and State PWD road/bridge construction (2020-2026 English PDFs).",
     "Official MoRTH Road Accidents in India and Annual Report publications quantifying state & NH fatalities and accident blackspot identification vs. permanent rectification.",
     "Quantified cost & compliance metrics: approved vs. revised project costs, irregular user-fee/toll collections, unrectified blackspots, and road fatality totals by state/highway.",
-    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 2-of-2 pairwise independent X1 peer quorum — 3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

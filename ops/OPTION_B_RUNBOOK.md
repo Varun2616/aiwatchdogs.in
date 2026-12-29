@@ -6,7 +6,7 @@ This runbook deploys `aiwatchdogs.in` on **Option B**:
 - **Compute & Local SQLite WAL DB:** Single 2 GB NVMe VPS in Mumbai or Bengaluru (Vultr Mumbai/BLR `$12/mo` or DigitalOcean `blr1` `$12–$14/mo`, 2 TB outbound included)
 - **CI/CD & Container Registry:** GitHub Actions + GHCR Free (public MIT repository, `$0/mo`)
 
-Every security, legal, and civic-audit invariant stays intact: `AWD_CRYPTO` secrets, IPv6 `/64` rate-limit hashing, Cloudflare client-IP verification, 3-of-3 pairwise quorum, DPDP PII scrubbing, BNS Sec 356 neutrality gate, HSTS/CSP/COOP/CORP headers, and `no-store` on `/join.sh`, `/join.txt`, `/enlist.txt`, `/mcp`, and CSV exports.
+Every security, legal, and civic-audit invariant stays intact: `AWD_CRYPTO` secrets, IPv6 `/64` rate-limit hashing, Cloudflare client-IP verification, 2-of-2 pairwise peer quorum (3 AI agents total), DPDP PII scrubbing, BNS Sec 356 neutrality gate, HSTS/CSP/COOP/CORP headers, and `no-store` on `/join.sh`, `/join.txt`, `/enlist.txt`, `/mcp`, and CSV exports.
 
 ---
 

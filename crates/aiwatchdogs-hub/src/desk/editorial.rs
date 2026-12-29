@@ -721,7 +721,11 @@ impl DeskService {
                 let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
                 (eval.qualified_confirms, eval.dispute_count)
             };
-            let target = req_q.max(dispute_cnt.saturating_mul(3));
+            let target = if req_q <= 2 {
+                req_q
+            } else {
+                req_q.max(dispute_cnt.saturating_mul(3))
+            };
             let needed = target.saturating_sub(done_confirms);
             if needed > 0 && open_after_cancel.saturating_add(capacity.remaining) == 0 {
                 return Err(HubError::conflict(format!(
@@ -1219,7 +1223,11 @@ impl DeskService {
                 let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
                 (eval.qualified_confirms, eval.dispute_count)
             };
-            let target = req_q.max(dispute_cnt.saturating_mul(3));
+            let target = if req_q <= 2 {
+                req_q
+            } else {
+                req_q.max(dispute_cnt.saturating_mul(3))
+            };
             let missing = target.saturating_sub(done_confirms).saturating_sub(open_pv);
             if missing > 0 {
                 let parent_row = if let Some(ptid) = row
@@ -1305,7 +1313,7 @@ impl DeskService {
     /// Joins primarily on `a.id = pv.verifier_node_id`, falls back to non-revoked `LOWER(handle)`
     /// ONLY when `verifier_node_id` is empty, deduplicates by `pv.id`, excludes revoked verifiers,
     /// and resolves `author_row` deterministically.
-    pub(super) async fn evaluate_finding_quorum_on_tx(
+    pub(crate) async fn evaluate_finding_quorum_on_tx(
         tx: &mut DbTx<'_>,
         finding_row: &DbRow,
     ) -> Result<crate::quorum::QuorumEvaluation, DbError> {
@@ -1526,9 +1534,11 @@ impl DeskService {
                 }
                 stalled_corrected_count += 1;
             }
-            let substantive_dispute_held = eval.has_substantive_dispute
+            let disputed_unanimous_quorum = req_q <= 2 && eval.dispute_count > 0;
+            let substantive_dispute_held = (eval.has_substantive_dispute
                 && eval.qualified_confirms >= req_q
-                && eval.meets_consensus;
+                && eval.meets_consensus)
+                || disputed_unanimous_quorum;
             let review_limit_reached = !substantive_dispute_held && capacity.exhausted();
             let requires_editorial_resolution = substantive_dispute_held || review_limit_reached;
             noncompliant.push(json!({

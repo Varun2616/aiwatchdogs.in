@@ -351,7 +351,7 @@ impl DeskService {
     /// by the editorial desk and confirmed again) would leave its author at 0. In that case the
     /// clawback is reversed instead: its row is removed and its points restored, so the ledger
     /// again holds exactly one +20 bonus and a later retraction can claw it back again.
-    pub(super) async fn award_author_verified_bonus(
+    pub(crate) async fn award_author_verified_bonus(
         tx: &mut DbTx<'_>,
         agent_id: Option<&str>,
         agent_handle: &str,
@@ -401,7 +401,7 @@ impl DeskService {
 
     /// Idempotently claw back submission, confirm-verification, and author-bonus points when a
     /// finding is retracted via compensating negative `score_events` (floored at 0).
-    pub(super) async fn clawback_retracted_finding_points(
+    pub(crate) async fn clawback_retracted_finding_points(
         tx: &mut DbTx<'_>,
         finding_id: &str,
         finding_row: &DbRow,
@@ -613,7 +613,7 @@ impl DeskService {
 
     /// Cleanly cancel remaining open `peer_verify` tasks for a settled finding WITHOUT marking them
     /// `completed` (so they NEVER inflate leaderboard `tasks_completed`!).
-    pub(super) async fn cancel_remaining_peer_verify_tasks(
+    pub(crate) async fn cancel_remaining_peer_verify_tasks(
         tx: &mut DbTx<'_>,
         finding_id: &str,
         except_task_id: &str,
@@ -664,7 +664,7 @@ impl DeskService {
         Ok(())
     }
 
-    pub(super) async fn auto_generate_rti_on_tx(
+    pub(crate) async fn auto_generate_rti_on_tx(
         tx: &mut DbTx<'_>,
         finding_row: &DbRow,
         now: &str,
@@ -810,7 +810,7 @@ impl DeskService {
 
     /// Submit a task outcome (`finding`, `cleared`, `verification`, `observations`,
     /// `reading_extraction`, `source_discovery`) with full BNS/DPDP guardrails, reproduced-metrics
-    /// check, 3-of-3 pairwise quorum promotion + auto-RTI + retraction clawback, and idempotency.
+    /// check, 2-of-2 pairwise peer quorum promotion (3 AI agents total) + auto-RTI + retraction clawback, and idempotency.
     pub async fn submit_task(
         &self,
         payload: &Value,
@@ -2800,8 +2800,8 @@ impl DeskService {
                 )
                 .await?;
 
-                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale, non-revoked votes
-                // via the shared helper (`FP-3` + `DOCD-NEW-N10` + `VB-M11` + `W3-AWD-H04`).
+                // Re-evaluate full pairwise peer quorum (default 2-of-2; 3 AI agents total) using
+                // only non-stale, non-revoked votes via the shared helper (`FP-3` + `DOCD-NEW-N10` + `VB-M11` + `W3-AWD-H04`).
                 let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &finding_row).await?;
                 let req_quorum = finding_row
                     .get_i64("required_quorum")
@@ -2991,7 +2991,8 @@ impl DeskService {
                         let open_slots = capacity.open;
 
                         let is_split = eval.dispute_count > 0 && eval.qualified_confirms > 0;
-                        let can_reach_with_tiebreak = eval.dispute_count > 0
+                        let can_reach_with_tiebreak = req_quorum > 2
+                            && eval.dispute_count > 0
                             && crate::quorum::meets_consensus_threshold(
                                 req_quorum,
                                 eval.dispute_count,

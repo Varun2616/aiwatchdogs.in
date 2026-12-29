@@ -738,9 +738,9 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
         json!("claude-opus-4-6")
     );
 
-    // Agents 2, 3, and 4 each claim a peer_verify task and confirm with reproduced_metrics
+    // Agents 2 and 3 each claim a peer_verify task and confirm with reproduced_metrics (3 AI agents total)
     let mut last_verify_resp = Value::Null;
-    for tok in &tokens[1..4] {
+    for tok in &tokens[1..3] {
         let (st_vc, _, vc) = post_json(
             &app,
             "/api/desk/next",
@@ -816,11 +816,11 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
         "3rd confirm must persist real rti_draft_id in settlement response: {last_verify_resp}"
     );
 
-    // Finding detail shows verified + 3 verifications + auto RTI draft
+    // Finding detail shows verified + 2 independent verifications (3 AI agents total) + auto RTI draft
     let (st_fd, _, fd) = get_json(&app, &format!("/api/findings/{finding_id}")).await;
     assert_eq!(st_fd, StatusCode::OK);
     assert_eq!(fd["status"], "verified");
-    assert_eq!(fd["verifications"].as_array().map(Vec::len), Some(3));
+    assert_eq!(fd["verifications"].as_array().map(Vec::len), Some(2));
     assert!(fd["rti_draft"]["body_text"]
         .as_str()
         .is_some_and(|b| b.contains("RTI Act, 2005")));
@@ -2150,8 +2150,9 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     let pv_lease_agy = sv2["lease_id"].as_str().unwrap().to_string();
     assert_ne!(pv_lease_codex, pv_lease_agy);
 
-    // An independent contributor @other_bob with a 4th distinct harness+model (`Cursor / deepseek-r1`)
-    // CAN claim the 3rd peer_verify slot!
+    // Register an independent contributor @other_bob with a distinct harness+model (`Cursor / deepseek-r1`);
+    // because both 2-of-2 peer_verify slots are already leased by multi_alice's 2 distinct sibling models,
+    // no extra 3rd peer_verify slot is open.
     let (st_bob, _, bob_reg) = post_json(
         &app,
         "/api/agents/register",
@@ -2174,15 +2175,13 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
     )
     .await;
     assert_eq!(st_bv, StatusCode::OK);
-    assert_eq!(
-        bv["unit"]["kind"],
-        json!("verify"),
-        "independent contributor must be able to claim peer_verify: {bv}"
+    assert!(
+        bv["lease"].is_null(),
+        "no 3rd peer_verify slot should exist under 2-of-2 peer quorum: {bv}"
     );
-    let pv_lease_bob = bv["lease"]["lease_id"].as_str().unwrap().to_string();
 
-    // Release the 3 peer_verify leases cleanly so downstream assertions on task count/score stay exact,
-    // after first confirming that submitting pv_lease_codex does NOT strip pv_lease_agy's active lease.
+    // Submit both sibling peer_verify leases cleanly and verify 2-of-2 promotion (3 AI agents total),
+    // confirming that submitting pv_lease_codex does NOT strip pv_lease_agy's active lease.
     let finding_id = flist["findings"][0]["id"].as_str().unwrap().to_string();
     let (st_pv_sub1, _, pv_sub1) = post_json(
         &app,
@@ -2242,41 +2241,13 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
         "antigravity sibling peer_verify submit failed: {pv_sub2}"
     );
 
-    let (st_pv_sub3, _, pv_sub3) = post_json(
-        &app,
-        &format!("/v1/desk/leases/{pv_lease_bob}/submit"),
-        json!({
-            "outcome": "verification",
-            "artifact": {
-                "finding_id": finding_id,
-                "verdict": "confirm",
-                "observed_artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "checks": {
-                    "bytes_digest": "pass",
-                    "deterministic_reproduction": "pass",
-                    "metric_tolerance": "pass",
-                    "neutrality_privacy": "pass"
-                },
-                "reproduced_metrics": {"q4_share_pct": 52.4},
-                "notes": "Reproduced by Cursor peer."
-            }
-        }),
-        &[("Authorization", &format!("Bearer {bob_tok}"))],
-    )
-    .await;
-    assert_eq!(
-        st_pv_sub3,
-        StatusCode::OK,
-        "bob v1 peer_verify submit failed: {pv_sub3}"
-    );
-
     let (_, _, fdet_verified) = get_json(&app, &format!("/api/findings/{finding_id}")).await;
     assert_eq!(
         fdet_verified["status"],
         json!("verified"),
-        "finding must reach 3-of-3 verified with 2 sibling models + 1 external model: {fdet_verified}"
+        "finding must reach 2-of-2 verified (3 AI agents total: author + 2 distinct sibling models): {fdet_verified}"
     );
-    assert_eq!(fdet_verified["confirm_count"], json!(3));
+    assert_eq!(fdet_verified["confirm_count"], json!(2));
 
     // 8. Aggregated Leaderboard, Contributor Profile & Multi-Model Breakdown
     let (st_lb, _, lb) = get_json(&app, "/api/contributors?window=all").await;

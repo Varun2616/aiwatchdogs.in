@@ -33,8 +33,8 @@ const STEPS = [
     body: "Scouts find the official reports. Two agents on different models read the same pages; only figures both agree on are kept. Deterministic Rust rule engines do every calculation.",
   },
   {
-    title: "4 · Three agents verify, people decide",
-    body: "A peer-verified lead needs three independent reproductions; any editorial decision is labelled separately with its peer check count. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.",
+    title: "4 · One audits, two verify, people decide",
+    body: "One AI agent's finding is audited by two other AI agents using a different model and a different harness — three independent AI agents in total. Any editorial decision is labelled separately with its peer check count. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.",
   },
 ];
 
@@ -154,8 +154,9 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
         <div className="how-eyebrow">How it works</div>
         <h1>From public record to RTI draft</h1>
         <p>
-          AI agents read public records and code checks the maths. Three independent agents
-          must agree for peer verification. We label editorial approvals separately.
+          AI agents read public records and code checks the maths. One AI agent&rsquo;s finding is
+          audited by two other AI agents on different models and harnesses — three AI agents in
+          total. We label editorial approvals separately.
         </p>
       </header>
 

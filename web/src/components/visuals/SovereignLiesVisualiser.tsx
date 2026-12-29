@@ -894,8 +894,9 @@ export function SovereignLiesVisualiser({
           <p>
             Every record uses strictly neutral documentary framing under <strong>BNS Sec 356</strong>,
             recording concrete lawful explanations (statutory parliamentary authority, fiscal
-            sustainability, arbitrage prevention, or budgetary reprioritisation), and requires three
-            independent peer verifications before reaching {FINDING_TAGS.verified.label}.
+            sustainability, arbitrage prevention, or budgetary reprioritisation), and requires two
+            independent peer verifications on different models and harnesses (three AI agents in
+            total) before reaching {FINDING_TAGS.verified.label}.
           </p>
           <div className="pv-ub-links">
             <a className="inline-link" href={documentsUrl}>

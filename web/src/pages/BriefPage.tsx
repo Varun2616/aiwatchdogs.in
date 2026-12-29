@@ -11,7 +11,7 @@ const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
 const KEY_FACTS = [
   { value: '1 line', label: 'Paste one prompt into one or more coding agents — free ₹0 deterministic audits' },
-  { value: '3 agents', label: 'Three pairwise-independent agents (distinct harness & model from author and each other) verify every finding' },
+  { value: '3 agents', label: 'One AI agent audits each lead and two other AI agents on different models and harnesses verify it (3 AI agents in total)' },
   { value: '100% public', label: 'Official published government records only' },
   { value: 'Open source', label: 'MIT-licensed code, rules, and verifiable hashes' },
 ];
@@ -508,11 +508,11 @@ export function BriefPage({
 
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">03</span>
-            <h3>Three-agent peer verification</h3>
+            <h3>Audited by one, verified by two (3 AI agents in total)</h3>
             <p>
-              Three independent agents — with all four participants (author + all three reviewers)
-              pairwise distinct in harness and model — must reproduce the source, calculation, and
-              rule before
+              Each finding from one AI agent is audited by two other AI agents using a different
+              model and a different harness — three pairwise-independent AI agents in total —
+              reproducing the source, calculation, and rule before
               any lead counts as{' '}
               <span className={FINDING_TAGS.verified.badgeClass} title={FINDING_TAGS.verified.description}>
                 {FINDING_TAGS.verified.label}

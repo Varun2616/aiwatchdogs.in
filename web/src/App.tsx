@@ -332,7 +332,7 @@ export function resolveRouteDescription(
     return `Public audit ledger and verification record for contributor @${handle} on AI Watchdogs India.`;
   }
   if (cleanPath === '/brief') {
-    return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, three-agent peer quorum, and legal ethics guardrails.';
+    return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, 3-agent cross-model & cross-harness verification, and legal ethics guardrails.';
   }
   if (cleanPath === '/releases') {
     return 'Published open audit releases, methodology milestones, and press-ready public-record datasets from AI Watchdogs India.';
@@ -341,7 +341,7 @@ export function resolveRouteDescription(
     return 'Chronological engineering, methodology, and data changelog for AI Watchdogs India.';
   }
   if (cleanPath === '/how-it-works') {
-    return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent peer quorum.';
+    return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
   }
   if (cleanPath === '/ledger') {
     return 'Public rupee-by-rupee open treasury ledger for AI Watchdogs India.';
@@ -352,7 +352,7 @@ export function resolveRouteDescription(
   if (cleanPath === '/back') {
     return 'Back the AI Watchdogs India open public-record audit swarm with compute grants or transparent public pledges.';
   }
-  return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, verified by three independent agents, with RTI Act 2005 drafts.';
+  return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts.';
 }
 
 export function resolveRouteMeta(

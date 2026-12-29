@@ -473,7 +473,7 @@ impl DeskService {
                 "anomaly_metrics": {},
                 "confirm_count": 0,
                 "dispute_count": 0,
-                "required_quorum": row.get_i64("required_quorum").max(3),
+                "required_quorum": row.get_i64("required_quorum").max(DEFAULT_REQUIRED_QUORUM as i64),
                 "created_at": row.get_str("created_at"),
                 "view_count": row.get_i64("view_count"),
                 "upvotes": row.get_i64("upvotes"),
@@ -522,7 +522,9 @@ impl DeskService {
             .or_else(|| json_val_str_nonempty(&agent_trace_val, "verifier_script_hash"))
             .or_else(|| json_val_str_nonempty(&agent_trace_val, "script_hash"));
         let confirm_cnt = row.get_i64("confirm_count").max(0);
-        let req_q = row.get_i64("required_quorum").max(3);
+        let req_q = row
+            .get_i64("required_quorum")
+            .max(DEFAULT_REQUIRED_QUORUM as i64);
         let has_stale_pv = row.get_bool("has_stale_pv");
         let quorum_stale =
             (status_str == "corrected" || editorial_str == "corrected" || has_stale_pv)
@@ -4496,7 +4498,7 @@ impl DeskService {
             "generated_at": utc_now_iso(),
             "latest_event_id": latest_event_id,
             "score_weights": score_weights_json(),
-            "orchestrator_brief": "Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 3-of-3 independent verification.",
+            "orchestrator_brief": "Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 2-of-2 independent peer verification (3 AI agents in total).",
             "stats": {
                 "public_spend_audited_inr_cr": unique_cr,
                 "unique_coverage_inr_cr": unique_cr,
@@ -5006,7 +5008,9 @@ impl DeskService {
         let mut base = Self::serialize_finding_row(&row, Some(corrections.clone()));
         if let Some(obj) = base.as_object_mut() {
             let confirm_cnt = row.get_i64("confirm_count").max(0);
-            let req_q = row.get_i64("required_quorum").max(3);
+            let req_q = row
+                .get_i64("required_quorum")
+                .max(DEFAULT_REQUIRED_QUORUM as i64);
             let existing_stale = obj
                 .get("quorum_stale")
                 .and_then(Value::as_bool)

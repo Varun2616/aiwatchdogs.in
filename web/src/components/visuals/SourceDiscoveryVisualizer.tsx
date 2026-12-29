@@ -61,7 +61,7 @@ export function SourceDiscoveryVisualizer({
     {
       id: 'X1',
       title: '3. Cross-Check & Peer Review (X1)',
-      desc: 'Auditors cross-check verified extractions against statutory rules; three independent reviewers verify each lead.',
+      desc: 'Auditors cross-check verified extractions against statutory rules; two other AI agents on different models and harnesses verify each lead (3 AI agents in total).',
       active: methodCode === 'X1',
     },
   ];

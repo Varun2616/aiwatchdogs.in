@@ -755,7 +755,7 @@ export function OnlyOneBidVisualiser({
             To prevent double-counting, each lead&rsquo;s exposure counts <strong>only the target
             tender&rsquo;s own awarded or estimated value</strong>; multi-award cohort totals are
             always displayed separately for context. Every lead carries at least three lawful
-            benign explanations and requires three independent peer verifications before reaching{' '}
+            benign explanations and requires two independent peer verifications on different models and harnesses (three AI agents in total) before reaching{' '}
             {FINDING_TAGS.verified.label}.
           </p>
           <div className="pv-ub-links">

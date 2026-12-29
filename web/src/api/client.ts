@@ -742,7 +742,7 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
     provenance: {},
     is_demo_sample: asBool(raw.is_demo_sample),
     confirm_count: 0,
-    required_quorum: reviewCount(raw.required_quorum, 1) ?? 3,
+    required_quorum: reviewCount(raw.required_quorum, 1) ?? 2,
     verifications: [],
     has_rti_draft: false,
     rti_draft: null,
@@ -810,7 +810,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const repro = asRecord(raw.reproduction_summary);
   const confirmCount = reviewCount(repro.computational_confirm_count) ??
     reviewCount(raw.confirm_count) ?? countCurrentConfirms(verifications);
-  const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 3;
+  const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 2;
   const stale = optBool(repro.quorum_stale) ?? optBool(raw.quorum_stale);
   const editorialReviewCount =
     reviewCount(repro.editorial_review_count) ??
@@ -1368,7 +1368,7 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id ?? raw.last_event_id) ?? undefined,
       orchestrator_brief: String(
         raw.orchestrator_brief ||
-          'Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 3-of-3 independent verification.',
+          'Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 2-of-2 independent peer verification (3 AI agents in total).',
       ),
       stats: {
         public_spend_audited_inr_cr: uniqueCoverage,

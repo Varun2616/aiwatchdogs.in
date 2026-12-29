@@ -3,7 +3,7 @@
   "project_code": "P15",
   "priority": 3,
   "title": "Written Off, Never Recovered: Bank Write-Offs, IBC Haircuts & Uncollected Regulatory Fines",
-  "summary": "Public sector banks write off lakhs of crores in bad loans, IBC resolutions routinely realize a fraction of admitted creditor claims, and statutory penalties imposed by SEBI and CCI often remain uncollected for years. This 3-stage AI swarm fingerprints official RBI, IBBI, DFS, CCI, and SEBI reports, extracts every rupee write-off, recovery, and penalty row with two independent reader models, and runs 3-of-3 peer-verified cross-checks.",
+  "summary": "Public sector banks write off lakhs of crores in bad loans, IBC resolutions routinely realize a fraction of admitted creditor claims, and statutory penalties imposed by SEBI and CCI often remain uncollected for years. This 3-stage AI swarm fingerprints official RBI, IBBI, DFS, CCI, and SEBI reports, extracts every rupee write-off, recovery, and penalty row with two independent reader models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -24,7 +24,7 @@
     "Official RBI Report on Trend and Progress of Banking in India, RBI Annual Reports, Financial Stability Reports, IBBI publications, DFS reports, and CCI/SEBI annual enforcement publications.",
     "Quantified bank asset-quality & recovery tables: gross/net NPAs, write-offs, cash recoveries by channel (Lok Adalats, DRTs, SARFAESI, IBC), and bank-group recovery ratios.",
     "Quantified IBC resolution tables: admitted claims vs. realizable value vs. creditor haircut %, plus CCI/SEBI statutory monetary penalties imposed vs. realized.",
-    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 2-of-2 pairwise independent X1 peer quorum — 3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

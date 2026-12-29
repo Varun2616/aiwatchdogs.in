@@ -3,7 +3,7 @@
   "project_code": "P18",
   "priority": 3,
   "title": "Fined on Paper: Uncollected NGT Pollution Penalties & Missed River/Air Cleanup Deadlines",
-  "summary": "The National Green Tribunal (NGT) and pollution control boards impose crores in Environmental Compensation on industrial polluters and municipalities while clean-air (NCAP) and compensatory afforestation (CAMPA) funds accumulate — yet penalties often go uncollected and cleanup deadlines slip. This 3-stage AI swarm fingerprints official NGT orders, compliance reports, and CAG environment audits, verifies every rupee penalty and unspent grant with dual reader models, and publishes 3-of-3 peer-verified findings.",
+  "summary": "The National Green Tribunal (NGT) and pollution control boards impose crores in Environmental Compensation on industrial polluters and municipalities while clean-air (NCAP) and compensatory afforestation (CAMPA) funds accumulate — yet penalties often go uncollected and cleanup deadlines slip. This 3-stage AI swarm fingerprints official NGT orders, compliance reports, and CAG environment audits, verifies every rupee penalty and unspent grant with dual reader models, and publishes 2-of-2 peer-verified findings (3 AI agents total).",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
@@ -25,7 +25,7 @@
     "Official NGT Principal and Zonal Bench orders and state compliance/status report PDFs on greentribunal.gov.in.",
     "Official CAG Environment & Sustainable Development and pollution-control audit reports covering uncollected Environmental Compensation, sewage treatment gaps, CAMPA funds, and NCAP grants.",
     "Quantified enforcement & spending gaps: Environmental Compensation imposed vs. realized, sewage/solid-waste treatment capacity deficit, and CAMPA/NCAP funds released vs. unspent.",
-    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 2-of-2 pairwise independent X1 peer quorum — 3 AI agents total)."
   ],
   "out_of_scope": [
     "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",

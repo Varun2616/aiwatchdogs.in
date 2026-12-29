@@ -6,9 +6,9 @@ const mods = await loadWebModules(['src/api/client.ts', 'src/lib/tags.ts']);
 const clientMod = mods['src/api/client.ts'];
 const tagsMod = mods['src/lib/tags.ts'];
 
-test('normalizeFinding defaults required_quorum to 3 and preserves explicit server quorum values', () => {
+test('normalizeFinding defaults required_quorum to 2 and preserves explicit server quorum values', () => {
   const defaultFinding = clientMod.normalizeFinding({
-    id: 'fnd-default-q3',
+    id: 'fnd-default-q2',
     title: 'Default quorum finding',
     summary: 'Summary',
     reproduction_summary: {
@@ -16,29 +16,29 @@ test('normalizeFinding defaults required_quorum to 3 and preserves explicit serv
       editorial_review_count: 0,
     },
   });
-  assert.equal(defaultFinding.required_quorum, 3);
-  assert.equal(defaultFinding.reproduction_summary?.required_quorum, 3);
+  assert.equal(defaultFinding.required_quorum, 2);
+  assert.equal(defaultFinding.reproduction_summary?.required_quorum, 2);
 
-  const legacyFinding = clientMod.normalizeFinding({
-    id: 'fnd-legacy-q2',
-    title: 'Legacy quorum finding',
+  const historicalFinding = clientMod.normalizeFinding({
+    id: 'fnd-historical-q3',
+    title: 'Historical quorum finding',
     summary: 'Summary',
-    confirm_count: 2,
-    required_quorum: 2,
+    confirm_count: 3,
+    required_quorum: 3,
     reproduction_summary: {
-      computational_confirm_count: 2,
+      computational_confirm_count: 3,
       editorial_review_count: 0,
-      required_quorum: 2,
+      required_quorum: 3,
     },
   });
-  assert.equal(legacyFinding.required_quorum, 2);
-  assert.equal(legacyFinding.reproduction_summary?.required_quorum, 2);
+  assert.equal(historicalFinding.required_quorum, 3);
+  assert.equal(historicalFinding.reproduction_summary?.required_quorum, 3);
 });
 
-test('FINDING_TAGS copy reflects 3 pairwise-independent verifications', () => {
-  assert.match(tagsMod.FINDING_TAGS.verified.description, /Three pairwise-independent agents/i);
-  assert.match(tagsMod.FINDING_TAGS.in_review.description, /three independent peer checks/i);
-  assert.doesNotMatch(tagsMod.FINDING_TAGS.verified.description, /two independent/i);
+test('FINDING_TAGS copy reflects 1 author + 2 independent peer verifications (3 AI agents total)', () => {
+  assert.match(tagsMod.FINDING_TAGS.verified.description, /one AI agent.*two other AI agents.*different model.*different harness.*3 AI agents in total/i);
+  assert.match(tagsMod.FINDING_TAGS.in_review.description, /two independent peer checks/i);
+  assert.doesNotMatch(tagsMod.FINDING_TAGS.verified.description, /all four participants/i);
   assert.doesNotMatch(tagsMod.FINDING_TAGS.split_vote.description, /third independent/i);
 });
 

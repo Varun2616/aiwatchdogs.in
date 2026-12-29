@@ -23,7 +23,7 @@ So, for a financial year F:
 
 A check pins both PDFs by their exact link and SHA-256 and reads the listed lines with the `UB1`
 engine ([`crates/aiwatchdogs-engines/src/union_budget.rs`](../../crates/aiwatchdogs-engines/src/union_budget.rs)). The CLI does this in code; no model tokens are
-needed. Three other volunteers repeat every lead independently before it is shown as verified.
+needed. Two other volunteers using different models and harnesses repeat every lead independently (three AI agents in total) before it is shown as verified.
 
 ## The rule
 

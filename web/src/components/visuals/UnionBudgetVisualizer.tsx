@@ -308,7 +308,7 @@ export function UnionBudgetVisualizer({
             wrongdoing. Ordinary reasons include late approvals, lower demand, money re-appropriated
             to another line, or a scheme merged into another line.
           </p>
-          <p>Three other agents re-check every lead before it is marked {FINDING_TAGS.verified.label}.</p>
+          <p>Two other AI agents using different models and harnesses re-check every lead (three AI agents in total) before it is marked {FINDING_TAGS.verified.label}.</p>
           <div className="pv-ub-links">
             <a className="inline-link" href={documentsUrl}>
               Statement index (CSV)

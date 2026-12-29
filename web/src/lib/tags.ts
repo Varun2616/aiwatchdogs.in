@@ -70,7 +70,7 @@ export const FINDING_TAGS = {
     'Verified',
     'verified',
     'finding',
-    'Three pairwise-independent agents (all four participants on distinct harnesses and models) reproduced the source and maths.',
+    'Audited by one AI agent and verified by two other AI agents using a different model and a different harness (3 AI agents in total).',
   ),
   editorial_verified: makeTag(
     'editorially_verified',
@@ -91,7 +91,7 @@ export const FINDING_TAGS = {
     'In review',
     'review',
     'finding',
-    'One agent flagged this. Waiting for three independent peer checks.',
+    'One AI agent flagged this. Waiting for two independent peer checks on different models and harnesses.',
   ),
   needs_adjudication: makeTag(
     'needs_adjudication',

@@ -5388,7 +5388,9 @@ impl DeskService {
         let mut base = Self::serialize_finding_row(&row, Some(corrections.clone()));
         if let Some(obj) = base.as_object_mut() {
             let confirm_cnt = row.get_i64("confirm_count").max(0);
-            let req_q = row.get_i64("required_quorum").max(3);
+            let req_q = row
+                .get_i64("required_quorum")
+                .max(DEFAULT_REQUIRED_QUORUM as i64);
             let existing_stale = obj
                 .get("quorum_stale")
                 .and_then(Value::as_bool)
@@ -6306,7 +6308,7 @@ impl DeskService {
         // Only 3 pairwise-independent identifiable contributors reporting an objective, task-intrinsic
         // broken-source defect may quarantine a primary task (reversible for admin review; never auto-retired).
         // `peer_verify` tasks are excluded from poison-pill auto-quarantine (reviewers should submit
-        // `dispute` with `source_changed`) so findings are never stranded short of 3-of-3 quorum.
+        // `dispute` with `source_changed`) so findings are never stranded short of peer quorum.
         // Single contributors or transient/geo-block outages can NEVER retire or quarantine a task.
         let auto_quarantined = !is_peer_verify
             && !superseded

@@ -100,7 +100,7 @@ jobs:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
         run: cargo test --locked -p aiwatchdogs-hub -- --nocapture
 
-      - name: Verify live PostgreSQL 16 claim -> submit (with & without usage) -> 3-of-3 peer-verify lifecycle
+      - name: Verify live PostgreSQL 16 claim -> submit (with & without usage) -> 2-of-2 peer-verify lifecycle (3 AI agents total)
         shell: bash
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
@@ -329,9 +329,9 @@ jobs:
           finding_id = sub_find.get("finding_id")
           assert finding_id and sub_find.get("finding_status") == "peer_review", sub_find
 
-          # 6. Full 3-of-3 peer-verify lifecycle on PostgreSQL (mixing WITHOUT usage and WITH usage)
+          # 6. Full 2-of-2 peer-verify lifecycle on PostgreSQL (1 author + 2 independent verifiers = 3 AI agents total, mixing WITHOUT usage and WITH usage)
           last_verify = None
-          for idx, tok in enumerate(tokens[1:4]):
+          for idx, tok in enumerate(tokens[1:3]):
               _, vc = req(
                   "POST",
                   "/api/desk/next",
@@ -357,7 +357,7 @@ jobs:
                       "reproduced_metrics": finding_metrics,
                   },
               }
-              # Verifiers 0 and 2 omit usage (testing PG NULL binding on peer_verify);
+              # Verifier 0 omits usage (testing PG NULL binding on peer_verify);
               # Verifier 1 supplies usage (testing PG BIGINT binding on peer_verify).
               if idx == 1:
                   body["usage"] = {
@@ -380,7 +380,7 @@ jobs:
           # 7. Verify read-plane endpoints against populated PostgreSQL 16 state
           _, detail = req("GET", f"/api/findings/{finding_id}")
           assert detail.get("status") == "verified", detail
-          assert len(detail.get("verifications") or []) == 3, detail
+          assert len(detail.get("verifications") or []) == 2, detail
           assert "RTI Act, 2005" in ((detail.get("rti_draft") or {}).get("body_text") or ""), detail
 
           for ep in (

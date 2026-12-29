@@ -294,8 +294,8 @@ mod tests {
         tx.execute("INSERT INTO missions(id,slug,title,description,pillar,methodology_code,jurisdiction,ministry_or_authority,created_at) \
             VALUES ('m','test','Test','Test','budget','P7','Union','Example','2026-01-01')",&[]).await.unwrap();
         tx.execute("INSERT INTO findings(id,mission_id,mission_slug,pillar,title,summary,methodology_code,entity_name,jurisdiction, \
-            fiscal_year,submitted_by,created_at,status,confirm_count,source_url,anomaly_metrics_json) \
-            VALUES ('fnd-test','m','test','budget','Title','Original','P7','Example','Union','2026','sample','2026-01-01','verified',3, \
+            fiscal_year,submitted_by,created_at,status,confirm_count,required_quorum,source_url,anomaly_metrics_json) \
+            VALUES ('fnd-test','m','test','budget','Title','Original','P7','Example','Union','2026','sample','2026-01-01','verified',3,3, \
             'https://example.gov.in/test','{\"original\":42}')",&[]).await.unwrap();
         tx.commit().await.unwrap();
 

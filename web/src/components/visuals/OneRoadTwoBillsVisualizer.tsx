@@ -235,7 +235,7 @@ export function OneRoadTwoBillsVisualizer({
             grants, or pooled funds) are explicitly cleared unless an explicit double-billing irregularity
             is recorded.
           </p>
-          <p>Three other agents independently verify every lead before it is marked {FINDING_TAGS.verified.label}.</p>
+          <p>Two other AI agents using different models and harnesses independently verify every lead (three AI agents in total) before it is marked {FINDING_TAGS.verified.label}.</p>
           <div className="pv-ub-links">
             <a className="inline-link" href={documentsUrl}>
               CAG reports used (CSV)
