@@ -687,7 +687,7 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
     await mounted.act(() => clear.click());
     assert.equal(input.value, '');
     assert.equal(mounted.document.activeElement, input);
-    assert.equal(mounted.window.location.search, '?ref=homepage');
+    assert.equal(mounted.window.location.search, '?ref=homepage&view=records');
     assert.equal(mounted.container.querySelector('.pulse-summary button'), null);
   } finally {
     await mounted.cleanup();

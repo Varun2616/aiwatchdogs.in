@@ -42,6 +42,12 @@
   display: block;
 }
 
+.pulse-reports-link {
+  position: relative;
+  min-height: 44px;
+  margin-bottom: 12px;
+}
+
 .pulse-title {
   font-size: var(--t-h1);
   font-weight: var(--display-weight);

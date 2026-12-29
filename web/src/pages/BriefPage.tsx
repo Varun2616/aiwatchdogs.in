@@ -342,7 +342,7 @@ const EXPLORE_LINKS = [
   {
     to: '/findings',
     title: 'Findings',
-    desc: 'The public evidence wall with reproducible calculations, source citations, SHA-256 hashes, and RTI drafts.',
+    desc: 'Read reports with photographs, primary sources and downloadable evidence, or browse the full audit records.',
   },
   {
     to: '/contributors',

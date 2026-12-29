@@ -4376,6 +4376,18 @@ async fn inject_spa_route_metadata(
                 page_desc = Some(clean_meta(desc_src, 280));
             }
         }
+    } else if norm_path == "findings" {
+        page_title = Some("Findings — AI Watchdogs India".into());
+        page_desc = Some("Articles from AI Watchdogs India with original records, photographs and downloadable reports.".into());
+    } else if let Some(report) = norm_path
+        .strip_prefix("findings/")
+        .and_then(crate::agent_access::report_for_slug)
+    {
+        page_title = Some(format!(
+            "{} — AI Watchdogs India",
+            clean_meta(&report.title, 140)
+        ));
+        page_desc = Some(clean_meta(&report.summary, 280));
     } else if let Some(rest) = norm_path.strip_prefix("findings/") {
         entity_found = false;
         let fid = rest.trim_matches('/');
@@ -5935,6 +5947,46 @@ mod tests {
         )
         .await;
         assert_eq!(st_nested, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn editorial_article_has_share_metadata_and_pdf_without_a_ledger_entry() {
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("web_dist");
+        std::fs::create_dir_all(&dist).expect("mkdir");
+        std::fs::write(
+            dist.join("index.html"),
+            "<html><head><title>App</title></head><body></body></html>",
+        )
+        .expect("write");
+        let (app, _) = make_unit_hub(&tmp, None, Some(dist), false).await;
+        let path = "/findings/georai-mgnrega-photos";
+        for (uri, accept) in [
+            (path, "text/html"),
+            (path, "text/markdown"),
+            ("/findings/georai-mgnrega-photos.md", "*/*"),
+            ("/findings.md", "*/*"),
+        ] {
+            let (status, _, body) = oneshot_req(
+                &app,
+                Request::builder()
+                    .uri(uri)
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await;
+            let text = String::from_utf8(body).expect("response");
+            assert_eq!(status, StatusCode::OK);
+            assert!(text.contains("leopard rescue photo"));
+            assert!(text.contains(path));
+            if accept == "text/html" {
+                assert!(text.contains("og:title"));
+            } else {
+                assert!(text.contains("/reports/georai-mgnrega-photos/report.pdf"));
+                assert!(!text.contains(r"\n"));
+            }
+        }
     }
 
     #[tokio::test]

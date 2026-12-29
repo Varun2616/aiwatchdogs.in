@@ -3,8 +3,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
+import { isRecordsView } from '../lib/reports';
 import { FINDING_FILTER_OPTIONS, getFindingDisplayTag } from '../lib/tags';
-import { useRouter } from '../router';
+import { Link, useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
 import {
   SLUG_PROJECT_CODES,
@@ -347,6 +348,8 @@ export function FindingsPage({
         if (updates.page > 0) sp.set('page', String(updates.page + 1));
         else sp.delete('page');
       }
+      // Keep readers in the records view when clearing the last filter on a legacy link.
+      if (pathname === '/findings' && !isRecordsView(sp.toString())) sp.set('view', 'records');
       const nextQs = sp.toString();
       const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
       const currentUrl = `${pathname}${urlSearchRef.current}${hash || ''}`;
@@ -367,6 +370,8 @@ export function FindingsPage({
     let effectiveSearch = urlSearch;
     if (rawDate !== null && !isValidCalendarDate(rawDate)) {
       sp.delete('date');
+      // Keep readers in the records view when clearing the last filter on a legacy link.
+      if (pathname === '/findings' && !isRecordsView(sp.toString())) sp.set('view', 'records');
       const nextQs = sp.toString();
       effectiveSearch = nextQs ? `?${nextQs}` : '';
       prevUrlSearchRef.current = effectiveSearch;
@@ -556,7 +561,8 @@ export function FindingsPage({
   return (
     <div className="container pulse-page">
       <header className="pulse-header">
-        <h1 className="pulse-title">Findings</h1>
+        <Link to="/findings" className="go-link pulse-reports-link">← Findings</Link>
+        <h1 className="pulse-title">Audit records</h1>
         <p className="pulse-tagline">
           Explore the sources, figures and independent checks behind each finding.
         </p>

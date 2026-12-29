@@ -152,7 +152,7 @@ test('Mobile UX #3 & #5: ProjectProgressWidget moves breakdown caption below don
   assertRenderedA11y(html, 'ProjectProgressWidget mobile donut caption');
 });
 
-test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batching, TreasurySponsorsPage grouped tabs, HomePage mobile stats, and BackToTop', () => {
+test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batching, TreasurySponsorsPage grouped tabs, HomePage mobile layout, and BackToTop', () => {
   const findingsHtml = renderHtml(
     wrapProviders(React.createElement(FindingsPage, { onSelectFinding: () => {}, refreshTick: 0 })),
   );
@@ -182,7 +182,8 @@ test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batch
       }),
     ),
   );
-  assert.match(homeHtml, /hp-mobile-stats/, 'HomePage must include compact mobile stats strip');
+  assert.doesNotMatch(homeHtml, /hp-mobile-stats|hp-figures|hp-record|Finding status|RTI drafts ready/);
+  assert.match(homeHtml, /href="\/findings\/georai-mgnrega-photos"/);
   assert.match(homeHtml, /hp-hero-join-toggle/, 'HomePage must include collapsible mobile CLI join toggle');
 
   const topHtml = renderHtml(React.createElement(BackToTop, { hidden: true }));
@@ -250,7 +251,7 @@ test('A delayed menu open at the desktop breakpoint never locks scrolling', asyn
   }
 });
 
-test('Home links to filtered findings and shows only the latest public record for each ID', () => {
+test('Home links to audit records and shows only the latest public record for each ID', () => {
   const html = renderHtml(wrapProviders(React.createElement(HomePage, {
     head: {
       recent_findings: [
@@ -270,8 +271,8 @@ test('Home links to filtered findings and shows only the latest public record fo
     onOpenJoin: () => {},
     onSelectFinding: () => {},
   })));
-  assert.match(html, /href="\/findings\?status=verified"/);
-  assert.match(html, /href="\/findings\?status=in_review"/);
+  assert.match(html, /href="\/findings\?view=records"/);
+  assert.doesNotMatch(html, /hp-mobile-stats|hp-figures|hp-record|Finding status|RTI drafts ready/);
   assert.match(html, /href="\/findings\/one"/);
   assert.match(html, /Latest version/);
   assert.match(html, /title="Sample demonstration data [^"]*"/);

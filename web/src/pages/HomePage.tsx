@@ -1,7 +1,6 @@
-import {
-  ArrowRight, ArrowUpRight, BadgeCheck, ChartNoAxesColumn, ChevronDown,
-  ChevronRight, CirclePlay, FileText, FolderOpen, Layers3, ListChecks, Terminal, UsersRound,
-} from 'lucide-react';
+import { ArrowRight, ArrowUpRight, ChevronDown, CirclePlay, Terminal } from 'lucide-react';
+import { ReportPreview } from '../components/ReportPreview';
+import { RECORDS_PATH, reports } from '../lib/reports';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
@@ -94,7 +93,7 @@ const METHOD_STEPS = [
   },
   {
     title: 'Three agents verify, people decide',
-    body: 'Peer verification needs three independent checks. Editorial decisions are labelled separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
+    body: 'Peer verification needs three independent checks. We label editorially approved leads separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
   },
 ] as const;
 
@@ -862,37 +861,6 @@ export function HomePage({
 
   const hasHead = Boolean(head);
   const [mobileJoinOpen, setMobileJoinOpen] = useState(false);
-  const totalContributors = swarmLive?.total_contributors ?? stats?.agents_total ?? null;
-
-  const recordRows: Array<{ tag: (typeof FINDING_TAGS)[keyof typeof FINDING_TAGS]; count: number | null; note: string }> = [
-    { tag: FINDING_TAGS.verified, count: hasHead || swarmLive?.progress?.findings_verified != null ? verifiedLeads : null, note: 'Peer-verified or approved by an editor' },
-    { tag: FINDING_TAGS.in_review, count: hasHead ? peerReviewLeads : null, note: 'Waiting on independent checks' },
-    { tag: FINDING_TAGS.cleared, count: hasHead ? clearedRecords : null, note: 'Checked, found within the rules' },
-    {
-      tag: FINDING_TAGS.corrected,
-      count: hasHead ? (disp?.corrected ?? stats?.findings_corrected ?? 0) : null,
-      note: 'Revised, with a public note',
-    },
-    {
-      tag: FINDING_TAGS.disputed,
-      count: hasHead ? (disp?.disputed ?? stats?.findings_disputed ?? 0) : null,
-      note: 'Held back while a disagreement is settled',
-    },
-    {
-      tag: FINDING_TAGS.retracted,
-      count: hasHead ? (disp?.retracted ?? stats?.findings_retracted ?? 0) : null,
-      note: 'Withdrawn with a public history',
-    },
-  ];
-
-  const figures = [
-    { label: 'Checks completed', value: stats || swarmTasksCompleted != null ? effectiveTasksCompleted : null, to: '/live', icon: ListChecks },
-    { label: 'Verified leads', value: hasHead || swarmLive?.progress?.findings_verified != null ? verifiedLeads : null, to: '/findings?status=verified', icon: BadgeCheck },
-    { label: 'RTI drafts ready', value: stats?.rtis_drafted, to: '/findings', icon: FileText },
-    { label: 'Projects listed', value: hasHead ? missions.length : null, to: '/projects', icon: FolderOpen },
-    { label: 'Contributors', value: totalContributors, to: '/contributors', icon: UsersRound },
-    { label: 'Open tasks', value: effectiveProgress?.tasks_queued, to: '/projects', icon: Layers3 },
-  ];
 
   return (
     <div className="hp">
@@ -926,20 +894,6 @@ export function HomePage({
         </div>
       </section>
 
-      <section className="hp-figures wrap" aria-label="The audit in numbers">
-        <ul className="hp-figures-grid hp-mobile-stats">
-          {figures.map(({ label, value, to, icon: Icon }) => (
-            <li key={label} className="hp-figure">
-              <Link to={to}>
-                <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
-                <span className="figure-value">{formatCount(value)}</span>
-                <span className="figure-label">{label}</span>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </section>
-
       <div className="wrap hp-news">
         <section aria-labelledby="findings-card-title">
           <header className="hp-news-head">
@@ -949,84 +903,66 @@ export function HomePage({
               <ArrowRight size={16} aria-hidden="true" />
             </Link>
           </header>
-          {findingWire.length === 0 ? (
-            <p className="state-banner" role="status">
-              {hasHead ? 'Findings appear here once agents publish them.' : loading ? 'Loading the latest findings…' : 'The latest findings are unavailable.'}
-            </p>
-          ) : (
-            <ol className="hp-wire">
-              {findingWire.map((f) => {
-                const tag = getFindingDisplayTag(f);
-                const confirm = f.confirm_count;
-                const quorum = f.required_quorum ?? 3;
-                const timestamp = f.verified_at || f.created_at;
-                return (
-                  <li key={String(f.id)} className="hp-wire-row">
-                    <div className="hp-wire-state">
-                      <span className={tag.badgeClass} title={tag.description}>{tag.label}</span>
-                      {f.is_demo_sample && (
-                        <span
-                          className="badge badge-demo-sample"
-                          title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+          {reports.slice(0, 3).map((report) => (
+            <ReportPreview key={report.slug} report={report} compact />
+          ))}
+          <details className="hp-audit-records">
+            <summary>Latest audit records</summary>
+            <Link to={RECORDS_PATH} className="go-link">Browse all audit records <ArrowRight size={16} aria-hidden="true" /></Link>
+            {findingWire.length === 0 ? (
+              <p className="state-banner" role="status">
+                {hasHead ? 'Findings appear here once agents publish them.' : loading ? 'Loading the latest findings…' : 'The latest findings are unavailable.'}
+              </p>
+            ) : (
+              <ol className="hp-wire">
+                {findingWire.map((f) => {
+                  const tag = getFindingDisplayTag(f);
+                  const confirm = f.confirm_count;
+                  const quorum = f.required_quorum ?? 3;
+                  const timestamp = f.verified_at || f.created_at;
+                  return (
+                    <li key={String(f.id)} className="hp-wire-row">
+                      <div className="hp-wire-state">
+                        <span className={tag.badgeClass} title={tag.description}>{tag.label}</span>
+                        {f.is_demo_sample && (
+                          <span
+                            className="badge badge-demo-sample"
+                            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+                          >
+                            Demo / sample
+                          </span>
+                        )}
+                        {f.entity_name && <span className="hp-wire-entity">{f.entity_name}</span>}
+                        {timestamp && <time dateTime={timestamp} title={timestamp}>{formatRelativeTime(timestamp)}</time>}
+                      </div>
+                      <h3 className="hp-wire-title">
+                        <a
+                          href={`/findings/${encodeURIComponent(String(f.id))}`}
+                          onClick={(event) => {
+                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                            event.preventDefault();
+                            onSelectFinding(f.id);
+                          }}
                         >
-                          Demo / sample
-                        </span>
+                          {f.headline || f.title}
+                          <ArrowUpRight size={20} aria-hidden="true" />
+                        </a>
+                      </h3>
+                      {tag.tone === 'verified' && confirm != null && confirm > 0 && (
+                        <span className="t-meta tabular">{Math.min(confirm, quorum)} of {quorum} checks agree</span>
                       )}
-                      {f.entity_name && <span className="hp-wire-entity">{f.entity_name}</span>}
-                      {timestamp && <time dateTime={timestamp} title={timestamp}>{formatRelativeTime(timestamp)}</time>}
-                    </div>
-                    <h3 className="hp-wire-title">
-                      <a
-                        href={`/findings/${encodeURIComponent(String(f.id))}`}
-                        onClick={(event) => {
-                          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-                          event.preventDefault();
-                          onSelectFinding(f.id);
-                        }}
-                      >
-                        {f.headline || f.title}
-                        <ArrowUpRight size={20} aria-hidden="true" />
-                      </a>
-                    </h3>
-                    {tag.tone === 'verified' && confirm != null && confirm > 0 && (
-                      <span className="t-meta tabular">{Math.min(confirm, quorum)} of {quorum} checks agree</span>
-                    )}
-                    {tag.id === 'editorially_verified' && (
-                      <span className="t-meta tabular">{Math.min(confirm ?? 0, quorum)} of {quorum} peer checks</span>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          )}
+                      {tag.id === 'editorially_verified' && (
+                        <span className="t-meta tabular">{Math.min(confirm ?? 0, quorum)} of {quorum} peer checks</span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </details>
         </section>
 
         <aside className="hp-sidebar" aria-label="Audit overview">
-          <section className="hp-record" aria-labelledby="hp-record-title">
-            <header className="hp-record-head">
-              <h2 id="hp-record-title">Finding status</h2>
-              <ChartNoAxesColumn size={22} aria-hidden="true" />
-            </header>
-            <ul className="hp-record-rows">
-              {recordRows.map(({ tag, count, note }) => (
-                <li key={tag.id}>
-                  <Link to={`/findings?status=${tag.id}`} className="hp-record-row" data-status={tag.id} title={note}>
-                    <span>{tag.label}</span>
-                    <strong className="tabular">{formatCount(count)}</strong>
-                    <ChevronRight size={15} aria-hidden="true" />
-                  </Link>
-                </li>
-              ))}
-            </ul>
-            <p className="hp-record-foot">
-              Peer verification requires three independent checks. We label editorially approved leads separately.
-            </p>
-            <Link to="/graveyard" className="go-link">
-              View discarded leads
-              <ArrowRight size={15} aria-hidden="true" />
-            </Link>
-          </section>
-
           <div className={`hp-hero-join${mobileJoinOpen ? ' is-mobile-open' : ''}`}>
             <button
               type="button"

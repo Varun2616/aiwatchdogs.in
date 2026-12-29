@@ -692,6 +692,22 @@ pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<St
         &format!("{origin}/findings.md"),
         &origin,
     );
+    if !reports().is_empty() {
+        out.push_str("# Findings\n\n");
+        for report in reports() {
+            out.push_str(&format!(
+                "- [{}]({origin}/findings/{}) · {} · [PDF]({origin}/reports/{}/{})\n",
+                md_inline(&report.title, 180),
+                report.slug,
+                report.date,
+                report.slug,
+                report.pdf
+            ));
+        }
+        out.push_str(&format!(
+            "\n[Browse audit records]({origin}/findings?view=records)\n\n"
+        ));
+    }
     out.push_str(&format!(
         "# Public Findings Ledger ({} total)\n\n| ID | Status | Project | Entity | Title |\n| --- | --- | --- | --- | --- |\n",
         res.get("total").and_then(Value::as_i64).unwrap_or(items.len() as i64)
@@ -721,6 +737,15 @@ pub async fn render_finding_detail_md(
     finding_id: &str,
 ) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
+    if let Some(report) = report_for_slug(finding_id) {
+        let url = format!("{origin}/findings/{}", report.slug);
+        let mut out = frontmatter(&report.title, &url, &format!("{url}.md"), &origin);
+        out.push_str(&format!(
+            "# {}\n\nAI Watchdogs India · {}\n\n{}\n\n[Read the article and compare photographs]({url}) · [Original report (PDF)]({origin}/reports/{}/{})\n",
+            md_inline(&report.title, 180), report.date, md_inline(&report.summary, 500), report.slug, report.pdf,
+        ));
+        return Ok(out);
+    }
     let detail = desk.get_finding_detail(finding_id).await?;
     let fid = detail
         .get("id")
@@ -980,34 +1005,56 @@ pub fn render_how_it_works_md(base_url: &str) -> String {
     out
 }
 
-/// Load `changelog.json` at runtime from `AIWATCHDOGS_WEB_DIST/changelog.json` (with container
-/// and repo-checkout fallbacks) so changelog updates never invalidate the Rust binary build cache.
-fn canonical_changelog_json() -> &'static str {
-    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
-            let trimmed = dist.trim();
-            if !trimmed.is_empty() {
-                candidates.push(std::path::PathBuf::from(trimmed).join("changelog.json"));
-            }
+/// Read a bundled manifest once, with a source-tree fallback for an unbuilt checkout.
+fn load_web_manifest(name: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+        if !dist.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(dist.trim()).join(name));
         }
-        candidates.push(std::path::PathBuf::from("/app/web/dist/changelog.json"));
-        candidates.push(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../web/src/lib/changelog.json"),
-        );
-        candidates.push(std::path::PathBuf::from("web/dist/changelog.json"));
-        candidates.push(std::path::PathBuf::from("web/src/lib/changelog.json"));
-        for path in candidates {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if !content.trim().is_empty() {
-                    return content;
-                }
-            }
-        }
-        "{\"entries\":[]}".to_string()
+    }
+    candidates.extend([
+        std::path::PathBuf::from("/app/web/dist").join(name),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib")
+            .join(name),
+        std::path::PathBuf::from("web/dist").join(name),
+        std::path::PathBuf::from("web/src/lib").join(name),
+    ]);
+    candidates.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
     })
+}
+
+fn canonical_changelog_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        load_web_manifest("changelog.json").unwrap_or_else(|| r#"{"entries":[]}"#.into())
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Report {
+    pub slug: String,
+    pub title: String,
+    pub summary: String,
+    date: String,
+    pdf: String,
+}
+
+pub(crate) fn reports() -> &'static [Report] {
+    static REPORTS: OnceLock<Vec<Report>> = OnceLock::new();
+    REPORTS.get_or_init(|| {
+        load_web_manifest("reports.json")
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn report_for_slug(slug: &str) -> Option<&'static Report> {
+    reports().iter().find(|report| report.slug == slug)
 }
 
 pub fn render_changelog_md(base_url: &str) -> String {

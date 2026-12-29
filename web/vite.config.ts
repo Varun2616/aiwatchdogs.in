@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin, type ProxyOptions } from 'vite';
 import react from '@vitejs/plugin-react';
+import reports from './src/lib/reports.json';
 
 interface NodeProcessLike {
   env?: Record<string, string | undefined>;
@@ -81,7 +82,17 @@ export function buildHubProxy(target: string = HUB_TARGET): Record<string, Proxy
 }
 
 export default defineConfig({
-  plugins: [react(), stripOffloadedMediaPlugin()],
+  plugins: [
+    react(),
+    stripOffloadedMediaPlugin(),
+    {
+      name: 'aiwatchdogs-report-index',
+      generateBundle() {
+        // Give the HTTP server the same titles, permalinks and PDF paths as the UI.
+        this.emitFile({ type: 'asset', fileName: 'reports.json', source: JSON.stringify(reports) });
+      },
+    },
+  ],
   server: {
     host: '127.0.0.1',
     port: 5173,

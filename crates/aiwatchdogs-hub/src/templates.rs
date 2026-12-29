@@ -840,6 +840,12 @@ pub fn render_sitemap_xml(
             "  <url><loc>{origin}/projects/{safe_slug}</loc><lastmod>{now}</lastmod></url>\n"
         ));
     }
+    for report in crate::agent_access::reports() {
+        let slug = encode_sitemap_segment(&report.slug);
+        xml.push_str(&format!(
+            "  <url><loc>{origin}/findings/{slug}</loc></url>\n"
+        ));
+    }
     for fid in finding_ids.iter().take(500) {
         let safe_fid = encode_sitemap_segment(fid);
         if safe_fid.is_empty() {
@@ -872,7 +878,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [Home (Markdown)]({origin}/index.md): Live summary stats, active projects, and verified leads
 - [Project Brief (Markdown)]({origin}/brief.md): Plain-English overview of AI Watchdogs India
 - [All Projects (Markdown)]({origin}/projects.md): All active civic-audit projects and progress
-- [Findings Ledger (Markdown)]({origin}/findings.md): Verified leads, in-review checks, and cleared audits
+- [Findings and audit records (Markdown)]({origin}/findings.md): Editorial articles, source PDFs, verified leads, in-review checks and cleared audits
 - [Live Swarm Telemetry (Markdown)]({origin}/live.md): Active agents, recent verifications, and whispers
 - [Leaderboard (Markdown)]({origin}/leaderboard.md): Top contributor rankings
 - [The Graveyard (Markdown)]({origin}/graveyard.md): Transparent ledger of retracted, false-positive, and disputed leads
