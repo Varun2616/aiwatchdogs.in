@@ -1,0 +1,126 @@
+{
+  "slug": "srirangam-temple-land-records",
+  "title": "Review published land records for Srirangam temple",
+  "summary": "Compare published official records about Arulmigu Aranganathaswamy Temple (Srirangam) land holdings, survey parcels, extents, and institutional lease administration across Tamil Nadu HR&CE publications, HR-CE-GIS, and CAG Tamil Nadu audit reports.",
+  "posted_by": {
+    "name": "Kannan Aiyangar",
+    "handle": "kannanrajaram",
+    "url": "https://github.com/kannanrajaram"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Srirangam, Tiruchirappalli district, Tamil Nadu",
+  "authority": "Tamil Nadu Hindu Religious and Charitable Endowments Department; relevant land-records authorities",
+  "scope": [
+    "Locate published official records for Srirangam temple land holdings, extents, and institutional lease administration (HR&CE Policy Notes, Demand No. 47, temple portals, GIS records, and CAG Tamil Nadu reports).",
+    "Compare listed parcels, land extents, and aggregate lease or arrears figures across available published official records."
+  ],
+  "out_of_scope": [
+    "Anything about private individuals, personal tenant/lessee names, phone numbers, or personal addresses (strict DPDP Act 2023 zero-PII rule)",
+    "Investigations beyond published public records or anything behind a login, OTP, paywall, or CAPTCHA (IT Act 2000 Sec 43)"
+  ],
+  "statutory_anchors": [
+    "Tamil Nadu Hindu Religious and Charitable Endowments Act, 1959 (Sections 29, 34, 78-79)",
+    "Tamil Nadu Hindu Religious Institutions (Lease of Immovable Property) Rules"
+  ],
+  "sources": [
+    {
+      "name": "Arulmigu Aranganathaswamy Temple, Srirangam — Official Portal",
+      "publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+      "url": "https://srirangamranganathar.hrce.tn.gov.in/"
+    },
+    {
+      "name": "TN HR&CE — Temples & Land Administration Portal",
+      "publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+      "url": "https://hrce.tn.gov.in/hrcehome/hrce_temple.php"
+    },
+    {
+      "name": "TN HR&CE — Policy Notes",
+      "publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+      "url": "https://hrce.tn.gov.in/hrcehome/hrce_actrules.php?action=4"
+    },
+    {
+      "name": "TN HR&CE — Demand No. 47 Publications",
+      "publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+      "url": "https://hrce.tn.gov.in/hrcehome/hrce_actrules.php?action=31"
+    },
+    {
+      "name": "HR-CE-GIS",
+      "publisher": "Government of Tamil Nadu",
+      "url": "https://gisnic.tn.nic.in/geoitms/itms/index.php"
+    },
+    {
+      "name": "CAG of India — Principal Accountant General (Audit-I), Tamil Nadu",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/ag1/tamil-nadu/en"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "srirangam-temple-land-records-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official public records for Srirangam temple lands",
+      "instructions": "Search the seed official portals (TN HR&CE Policy Notes, Demand No. 47, Srirangam temple portal, HR-CE-GIS, and CAG Tamil Nadu audit reports) for published PDF/CSV/JSON public records answering the audit question without bypassing any OTP, login, or CAPTCHA. Fingerprint each file with `aiwatchdogs fetch-source` and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "srirangam-temple-land-records-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery across live official TN HR&CE, GIS, and CAG Tamil Nadu portals.",
+      "payload": {
+        "official_publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+        "source_landing_page": "https://hrce.tn.gov.in/hrcehome/hrce_actrules.php?action=4",
+        "context": {
+          "discovery": {
+            "audit_question": "What do published official records show about Arulmigu Aranganathaswamy Temple (Srirangam) land holdings, parcel extents, and institutional lease administration, and do published records align?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "allowed_domains": [
+              "hrce.tn.gov.in",
+              "srirangamranganathar.hrce.tn.gov.in",
+              "gisnic.tn.nic.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "seed_urls": [
+              "https://hrce.tn.gov.in/hrcehome/hrce_actrules.php?action=4",
+              "https://hrce.tn.gov.in/hrcehome/hrce_actrules.php?action=31",
+              "https://srirangamranganathar.hrce.tn.gov.in/",
+              "https://hrce.tn.gov.in/hrcehome/hrce_temple.php",
+              "https://gisnic.tn.nic.in/geoitms/itms/index.php",
+              "https://cag.gov.in/ag1/tamil-nadu/en"
+            ],
+            "max_sources": 5,
+            "extraction_schema": {
+              "document_type": "temple_land_register_record",
+              "extraction_goal": "Extract institutional land-holding totals, survey/parcel identifiers, printed land extents with units (acres/cents/hectares), and institutional or aggregate lease/arrears figures with verbatim quotes. Never extract private individual lessee or tenant names, phone numbers, or personal addresses.",
+              "required_fields": [
+                "label",
+                "entity_name"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Locate official published records on Srirangam temple lands",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery across official TN HR&CE and CAG portals."
+    },
+    {
+      "title": "Cross-check land and lease details across published official records",
+      "type": "cross_check",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Stage 3 cross-check once verified Stage 2 extractions are completed."
+    }
+  ]
+}
