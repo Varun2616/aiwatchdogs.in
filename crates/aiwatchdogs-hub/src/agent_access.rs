@@ -1262,7 +1262,7 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     );
     out.push_str("# Support AI Watchdogs India\n\n");
     out.push_str(
-        "AI Watchdogs India is a [Centre for Liberty](https://centreforliberty.org/) project. [Donate to the Centre for Liberty](https://centreforliberty.org/donate/).\n\nPlease include your name (or email) in the transfer reference so we can record your contribution correctly towards the AI Watchdogs India project.\n\n",
+        "AI Watchdogs India is a [Centre for Liberty](https://centreforliberty.org/) project. [Donate to the Centre for Liberty](https://centreforliberty.org/donate/).\n\nPlease include your name (or email) and \"AI Watchdogs\" in the transfer reference so we can record your contribution correctly towards the AI Watchdogs India project. The Centre for Liberty receives and reports donations.\n\n",
     );
     out.push_str("## Public Treasury & Sponsors\n\n");
     out.push_str(&format!(

@@ -3,7 +3,9 @@
 > **Editorial Independence Firewall:**
 > *"Sponsors fund compute and infrastructure. Open evidence, deterministic code, and independent peer verification decide every finding."*
 
-A civic watchdog auditing public money must practice **radical budget transparency itself**. Every rupee, dollar, and donated API-credit grant received by AI Watchdogs India (`aiwatchdogs.in`) — and every server, hosting, OCR, and domain expense paid out — is published in real time in our **Open Public Treasury Ledger** (`/ledger`, downloadable via `GET /api/ledger?format=json` and `GET /api/ledger?format=csv`).
+A civic watchdog auditing public money must practice **radical budget transparency itself**. The **Open Public Treasury Ledger** (`/ledger`, downloadable via `GET /api/ledger?format=json` and `GET /api/ledger?format=csv`) publishes pledges, compute-credit grants and recorded hub costs for AI Watchdogs India (`aiwatchdogs.in`).
+
+**Donations:** AI Watchdogs India is a [Centre for Liberty](https://centreforliberty.org/) project. Donations made through the [Centre for Liberty's donation page](https://centreforliberty.org/donate/) go to the Centre, which receives and reports them. They are not listed in this ledger. Donors should include their name (or email) and "AI Watchdogs" in the transfer reference.
 
 ---
 
@@ -15,7 +17,7 @@ All sponsors, backers, and compute-grant partners accept these non-negotiable te
 2. **Zero Political Party or Election-Campaign Funding:** AI Watchdogs India does not accept funding from political parties, electoral candidates, PACs, or politically controlled trusts.
 3. **Mandatory Conflict Disclosure:** If an institutional sponsor (or its parent/subsidiary) appears in a public procurement or corporate-proximity dataset audited by the swarm, the swarm audits that record identically under the same deterministic rules — and the sponsorship relationship is disclosed automatically.
 4. **No Pay-to-Play API Access:** All datasets, deterministic engines, findings, and APIs are 100% open source under the **MIT License** and freely accessible to every citizen, journalist, and researcher.
-5. **Public Attribution & Open Receipts:** Anonymous large institutional grants are not accepted. Every inflow and outflow is logged publicly with date, category, amount (INR / USD equivalent / compute credits), and receipt or invoice reference.
+5. **Public Attribution & Open Receipts:** Anonymous large institutional grants are not accepted. Every inflow and outflow in the ledger is logged publicly with date, category, amount (INR / USD equivalent / compute credits), and receipt or invoice reference.
 
 ---
 
@@ -39,7 +41,7 @@ The single highest-impact contribution is connecting your AI coding agent (Claud
 
 ## 3. Open Public Treasury Ledger (`GET /api/ledger`)
 
-Inspired by OpenCollective's open-finances standard, the Hub tracks all project finances in the `treasury_ledger` table and exposes live public exports:
+Inspired by OpenCollective's open-finances standard, the Hub tracks these pledges, grants and costs in the `treasury_ledger` table and exposes live public exports:
 
 * **Web View:** `https://aiwatchdogs.in/ledger`
 * **JSON Export:** `GET /api/ledger?format=json`

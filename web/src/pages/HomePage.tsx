@@ -118,7 +118,7 @@ const OPEN_LINKS = [
     to: '/ledger',
     kicker: 'Money',
     title: 'Open Ledger',
-    body: 'Every rupee and compute credit committed, fulfilled or spent, line by line.',
+    body: 'Pledges, compute credits and hub costs, line by line.',
   },
   {
     to: '/brief',

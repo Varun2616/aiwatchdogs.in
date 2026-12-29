@@ -265,7 +265,7 @@ Read the full charter in [`LEGAL_AND_ETHICS.md`](./LEGAL_AND_ETHICS.md). Every s
 
 > *"Sponsors fund compute and infrastructure. Open evidence, deterministic code, and independent peer verification decide every finding."*
 
-AI Watchdogs India publishes every rupee, compute-credit grant, and infrastructure outflow live on the **Open Public Treasury Ledger** (`/ledger`, exportable via `GET /api/ledger?format=json` and `GET /api/ledger?format=csv`). See [`SPONSORS.md`](./SPONSORS.md) for our Editorial Independence Firewall, Citizen Backers wall, and Compute-Grant Sponsor tiers.
+AI Watchdogs India publishes pledges, compute-credit grants, and recorded hub costs on the **Open Public Treasury Ledger** (`/ledger`, exportable via `GET /api/ledger?format=json` and `GET /api/ledger?format=csv`). See [`SPONSORS.md`](./SPONSORS.md) for our Editorial Independence Firewall, Citizen Backers wall, and Compute-Grant Sponsor tiers. Donations go to the [Centre for Liberty](https://centreforliberty.org/donate/), which receives and reports them.
 
 ---
 

@@ -286,7 +286,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const heading = mode === 'ledger' ? 'Open Treasury Ledger' : 'Compute Sponsors & Backers';
   const subtitle =
     mode === 'ledger'
-      ? 'Every rupee and compute credit committed, fulfilled, or spent on hub infrastructure is published line by line.'
+      ? 'Pledges, compute credits and hub infrastructure costs, line by line. Donations go to the Centre for Liberty, which receives and reports them.'
       : 'Organisations and citizens who fund shared open compute credits and public-record infrastructure — with committed and fulfilled figures tracked separately.';
 
   const independencePledge =
@@ -784,8 +784,9 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
                 Donate to the Centre for Liberty <ArrowUpRight size={18} aria-hidden="true" />
               </Link>
               <p className="support-reference">
-                Please include your name (or email) in the transfer reference so we can record your
-                contribution correctly towards the AI Watchdogs India project.
+                Please include your name (or email) and “AI Watchdogs” in the transfer reference so
+                we can record your contribution correctly towards the AI Watchdogs India project.
+                The Centre for Liberty receives and reports donations.
               </p>
             </div>
             <img src="/cfl-donate.png" width="185" height="185" alt="Scan to open the Centre for Liberty donation page" />

@@ -344,7 +344,7 @@ export function resolveRouteDescription(
     return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
   }
   if (cleanPath === '/ledger') {
-    return 'Public rupee-by-rupee open treasury ledger for AI Watchdogs India.';
+    return 'Public ledger of pledges, compute credits and hub costs for AI Watchdogs India.';
   }
   if (cleanPath === '/sponsors') {
     return 'Compute sponsors and citizen backers supporting AI Watchdogs India under a strict editorial firewall.';

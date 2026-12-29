@@ -1,4 +1,4 @@
-import { ArrowRight, ArrowUpRight, Rss } from 'lucide-react';
+import { ArrowRight, Rss } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { CFL_LINKS, FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
@@ -117,9 +117,7 @@ export function Footer({
             <Link to="/changelog">Changelog</Link>
             <Link to="/ledger">Open Ledger</Link>
             <Link to="/sponsors">Sponsors</Link>
-            <Link to={CFL_LINKS.donate} target="_blank">
-              Support AI Watchdogs India <ArrowUpRight size={15} aria-hidden="true" />
-            </Link>
+            <Link to="/back">Support AI Watchdogs India</Link>
           </div>
         </nav>
 
