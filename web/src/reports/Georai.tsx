@@ -1,9 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { reportFile, type Report } from '../lib/reports';
-
-function record(id: number) {
-  return `https://bhuvan-app2.nrsc.gov.in/bhugram/usrtasks/nrega_phase2/get/get_details.php?sno=${id}&uname=empty&mode=nm`;
-}
+import { bhuvanRecord } from './bhuvanRecord';
 
 // The first serial in each group is the photograph shown in the report.
 const comparisons = {
@@ -57,7 +54,7 @@ function Comparison({ report, name }: { report: Report; name: keyof typeof compa
   return (
     <figure className="report-comparison">
       <div className="report-pair">
-        <a href={record(records[0])} target="_blank" rel="noreferrer">
+        <a href={bhuvanRecord(records[0])} target="_blank" rel="noreferrer">
           <span>Bhuvan · Stage 3</span>
           <img loading={loading} src={reportFile(report, `${name}-bhuvan.jpg`)} alt={`Completion photo. ${alt}`} />
           {location} · {records[0]} <ArrowUpRight size={15} aria-hidden="true" />
@@ -80,7 +77,7 @@ function Comparison({ report, name }: { report: Report; name: keyof typeof compa
             <summary>See all {records.length} Bhuvan records for this photo</summary>
             <div>
               {records.map((id) => (
-                <a key={id} href={record(id)} target="_blank" rel="noreferrer">{id} <ArrowUpRight size={14} aria-hidden="true" /></a>
+                <a key={id} href={bhuvanRecord(id)} target="_blank" rel="noreferrer">{id} <ArrowUpRight size={14} aria-hidden="true" /></a>
               ))}
             </div>
           </details>
@@ -101,8 +98,8 @@ export function Georai({ report }: { report: Report }) {
         in the completion records for two wells in Pandhrwadi, in Beed district.
       </p>
       <p>
-        Work on the <a href={record(230076598)}>first well</a> began on 8 March 2023 and on the{' '}
-        <a href={record(230076666)}>second</a> on 2 February 2024, according to the government’s
+        Work on the <a href={bhuvanRecord(230076598)}>first well</a> began on 8 March 2023 and on the{' '}
+        <a href={bhuvanRecord(230076666)}>second</a> on 2 February 2024, according to the government’s
         Bhuvan portal. Both records list two completion photos. All four files are identical.
       </p>
       <p>
@@ -121,8 +118,8 @@ export function Georai({ report }: { report: Report }) {
       </p>
       <Comparison report={report} name="well" />
       <p>
-        Compare the first completion photo for <a href={record(230077504)}>Savleshwar</a> with the
-        second for <a href={record(230095405)}>Kolher</a>. The two files are identical, though the
+        Compare the first completion photo for <a href={bhuvanRecord(230077504)}>Savleshwar</a> with the
+        second for <a href={bhuvanRecord(230095405)}>Kolher</a>. The two files are identical, though the
         review puts the mapped sites about 10.8 km apart.
       </p>
 
@@ -130,7 +127,7 @@ export function Georai({ report }: { report: Report }) {
       <p>
         India Water Portal <a href={comparisons.pond.url}>posted this photograph</a> of a farm pond
         in Valni village, Nagpur district, in December 2012. More than six years later, work began
-        on a pond in Manairwadi in Beed. Its <a href={record(230076572)}>Bhuvan record</a> lists
+        on a pond in Manairwadi in Beed. Its <a href={bhuvanRecord(230076572)}>Bhuvan record</a> lists
         1 August 2025 as the completion date and shows the Valni photograph twice.
       </p>
       <Comparison report={report} name="pond" />
@@ -156,8 +153,8 @@ export function Georai({ report }: { report: Report }) {
       <h2>How we counted the works</h2>
       <p>
         The six comparisons list 47 matches. Two records each contain two different matching
-        images. Another two records, <a href={record(230095302)}>230095302</a> and{' '}
-        <a href={record(230095337)}>230095337</a>, share a work code. Counting each work code once
+        images. Another two records, <a href={bhuvanRecord(230095302)}>230095302</a> and{' '}
+        <a href={bhuvanRecord(230095337)}>230095337</a>, share a work code. Counting each work code once
         leaves 44 works with recorded expenditure of ₹69,65,572.24.
       </p>
       <p>

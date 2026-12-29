@@ -3,10 +3,29 @@ import type { ComponentType } from 'react';
 import { ReportPreview } from '../components/ReportPreview';
 import { RECORDS_PATH, reportDate, reportFile, reports, type Report } from '../lib/reports';
 import { Georai } from '../reports/Georai';
+import { Banda, Sujanpur, Zaffargadh } from '../reports/MapRecords';
+import { Ernakulam, Ganjam } from '../reports/Mplads';
+import { Panchayat } from '../reports/Panchayat';
+import { Bilaspur, GovernmentData, Outbreaks } from '../reports/PublicRecords';
 import { Link } from '../router';
 
 const articles: Record<string, ComponentType<{ report: Report }>> = {
   'georai-mgnrega-photos': Georai,
+  'ernakulam-mplads-lights': Ernakulam,
+  'ganjam-mplads-photo-date': Ganjam,
+  'banda-school-meal-inspections': Banda,
+  'zaffargadh-mgnrega-soak-pits': Zaffargadh,
+  'sujanpur-mgnrega-photo-reuse': Sujanpur,
+  'weekly-outbreak-reports': Outbreaks,
+  'bilaspur-water-coolers': Bilaspur,
+  'government-website-records': GovernmentData,
+  'tekuatar-paver-blocks': Panchayat,
+  'milak-kazi-road-drain': Panchayat,
+  'khori-bari-school-repair': Panchayat,
+  'keralassery-pit-photos': Panchayat,
+  'ghuriyawan-drain-locations': Panchayat,
+  'katiyari-solar-panel': Panchayat,
+  'pipalgoan-drainage-photos': Panchayat,
 };
 
 export default function ReportsPage({ report }: { report?: Report }) {
@@ -38,7 +57,19 @@ export default function ReportsPage({ report }: { report?: Report }) {
         <p className="report-meta"><b>{report.topic}</b>{report.location}</p>
         <h1>{report.title}</h1>
         <p className="report-summary">{report.summary}</p>
-        <p className="report-byline">AI Watchdogs India <span>·</span> <time dateTime={report.date}>{reportDate(report.date)}</time></p>
+        <p className="report-byline">
+          AI Watchdogs India <span>·</span> Reported
+          {' '}<time dateTime={report.date}>{reportDate(report.date)}</time>
+          <span>·</span> Checked <time dateTime={report.checked}>{reportDate(report.checked)}</time>
+        </p>
+        <p className="report-byline">
+          On X{' '}
+          {report.posts.map((url, index) => (
+            <a key={url} href={url}>
+              {index > 0 && 'Follow-up by '}@{new URL(url).pathname.split('/')[1]}
+            </a>
+          ))}
+        </p>
       </header>
       <div className="report-body"><Body report={report} /></div>
       <footer className="report-bar">

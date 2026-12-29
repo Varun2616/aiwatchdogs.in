@@ -302,3 +302,73 @@
     margin-block: 22px 30px;
   }
 }
+
+.report-preview img {
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+}
+
+.report-preview img[src$="week-41.jpg"], .report-preview img[src$="bid.jpg"] {
+  object-position: top;
+}
+
+.report-byline a {
+  display: inline-block;
+  margin-inline-start: 0.65em;
+  color: var(--navy-ink);
+  text-underline-offset: 0.16em;
+}
+
+.report-cover img, .report-stamp img {
+  display: block;
+  width: 100%;
+  max-height: 660px;
+  object-fit: contain;
+}
+
+.report-stamp {
+  max-width: 626px;
+}
+
+.report-photos {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.report-photos.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.report-photos img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 550px;
+  object-fit: contain;
+  margin-bottom: 10px;
+  background: var(--sunk);
+}
+
+.report-photos.crop img {
+  aspect-ratio: 1;
+  object-fit: cover;
+}
+
+.report-photos small {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink-2);
+  font-size: 0.925rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 620px) {
+  .report-photos, .report-photos.three {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .report-photos img {
+    max-height: 440px;
+  }
+}

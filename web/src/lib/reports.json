@@ -1,7 +1,7 @@
 [
   {
     "slug": "georai-mgnrega-photos",
-    "date": "2026-12-29",
+    "date": "2026-12-28",
     "topic": "MGNREGA",
     "location": "Beed, Maharashtra",
     "title": "A leopard rescue photo turns up in records for two MGNREGA wells in Beed",
@@ -10,6 +10,268 @@
     "alt": "A leopard in a metal cage at the bottom of a stone well in Alkuti, Maharashtra",
     "credit": "Akash Dolas / Wildlife SOS",
     "pdf": "report.pdf",
-    "source": "https://news.wildlifesos.org/wildlife-sos-comes-to-the-rescue-of-a-drowning-leopard-in-maharashtra/"
+    "source": "https://news.wildlifesos.org/wildlife-sos-comes-to-the-rescue-of-a-drowning-leopard-in-maharashtra/",
+    "checked": "2026-12-28",
+    "posts": [
+      "https://x.com/aiwatchdogsin/status/2137599063600369874",
+      "https://x.com/piyushbodaa/status/2137600219177206014"
+    ]
+  },
+  {
+    "slug": "ernakulam-mplads-lights",
+    "date": "2026-12-28",
+    "checked": "2026-12-29",
+    "topic": "MPLADS",
+    "location": "Ernakulam, Kerala",
+    "title": "Two lighting projects in Kerala show the same junction plaque",
+    "summary": "The photos for Chelakkal and Kalanimattam show the same sign, down to the dates engraved on it. The two records list payments totalling ₹3,32,815.",
+    "cover": "chelakkal.jpg",
+    "alt": "The plaque in the Chelakkal record reads Kalanimattom Junction",
+    "credit": "MPLADS eSAKSHI · Work 161000",
+    "pdf": "report.pdf",
+    "source": "https://mplads.mospi.gov.in/digigov/dashboard.html",
+    "posts": [
+      "https://x.com/aiwatchdogsin/status/2137543751841227213"
+    ]
+  },
+  {
+    "slug": "ganjam-mplads-photo-date",
+    "date": "2026-12-28",
+    "checked": "2026-12-29",
+    "topic": "MPLADS",
+    "location": "Ganjam, Odisha",
+    "title": "A community hall photo dated 29 December was already public on the 28th",
+    "summary": "A photo in an Odisha project record carries a timestamp more than nine hours ahead of the post that shared it. The portal gives a completion date but no upload time.",
+    "cover": "hall.jpg",
+    "alt": "The pink exterior of the community hall in the Ustapada record",
+    "credit": "MPLADS eSAKSHI · Work 188074",
+    "pdf": "report.pdf",
+    "source": "https://mplads.mospi.gov.in/digigov/dashboard.html",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2137531419413111056",
+      "https://x.com/aiwatchdogsin/status/2137538963137253864"
+    ]
+  },
+  {
+    "slug": "banda-school-meal-inspections",
+    "date": "2026-12-27",
+    "checked": "2026-12-29",
+    "topic": "PM POSHAN",
+    "location": "Sagar, Madhya Pradesh",
+    "title": "12 school meal inspections in 61 minutes, all at one map point",
+    "summary": "The Madhya Pradesh inspection portal lists 12 different schools in Banda block at the same coordinates. Every entry says the school was open and served a meal.",
+    "cover": "inspection-times.svg",
+    "alt": "Twelve logged school inspection times from 15:34 to 16:35 on 26 December",
+    "credit": "AI Watchdogs India · MP PM POSHAN data",
+    "pdf": "report.pdf",
+    "source": "https://pmposhan.mp.gov.in/Inspections/MapView.aspx",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2137030446454317113/photo/1"
+    ]
+  },
+  {
+    "slug": "zaffargadh-mgnrega-soak-pits",
+    "date": "2026-12-27",
+    "checked": "2026-12-29",
+    "topic": "MGNREGA",
+    "location": "Jangaon, Telangana",
+    "title": "17 soak pits in five panchayats map to an area just 14 metres across",
+    "summary": "Two records name different villages, Theegaram and Suraram. Their GPS tags are 1.22 metres apart. The photographs show bare ground without a landmark to identify either site.",
+    "cover": "locations.svg",
+    "alt": "A plot of 17 recorded positions, with the farthest pair 13.61 metres apart",
+    "credit": "AI Watchdogs India · GeoMGNREGA data",
+    "pdf": "report.pdf",
+    "source": "https://bhuvan-app2.nrsc.gov.in/mgnrega/mgnrega_phase2.php",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2137030446454317113/photo/2"
+    ]
+  },
+  {
+    "slug": "sujanpur-mgnrega-photo-reuse",
+    "date": "2026-12-27",
+    "checked": "2026-12-29",
+    "topic": "MGNREGA",
+    "location": "Pathankot, Punjab",
+    "title": "A canal and a drain 7.64 km apart share both completion photos",
+    "summary": "The Sahar and Haler records show the same two photographs in reverse order. Across Sujanpur block, 30 distinct photo files appear under more than one work code.",
+    "cover": "canal.jpg",
+    "alt": "A narrow tree-lined ditch with litter beside the water in the Sahar canal record",
+    "credit": "GeoMGNREGA · Record 229747548",
+    "pdf": "report.pdf",
+    "source": "https://bhuvan-app2.nrsc.gov.in/mgnrega/mgnrega_phase2.php",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2137030446454317113/photo/3"
+    ]
+  },
+  {
+    "slug": "weekly-outbreak-reports",
+    "date": "2026-12-19",
+    "checked": "2026-12-29",
+    "topic": "Public health",
+    "location": "India",
+    "title": "India’s public outbreak archive still showed October data in late December",
+    "summary": "The latest weekly outbreak report we could find on 19 December covered 5–11 October. The same report topped the national archive on 23 and 29 December.",
+    "cover": "week-41.jpg",
+    "alt": "The national outbreak report for week 41, covering 5 to 11 October 2026",
+    "credit": "National Centre for Disease Control · Week 41",
+    "pdf": "report.pdf",
+    "source": "https://idsp.mohfw.gov.in/index4.php?lang=1&level=0&linkid=406&lid=3689",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2134159540707037549",
+      "https://x.com/piyushbodaa/status/2135687134292193741"
+    ]
+  },
+  {
+    "slug": "bilaspur-water-coolers",
+    "date": "2026-12-19",
+    "checked": "2026-12-29",
+    "topic": "Procurement",
+    "location": "Bilaspur, Chhattisgarh",
+    "title": "Bilaspur’s school water cooler order lists a price of ₹2 lakh per unit",
+    "summary": "The award listing puts the contract for 50 drinking water coolers at ₹1 crore. The bid specifies an 80-litre hourly cooling capacity, 120 litres of storage and three taps.",
+    "cover": "bid.jpg",
+    "alt": "The GeM bid document for the Bilaspur school education office, dated 11 November 2026",
+    "credit": "Government e Marketplace · Bid 8263258",
+    "pdf": "report.pdf",
+    "source": "https://bidplus.gem.gov.in/showbidDocument/10153427",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2134272468600959118"
+    ]
+  },
+  {
+    "slug": "government-website-records",
+    "date": "2026-12-19",
+    "checked": "2026-12-29",
+    "topic": "Public data",
+    "location": "India",
+    "title": "India’s tea price table repeats 25 weeks of data",
+    "summary": "A review of government websites found repeated rows, conflicting dates and links to out-of-date reports. We revisited the examples to see what a reader could still reproduce.",
+    "cover": "prices.svg",
+    "alt": "The Tea Board’s total tea table has 75 rows for 50 distinct weekly dates",
+    "credit": "AI Watchdogs India · Tea Board of India",
+    "pdf": "report.pdf",
+    "source": "https://teaboard.gov.in/WEEKLYPRICES/2026",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2134147867648705005"
+    ]
+  },
+  {
+    "slug": "tekuatar-paver-blocks",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Kushinagar, Uttar Pradesh",
+    "title": "A paving project gets a “roof laid” photo in Tekuatar",
+    "summary": "Three photos uploaded in under five minutes show the same stretch of paving. The first carries a completion label. The last carries a label normally used for buildings.",
+    "cover": "photo-1.jpg",
+    "alt": "Workers on a partly paved lane with blocks stacked along one side",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2026&gpcode=74724",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/1"
+    ]
+  },
+  {
+    "slug": "milak-kazi-road-drain",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Rampur, Uttar Pradesh",
+    "title": "A road and a drain in Milak Kazi share a scene with a bicycle",
+    "summary": "The panchayat uploaded two views of a person with a bicycle six minutes apart. One appears under a road project and the other under drainage work.",
+    "cover": "photo-1.jpg",
+    "alt": "A sideways image of a person with a bicycle behind a grid-like pattern",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2024&gpcode=270507",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/2"
+    ]
+  },
+  {
+    "slug": "khori-bari-school-repair",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Deoria, Uttar Pradesh",
+    "title": "A school repair marked complete in a photo of a broken floor",
+    "summary": "The completion photo for a ₹3 lakh school repair shows rubble across a classroom floor. Two photos labelled “Plinth level” followed in the next 16 minutes.",
+    "cover": "photo-1.jpg",
+    "alt": "Chunks of flooring and rubble in a classroom in Khori Bari",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2026&gpcode=58897",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/3"
+    ]
+  },
+  {
+    "slug": "keralassery-pit-photos",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Palakkad, Kerala",
+    "title": "A yellow sign fills three photos for a community pit project",
+    "summary": "A signboard surrounded by leaves appears under three different construction stages in Keralassery. The pictures offer little evidence of the condition of the pits.",
+    "cover": "photo-1.jpg",
+    "alt": "Yellow sign surrounded by vegetation in the Keralassery work record",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2025&gpcode=221665",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/4"
+    ]
+  },
+  {
+    "slug": "ghuriyawan-drain-locations",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Gaya, Bihar",
+    "title": "Two locations 13.81 km apart for one drainage project",
+    "summary": "Two photos show a narrow drain with a cord hanging over the channel. In the Ghuriyawan project record, the coordinates for the two views fall more than 13 kilometres apart.",
+    "cover": "photo-1.jpg",
+    "alt": "A concrete drain with a bend and a cord hanging over the water",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2025&gpcode=95758",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/5"
+    ]
+  },
+  {
+    "slug": "katiyari-solar-panel",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Banka, Bihar",
+    "title": "A solar panel appears in two photos tagged 2.91 km apart",
+    "summary": "The angle of the panel, the pole behind it and the overhead wires look much the same. The two uploads for an electricity project in Katiyari came just over 14 minutes apart.",
+    "cover": "photo-1.jpg",
+    "alt": "A sideways view of a solar panel on a pole with wires overhead",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2025&gpcode=94201",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/6"
+    ]
+  },
+  {
+    "slug": "pipalgoan-drainage-photos",
+    "date": "2026-12-17",
+    "checked": "2026-12-29",
+    "topic": "eGramSwaraj",
+    "location": "Khargone, Madhya Pradesh",
+    "title": "A grid of camera views turns up in a village drainage record",
+    "summary": "One of the photos for a ₹2 lakh drainage project in Pipalgoan shows a street and an indoor room on a screen. A second drainage record shows a road framed by a screen.",
+    "cover": "photo-1.jpg",
+    "alt": "Street and indoor camera views on a screen in the December drainage record",
+    "credit": "Ministry of Panchayati Raj · eGramSwaraj",
+    "pdf": "report.pdf",
+    "source": "https://egramswaraj.gov.in/geotaggedDetailsforgpdp.do?year=2025&gpcode=142387",
+    "posts": [
+      "https://x.com/piyushbodaa/status/2133417225369608595/photo/7"
+    ]
   }
 ]

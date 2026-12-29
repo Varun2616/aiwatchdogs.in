@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 600" width="900" height="600" role="img" aria-label="12 inspections at one map point">
+<rect width="900" height="600" fill="#112b3c"/>
+<g font-family="Arial, sans-serif">
+<text x="48.0" y="60" fill="#79dfca" font-size="23" font-weight="700" text-anchor="start">BANDA    /    26 DEC 2026</text>
+<text x="46.0" y="130" fill="#f9f5e9" font-size="43" font-weight="700" text-anchor="start">12 inspections at one map point</text>
+<text x="48.0" y="186" fill="#bbd1d9" font-size="26" font-weight="400" text-anchor="start">One dot per school  ·  Times in IST</text>
+<path d="M85.00,338.00 L815.00,338.00" stroke="#bbd1d9" stroke-width="3"/>
+<path d="M85.00,338.00 L85.00,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="85.00" cy="338.00" r="11" fill="#ffaf67" stroke="#112b3c" stroke-width="2"/>
+<text x="85.0" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">15:34</text>
+<path d="M144.84,338.00 L144.84,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="144.84" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="144.8" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">15:39</text>
+<path d="M192.70,338.00 L192.70,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="192.70" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="192.7" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">15:43</text>
+<path d="M240.57,338.00 L240.57,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="240.57" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="240.6" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">15:47</text>
+<path d="M300.41,338.00 L300.41,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="300.41" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="300.4" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">15:52</text>
+<path d="M444.02,338.00 L444.02,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="444.02" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="444.0" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:04</text>
+<path d="M503.85,338.00 L503.85,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="503.85" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="503.9" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:09</text>
+<path d="M551.72,338.00 L551.72,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="551.72" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="551.7" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:13</text>
+<path d="M611.56,338.00 L611.56,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="611.56" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="611.6" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:18</text>
+<path d="M683.36,338.00 L683.36,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="683.36" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="683.4" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:24</text>
+<path d="M767.13,338.00 L767.13,285.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="767.13" cy="338.00" r="11" fill="#79dfca" stroke="#112b3c" stroke-width="2"/>
+<text x="767.1" y="270" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:31</text>
+<path d="M815.00,338.00 L815.00,392.00" stroke="#79dfca" stroke-width="2"/>
+<circle cx="815.00" cy="338.00" r="11" fill="#ffaf67" stroke="#112b3c" stroke-width="2"/>
+<text x="815.0" y="423" fill="#f9f5e9" font-size="25" font-weight="700" text-anchor="middle">16:35</text>
+<path d="M48.00,496.00 L852.00,496.00" stroke="#3c5868" stroke-width="2"/>
+<text x="48.0" y="555" fill="#bbd1d9" font-size="24" font-weight="400" text-anchor="start">Source   /   Madhya Pradesh PM POSHAN inspection map</text>
+</g>
+</svg>

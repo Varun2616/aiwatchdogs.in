@@ -1,0 +1,211 @@
+{
+  "tekuatar-paver-blocks": {
+    "lead": "On 16 December, Tekuatar’s panchayat filed a completion photo for a road project at 13:52. It shows workers, stacks of blocks and a stretch of bare ground beside the paving. At 13:54 the same lane appears under “Plinth level”. By 13:57 the label reads “Roof laid”.",
+    "heading": "Four minutes and 53 seconds",
+    "detail": "That is the interval between the first and last uploads for activity 129932911. The ₹7,65,524 approval covers paver blocks. A roof is hard to reconcile with that description. Even the position of the stacks changes little across the three views.",
+    "followup": "The labels could reflect a generic construction form. The panchayat’s measurement book and dated photographs from each end of the lane could establish how much paving was in place when the work was certified.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Workers standing near stacks of blocks on a partially paved lane",
+        "code": "129932911",
+        "stage": "Completion of work",
+        "stamp": "16 Dec 2026 · 13:52:44",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_1612202613524444246904666-01db-4c4c-9f92-44f15e7ea2a1.jpg"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "The lane and stacks of blocks under the plinth label",
+        "code": "129932911",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 13:54:20",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_1612202613542013719209f98-d0f1-4083-a7ee-c926e02621db.jpg"
+      },
+      {
+        "file": "photo-3.jpg",
+        "alt": "The same paved strip under the roof label",
+        "code": "129932911",
+        "stage": "Roof laid",
+        "stamp": "16 Dec 2026 · 13:57:37",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_16122026135737158628be3e2-d12b-4804-91df-106a6ef8584b.jpg"
+      }
+    ]
+  },
+  "milak-kazi-road-drain": {
+    "lead": "A person with a bicycle appears sideways in two uploads from Milak Kazi on 6 January 2026. The first image, at 19:37, belongs to a ₹1 lakh drainage project. The second, at 19:43, belongs to a ₹6 lakh road project.",
+    "heading": "Two projects on the same stretch of ground",
+    "detail": "The drain record, 99725925, labels its photo “Roof laid”. The road record, 99726725, says “Plinth level”. Both photos have a fine grid over the scene, a pattern that can appear when someone photographs a display. The pattern alone cannot identify how the images were made.",
+    "followup": "Roads and drains often run together. Both records also contain other photos. A site plan and the original photographs could show whether these two uploads document separate parts of the work.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Sideways view of a person and bicycle in the drainage file",
+        "code": "99725925",
+        "stage": "Roof laid",
+        "stamp": "6 Jan 2026 · 19:37:23",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2024/Image_06012026193723818.png"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A similar view with a different grid pattern in the road file",
+        "code": "99726725",
+        "stage": "Plinth level",
+        "stamp": "6 Jan 2026 · 19:43:25",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2024/Image_06012026194325265.png"
+      }
+    ]
+  },
+  "khori-bari-school-repair": {
+    "lead": "A doorway opens onto a room littered with pieces of broken flooring. This is the picture filed at 12:59 on 16 December as “Completion of work” for school repairs in Khori Bari, Deoria district.",
+    "heading": "The order of the photos",
+    "detail": "The panchayat had approval for ₹3 lakh under activity 132874173. At 13:12 and 13:15, two more views of the room appeared. Both show debris, this time under the label “Plinth level”. None of the three gives a clear view of a finished floor.",
+    "followup": "The work description covers school maintenance and repairs. It does not specify which surfaces were in scope. The estimate, completion certificate and a later view of the room would help establish what the contractor had to deliver.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Rubble on the floor beside a classroom door",
+        "code": "132874173",
+        "stage": "Completion of work",
+        "stamp": "16 Dec 2026 · 12:59:11",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_161220261259112239dbae3a7-68f3-4606-9182-e6dcae1ce099.jpg"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A wider view of the doorway with debris on the ground",
+        "code": "132874173",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 13:12:32",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_16122026131232429d2c6abdd-aed4-4c77-8c4a-a4c3b573f083.jpg"
+      },
+      {
+        "file": "photo-3.jpg",
+        "alt": "Broken flooring against the opposite wall",
+        "code": "132874173",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 13:15:08",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/9/2026/Image_16122026131508273fd261ab0-1aec-41fb-9ece-a9e2008fa33d.jpg"
+      }
+    ]
+  },
+  "keralassery-pit-photos": {
+    "lead": "At 11:37 on 16 December, a yellow board amid thick foliage appeared as the completion photo for a community project in Keralassery. Six minutes later, the board appeared again, this time under “Plinth level”.",
+    "heading": "A third view of the sign",
+    "detail": "The post showed two pictures. The public register contains a third, filed under “Roof laid” at 11:48. Activity 114613434 carries an approval of ₹3,35,000 for community compost or soak pits serving a group of households.",
+    "followup": "The photos help identify the sign. They leave the number, size and condition of the pits unclear. A site register and wider photographs showing the pits in relation to the board could resolve those questions.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Yellow sign surrounded by leaves in the completion photo",
+        "code": "114613434",
+        "stage": "Completion of work",
+        "stamp": "16 Dec 2026 · 11:37:55",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/32/2025/Image_16122026113755503e890e40b-4ee4-4a2d-83f7-214a0bd45d6c.jpg"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A closer view of the sign under the plinth label",
+        "code": "114613434",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 11:43:50",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/32/2025/Image_16122026114350469bef14c61-01d2-4d01-822d-667262684666.jpg"
+      },
+      {
+        "file": "photo-3.jpg",
+        "alt": "An angled view of the sign and its supporting post",
+        "code": "114613434",
+        "stage": "Roof laid",
+        "stamp": "16 Dec 2026 · 11:48:48",
+        "position": "",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/32/2025/Image_16122026114848016e173ab3c-858e-433f-9a84-179310c19150.jpg"
+      }
+    ]
+  },
+  "ghuriyawan-drain-locations": {
+    "lead": "On 15 December, Ghuriyawan’s panchayat filed a close view of a curved concrete channel under “Completion of work”. The next morning, it uploaded a wider view under “Plinth level”. A cord hangs into the channel in both images.",
+    "heading": "What the coordinates show",
+    "detail": "The two points in the record for activity 128467455 are 13.81 km apart in a straight line. We calculated the distance from the full coordinates in the register. The project carries a ₹7,32,900 approval for drainage construction.",
+    "followup": "A drain can extend over a distance. The pictures alone cannot establish where either was taken. A plan marking the start and end of the approved drain, together with the original location logs, would help reconcile the two tags.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Close view of a bend and a cord in a concrete channel",
+        "code": "128467455",
+        "stage": "Completion of work",
+        "stamp": "15 Dec 2026 · 17:33:47",
+        "position": "24.86377° N, 85.10543° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/10/2025/Image_15122026173347297.png"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A wider view of a similar bend and cord alongside a lane",
+        "code": "128467455",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 11:14:47",
+        "position": "24.77622° N, 85.00842° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/10/2025/Image_16122026111447511.png"
+      }
+    ]
+  },
+  "katiyari-solar-panel": {
+    "lead": "The public record for a ₹3,06,691 electricity project in Katiyari contains 20 photo entries on 16 December. A panel mounted on a pole fills much of the frame in view after view.",
+    "heading": "Two entries from the series",
+    "detail": "Activity 128554482 lists a completion image at 12:59:42 and a plinth image at 13:13:54. We measured 2.91 km between their recorded positions using the full coordinates in the register. The angle of the panel and the lines above it look similar in both.",
+    "followup": "Several installations can use the same equipment. These images do not establish whether they show one installation or two. A list of poles, serial numbers and wider site photographs would allow a comparison installation by installation.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "A panel, two wires and a pole in the completion entry",
+        "code": "128554482",
+        "stage": "Completion of work",
+        "stamp": "16 Dec 2026 · 12:59:42",
+        "position": "24.60319° N, 86.81287° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/10/2025/Image_16122026125942531.png"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A panel and overhead wires at a similar angle in the plinth entry",
+        "code": "128554482",
+        "stage": "Plinth level",
+        "stamp": "16 Dec 2026 · 13:13:54",
+        "position": "24.59850° N, 86.84118° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/10/2025/Image_16122026131354322.png"
+      }
+    ]
+  },
+  "pipalgoan-drainage-photos": {
+    "lead": "The photo labelled “Roof laid” for a drainage project in Pipalgoan shows multiple camera views. A street fills one part of the screen. In another, people stand in a room. There is no clear view of a drain in that frame.",
+    "heading": "A second drainage file",
+    "detail": "The 16 December upload belongs to activity 133409617, approved for ₹2 lakh. A 26 September completion image for activity 133405143, approved for ₹4.70 lakh, shows a road on a display. The recorded positions are about 3.3 metres apart, a gap small enough to fall within GPS error.",
+    "followup": "The pictures cannot establish that the same phone was used. To check the work, an engineer would need the drainage alignment and original site photographs showing the channel, its dimensions and its surroundings.",
+    "photos": [
+      {
+        "file": "photo-1.jpg",
+        "alt": "Several camera views, including an indoor room, on a screen",
+        "code": "133409617",
+        "stage": "Roof laid",
+        "stamp": "16 Dec 2026 · 09:18:55",
+        "position": "22.12831° N, 75.60141° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/23/2025/Image_161220260918554516a5a3346-c1fb-451e-a9d7-ac6392f1717e.jpg"
+      },
+      {
+        "file": "photo-2.jpg",
+        "alt": "A road and a building framed by the edges of a display",
+        "code": "133405143",
+        "stage": "Completion of work",
+        "stamp": "26 Sep 2026 · 17:26:00",
+        "position": "22.12832° N, 75.60144° E",
+        "source": "https://egramswaraj.gov.in/getMactionPhoto.do?imgId=/opt/actionsoft/attachment/mActionSoft/photoupload/23/2025/Image_26092026172600827564a896e-032c-4e37-b318-647b33994174.jpg"
+      }
+    ]
+  }
+}

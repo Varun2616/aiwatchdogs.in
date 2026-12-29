@@ -24,7 +24,7 @@ export function ReportPreview({ report, compact = false }: { report: Report; com
       </div>
       <figure>
         <Link to={to} tabIndex={-1}>
-          <img src={reportFile(report, report.cover)} alt={report.alt} width="700" height="467" />
+          <img loading={compact ? undefined : 'lazy'} src={reportFile(report, report.cover)} alt={report.alt} width="700" height="467" />
         </Link>
         <figcaption>{report.credit}</figcaption>
       </figure>

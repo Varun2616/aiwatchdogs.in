@@ -42,3 +42,29 @@ test('The Georai article includes six image pairs, all 45 record links and the d
   assert.ok(html.includes('₹69,65,572.24'));
   assert.ok(html.includes('cannot establish a financial loss'));
 });
+
+test('Reports are newest first and dated to the original post in India', () => {
+  const dates = reports.map(r => r.date);
+  assert.deepEqual(dates, [...dates].sort().reverse());
+  for (const report of reports) {
+    const html = renderHtml(React.createElement(ReportsPage, { report }));
+    const pdf = path.join(webDir, 'public', 'reports', report.slug, report.pdf);
+    assert.equal(fs.readFileSync(pdf).subarray(0, 5).toString(), '%PDF-');
+    if (!report.posts?.length) continue;
+    for (const post of report.posts) assert.ok(html.includes('href="' + post + '"'), post);
+    const id = BigInt(report.posts[0].split('/status/')[1].split('/')[0]);
+    const timestamp = Number(id >> 22n) + 1288834974657;
+    const date = new Date(timestamp).toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+    assert.equal(report.date, date, report.slug);
+    assert.ok(report.checked >= report.date, report.slug);
+  }
+});
+
+test('Map comparisons include links for all matching source records', () => {
+  for (const [slug, count] of [['sujanpur-mgnrega-photo-reuse', 59], ['zaffargadh-mgnrega-soak-pits', 17]]) {
+    const report = reportForPath('/findings/' + slug);
+    const html = renderHtml(React.createElement(ReportsPage, { report }));
+    assert.equal(new Set([...html.matchAll(/sno=(\d+)/g)].map(m => m[1])).size, count);
+    assert.ok(html.includes('/reports/' + slug + '/works.csv'));
+  }
+});
