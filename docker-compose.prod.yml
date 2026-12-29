@@ -43,7 +43,7 @@ services:
   # BEFORE `hub` boots (preventing empty-DB initialization from overwriting/racing against replication).
   # Exits 0 immediately if `/app/data/aiwatchdogs.db` already exists or if no R2 replica exists yet.
   litestream-restore:
-    image: litestream/litestream:0.5.20@sha256:476fc859510fdf28362ba41919ac43e74d3a60ece4adba7db188d0e1f534587e
+    image: litestream/litestream:0.5.21@sha256:6b1f965e3f8d6bc6b8b6664f956526b340e10b5f7ae04dc2b51c9cbce097d1a1
     container_name: aiwatchdogs-litestream-restore
     restart: "no"
     user: "1000:1000"
@@ -175,7 +175,7 @@ services:
       retries: 3
 
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     container_name: aiwatchdogs-cloudflared
     profiles: ["tunnel"]
     restart: unless-stopped
@@ -210,7 +210,7 @@ services:
 
   # Continuous SQLite WAL replication to Cloudflare R2 (15s RPO, ~205K worst-case Class A ops/mo -> $0/mo R2 free tier)
   litestream:
-    image: litestream/litestream:0.5.20@sha256:476fc859510fdf28362ba41919ac43e74d3a60ece4adba7db188d0e1f534587e
+    image: litestream/litestream:0.5.21@sha256:6b1f965e3f8d6bc6b8b6664f956526b340e10b5f7ae04dc2b51c9cbce097d1a1
     container_name: aiwatchdogs-litestream
     profiles: ["tls", "prod", "tunnel"]
     restart: unless-stopped
