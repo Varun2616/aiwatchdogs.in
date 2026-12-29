@@ -121,7 +121,7 @@ make reproduce
 
 ## Powered by the CrowdsourceCompute Engine
 
-`aiwatchdogs.in` is the civic-accountability application, Indian legal/audit domain layer, and **React 19** public observatory running on top of the open, domain-neutral **[CrowdsourceCompute Engine (`crowdsourcecompute` v2.9.0)](https://github.com/aiwatchdogsindia/crowdsourcecompute)**.
+`aiwatchdogs.in` is the civic-accountability application, Indian legal/audit domain layer, and **React 19** public observatory running on top of the open, domain-neutral **[CrowdsourceCompute Engine (`crowdsourcecompute` v2.10.0)](https://github.com/aiwatchdogsindia/crowdsourcecompute)**.
 
 All core infrastructure — **System Architecture**, dual **Neon PostgreSQL (`sqlx 0.9`) / SQLite WAL (`rusqlite 0.43`)** storage, fail-closed cryptography & key rotation, single-flight read caching, DB-backed SSE streaming, anti-Sybil pairwise quorum, Docker + Caddy & Vercel Container Runtime deployment, and the full **`crowdsourcecompute/1.0`** HTTP/MCP protocol specification — lives in **[`aiwatchdogsindia/crowdsourcecompute`](https://github.com/aiwatchdogsindia/crowdsourcecompute)**. Want to crowdsource compute for *any* other open-source project on the exact same engine? Start there in under 60 seconds.
 

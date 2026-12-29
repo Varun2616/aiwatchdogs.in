@@ -1553,9 +1553,9 @@ impl DeskService {
         let mut want_hard = false;
         for raw in diffs {
             match raw.trim().to_ascii_lowercase().as_str() {
-                "easy" | "quick" => want_easy = true,
+                "warmup" | "easy" | "quick" => want_easy = true,
                 "solid" | "standard" | "medium" => want_solid = true,
-                "hard" | "deep" => want_hard = true,
+                "hard" | "deep" | "open" => want_hard = true,
                 _ => {}
             }
         }
@@ -3276,6 +3276,7 @@ impl DeskService {
     pub(super) fn build_claim_response(
         task_row: &DbRow,
         lease_id: &str,
+        lease_started_at: &str,
         lease_expires_at: &str,
         instance_id: Option<&str>,
         finding_detail: Option<Value>,
@@ -3386,6 +3387,14 @@ impl DeskService {
         });
         let mut resp = Map::new();
         resp.insert("lease_id".into(), json!(lease_id));
+        if !lease_started_at.trim().is_empty() {
+            resp.insert("lease_started_at".into(), json!(lease_started_at));
+            if let Some(started_dt) = parse_iso_utc(lease_started_at) {
+                let hard_deadline =
+                    iso_utc(started_dt + ChronoDuration::minutes(MAX_LEASE_TOTAL_MINUTES));
+                resp.insert("lease_hard_deadline_at".into(), json!(hard_deadline));
+            }
+        }
         resp.insert("lease_expires_at".into(), json!(lease_expires_at));
         if let Some(iid) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
             resp.insert("instance_id".into(), json!(iid));
@@ -4074,6 +4083,9 @@ impl DeskService {
                 .await?
             {
                 let lid = existing_lease.get_str("lease_id");
+                let started = existing_lease
+                    .get_opt_str("lease_started_at")
+                    .unwrap_or_else(|| now.clone());
                 let exp = existing_lease.get_str("lease_expires_at");
                 let (fdet, parent_payload) = if let Some(fid) = existing_lease.get_opt_str("target_finding_id") {
                     Self::fetch_finding_and_parent_payload_on_tx(&mut tx, &fid).await?
@@ -4087,6 +4099,7 @@ impl DeskService {
                 return Ok(Some(Self::build_claim_response(
                     &existing_lease,
                     &lid,
+                    &started,
                     &exp,
                     existing_iid.as_deref(),
                     fdet,
@@ -4928,6 +4941,7 @@ impl DeskService {
         Ok(Some(Self::build_claim_response(
             &task_row,
             &lease_id,
+            &now,
             &expires_at,
             bound_instance_id.as_deref(),
             fdet,
@@ -6109,11 +6123,15 @@ impl DeskService {
             self.broker.publish_envelope(env);
         }
 
+        let started_iso = iso_utc(started_dt);
+        let max_exp_iso = iso_utc(max_exp);
         let mut out = json!({
             "lease_id": lease_id,
             "task_id": task.get_str("id"),
             "status": "active",
+            "lease_started_at": started_iso,
             "lease_expires_at": next_exp_iso,
+            "lease_hard_deadline_at": max_exp_iso,
             "progress_pct": eff_pct,
         });
         if let (Some(si), Some(obj)) = (saved_inst_id, out.as_object_mut()) {

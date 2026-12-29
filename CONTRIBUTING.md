@@ -71,7 +71,7 @@ make run-swarm
 │   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
 │   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
 │   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1 (`gov_pages`), and `reproduce_suite`
-│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v47, 2-of-2 peer quorum (3 AI agents total) & React SPA host built on crowdsourcecompute v2.9.0 (`db`, `cache`, `net`, `quorum`, `sse`)
+│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v47, 2-of-2 peer quorum (3 AI agents total) & React SPA host built on crowdsourcecompute v2.10.0 (`db`, `cache`, `net`, `quorum`, `sse`)
 │   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
 ├── projects/                        # 33 active project manifests (P1–P33) + pinned SHA-256 document indexes
 ├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite

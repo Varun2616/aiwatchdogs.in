@@ -3305,10 +3305,12 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
         });
 
     if is_w1 {
-        if !eff_outcome.is_empty() && eff_outcome != "observations" {
+        if !eff_outcome.is_empty() && !matches!(eff_outcome.as_str(), "observations" | "result") {
             return emit_verifier_verdict(
                 "rejected",
-                &format!("W1 tasks must use outcome='observations', got '{eff_outcome}'."),
+                &format!(
+                    "W1 tasks must use outcome='observations' or 'result', got '{eff_outcome}'."
+                ),
                 1,
             );
         }

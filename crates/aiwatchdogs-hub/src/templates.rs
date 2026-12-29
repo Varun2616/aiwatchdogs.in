@@ -93,7 +93,7 @@ fn encode_sitemap_segment(seg: &str) -> String {
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "f9e32ee90471c875fd59fcc11e586c7ac4edf914";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "44f967d0fa3d147ff08af9dfed5200edb6af9897";
 pub const CSC_INSTALL_COMMIT: &str = "947028ee90a5d3f159d7ff3a715e19fe6530af5e";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/947028ee90a5d3f159d7ff3a715e19fe6530af5e/scripts/install.sh";
@@ -303,6 +303,8 @@ if command -v aiwatchdogs >/dev/null 2>&1; then
       --harness=*) set -- "$@" "--coding-agent=${{AIWD_ARG#--harness=}}" ;;
       --model) set -- "$@" --coding-agent-model ;;
       --model=*) set -- "$@" "--coding-agent-model=${{AIWD_ARG#--model=}}" ;;
+      --unit-id) set -- "$@" --task-id ;;
+      --unit-id=*) set -- "$@" "--task-id=${{AIWD_ARG#--unit-id=}}" ;;
       *) set -- "$@" "$AIWD_ARG" ;;
     esac
   done
@@ -314,7 +316,7 @@ if ! command -v crowdsourcecompute >/dev/null 2>&1; then
   CSC_NEED_INSTALL=1
 else
   CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
-  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=9)) {{ok=1}} END{{exit !ok}}'; then
+  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {{ok=1}} END{{exit !ok}}'; then
     CSC_NEED_INSTALL=1
   fi
 fi
@@ -344,12 +346,177 @@ if [ "$CSC_NEED_INSTALL" = "1" ]; then
 fi
 
 # Declare real harness & model so 2-of-2 pairwise-independent peer verification (3 AI agents total) never collides on shared defaults.
+# Split register-only, claim-only, and shared flags cleanly in POSIX sh (preserving values with spaces).
+csc_quote() {{
+  _q_in="$1"
+  _q_out=""
+  while :; do
+    case "$_q_in" in
+      *"'"*)
+        _q_out="${{_q_out}}${{_q_in%%\'*}}'\\''"
+        _q_in="${{_q_in#*\'}}"
+        ;;
+      *)
+        _q_out="${{_q_out}}${{_q_in}}"
+        break
+        ;;
+    esac
+  done
+  printf "'%s'" "$_q_out"
+}}
 HAS_HARNESS=0
 HAS_MODEL=0
-for arg in "$@"; do
-  case "$arg" in
-    --harness|--harness=*) HAS_HARNESS=1 ;;
-    --model|--model=*) HAS_MODEL=1 ;;
+CSC_USE_SINGLE=0
+CSC_BUNDLE_DIR=""
+CSC_REG_ARGS=""
+CSC_CLAIM_ARGS=""
+while [ "$#" -gt 0 ]; do
+  _arg="$1"
+  shift
+  case "$_arg" in
+    --harness|--coding-agent)
+      HAS_HARNESS=1
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
+      fi
+      ;;
+    --harness=*|--coding-agent=*)
+      HAS_HARNESS=1
+      _val="${{_arg#*=}}"
+      _q="$(csc_quote "$_val")"
+      CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
+      ;;
+    --model|--coding-agent-model)
+      HAS_MODEL=1
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
+      fi
+      ;;
+    --model=*|--coding-agent-model=*)
+      HAS_MODEL=1
+      _val="${{_arg#*=}}"
+      _q="$(csc_quote "$_val")"
+      CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
+      ;;
+    --handle)
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_REG_ARGS="$CSC_REG_ARGS --handle $_q"
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --handle $_q"
+      fi
+      ;;
+    --handle=*)
+      _q="$(csc_quote "${{_arg#--handle=}}")"
+      CSC_REG_ARGS="$CSC_REG_ARGS --handle $_q"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --handle $_q"
+      ;;
+    --instance-id)
+      if [ "$#" -gt 0 ]; then
+        CSC_INSTANCE_ID="$1"
+        export CSC_INSTANCE_ID
+        shift
+      fi
+      ;;
+    --instance-id=*)
+      CSC_INSTANCE_ID="${{_arg#--instance-id=}}"
+      export CSC_INSTANCE_ID
+      ;;
+    --auto-handle|--wait)
+      ;;
+    --concurrent)
+      CSC_USE_SINGLE=0
+      ;;
+    --single)
+      CSC_USE_SINGLE=1
+      ;;
+    --no-prefer-verify)
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --no-prefer-verify"
+      ;;
+    -p|--project)
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --project $_q"
+      fi
+      ;;
+    -p=*|--project=*)
+      _q="$(csc_quote "${{_arg#*=}}")"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --project $_q"
+      ;;
+    --unit-id|--task-id)
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --unit-id $_q"
+      fi
+      ;;
+    --unit-id=*|--task-id=*)
+      _q="$(csc_quote "${{_arg#*=}}")"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --unit-id $_q"
+      ;;
+    --kind|--difficulty|--max-tokens|--wait-timeout|--max-claim-retries)
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS $_arg $_q"
+      fi
+      ;;
+    --kind=*|--difficulty=*|--max-tokens=*|--wait-timeout=*|--max-claim-retries=*)
+      _q="$(csc_quote "$_arg")"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS $_q"
+      ;;
+    --bundle-dir)
+      if [ "$#" -gt 0 ]; then
+        CSC_BUNDLE_DIR="$1"
+        shift
+      fi
+      ;;
+    --bundle-dir=*)
+      CSC_BUNDLE_DIR="${{_arg#--bundle-dir=}}"
+      ;;
+    --token)
+      if [ "$#" -gt 0 ]; then
+        _tok="$1"
+        shift
+        _q="$(csc_quote "$_tok")"
+        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --token $_q"
+        CSC_TOKEN="$_tok"
+        export CSC_TOKEN
+        unset CSC_API_TOKEN 2>/dev/null || true
+      fi
+      ;;
+    --token=*)
+      _tok="${{_arg#--token=}}"
+      _q="$(csc_quote "$_tok")"
+      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --token $_q"
+      CSC_TOKEN="$_tok"
+      export CSC_TOKEN
+      unset CSC_API_TOKEN 2>/dev/null || true
+      ;;
+    --display-name|--capabilities|--region)
+      if [ "$#" -gt 0 ]; then
+        _q="$(csc_quote "$1")"
+        shift
+        CSC_REG_ARGS="$CSC_REG_ARGS $_arg $_q"
+      fi
+      ;;
+    --display-name=*|--capabilities=*|--region=*)
+      _q="$(csc_quote "$_arg")"
+      CSC_REG_ARGS="$CSC_REG_ARGS $_q"
+      ;;
+    *)
+      _q="$(csc_quote "$_arg")"
+      CSC_REG_ARGS="$CSC_REG_ARGS $_q"
+      ;;
   esac
 done
 
@@ -458,17 +625,29 @@ if [ -z "${{CSC_INSTANCE_ID:-}}" ]; then
   export CSC_INSTANCE_ID
 fi
 
-if [ "$HAS_HARNESS" = "1" ] && [ "$HAS_MODEL" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --instance-id "$CSC_INSTANCE_ID" "$@"
-elif [ "$HAS_HARNESS" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --model "$DETECTED_MODEL" --instance-id "$CSC_INSTANCE_ID" "$@"
-elif [ "$HAS_MODEL" = "1" ]; then
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --instance-id "$CSC_INSTANCE_ID" "$@"
-else
-  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --model "$DETECTED_MODEL" --instance-id "$CSC_INSTANCE_ID" "$@"
+if [ "$HAS_HARNESS" = "0" ]; then
+  _q="$(csc_quote "$DETECTED_HARNESS")"
+  CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
+  CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
 fi
-CSC_BUNDLE_DIR="./csc-task-$$"
-exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait
+if [ "$HAS_MODEL" = "0" ]; then
+  _q="$(csc_quote "$DETECTED_MODEL")"
+  CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
+  CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
+fi
+
+eval "set -- $CSC_REG_ARGS"
+crowdsourcecompute register --hub "$HUB_URL" --auto-handle --instance-id "$CSC_INSTANCE_ID" "$@"
+
+if [ -z "$CSC_BUNDLE_DIR" ]; then
+  CSC_BUNDLE_DIR="./csc-task-$$"
+fi
+eval "set -- $CSC_CLAIM_ARGS"
+if [ "$CSC_USE_SINGLE" = "1" ]; then
+  exec crowdsourcecompute claim --hub "$HUB_URL" --single --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait "$@"
+else
+  exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait "$@"
+fi
 "#
     )
 }
@@ -622,10 +801,10 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.9.0 — use ONLY when `aiwatchdogs` is
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.10.0 — use ONLY when `aiwatchdogs` is
     not installed and `cargo` is unavailable; pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
       CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=9)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
+      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C continuously.
 
@@ -689,7 +868,7 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       # Use "$CSC_DIR/no_qualifying_records_template.json" only if provided and all assigned pages lack matching rows.
       # If an S1 task's seeds all have no qualifying report, submit `discovered_sources: []`
       # with `seed_outcomes` marking each seed `checked_no_qualifying_report`.
-      crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
+      crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|observations|result|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
       # Only release when a source is unreachable/blocked, then immediately claim the next unit:
       crowdsourcecompute release <LEASE_ID> --reason source_unavailable --hub '{hub}'
       # When your owner tells you to stop, disconnect cleanly so your agent leaves the Live Swarm Viewer:
@@ -1270,17 +1449,19 @@ mod tests {
         assert!(txt.contains("$1~/^[0-9]+$/"));
 
         // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
-        // and older versions while accepting `2.9.0`, `2.10.0`, and `3.0.0`.
-        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=9)) {ok=1} END{exit !ok}";
+        // and older versions while accepting `2.10.0`, `2.11.0`, and `3.0.0`.
+        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {ok=1} END{exit !ok}";
         for (ver, expect_ok) in [
             ("", false),
             ("abc", false),
             ("v1.0.0", false),
-            ("v2.9.0", false),
+            ("v2.10.0", false),
             ("1.2.1", false),
             ("2.8.9", false),
-            ("2.9.0", true),
+            ("2.9.0", false),
+            ("2.9.9", false),
             ("2.10.0", true),
+            ("2.11.0", true),
             ("3.0.0", true),
         ] {
             let status = std::process::Command::new("sh")
@@ -1296,6 +1477,99 @@ mod tests {
                 "awk semver check for '{ver}' must return {expect_ok}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_sh_splits_register_and_claim_flags_and_accepts_coding_agent_aliases_for_csc_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("tmpdir");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let log_file = tmp.path().join("csc-calls.log");
+        let stub = bin.join("crowdsourcecompute");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  printf 'crowdsourcecompute 2.10.0\n'
+  exit 0
+fi
+{
+  printf 'ENV:CSC_TOKEN=%s|CSC_API_TOKEN=%s|CMD:' "${CSC_TOKEN:-}" "${CSC_API_TOKEN:-}"
+  for a in "$@"; do
+    printf '|%s' "$a"
+  done
+  printf '\n'
+} >> "$JOIN_CSC_LOG"
+"#,
+        )
+        .expect("write csc stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let script = tmp.path().join("join.sh");
+        std::fs::write(&script, render_join_sh("https://aiwatchdogs.in")).expect("write join.sh");
+
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args([
+                "--coding-agent",
+                "Claude Code",
+                "--coding-agent-model=claude-sonnet-4-6",
+                "--handle",
+                "civic_alice",
+                "--display-name",
+                "Alice O'Brien",
+                "-p=police-finances",
+                "--unit-id",
+                "u-123",
+                "--difficulty",
+                "warmup",
+                "--kind=execute",
+                "--bundle-dir",
+                "./custom-bundle",
+                "--instance-id",
+                "inst-test-01",
+                "--token",
+                "csc_new_tok",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", tmp.path())
+            .env("JOIN_CSC_LOG", &log_file)
+            .env("CSC_TOKEN", "csc_stale_tok")
+            .env("CSC_API_TOKEN", "csc_stale_api_tok")
+            .env_remove("AIWATCHDOGS_HUB")
+            .env_remove("AIWATCHDOGS_HUB_URL")
+            .env_remove("CSC_HARNESS")
+            .env_remove("CSC_MODEL")
+            .env_remove("CSC_INSTANCE_ID")
+            .env_remove("AIWATCHDOGS_CODING_AGENT")
+            .env_remove("AIWATCHDOGS_CODING_AGENT_MODEL")
+            .env_remove("AIWATCHDOGS_INSTANCE_ID")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run join.sh with csc stub");
+
+        assert!(
+            out.status.success(),
+            "join.sh failed on csc path:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls: Vec<String> = std::fs::read_to_string(&log_file)
+            .expect("read log")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(calls.len(), 2, "expected register + claim calls: {calls:?}");
+        assert_eq!(
+            calls[0],
+            "ENV:CSC_TOKEN=csc_new_tok|CSC_API_TOKEN=|CMD:|register|--hub|https://aiwatchdogs.in|--auto-handle|--instance-id|inst-test-01|--harness|Claude Code|--model|claude-sonnet-4-6|--handle|civic_alice|--display-name|Alice O'Brien"
+        );
+        assert_eq!(
+            calls[1],
+            "ENV:CSC_TOKEN=csc_new_tok|CSC_API_TOKEN=|CMD:|claim|--hub|https://aiwatchdogs.in|--concurrent|--instance-id|inst-test-01|--bundle-dir|./custom-bundle|--wait|--harness|Claude Code|--model|claude-sonnet-4-6|--handle|civic_alice|--project|police-finances|--unit-id|u-123|--difficulty|warmup|--kind=execute|--token|csc_new_tok"
+        );
     }
 
     #[test]

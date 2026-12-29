@@ -2231,6 +2231,64 @@ fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
     assert!(!bad_lang.status.success());
     let bad_lang_json: Value = serde_json::from_slice(&bad_lang.stdout).expect("json");
     assert_eq!(bad_lang_json["verdict"], "rejected");
+
+    // 5. Canonical crowdsourcecompute/1.0 execute outcome ('result') must ALSO be accepted for W1
+    //    so exported `gov-in-public-information` manifests do not deadlock against CSC Hub OUTCOMES.
+    let sub_result = tmp.path().join("sub_result.json");
+    fs::write(
+        &sub_result,
+        json!({
+            "outcome": "result",
+            "transport": "direct",
+            "artifact": [valid_w1_observation("ministry.gov.in")]
+        })
+        .to_string(),
+    )
+    .expect("write result sub");
+    let res_ok = Command::new(cli_bin())
+        .args(["verify-submission"])
+        .args(["--unit-path"])
+        .arg(&unit_path)
+        .args(["--artifact-path"])
+        .arg(&art_ok)
+        .args(["--submission-path"])
+        .arg(&sub_result)
+        .args(["--outcome", "result"])
+        .args(["--project-slug", "gov-pages"])
+        .args(["--base-dir"])
+        .arg(&base_dir)
+        .output()
+        .expect("verify W1 with outcome=result");
+    assert!(
+        res_ok.status.success(),
+        "verify-submission must accept W1 with CSC outcome='result':\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&res_ok.stdout),
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    let res_ok_json: Value = serde_json::from_slice(&res_ok.stdout).expect("json");
+    assert_eq!(res_ok_json["verdict"], "accepted");
+
+    // 6. Disallowed outcomes ('finding', 'cleared') on W1 remain rejected.
+    for bad_outcome in ["finding", "cleared"] {
+        let bad_out = Command::new(cli_bin())
+            .args(["verify-submission"])
+            .args(["--unit-path"])
+            .arg(&unit_path)
+            .args(["--artifact-path"])
+            .arg(&art_ok)
+            .args(["--outcome", bad_outcome])
+            .args(["--project-slug", "gov-pages"])
+            .args(["--base-dir"])
+            .arg(&base_dir)
+            .output()
+            .expect("verify bad W1 outcome");
+        assert!(
+            !bad_out.status.success(),
+            "W1 must still reject outcome='{bad_outcome}'"
+        );
+        let bad_out_json: Value = serde_json::from_slice(&bad_out.stdout).expect("json");
+        assert_eq!(bad_out_json["verdict"], "rejected");
+    }
 }
 
 #[test]

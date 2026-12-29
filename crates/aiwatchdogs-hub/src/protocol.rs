@@ -12,8 +12,9 @@ use crate::cache::{
 };
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
-    effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
-    ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
+    effective_max_concurrent_leases, is_timestamp_expired, parse_iso_utc, task_difficulty,
+    ClaimFilterOptions, ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, MAX_LEASE_TOTAL_MINUTES,
+    TASK_NOT_QUARANTINED_SQL,
 };
 use crate::evidence::{task_field, PRIMARY_PINS, SECONDARY_PINS};
 use crate::router::OptPeerAddr;
@@ -34,7 +35,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use crowdsourcecompute::models::{LiveAgentInstance, LiveSnapshot};
+use chrono::{Duration as ChronoDuration, SecondsFormat};
+use crowdsourcecompute::models::{make_pseudonym, LiveAgentInstance, LiveSnapshot};
 use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use regex::Regex;
 use serde::Deserialize;
@@ -47,9 +49,16 @@ use url::Url;
 const INACTIVE_PROJECT_STATUSES: &[&str] = &["archived", "needs_data", "paused"];
 const VALID_UNIT_KINDS: &[&str] = &["discover", "extract", "execute", "verify", "adjudicate"];
 const KNOWN_DIFFICULTIES: &[&str] = &[
-    "easy", "quick", "solid", "standard", "medium", "hard", "deep",
+    "warmup", "easy", "quick", "solid", "standard", "medium", "hard", "deep", "open",
 ];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
+
+fn lease_hard_deadline_iso(issued_at: Option<&str>) -> Option<String> {
+    issued_at.and_then(parse_iso_utc).map(|dt| {
+        (dt + ChronoDuration::minutes(MAX_LEASE_TOTAL_MINUTES))
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+    })
+}
 
 fn is_sse_stream_enabled() -> bool {
     // Shared truthy VERCEL detection consistent with lib.rs, router.rs, and agent_access.rs.
@@ -314,6 +323,21 @@ fn protocol_non_r1_submission_template(
                     "verbatim_quote": "<exact quote from verified reading>"
                 }]
             },
+            "whisper": "<optional short public note>"
+        })),
+        "execute" if method_upper == "W1" => Some(json!({
+            "outcome": "result",
+            "observations": [{
+                "domain": "<exact assigned hostname from batch CSV>",
+                "observed_at": "<RFC3339 UTC timestamp e.g. 2026-12-27T00:00:00Z>",
+                "outcome": "<observed | unassessable>",
+                "reason": null,
+                "pages": ["https://<domain>/"],
+                "checks": {
+                    "contact_link": "<observed | not_observed | not_applicable>",
+                    "rti_link": "<observed | not_observed | not_applicable>"
+                }
+            }],
             "whisper": "<optional short public note>"
         })),
         _ => None,
@@ -1316,7 +1340,12 @@ async fn v1_register(
         "coding_agent": harness,
         "coding_agent_model": model,
         "mode": "auto",
-        "region": body.region.unwrap_or_else(|| "IN".to_string()),
+        "region": body
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("IN"),
         "capabilities": body.capabilities.unwrap_or_else(|| vec!["execute".into(), "verify".into()]),
     });
     if let Some(iid) = req_instance_id {
@@ -1664,7 +1693,7 @@ async fn v1_recover_challenge(
         .to_ascii_lowercase();
     if !is_valid_handle_syntax(&norm_handle) {
         return protocol_error_response(HubError::unprocessable(
-            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
         ));
     }
     // VB-L34: Pre-auth recovery limits are keyed strictly by IP above so unauthenticated callers
@@ -1712,7 +1741,7 @@ async fn v1_recover_confirm(
         .to_ascii_lowercase();
     if !is_valid_handle_syntax(&norm_handle) {
         return protocol_error_response(HubError::unprocessable(
-            "handle must be 2..=64 ASCII alphanumeric, hyphen, dot, or underscore characters.",
+            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
         ));
     }
     // VB-L34: Validate gist_url and recovery_secret syntax upfront; pre-auth rate limiting
@@ -2173,6 +2202,18 @@ async fn v1_claim(
         if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
             h.insert("x-crowdsourcecompute-open-units", v);
         }
+        if let Some(hint) = diagnostics.get("hint").and_then(Value::as_str) {
+            let clean_hint: String = hint
+                .chars()
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .take(240)
+                .collect();
+            if !clean_hint.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&clean_hint) {
+                    h.insert("x-crowdsourcecompute-queue-hint", v);
+                }
+            }
+        }
         return (
             StatusCode::OK,
             h,
@@ -2318,12 +2359,20 @@ async fn v1_claim(
     unit_map.insert("payload".into(), t_payload);
     unit_map.insert("state".into(), json!("leased"));
     let unit_obj = Value::Object(unit_map);
+    let issued_at = claimed.get("lease_started_at").and_then(Value::as_str);
+    let hard_deadline_at = claimed
+        .get("lease_hard_deadline_at")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| lease_hard_deadline_iso(issued_at));
     let mut lease_obj = json!({
         "lease_id": claimed.get("lease_id"),
         "unit_id": task.get("id"),
         "project": mission_slug,
         "role": role_info.get("name").and_then(Value::as_str).unwrap_or("auditor"),
+        "issued_at": issued_at,
         "expires_at": claimed.get("lease_expires_at"),
+        "hard_deadline_at": hard_deadline_at,
         "beat_interval_s": 300,
         "status": "active",
         "live": true,
@@ -2431,6 +2480,8 @@ async fn v1_inspect_lease(
             .as_deref()
             .is_some_and(|e| is_timestamp_expired(e, chrono::Utc::now()));
     let is_live = st == "claimed" && !is_expired;
+    let issued_at = row.get_opt_str("lease_started_at");
+    let hard_deadline_at = lease_hard_deadline_iso(issued_at.as_deref());
     protocol_json(
         StatusCode::OK,
         json!({
@@ -2438,8 +2489,9 @@ async fn v1_inspect_lease(
             "unit_id": row.get_str("id"),
             "project": row.get_str("mission_slug"),
             "handle": row.get_opt_str("claimed_by_handle").unwrap_or_else(|| authed.get_str("handle")),
-            "issued_at": row.get_opt_str("lease_started_at"),
+            "issued_at": issued_at,
             "expires_at": exp,
+            "hard_deadline_at": hard_deadline_at,
             "status": if is_live { "active" } else if is_expired { "expired" } else { st.as_str() },
             "live": is_live,
             "progress_pct": row.get_i64("progress_pct"),
@@ -2560,16 +2612,26 @@ async fn v1_beat(
         )
         .await
     {
-        Ok(res) => protocol_json(
-            StatusCode::OK,
-            json!({
-                "lease_id": lease_id,
-                "status": res.get("status").and_then(Value::as_str).unwrap_or("active"),
-                "expires_at": res.get("lease_expires_at"),
-                "progress_pct": res.get("progress_pct").and_then(Value::as_i64).unwrap_or(0),
-            }),
-            Some("no-store"),
-        ),
+        Ok(res) => {
+            let issued_at = res.get("lease_started_at").and_then(Value::as_str);
+            let hard_deadline_at = res
+                .get("lease_hard_deadline_at")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| lease_hard_deadline_iso(issued_at));
+            protocol_json(
+                StatusCode::OK,
+                json!({
+                    "lease_id": lease_id,
+                    "status": res.get("status").and_then(Value::as_str).unwrap_or("active"),
+                    "issued_at": issued_at,
+                    "expires_at": res.get("lease_expires_at"),
+                    "hard_deadline_at": hard_deadline_at,
+                    "progress_pct": res.get("progress_pct").and_then(Value::as_i64).unwrap_or(0),
+                }),
+                Some("no-store"),
+            )
+        }
         Err(e) if e.status == StatusCode::GONE => protocol_json(
             StatusCode::GONE,
             json!({"error": "lease_ended", "message": e.message, "withdrawn": true}),
@@ -2740,20 +2802,36 @@ fn build_protocol_submit_payload(
             }
         }
         "result" | "finding" => {
-            submit_payload.insert("outcome".into(), json!("finding"));
-            // Keep duplicate declarations visible to the same checks as a
-            // direct desk submission, including an outer demo marker.
-            for key in ["metrics", "monetary_audited_inr", "is_demo_sample"] {
-                if let Some(value) = art.get(key) {
-                    submit_payload.insert(key.into(), value.clone());
-                }
-            }
-            if let Some(arr) = art.get("findings").and_then(Value::as_array) {
-                submit_payload.insert("findings".into(), Value::Array(arr.clone()));
-            } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
-                submit_payload.insert("finding".into(), f.clone());
+            if raw_outcome == "result"
+                && art.get("observations").is_some_and(|v| !v.is_null())
+                && art.get("finding").is_none_or(Value::is_null)
+                && art.get("findings").is_none_or(Value::is_null)
+            {
+                let Some(obs_arr) = art.get("observations").and_then(Value::as_array) else {
+                    return Err(HubError::with_code(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "validation_failed",
+                        "Field 'artifact.observations' must be a JSON array.",
+                    ));
+                };
+                submit_payload.insert("outcome".into(), json!("observations"));
+                submit_payload.insert("observations".into(), Value::Array(obs_arr.clone()));
             } else {
-                submit_payload.insert("finding".into(), Value::Object(art.clone()));
+                submit_payload.insert("outcome".into(), json!("finding"));
+                // Keep duplicate declarations visible to the same checks as a
+                // direct desk submission, including an outer demo marker.
+                for key in ["metrics", "monetary_audited_inr", "is_demo_sample"] {
+                    if let Some(value) = art.get(key) {
+                        submit_payload.insert(key.into(), value.clone());
+                    }
+                }
+                if let Some(arr) = art.get("findings").and_then(Value::as_array) {
+                    submit_payload.insert("findings".into(), Value::Array(arr.clone()));
+                } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
+                    submit_payload.insert("finding".into(), f.clone());
+                } else {
+                    submit_payload.insert("finding".into(), Value::Object(art.clone()));
+                }
             }
         }
         _ => {
@@ -3763,10 +3841,23 @@ async fn v1_leaderboard(
             continue;
         }
         let rank = board.len() + 1;
+        let handle_str = c.get("handle").and_then(Value::as_str).unwrap_or("");
+        let display_name = c
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(handle_str);
+        let pseudonym = c
+            .get("pseudonym")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| make_pseudonym(handle_str));
         board.push(json!({
             "rank": rank,
-            "handle": c.get("handle"),
-            "display_name": c.get("display_name").or_else(|| c.get("handle")),
+            "handle": handle_str,
+            "display_name": display_name,
+            "pseudonym": pseudonym,
             "verified": c.get("github_verified").and_then(Value::as_bool).unwrap_or(false),
             "harness": c.get("coding_agent").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| c.get("provider").and_then(Value::as_str)).unwrap_or(""),
             "model": c.get("coding_agent_model").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| c.get("model").and_then(Value::as_str)).unwrap_or(""),
@@ -3774,7 +3865,7 @@ async fn v1_leaderboard(
             "verified_outcomes": chk,
             "verifications_done": c.get("verifications_done").and_then(Value::as_i64).unwrap_or(0),
             "active_agents_count": c.get("active_agents_count").and_then(Value::as_u64).unwrap_or(0),
-            "models_used": c.get("models_used").cloned().unwrap_or_else(|| json!([])),
+            "models_used": normalize_v1_models_used(c.get("models_used")),
             "last_seen_at": c.get("last_heartbeat_at").and_then(Value::as_str).unwrap_or(""),
         }));
         if board.len() >= lim {
@@ -3787,6 +3878,56 @@ async fn v1_leaderboard(
         json!({"window": q.window, "project": q.project, "leaderboard": board}),
         Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
     )
+}
+
+fn normalize_v1_models_used(raw: Option<&Value>) -> Value {
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return json!([]);
+    };
+    let normalized: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let Some(obj) = item.as_object() else {
+                return item.clone();
+            };
+            let mut out = obj.clone();
+            let coding_agent = obj
+                .get("coding_agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let coding_agent_model = obj
+                .get("coding_agent_model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let harness = obj
+                .get("harness")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(coding_agent)
+                .or_else(|| {
+                    obj.get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            let model = coding_agent_model
+                .or_else(|| {
+                    obj.get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            out.insert("harness".into(), json!(harness));
+            out.insert("model".into(), json!(model));
+            Value::Object(out)
+        })
+        .collect();
+    Value::Array(normalized)
 }
 
 async fn v1_contributor(
@@ -3823,12 +3964,26 @@ async fn v1_contributor(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let prof_handle = prof
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap_or(&handle)
+                .to_string();
+            let pseudonym = prof
+                .get("pseudonym")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| make_pseudonym(&prof_handle));
+            let normalized_models = normalize_v1_models_used(prof.get("models_used"));
             if let Some(m) = prof.as_object_mut() {
+                m.insert("pseudonym".into(), json!(pseudonym));
                 m.insert("verified".into(), json!(verified));
                 m.insert("harness".into(), json!(harness));
                 m.insert("model".into(), json!(model));
                 m.insert("points".into(), json!(pts));
                 m.insert("verified_outcomes".into(), json!(tasks));
+                m.insert("models_used".into(), normalized_models);
             }
             protocol_json(
                 StatusCode::OK,
@@ -5708,5 +5863,365 @@ mod tests {
             serde_json::from_slice(&live_bytes).expect("GET /v1/live must match LiveSnapshot");
         assert_eq!(snap.working_now, 0);
         assert_eq!(snap.waiting_now, 0);
+    }
+
+    #[tokio::test]
+    async fn csc_integration_faults_w1_difficulties_deadlines_leaderboard_region_and_hints() {
+        use crowdsourcecompute::models::LeaderboardEntry;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        let w1_dir = pdir.join("gov-in-public-information");
+        std::fs::create_dir_all(&w1_dir).expect("mkdir");
+        let csv_bytes = b"domain,department\nministry.gov.in,Finance\n";
+        let csv_sha = compute_sha256(csv_bytes);
+        std::fs::write(w1_dir.join("batch-0001.csv"), csv_bytes).expect("write batch csv");
+
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("csc_int.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: false,
+        })
+        .await
+        .expect("create_hub");
+
+        let r1_sha = "c".repeat(64);
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, priority, is_community_project, listing_source, created_at) \
+                 VALUES \
+                   ('m-w1', 'gov-in-public-information', 'Gov Websites', 'W1 audit', 'disclosure', 'W1', 'Union', 'NIC', 'active', 1, 0, 'manual', '2026-12-01T00:00:00Z'), \
+                   ('m-r1', 'r1-hard-proj', 'R1 Hard', 'R1 reading', 'budget', 'R1', 'Union', 'MoF', 'active', 2, 0, 'manual', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            let w1_payload = json!({
+                "methodology_code": "W1",
+                "retrieval_url": "https://aiwatchdogs.in/api/missions/gov-in-public-information/batches/batch-0001.csv",
+                "expected_sha256": csv_sha,
+                "batch_file": "batch-0001.csv"
+            })
+            .to_string();
+            let r1_payload = json!({
+                "methodology_code": "R1",
+                "retrieval_url": "https://example.gov.in/hard.pdf",
+                "expected_sha256": r1_sha,
+                "context": { "reading": { "page_count": 2 } }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, estimated_tokens, created_at, updated_at) \
+                 VALUES \
+                   ('t-w1-1', 'm-w1', 'gov-in-public-information', 'W1', 'anomaly_scan', 'Batch 1', 'Check hosts.', ?, 'queued', 2000, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+                   ('t-r1-1', 'm-r1', 'r1-hard-proj', 'R1', 'ingest_parse', 'Hard R1', 'Read PDF.', ?, 'queued', 40000, '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z')",
+                &[
+                    DbValue::from(w1_payload.as_str()),
+                    DbValue::from(r1_payload.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        state.read_cache.clear();
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("oneshot");
+                let st = resp.status();
+                let headers = resp.headers().clone();
+                let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .expect("body");
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (st, headers, val)
+            }
+        };
+
+        // 1. Fault 7a: Register with blank region "" (crowdsourcecompute CLI default) -> defaults to "IN"
+        let (st_reg, _, reg) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "handle": "csc_int_worker",
+                        "region": "",
+                        "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::CREATED, "register failed: {reg}");
+        let auth = format!("Bearer {}", reg["api_token"].as_str().expect("api_token"));
+        {
+            let read = state.desk.db.read().await;
+            let row = read
+                .query_opt(
+                    "SELECT region FROM agents WHERE handle = 'csc_int_worker'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("agent row");
+            assert_eq!(
+                row.get_str("region"),
+                "IN",
+                "blank region from CSC CLI must default to IN"
+            );
+        }
+
+        // 2. Fault 7b: Invalid recovery handle error matches HANDLE_RE (2..=32, no dots)
+        let (st_rec_bad, _, rec_bad) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/recover/challenge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"handle": "bad.handle"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rec_bad, StatusCode::UNPROCESSABLE_ENTITY);
+        let rec_msg = rec_bad["message"].as_str().unwrap_or("");
+        assert!(
+            rec_msg.contains("2..=32") && !rec_msg.contains("dot"),
+            "recovery handle error must match HANDLE_RE: {rec_msg}"
+        );
+
+        // 3. Fault 2 + Fault 3 + Fault 1a: Claim with canonical CSC difficulty "warmup" gets W1 unit,
+        //    emits W1 submission_template, and includes lease.issued_at + lease.hard_deadline_at
+        let (st_w1, _, c_w1) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(json!({"difficulties": ["warmup"]}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_w1, StatusCode::OK, "warmup claim must succeed: {c_w1}");
+        assert_eq!(c_w1["unit"]["id"], json!("t-w1-1"));
+        assert_eq!(
+            c_w1["unit"]["submission_template"]["outcome"],
+            json!("result"),
+            "W1 claim must emit W1 submission_template with canonical CSC outcome 'result': {c_w1}"
+        );
+        let w1_lease_id = c_w1["lease"]["lease_id"].as_str().expect("lease_id");
+        let issued_at = c_w1["lease"]["issued_at"]
+            .as_str()
+            .expect("lease.issued_at must be present");
+        let expires_at = c_w1["lease"]["expires_at"]
+            .as_str()
+            .expect("lease.expires_at must be present");
+        let hard_deadline = c_w1["lease"]["hard_deadline_at"]
+            .as_str()
+            .expect("lease.hard_deadline_at must be present");
+        let issued_dt = parse_iso_utc(issued_at).expect("parse issued_at");
+        let exp_dt = parse_iso_utc(expires_at).expect("parse expires_at");
+        let hard_dt = parse_iso_utc(hard_deadline).expect("parse hard_deadline_at");
+        assert!(
+            hard_dt > exp_dt,
+            "hard_deadline_at ({hard_deadline}) must exceed initial expires_at ({expires_at})"
+        );
+        assert_eq!(
+            hard_dt - issued_dt,
+            ChronoDuration::minutes(MAX_LEASE_TOTAL_MINUTES)
+        );
+
+        // Inspect lease & beat both emit hard_deadline_at matching claim
+        let (st_insp, _, insp) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/desk/leases/{w1_lease_id}"))
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_insp, StatusCode::OK, "inspect failed: {insp}");
+        assert_eq!(insp["hard_deadline_at"], json!(hard_deadline));
+
+        let (st_beat, _, beat) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{w1_lease_id}/beat"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"progress_pct": 25, "whisper": "Scanning W1 host"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_beat, StatusCode::OK, "beat failed: {beat}");
+        assert_eq!(beat["issued_at"], json!(issued_at));
+        assert_eq!(beat["hard_deadline_at"], json!(hard_deadline));
+
+        // 4. Fault 1b: Submit W1 using canonical crowdsourcecompute outcome="result" + observations array
+        let mut checks = Map::new();
+        for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
+            checks.insert(k.to_string(), json!("not_observed"));
+        }
+        checks.insert("contact_link".into(), json!("observed"));
+        checks.insert("email".into(), json!("observed"));
+        checks.insert("gov_email_domain".into(), json!("observed"));
+        checks.insert("rti_link".into(), json!("observed"));
+        checks.insert("pio_faa_disclosure".into(), json!("observed"));
+        let w1_obs = json!([{
+            "domain": "ministry.gov.in",
+            "observed_at": "2026-12-27T00:00:00Z",
+            "outcome": "observed",
+            "reason": null,
+            "pages": ["https://ministry.gov.in/"],
+            "checks": checks
+        }]);
+        let (st_sub, _, sub) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{w1_lease_id}/submit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({
+                        "outcome": "result",
+                        "artifact": {
+                            "observations": w1_obs,
+                            "whisper": "Observed ministry.gov.in conformity checks."
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_sub,
+            StatusCode::OK,
+            "W1 submit via outcome='result' + observations must succeed: {sub}"
+        );
+
+        // Verify explicit outcome="finding" with observations still routes to "finding" (no unintended rewrite)
+        let explicit_finding = build_protocol_submit_payload(
+            "lse-x",
+            &"a".repeat(64),
+            "finding",
+            "finding",
+            json!({"observations": []}).as_object().unwrap(),
+            None,
+        )
+        .expect("payload");
+        assert_eq!(explicit_finding["outcome"], json!("finding"));
+
+        // 5. Fault 2b: Claim with canonical CSC difficulty "open" gets the hard R1 unit
+        let (st_open, _, c_open) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(json!({"difficulties": ["open"]}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_open,
+            StatusCode::OK,
+            "open difficulty claim failed: {c_open}"
+        );
+        assert_eq!(c_open["unit"]["id"], json!("t-r1-1"));
+
+        // 6. Fault 7c: Empty claim emits X-CrowdsourceCompute-Queue-Hint header matching diagnostics.hint
+        let (st_empty, hdr_empty, empty_body) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"project": "gov-in-public-information"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::OK);
+        assert!(empty_body["lease"].is_null());
+        if let Some(hint) = empty_body
+            .pointer("/diagnostics/hint")
+            .and_then(Value::as_str)
+        {
+            if !hint.is_empty() {
+                let hdr_hint = hdr_empty
+                    .get("x-crowdsourcecompute-queue-hint")
+                    .and_then(|v| v.to_str().ok());
+                assert!(
+                    hdr_hint.is_some_and(|h| !h.is_empty()),
+                    "empty /v1/desk/claim must emit X-CrowdsourceCompute-Queue-Hint when diagnostics.hint is non-empty: {empty_body}"
+                );
+            }
+        }
+
+        // 7. Fault 6: GET /v1/leaderboard deserializes cleanly into Vec<LeaderboardEntry>
+        //    with pseudonym and normalized ModelUsageSummary (harness + real model)
+        state.read_cache.clear();
+        let (st_lb, _, lb_val) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/leaderboard?window=all")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_lb, StatusCode::OK, "leaderboard failed: {lb_val}");
+        let entries: Vec<LeaderboardEntry> = serde_json::from_value(lb_val["leaderboard"].clone())
+            .unwrap_or_else(|e| {
+                panic!("GET /v1/leaderboard must match Vec<LeaderboardEntry>: {e}; body={lb_val}")
+            });
+        let worker_entry = entries
+            .iter()
+            .find(|e| e.handle == "csc_int_worker")
+            .expect("csc_int_worker must appear in /v1/leaderboard");
+        assert!(!worker_entry.pseudonym.is_empty());
+        assert!(
+            worker_entry
+                .models_used
+                .iter()
+                .any(|m| m.harness == "Claude Code" && m.model == "claude-sonnet-4-6"),
+            "models_used must expose normalized harness/model: {:?}",
+            worker_entry.models_used
+        );
+
+        let (st_prof, _, prof) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/contributors/csc_int_worker")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_prof, StatusCode::OK, "contributor failed: {prof}");
+        assert!(
+            prof["pseudonym"].as_str().is_some_and(|s| !s.is_empty()),
+            "GET /v1/contributors/{{handle}} must include pseudonym: {prof}"
+        );
+        assert!(
+            prof["models_used"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| {
+                    m["harness"] == json!("Claude Code") && m["model"] == json!("claude-sonnet-4-6")
+                })),
+            "contributor models_used must include normalized harness/model: {prof}"
+        );
     }
 }

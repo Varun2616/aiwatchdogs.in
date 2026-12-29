@@ -130,9 +130,9 @@ pub fn difficulty_matches_filter(unit_diff: &str, requested: &[String]) -> bool 
     requested
         .iter()
         .any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "easy" | "quick" => unit_diff == "easy",
+            "warmup" | "easy" | "quick" => unit_diff == "easy",
             "solid" | "standard" | "medium" => unit_diff == "solid",
-            "hard" | "deep" => unit_diff == "hard",
+            "hard" | "deep" | "open" => unit_diff == "hard",
             _ => false,
         })
 }

@@ -731,6 +731,7 @@ fn build_cors_layer() -> CorsLayer {
         HeaderName::from_static("x-crowdsourcecompute-version"),
         HeaderName::from_static("x-crowdsourcecompute-data-boundary"),
         HeaderName::from_static("x-crowdsourcecompute-open-units"),
+        HeaderName::from_static("x-crowdsourcecompute-queue-hint"),
     ];
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _parts| {

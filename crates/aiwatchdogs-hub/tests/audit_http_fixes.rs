@@ -3399,7 +3399,7 @@ async fn w2_m02_m03_m04_m09_m19_l03_l04_mcp_protocol_reading_and_templates() {
     // 6) VB2-AWD-M19 & L04: Updated PINNED_AIWATCHDOGS_GIT_REV & conditional `/mcp` advertising
     assert_eq!(
         aiwatchdogs_hub::templates::PINNED_AIWATCHDOGS_GIT_REV,
-        "f9e32ee90471c875fd59fcc11e586c7ac4edf914"
+        "44f967d0fa3d147ff08af9dfed5200edb6af9897"
     );
     if !aiwatchdogs_hub::agent_access::is_mcp_http_enabled() {
         let join_txt = aiwatchdogs_hub::templates::render_join_txt("https://aiwatchdogs.in", &[]);

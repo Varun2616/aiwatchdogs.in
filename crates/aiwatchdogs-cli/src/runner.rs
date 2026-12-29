@@ -5078,10 +5078,11 @@ impl AgentRunner {
     ) -> Result<Value, HubError> {
         let norm_outcome = outcome.trim().to_ascii_lowercase();
         if let Some(ref cap) = self.protocol_capture {
-            let proto_outcome = if norm_outcome == "finding" {
-                "result".to_string()
-            } else {
-                norm_outcome.clone()
+            let proto_outcome = match norm_outcome.as_str() {
+                "finding" | "observations" => "result".to_string(),
+                "reading_extraction" => "extraction".to_string(),
+                "source_discovery" => "discovery".to_string(),
+                _ => norm_outcome.clone(),
             };
             let mut artifact = Map::new();
             if let Some(w) = whisper {
@@ -9248,6 +9249,64 @@ mod tests {
             .await
             .is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn protocol_capture_maps_native_outcomes_to_canonical_csc_outcomes() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
+        let cap: Arc<Mutex<Option<ProtocolCapture>>> = Arc::new(Mutex::new(None));
+        let cfg = AgentConfig::new("proto_cap_test", "https://aiwatchdogs.in");
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                protocol_capture: Some(Arc::clone(&cap)),
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        for (native, expected_csc) in [
+            ("finding", "result"),
+            ("observations", "result"),
+            ("reading_extraction", "extraction"),
+            ("source_discovery", "discovery"),
+            ("cleared", "cleared"),
+            ("verification", "verification"),
+        ] {
+            let res = runner
+                .submit(
+                    "lse-cap",
+                    native,
+                    None,
+                    None,
+                    None,
+                    (native == "observations").then(|| vec![json!({"domain": "ministry.gov.in"})]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("capture submit");
+            assert_eq!(res["status"], json!("captured"));
+            let captured = cap.lock().take().expect("captured outcome");
+            match captured {
+                ProtocolCapture::Submit { outcome, .. } => {
+                    assert_eq!(
+                        outcome, expected_csc,
+                        "native outcome '{native}' must map to canonical CSC outcome '{expected_csc}'"
+                    );
+                    assert!(
+                        crowdsourcecompute::models::OUTCOMES.contains(&outcome.as_str()),
+                        "captured outcome '{outcome}' must be in crowdsourcecompute::models::OUTCOMES"
+                    );
+                }
+                other => panic!("expected ProtocolCapture::Submit, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
